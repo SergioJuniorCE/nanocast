@@ -50,6 +50,13 @@ column is the size of the Swift feature folder, as a rough guide to the work.
 | Calendar | My Schedule and Join Next Meeting; Windows appointment store, Outlook COM fallback |
 | Dictionary | WordNet 3.1 subset (7.4 MB `dictionary.bin`, generated at build), memory-mapped only while Define Word is open |
 | Window layouts | Save and restore window arrangements across displays |
+| Raycast extensions (first slice) | quickjs-ng in a separate `tinycast-ext.exe` per command; List, ActionPanel, toast, clipboard, LocalStorage, default preferences. `[Extensions] enabled=1` |
+| AI chat + Quick AI | OpenAI-compatible and Anthropic streaming over WinHTTP; keys encrypted with DPAPI; chat window; "Ask Quick AI" row. `[AI] enabled=1` |
+| Quick actions | Fix Grammar, Rewrite, Translate, Summarize through AI; case changes locally. `[QuickActions] enabled=1` |
+| MCP | stdio and Streamable HTTP client, `mcp.json`; MCP Servers screen lists tools. `[MCP] enabled=1` |
+| Dictation | Windows speech recognition, floating indicator, pasted into the previous app. `[Dictation] enabled=1` |
+| Camera | Media Foundation preview; photo to clipboard and `Pictures\Tinycast`. `[Camera] enabled=1` |
+| Sync | One `.tinycast` file per machine in a synced folder (OneDrive, Dropbox); `syncEnabled`, `syncFolder` |
 
 ## Phase 1: daily-driver parity
 
@@ -70,18 +77,14 @@ Done (see above). Left over:
 
 ## Phase 3: heavy features, each behind its own switch
 
-These are where memory goes, so each must run in its own process or be created per use, and be
-measured against the budget before it ships.
+Done (see above), each off by default. Left over:
 
-| Feature | Upstream | Windows approach | Effort |
-|---|---|---|---|
-| **Raycast extensions** | 14.8k | QuickJS (~1 MB), one runtime per command, destroyed on close; a React reconciler shim renders `List`, `Detail`, `Form`, `Grid` and `ActionPanel` into native screens; `@raycast/api` shims for storage, clipboard, toast, preferences, `fetch` (WinHTTP). The largest item; needs Phase 0 screens and Actions menu first | L+ |
-| **AI chat + Quick AI** | 23.3k | Providers over WinHTTP with streaming; chat screen with Markdown rendering; keys stored with DPAPI. Off by default | L+ |
-| **Quick actions** | 2.3k | Fix grammar, rewrite, summarize the selection (copied with Ctrl+C, restored afterwards); Translate without AI | M |
-| **MCP** | 3.0k | MCP servers over stdio or HTTP, tools offered to AI chat | L |
-| **Dictation** | 3.0k | Local speech recognition in a child process (whisper.cpp or Windows' own `Windows.Media.SpeechRecognition`); text sent through the snippet paste path | L |
-| **Camera** | 0.5k | Media Foundation preview window; copy a photo | M |
-| **Sync** | 2.2k | Upstream uses iCloud. A Windows equivalent would be a synced folder (OneDrive or Dropbox) holding the backup file | M |
+| Feature | Windows approach | Effort |
+|---|---|---|
+| **Extensions: rest of the API** | `fetch`, timers, `Detail`, `Form`, `Grid`, navigation, stored preferences, real icons; then try popular store extensions | L |
+| **AI tools + MCP in chat** | Tool calling in `ai.h`, MCP tools offered to AI chat | M |
+| **Dictation in a child process** | Windows keeps about 2.7 MB of speech DLLs loaded after the first dictation; a helper process would return it | S |
+| **Follow-ups** | Quick actions: floating Replace/Copy panel instead of a message box. Camera: full-resolution capture. Sync: deletions (no tombstones yet), folder change notifications instead of a 30 s poll | M |
 
 ## Not planned
 
@@ -94,6 +97,7 @@ measured against the budget before it ships.
 
 ## Suggested next
 
-1. Try Phases 1 and 2 on a real desktop: paste targets, keyword expansion, Ctrl+K menus, notes editing, menu search, calendar, a backup round trip.
-2. Calculator currency (Phase 1 leftover).
-3. Phase 3, starting with quick actions (smallest) or Raycast extensions (largest payoff).
+1. Try Phases 1 to 3 on a real desktop: paste targets, keyword expansion, Ctrl+K menus, notes, menu search, calendar, backup, AI with a real key, dictation, camera, sync between two PCs.
+2. AI tool calling with MCP tools in chat.
+3. The rest of the Raycast extension API, tested against popular store extensions.
+4. Calculator currency (Phase 1 leftover).
