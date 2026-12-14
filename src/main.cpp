@@ -61,9 +61,13 @@ struct Screen {
 struct Command {
     std::wstring name, id;
     match::SearchText text;
-    const Screen* screen;  // what it opens: pushed from the launcher, or opened directly by a hotkey
+    // Either a screen it opens (pushed from the launcher, or opened directly by a hotkey), or an action it runs.
+    const Screen* screen;
+    void (*run)();  // when screen is null; the palette hides first, so the action sees the app the user was in
     bool (*enabled)();
 };
+
+static bool always() { return true; }
 
 constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2;
 constexpr int kWidth = 680, kBar = 56, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24, kMaxAppRows = 50;
@@ -89,7 +93,7 @@ static bool g_switchingScreen;
 static bool g_clipsOn, g_clipsDirty;
 static bool clipsEnabled() { return g_clipsOn; }
 static const Command kCommands[] = {
-    {L"Clipboard History", L"tinycast:clipboard", match::text(L"Clipboard History"), &kClipboardScreen, clipsEnabled},
+    {L"Clipboard History", L"tinycast:clipboard", match::text(L"Clipboard History"), &kClipboardScreen, nullptr, clipsEnabled},
 };
 static std::optional<calc::Result> g_answer;
 static clip::History g_clips;
@@ -423,6 +427,16 @@ static void appsDescribe(const Row& row, RowView& view) {
     }
 }
 
+// Hands the foreground back to the app the user was in before running, as a paste does, so actions on
+// "the active window" act on theirs rather than on the palette.
+static void runCommand(const Command& c) {
+    if (IsWindowVisible(g_wnd)) {
+        if (IsWindow(g_previous)) SetForegroundWindow(g_previous);
+        hide();
+    }
+    c.run();
+}
+
 static void appsActivate(const Row& row, bool) {
     switch (row.kind) {
     case Row::Kind::Answer:  // the answer: copied ungrouped, so it pastes back as a number
@@ -431,7 +445,8 @@ static void appsActivate(const Row& row, bool) {
         break;
     case Row::Kind::Command:
         recordVisit(kCommands[row.index].id);
-        pushScreen(kCommands[row.index].screen);
+        if (kCommands[row.index].screen) pushScreen(kCommands[row.index].screen);
+        else runCommand(kCommands[row.index]);
         break;
     case Row::Kind::App: {
         const App& app = g_apps[row.index];
@@ -731,7 +746,8 @@ static void fireBinding(int index) {
         hide();
     } else if (target.kind == bindings::Resolved::Kind::Command) {
         for (const Command& c : kCommands)
-            if (c.id == target.command)
+            if (c.id == target.command && !c.screen) runCommand(c);
+            else if (c.id == target.command)
                 IsWindowVisible(g_wnd) && !g_screens.empty() && g_screens.back() == c.screen ? hide() : show(c.screen, true);
     }
 }
