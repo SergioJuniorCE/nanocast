@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 #include "../src/calendar.h"
+#include "../src/calendarsource.h"  // compile check: the live source header must stay warning-free
 
 using namespace calendar;
 
