@@ -1,6 +1,12 @@
 // Update checking and installation from GitHub Releases, ported from Tinycast's Features/Updates.
 // AGPL-3.0, as Tinycast. Pure logic first (semver, release JSON, checksum, schedule); Win32 below.
 #pragma once
+#include <windows.h>
+#include <winhttp.h>
+#include <bcrypt.h>
+#include <objbase.h>
+#include <shldisp.h>
+#include <shlobj.h>
 #include <array>
 #include <climits>
 #include <cwchar>
@@ -9,6 +15,12 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#pragma comment(lib, "winhttp")
+#pragma comment(lib, "bcrypt")
+#pragma comment(lib, "ole32")
+#pragma comment(lib, "oleaut32")
+#pragma comment(lib, "shell32")
+#pragma comment(lib, "uuid")
 
 namespace updates {
 
@@ -447,6 +459,372 @@ inline std::optional<Release> parseReleaseJson(const std::wstring& json) {
             break;
         }
     return release;
+}
+
+// Win32 side: WinHTTP, BCrypt SHA-256, Shell extraction and the exe swap. Runs on worker threads.
+
+constexpr const wchar_t* kGitHubHeaders =
+    L"Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n";
+
+inline std::wstring widen(const std::string& s) {
+    if (s.empty() || s.size() > (size_t)INT_MAX) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    if (n <= 0) return L"";
+    std::wstring out((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), out.data(), n);
+    return out;
+}
+
+inline bool httpFetch(const std::wstring& url, const wchar_t* headers, std::string* body,
+                      const std::wstring& destPath, size_t maxBytes = 4u << 20) {
+    URL_COMPONENTS uc{};
+    uc.dwStructSize = sizeof uc;
+    wchar_t host[256] = L"", path[2048] = L"", extra[1024] = L"";
+    uc.lpszHostName = host;
+    uc.dwHostNameLength = (DWORD)std::size(host);
+    uc.lpszUrlPath = path;
+    uc.dwUrlPathLength = (DWORD)std::size(path);
+    uc.lpszExtraInfo = extra;
+    uc.dwExtraInfoLength = (DWORD)std::size(extra);
+    if (url.size() >= 4096 || !WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) return false;
+    std::wstring target = path;
+    target += extra;
+    if (target.empty()) target = L"/";
+
+    HINTERNET session = WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
+                                    WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session)
+        session = WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+                              WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET conn = nullptr, req = nullptr;
+    bool ok = false;
+    if (session) {
+        WinHttpSetTimeouts(session, 10000, 10000, 20000, 20000);
+        conn = WinHttpConnect(session, host, uc.nPort, 0);
+    }
+    if (conn) {
+        DWORD flags = uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
+        req = WinHttpOpenRequest(conn, L"GET", target.c_str(), nullptr, WINHTTP_NO_REFERER,
+                                 WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    }
+    if (req) {
+        DWORD headerLen = headers ? (DWORD)-1 : 0;
+        ok = WinHttpSendRequest(req, headers ? headers : WINHTTP_NO_ADDITIONAL_HEADERS, headerLen,
+                                WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+             WinHttpReceiveResponse(req, nullptr);
+    }
+    if (ok) {
+        DWORD status = 0, statusSize = sizeof status;
+        ok = WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                 WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX) &&
+             status == 200;
+    }
+    HANDLE file = INVALID_HANDLE_VALUE;
+    if (ok && body) body->clear();
+    if (ok && body && maxBytes == 0) ok = false;
+    if (ok && !destPath.empty()) {
+        file = CreateFileW(destPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                           nullptr);
+        ok = file != INVALID_HANDLE_VALUE;
+    }
+    while (ok) {
+        DWORD avail = 0;
+        if (!WinHttpQueryDataAvailable(req, &avail)) {
+            ok = false;
+            break;
+        }
+        if (!avail) break;
+        if (body) {
+            if (avail > maxBytes - body->size()) {
+                ok = false;
+                break;
+            }
+            size_t old = body->size();
+            body->resize(old + avail);
+            DWORD got = 0;
+            if (!WinHttpReadData(req, body->data() + old, avail, &got)) {
+                ok = false;
+                break;
+            }
+            body->resize(old + got);
+            if (!got) break;
+        } else {
+            char buf[65536];
+            DWORD want = avail < (DWORD)sizeof buf ? avail : (DWORD)sizeof buf;
+            DWORD got = 0;
+            if (!WinHttpReadData(req, buf, want, &got)) {
+                ok = false;
+                break;
+            }
+            if (!got) break;
+            DWORD written = 0;
+            if (!WriteFile(file, buf, got, &written, nullptr) || written != got) {
+                ok = false;
+                break;
+            }
+        }
+    }
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    if (!ok && !destPath.empty()) DeleteFileW(destPath.c_str());
+    if (req) WinHttpCloseHandle(req);
+    if (conn) WinHttpCloseHandle(conn);
+    if (session) WinHttpCloseHandle(session);
+    return ok;
+}
+
+inline std::optional<Digest> sha256File(const std::wstring& path) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return std::nullopt;
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    Digest digest{};
+    DWORD got = 0;
+    bool ok = SUCCEEDED(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0)) &&
+              SUCCEEDED(BCryptGetProperty(alg, BCRYPT_HASH_LENGTH, (PUCHAR)&got, sizeof got, &got, 0)) &&
+              got == digest.size() && SUCCEEDED(BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0));
+    BYTE buf[64 * 1024];
+    while (ok) {
+        DWORD read = 0;
+        if (!ReadFile(file, buf, (DWORD)sizeof buf, &read, nullptr)) {
+            ok = false;
+            break;
+        }
+        if (!read) break;
+        ok = SUCCEEDED(BCryptHashData(hash, buf, read, 0));
+    }
+    if (ok) ok = SUCCEEDED(BCryptFinishHash(hash, digest.data(), (ULONG)digest.size(), 0));
+    CloseHandle(file);
+    if (hash) BCryptDestroyHash(hash);
+    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+    if (!ok) return std::nullopt;
+    return digest;
+}
+
+inline bool folderWritable(const std::wstring& dir) {
+    if (dir.empty()) return false;
+    wchar_t tmp[MAX_PATH];
+    if (!GetTempFileNameW(dir.c_str(), L"tcu", 0, tmp)) return false;
+    DeleteFileW(tmp);
+    return true;
+}
+
+inline std::wstring folderOf(const std::wstring& path) {
+    size_t sep = path.find_last_of(L"\\/");
+    if (sep == std::wstring::npos) return L"";
+    if (sep == 0) return path.substr(0, 1);
+    if (sep == 2 && path.size() > 2 && path[1] == L':') return path.substr(0, 3);
+    return path.substr(0, sep);
+}
+
+inline bool ensureDirectory(const std::wstring& path) {
+    if (path.empty()) return false;
+    DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES) return (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    size_t slash = path.find_last_of(L"\\/");
+    if (slash != std::wstring::npos && slash > 0) {
+        std::wstring parent = path.substr(0, slash);
+        if (!parent.empty() && parent.back() != L':') ensureDirectory(parent);
+    }
+    return CreateDirectoryW(path.c_str(), nullptr) || GetLastError() == ERROR_ALREADY_EXISTS;
+}
+
+inline void removeTree(const std::wstring& dir) {
+    if (dir.empty()) return;
+    WIN32_FIND_DATAW data{};
+    HANDLE find = FindFirstFileW((dir + L"\\*").c_str(), &data);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0) continue;
+            std::wstring path = dir + L"\\" + data.cFileName;
+            if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                removeTree(path);
+            } else {
+                SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
+                DeleteFileW(path.c_str());
+            }
+        } while (FindNextFileW(find, &data));
+        FindClose(find);
+    }
+    RemoveDirectoryW(dir.c_str());
+}
+
+inline long long readLastCheck(const std::wstring& path) {
+    if (path.empty()) return 0;
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return 0;
+    char buf[64] = {};
+    DWORD got = 0;
+    bool ok = ReadFile(f, buf, (DWORD)sizeof buf - 1, &got, nullptr);
+    CloseHandle(f);
+    if (!ok) return 0;
+    return parseUnixTime(widen(std::string(buf, got)));
+}
+
+inline bool writeLastCheck(const std::wstring& path, long long unixTime) {
+    if (path.empty()) return false;
+    std::string text = std::to_string(unixTime);
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    bool ok = WriteFile(f, text.data(), (DWORD)text.size(), &written, nullptr) && written == text.size();
+    CloseHandle(f);
+    return ok;
+}
+
+inline void removeOldExe(const std::wstring& exePath) {
+    if (!exePath.empty()) DeleteFileW((exePath + L".old").c_str());
+}
+
+// Copies the zip's contents with the Shell's own zip folder. CopyHere can return before the files land,
+// so wait for tinycast.exe to appear and stop growing.
+inline bool extractZip(const std::wstring& zipPath, const std::wstring& destDir) {
+    if (!ensureDirectory(destDir)) return false;
+    HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (FAILED(co)) return false;
+    IShellDispatch* shell = nullptr;
+    Folder* source = nullptr, *dest = nullptr;
+    FolderItems* items = nullptr;
+    bool ok = false;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(Shell), nullptr, CLSCTX_INPROC_SERVER, IID_IShellDispatch,
+                                   reinterpret_cast<void**>(&shell))) &&
+        shell) {
+        auto nameSpace = [&](const std::wstring& path) -> Folder* {
+            VARIANT v;
+            VariantInit(&v);
+            v.vt = VT_BSTR;
+            v.bstrVal = SysAllocString(path.c_str());
+            Folder* folder = nullptr;
+            if (v.bstrVal) shell->NameSpace(v, &folder);
+            VariantClear(&v);
+            return folder;
+        };
+        source = nameSpace(zipPath);
+        dest = nameSpace(destDir);
+        if (source && dest && SUCCEEDED(source->Items(&items)) && items) {
+            VARIANT vItems, options;
+            VariantInit(&vItems);
+            VariantInit(&options);
+            vItems.vt = VT_DISPATCH;
+            vItems.pdispVal = items;
+            items->AddRef();
+            options.vt = VT_I4;
+            options.lVal = 4 | 16 | 0x200 | 0x400;  // silent, no confirmation/mkdir/error UI
+            HRESULT hr = dest->CopyHere(vItems, options);
+            VariantClear(&vItems);
+            if (SUCCEEDED(hr)) {
+                std::wstring exe = destDir + L"\\tinycast.exe";
+                DWORD lastSize = 0;
+                int stable = 0;
+                for (int i = 0; i < 400; ++i) {
+                    WIN32_FILE_ATTRIBUTE_DATA data{};
+                    if (GetFileAttributesExW(exe.c_str(), GetFileExInfoStandard, &data) &&
+                        !(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && data.nFileSizeLow > 0) {
+                        if (data.nFileSizeLow == lastSize) {
+                            if (++stable >= 2) {
+                                ok = true;
+                                break;
+                            }
+                        } else {
+                            lastSize = data.nFileSizeLow;
+                            stable = 0;
+                        }
+                    } else {
+                        lastSize = 0;
+                        stable = 0;
+                    }
+                    Sleep(50);
+                }
+            }
+        }
+    }
+    if (items) items->Release();
+    if (dest) dest->Release();
+    if (source) source->Release();
+    if (shell) shell->Release();
+    CoUninitialize();
+    return ok;
+}
+
+// Downloads, verifies against the release's SHA-256 file, extracts, then renames the running exe aside
+// and puts the new one in place. A running exe can be renamed but not overwritten on Windows.
+inline bool prepareAndSwap(const Release& release, const std::wstring& updateDir, const std::wstring& exePath,
+                           std::wstring& error, bool& needsPage) {
+    if (updateDir.empty() || exePath.empty()) {
+        error = L"Tinycast could not find its install or update folder.";
+        return false;
+    }
+    if (!folderWritable(folderOf(exePath))) {
+        error = L"The folder Tinycast runs from is not writable.";
+        needsPage = true;
+        return false;
+    }
+    if (release.checksumUrl.empty()) {
+        error = L"This release has no SHA-256 checksum file, so Tinycast will not install it.";
+        return false;
+    }
+    if (!ensureDirectory(updateDir)) {
+        error = L"Could not create the update folder.";
+        return false;
+    }
+    const std::wstring zipPath = updateDir + L"\\download.zip";
+    const std::wstring extractDir = updateDir + L"\\extracted";
+    const std::wstring stagedExe = updateDir + L"\\tinycast.exe";
+    DeleteFileW(zipPath.c_str());
+    DeleteFileW(stagedExe.c_str());
+    removeTree(extractDir);
+
+    std::string checksumBody;
+    if (!httpFetch(release.checksumUrl, nullptr, &checksumBody, L"")) {
+        error = L"Could not download the update checksum.";
+        return false;
+    }
+    auto expected = parseChecksum(widen(checksumBody));
+    if (!expected) {
+        error = L"The update checksum file could not be read.";
+        return false;
+    }
+    if (!httpFetch(release.assetUrl, nullptr, nullptr, zipPath)) {
+        error = L"Could not download the update.";
+        return false;
+    }
+    auto actual = sha256File(zipPath);
+    if (!actual || *actual != *expected) {
+        DeleteFileW(zipPath.c_str());
+        error = L"The downloaded update did not match its SHA-256 checksum, so it was discarded.";
+        return false;
+    }
+    bool extracted = extractZip(zipPath, extractDir);
+    DeleteFileW(zipPath.c_str());
+    if (!extracted) {
+        removeTree(extractDir);
+        error = L"The update archive could not be extracted.";
+        return false;
+    }
+    if (!MoveFileExW((extractDir + L"\\tinycast.exe").c_str(), stagedExe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        removeTree(extractDir);
+        error = L"Could not stage the extracted Tinycast.exe.";
+        return false;
+    }
+    removeTree(extractDir);
+
+    const std::wstring oldPath = exePath + L".old";
+    if (!MoveFileExW(exePath.c_str(), oldPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(stagedExe.c_str());
+        error = L"Could not replace the running Tinycast.exe. The folder may not be writable.";
+        needsPage = true;
+        return false;
+    }
+    if (!MoveFileExW(stagedExe.c_str(), exePath.c_str(), 0)) {
+        MoveFileExW(oldPath.c_str(), exePath.c_str(), 0);
+        DeleteFileW(stagedExe.c_str());
+        error = L"Could not put the new Tinycast.exe in place.";
+        needsPage = true;
+        return false;
+    }
+    RemoveDirectoryW(updateDir.c_str());
+    return true;
 }
 
 }  // namespace updates
