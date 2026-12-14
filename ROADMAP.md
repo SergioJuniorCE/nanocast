@@ -42,6 +42,14 @@ column is the size of the Swift feature folder, as a rough guide to the work.
 | Emoji picker | Static table in the exe (monochrome under GDI) |
 | Deeplinks | `tinycast://commands/...`, `open?query=`, `apps/...`; links cannot run `[Commands]` |
 | Uninstall app | Ctrl+K: the app's uninstaller, or Settings for Store apps |
+| Notes | Floating RichEdit window with Markdown styled in place; `%APPDATA%\Tinycast\notes\*.md`; `msftedit.dll` loaded only while open |
+| Raycast import | `.rayconfig` (scrypt + AES-256-GCM via BCrypt): quicklinks, snippets, aliases, hotkeys, clipboard |
+| Backup / export | Upstream `.tinycast` format; current files copied to `backups\<timestamp>` before a restore |
+| Updates | Opt-in check of GitHub Releases, SHA-256 verified, swapped in on next launch |
+| Menu search | UI Automation walk of the front app's menu bar |
+| Calendar | My Schedule and Join Next Meeting; Windows appointment store, Outlook COM fallback |
+| Dictionary | WordNet 3.1 subset (7.4 MB `dictionary.bin`, generated at build), memory-mapped only while Define Word is open |
+| Window layouts | Save and restore window arrangements across displays |
 
 ## Phase 1: daily-driver parity
 
@@ -54,16 +62,11 @@ Everything but currency is done (see Done above). Left over:
 
 ## Phase 2: the rest of Tinycast's everyday set
 
-| Feature | Upstream | Windows approach | Effort |
-|---|---|---|---|
-| **Notes** | 5.9k | Floating Markdown editor. A RichEdit control (`msftedit.dll`) styled to show the Markdown in place; files in `%APPDATA%\Tinycast\notes` | L |
-| **Raycast import** | 0.1k + 3.2k backup | Read `.rayconfig` (scrypt + AES-256-GCM through BCrypt) for quicklinks, snippets, aliases, hotkeys and clipboard history. This is the best on-ramp for Raycast switchers | M |
-| **Backup / export** | 3.2k | One `.tinycast` file per upstream format, so a backup moves between Mac and Windows | M |
-| **Updates** | 1.2k | Check GitHub Releases at most twice a day (opt-in); download, verify, swap on next launch | M |
-| **Menu search** | 0.9k | UI Automation walk of the front app's menu bar. Works for Win32 and WinForms apps; many modern apps have no menu bar | M |
-| **Calendar** | 2.7k | `Windows.ApplicationModel.Appointments` through C++/WinRT without the projection headers (raw ABI), or Outlook COM if present; join card for the next meeting | L |
-| **Dictionary** | 0.8k | Windows has no offline dictionary; ship a small WordNet subset or skip | M |
-| **Window layouts and rooms** | in 9.3k | Saved arrangements of apps on displays; builds on window management | M |
+Done (see above). Left over:
+
+| Feature | Windows approach | Effort |
+|---|---|---|
+| **Follow-ups** | Notes: formatting bar, find bar, rename, list-marker decoration. Dictionary: plural and verb forms, rare single-sense words. Backup: confirm a Mac Tinycast reads a Windows export. Rooms (upstream window management) | M |
 
 ## Phase 3: heavy features, each behind its own switch
 
@@ -91,6 +94,6 @@ measured against the budget before it ships.
 
 ## Suggested next
 
-1. Calculator currency (Phase 1 leftover).
-2. Try Phase 1 on a real desktop: paste targets, keyword expansion, Ctrl+K menus, window layouts.
-3. Phase 2, starting with notes and Raycast import.
+1. Try Phases 1 and 2 on a real desktop: paste targets, keyword expansion, Ctrl+K menus, notes editing, menu search, calendar, a backup round trip.
+2. Calculator currency (Phase 1 leftover).
+3. Phase 3, starting with quick actions (smallest) or Raycast extensions (largest payoff).
