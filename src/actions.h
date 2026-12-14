@@ -13,10 +13,10 @@
 
 namespace actions {
 
-enum class Kind { App, Answer, ClipboardCommand, Clip };
+enum class Kind { App, Answer, ClipboardCommand, Clip, File };
 enum class Id {
     Open, RunAsAdmin, OpenFileLocation, CopyName, CopyAppId,
-    CopyAnswer, CopyAnswerGrouped, Paste, Copy, DeleteEntry,
+    CopyAnswer, CopyAnswerGrouped, Paste, Copy, DeleteEntry, CopyPath,
 };
 
 struct Item {
@@ -31,6 +31,7 @@ struct Target {
     const std::wstring* appId = nullptr;
     const std::wstring* answerCopy = nullptr;
     const std::wstring* answerGrouped = nullptr;
+    const std::wstring* filePath = nullptr;
 };
 
 struct Handlers {
@@ -61,6 +62,11 @@ inline std::vector<Item> itemsFor(Kind kind, bool runAsAdministrator = false, bo
         out.push_back({Id::Paste, L"&Paste"});
         out.push_back({Id::Copy, L"&Copy"});
         out.push_back({Id::DeleteEntry, L"&Delete entry"});
+        break;
+    case Kind::File:
+        out.push_back({Id::Open, L"&Open"});
+        out.push_back({Id::OpenFileLocation, L"Open &file location"});
+        out.push_back({Id::CopyPath, L"Copy &path"});
         break;
     }
     return out;
@@ -146,7 +152,19 @@ inline void show(HWND owner, POINT at, const Target& target, const Handlers& han
     case Id::Copy: handlers.run(handlers.ctx, target.row, true); break;
     case Id::DeleteEntry: handlers.deleteClip(handlers.ctx, target.row); break;
     case Id::RunAsAdmin: invokeVerb(owner, *target.appId, "runas"); ShowWindow(owner, SW_HIDE); break;
-    case Id::OpenFileLocation: invokeVerb(owner, *target.appId, "openfilelocation"); ShowWindow(owner, SW_HIDE); break;
+    case Id::OpenFileLocation:
+        if (target.kind == Kind::File && target.filePath) {
+            std::wstring args = L"/select,\"" + *target.filePath + L"\"";
+            ShellExecuteW(owner, L"open", L"explorer.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+        } else {
+            invokeVerb(owner, *target.appId, "openfilelocation");
+        }
+        ShowWindow(owner, SW_HIDE);
+        break;
+    case Id::CopyPath:
+        if (target.filePath) handlers.copyText(handlers.ctx, *target.filePath);
+        ShowWindow(owner, SW_HIDE);
+        break;
     case Id::CopyName:
         if (target.appName) handlers.copyText(handlers.ctx, *target.appName);
         ShowWindow(owner, SW_HIDE);
