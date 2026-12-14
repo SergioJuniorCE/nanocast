@@ -32,6 +32,7 @@
 #include "match.h"
 #include "quicklinks.h"
 #include "ranking.h"
+#include "raycastui.h"
 #include "snippets.h"
 #include "system.h"
 #include "userlists.h"
@@ -119,6 +120,7 @@ static void layoutsCompute(const std::wstring&, const match::SearchText&, std::v
 static void layoutsDescribe(const Row&, RowView&);
 static void layoutsActivate(const Row&, bool);
 static void saveWindowLayout();
+static void importRaycast();
 
 static const Screen kAppsScreen{L"Search apps...", appsCompute, appsDescribe, appsActivate};
 static const Screen kClipboardScreen{L"Search clipboard...", clipboardCompute, clipboardDescribe, clipboardActivate};
@@ -182,6 +184,7 @@ static const Command kCommands[] = {
     {L"Search Files", L"tinycast:files", match::text(L"Search Files"), &kFilesScreen, nullptr, always},
     {L"Search Snippets", L"tinycast:snippets", match::text(L"Search Snippets"), &kSnippetsScreen, nullptr, always},
     {L"Check for Updates", L"tinycast:check-updates", match::text(L"Check for Updates"), nullptr, checkForUpdates, always},
+    {L"Import from Raycast", L"tinycast:raycast-import", match::text(L"Import from Raycast"), nullptr, importRaycast, always},
 };
 static std::optional<calc::Result> g_answer;
 struct WindowRow : windowlist::Item {
@@ -2111,6 +2114,21 @@ static void applySettings() {
     if (!problem.empty())
         MessageBoxW(nullptr, (problem + L"\n\nChange it with Edit settings in the tray menu.").c_str(), L"Tinycast",
                     MB_ICONWARNING);
+}
+
+static void importRaycast() {
+    auto outcome = raycastui::run(g_settingsPath, g_snippetsPath, g_clipsPath, g_clips, nullptr);
+    if (outcome.cancelled) return;
+    if (outcome.error.empty() || outcome.summary.settingsChanged || outcome.summary.snippetsChanged) applySettings();
+    if (outcome.summary.clipboardChanged) {
+        g_clipsDirty = true;
+        saveClips();
+    }
+    if (!outcome.error.empty()) {
+        MessageBoxW(nullptr, outcome.error.c_str(), L"Tinycast", MB_ICONERROR);
+        return;
+    }
+    raycastui::showSummary(outcome.summary);
 }
 
 static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
