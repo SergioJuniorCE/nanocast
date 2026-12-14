@@ -72,6 +72,8 @@ cl %FLAGS% /Fe:build\dictionary_test.exe tests\dictionary_test.cpp || exit /b 1
 build\dictionary_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\backup_test.exe tests\backup_test.cpp || exit /b 1
 build\backup_test.exe || exit /b 1
+cl %FLAGS% /Fe:build\settings_test.exe tests\settings_test.cpp || exit /b 1
+build\settings_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\extensions_test.exe tests\extensions_test.cpp || exit /b 1
 build\extensions_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\extensions_host_test.exe tests\extensions_host_test.cpp || exit /b 1
