@@ -9,9 +9,11 @@
 #include <shlguid.h>
 #include <shobjidl.h>
 #include <atomic>
+#include <chrono>
 #include <thread>
 #include <unordered_map>
 #include "match.h"
+#include "ranking.h"
 
 #pragma comment(lib, "user32")
 #pragma comment(lib, "gdi32")
@@ -43,8 +45,14 @@ static HBRUSH g_bgBrush;
 static std::unordered_map<std::wstring, HBITMAP> g_icons;
 static std::atomic_bool g_indexing;
 static const wchar_t* g_hotkeyName = L"Tinycast (Alt+Space)";
+static ranking::Table g_visits;
+static std::wstring g_rankingPath, g_query;  // g_query: the current query, folded
 
 static int S(int v) { return MulDiv(v, g_dpi, 96); }
+
+static double now() {
+    return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
 
 // Every installed app, Win32 and Store alike, the way Start lists them.
 static std::vector<App>* indexApps() {
@@ -129,18 +137,29 @@ static void applyDpi(UINT dpi) {
 static void refilter() {
     wchar_t buf[256];
     GetWindowTextW(g_edit, buf, 256);
-    auto query = match::text(buf);
+    std::wstring raw = buf;
+    size_t start = raw.find_first_not_of(L" \t\r\n"), end = raw.find_last_not_of(L" \t\r\n");
+    auto query = match::text(start == std::wstring::npos ? L"" : raw.substr(start, end - start + 1));
+    g_query = query.units;
     g_results.clear();
     g_sel = 0;
     if (!query.units.empty()) {
-        std::vector<std::pair<long long, int>> scored;
-        for (int i = 0; i < (int)g_apps.size(); ++i)
-            if (auto o = match::match(query, g_apps[i].text); o && match::accepts(*o, (int)query.units.size()))
-                scored.push_back({o->value(), i});
-        std::stable_sort(scored.begin(), scored.end(), [](auto& a, auto& b) {
-            if (a.first != b.first) return a.first > b.first;
-            return g_apps[a.second].name.size() < g_apps[b.second].name.size();
-        });
+        double t = now();
+        std::vector<std::pair<ranking::Candidate, int>> scored;
+        for (int i = 0; i < (int)g_apps.size(); ++i) {
+            auto o = match::match(query, g_apps[i].text);
+            if (!o || !match::accepts(*o, (int)query.units.size())) continue;
+            const std::wstring& title = g_apps[i].text.units;
+            ranking::Candidate c{o->value(), o->exact, title.starts_with(query.units), {}, 1, &g_apps[i].name};
+            if (auto v = g_visits.find(g_apps[i].id); v != g_visits.end()) {
+                c.frecency = ranking::frecency(v->second.anchor, t);
+                c.term = ranking::termHit(ranking::recentTerms(v->second, t), query.units);
+            }
+            scored.push_back({c, i});
+        }
+        size_t length = query.units.size();
+        std::stable_sort(scored.begin(), scored.end(),
+                         [&](auto& a, auto& b) { return ranking::compare(a.first, b.first, length) < 0; });
         for (int i = 0; i < (int)scored.size() && i < kMaxRows; ++i) g_results.push_back(scored[i].second);
     }
     layout();
@@ -171,6 +190,8 @@ static void launch(int row) {
     if (row < 0 || row >= (int)g_results.size()) return;
     const App& app = g_apps[g_results[row]];
     ShellExecuteW(nullptr, nullptr, (L"shell:AppsFolder\\" + app.id).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    ranking::visit(g_visits, app.id, g_query, now());
+    if (!g_rankingPath.empty()) ranking::save(g_visits, g_rankingPath);  // a few KB, written after the launch
     hide();
 }
 
@@ -340,6 +361,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
+
+    // Roaming AppData, not a cache: relearning a ranking takes weeks of use.
+    if (wchar_t appData[MAX_PATH]; GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH) - 1u < MAX_PATH - 1u) {
+        std::wstring dir = std::wstring(appData) + L"\\Tinycast";
+        CreateDirectoryW(dir.c_str(), nullptr);
+        g_rankingPath = dir + L"\\launcher-ranking.tsv";
+        g_visits = ranking::load(g_rankingPath, now());
+    }
 
     g_bgBrush = CreateSolidBrush(kBg);
     WNDCLASSW wc{};
