@@ -13,7 +13,7 @@
 
 namespace actions {
 
-enum class Kind { App, Answer, ClipboardCommand, Clip };
+enum class Kind { App, Answer, ClipboardCommand, Clip, Emoji };
 enum class Id {
     Open, RunAsAdmin, OpenFileLocation, CopyName, CopyAppId,
     CopyAnswer, CopyAnswerGrouped, Paste, Copy, DeleteEntry,
@@ -61,6 +61,10 @@ inline std::vector<Item> itemsFor(Kind kind, bool runAsAdministrator = false, bo
         out.push_back({Id::Paste, L"&Paste"});
         out.push_back({Id::Copy, L"&Copy"});
         out.push_back({Id::DeleteEntry, L"&Delete entry"});
+        break;
+    case Kind::Emoji:
+        out.push_back({Id::Paste, L"&Paste"});
+        out.push_back({Id::Copy, L"&Copy"});
         break;
     }
     return out;

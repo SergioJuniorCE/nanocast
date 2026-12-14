@@ -17,6 +17,7 @@
 #include "bindings.h"
 #include "calc.h"
 #include "clipboard.h"
+#include "emoji.h"
 #include "hotkey.h"
 #include "listview.h"
 #include "match.h"
@@ -41,7 +42,7 @@ struct App {
 };
 
 struct Row {
-    enum class Kind { App, Command, Answer, Clip } kind;
+    enum class Kind { App, Command, Answer, Clip, Emoji } kind;
     int index;
 };
 
@@ -80,9 +81,13 @@ static void appsActivate(const Row&, bool);
 static void clipboardCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
 static void clipboardDescribe(const Row&, RowView&);
 static void clipboardActivate(const Row&, bool);
+static void emojiCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
+static void emojiDescribe(const Row&, RowView&);
+static void emojiActivate(const Row&, bool);
 
 static const Screen kAppsScreen{L"Search apps...", appsCompute, appsDescribe, appsActivate};
 static const Screen kClipboardScreen{L"Search clipboard...", clipboardCompute, clipboardDescribe, clipboardActivate};
+static const Screen kEmojiScreen{L"Search emoji...", emojiCompute, emojiDescribe, emojiActivate};
 
 static HWND g_wnd, g_edit;
 static std::vector<App> g_apps;
@@ -94,6 +99,7 @@ static bool g_clipsOn, g_clipsDirty;
 static bool clipsEnabled() { return g_clipsOn; }
 static const Command kCommands[] = {
     {L"Clipboard History", L"tinycast:clipboard", match::text(L"Clipboard History"), &kClipboardScreen, nullptr, clipsEnabled},
+    {L"Search Emoji", L"tinycast:emoji", match::text(L"Search Emoji"), &kEmojiScreen, nullptr, always},
 };
 static std::optional<calc::Result> g_answer;
 static clip::History g_clips;
@@ -323,10 +329,7 @@ static void recordVisit(const std::wstring& id) {
 }
 
 // Enter pastes into the app that had focus; Ctrl+Enter only copies.
-static void useClip(int i, bool copyOnly) {
-    std::wstring text = g_clips.entries[i].text;
-    g_clips.promote(i, now());
-    saveClipsSoon();
+static void pasteText(const std::wstring& text, bool copyOnly) {
     copyText(text, true);
     // Hand focus back while Tinycast still owns the foreground, since Windows refuses it once hidden. A paste
     // only goes to the window it was meant for: otherwise the text stays copied and nothing is typed.
@@ -341,6 +344,13 @@ static void useClip(int i, bool copyOnly) {
         keys[k].ki.dwFlags = k >= 2 ? KEYEVENTF_KEYUP : 0;
     }
     SendInput(4, keys, sizeof(INPUT));
+}
+
+static void useClip(int i, bool copyOnly) {
+    std::wstring text = g_clips.entries[i].text;
+    g_clips.promote(i, now());
+    saveClipsSoon();
+    pasteText(text, copyOnly);
 }
 
 static void appsCompute(const std::wstring& trimmed, const match::SearchText& query, std::vector<Row>& out) {
@@ -423,6 +433,7 @@ static void appsDescribe(const Row& row, RowView& view) {
         break;
     }
     case Row::Kind::Clip:
+    case Row::Kind::Emoji:
         break;
     }
 }
@@ -456,6 +467,7 @@ static void appsActivate(const Row& row, bool) {
         break;
     }
     case Row::Kind::Clip:
+    case Row::Kind::Emoji:
         break;
     }
 }
@@ -479,6 +491,36 @@ static void clipboardDescribe(const Row& row, RowView& view) {
 
 static void clipboardActivate(const Row& row, bool alternate) {
     if (row.kind == Row::Kind::Clip) useClip(row.index, alternate);
+}
+
+static void emojiCompute(const std::wstring& trimmed, const match::SearchText& query, std::vector<Row>& out) {
+    if (trimmed.empty()) {
+        auto recent = emoji::recent(g_visits, now());
+        for (uint32_t i : recent) out.push_back({Row::Kind::Emoji, (int)i});
+        for (uint32_t i = 0; i < emoji::count(); ++i)
+            if (std::find(recent.begin(), recent.end(), i) == recent.end()) out.push_back({Row::Kind::Emoji, (int)i});
+        return;
+    }
+    for (const auto& hit : emoji::search(trimmed, query, &g_visits, now()))
+        out.push_back({Row::Kind::Emoji, (int)hit.index});
+}
+
+static void emojiDescribe(const Row& row, RowView& view) {
+    view.title.clear();
+    view.detail.clear();
+    view.icon = nullptr;
+    view.lead = nullptr;
+    if (row.kind != Row::Kind::Emoji || row.index < 0 || row.index >= (int)emoji::count()) return;
+    view.title = emoji::displayName((uint32_t)row.index);
+    view.detail = L"Emoji";
+    view.lead = emoji::at((uint32_t)row.index).glyph;
+}
+
+static void emojiActivate(const Row& row, bool alternate) {
+    if (row.kind != Row::Kind::Emoji || row.index < 0 || row.index >= (int)emoji::count()) return;
+    uint32_t i = (uint32_t)row.index;
+    recordVisit(emoji::id(i));
+    pasteText(emoji::at(i).glyph, alternate);
 }
 
 static void selectRow(int row) {
@@ -532,6 +574,7 @@ static void actionsMenu() {
         break;
     case Row::Kind::Command: target.kind = actions::Kind::ClipboardCommand; break;
     case Row::Kind::Clip: target.kind = actions::Kind::Clip; break;
+    case Row::Kind::Emoji: target.kind = actions::Kind::Emoji; break;
     }
     POINT at{S(kWidth) - S(kPad), S(kBar) + S(kPad) + (g_sel - g_scroll) * S(kRow)};
     ClientToScreen(g_wnd, &at);

@@ -32,6 +32,7 @@ int main() {
     checkList(itemsFor(Kind::Answer), {Id::CopyAnswer, Id::CopyAnswerGrouped}, 2);
     checkList(itemsFor(Kind::ClipboardCommand), {Id::Open}, 1);
     checkList(itemsFor(Kind::Clip), {Id::Paste, Id::Copy, Id::DeleteEntry}, 3);
+    checkList(itemsFor(Kind::Emoji), {Id::Paste, Id::Copy}, 2);
 
     // An app's available shell verbs decide which two entries exist; store apps have neither.
     assert(itemsFor(Kind::App).size() == 3);
