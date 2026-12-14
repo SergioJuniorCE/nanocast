@@ -53,6 +53,13 @@ int main() {
     r = bindings::resolve(L"missing", apps, commands);
     assert(r.kind == bindings::Resolved::Kind::None);
 
+    // Saved layout ids resolve like any other command id for [Hotkeys].
+    std::vector<std::wstring> withLayout = {L"tinycast:clipboard", L"layout:Office"};
+    r = bindings::resolve(L"layout:Office", apps, withLayout);
+    assert(r.kind == bindings::Resolved::Kind::Command && r.command == L"layout:Office");
+    r = bindings::resolve(L"layout:Missing", apps, withLayout);
+    assert(r.kind == bindings::Resolved::Kind::None);
+
     // An exact app ID beats a command ID of the same text.
     std::vector<TestApp> idWins = {{L"Other", L"tinycast:clipboard"}};
     r = bindings::resolve(L"tinycast:clipboard", idWins, commands);

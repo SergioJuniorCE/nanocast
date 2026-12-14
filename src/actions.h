@@ -15,11 +15,11 @@
 
 namespace actions {
 
-enum class Kind { App, Answer, ClipboardCommand, Clip, Window, Emoji, File };
+enum class Kind { App, Answer, ClipboardCommand, Clip, Window, Emoji, File, Layout };
 enum class Id {
     Open, RunAsAdmin, OpenFileLocation, CopyName, CopyAppId, Uninstall,
     CopyAnswer, CopyAnswerGrouped, Paste, Copy, DeleteEntry, TogglePin, CopyPath,
-    CloseWindow, MinimizeWindow,
+    CloseWindow, MinimizeWindow, DeleteLayout,
 };
 
 struct Item {
@@ -45,6 +45,7 @@ struct Handlers {
     void (*deleteClip)(void* ctx, int row) = nullptr;
     void (*windowAction)(void* ctx, int row, Id id) = nullptr;
     void (*togglePin)(void* ctx, int row) = nullptr;
+    void (*deleteLayout)(void* ctx, int row) = nullptr;
 };
 
 inline std::vector<Item> itemsFor(Kind kind, bool runAsAdministrator = false, bool openFileLocation = false,
@@ -84,6 +85,9 @@ inline std::vector<Item> itemsFor(Kind kind, bool runAsAdministrator = false, bo
         out.push_back({Id::Open, L"&Open"});
         out.push_back({Id::OpenFileLocation, L"Open &file location"});
         out.push_back({Id::CopyPath, L"Copy &path"});
+        break;
+    case Kind::Layout:
+        out.push_back({Id::DeleteLayout, L"&Delete layout"});
         break;
     }
     return out;
@@ -341,6 +345,9 @@ inline void show(HWND owner, POINT at, const Target& target, const Handlers& han
     case Id::CloseWindow:
     case Id::MinimizeWindow:
         if (handlers.windowAction) handlers.windowAction(handlers.ctx, target.row, items[cmd - 1].id);
+        break;
+    case Id::DeleteLayout:
+        if (handlers.deleteLayout) handlers.deleteLayout(handlers.ctx, target.row);
         break;
     }
 }
