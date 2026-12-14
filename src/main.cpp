@@ -29,6 +29,8 @@
 #include "hotkey.h"
 #include "listview.h"
 #include "match.h"
+#include "menuautomation.h"
+#include "menusearch.h"
 #include "quicklinks.h"
 #include "ranking.h"
 #include "snippets.h"
@@ -56,7 +58,7 @@ struct App {
 };
 
 struct Row {
-    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji, File, Snippet } kind;
+    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji, File, Snippet, Menu } kind;
     int index;
     std::wstring argument;  // quicklink argument typed after its name
 };
@@ -85,7 +87,7 @@ struct Command {
 
 [[maybe_unused]] static bool always() { return true; }  // for commands with no switch
 
-constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2, WM_FILES_DONE = WM_APP + 3;
+constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2, WM_FILES_DONE = WM_APP + 3, WM_MENU_DONE = WM_APP + 4;
 constexpr ULONG_PTR kLinkCopyData = 0x544C4E4B;  // "TLNK"
 constexpr int kWidth = 680, kBar = 56, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24, kMaxAppRows = 50;
 constexpr int kScrollRows = 3;
@@ -107,10 +109,15 @@ static void emojiActivate(const Row&, bool);
 static void filesCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
 static void filesDescribe(const Row&, RowView&);
 static void filesActivate(const Row&, bool);
+static void menuCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
+static void menuDescribe(const Row&, RowView&);
+static void menuActivate(const Row&, bool);
+static void clearMenuSnapshot();
 
 static const Screen kAppsScreen{L"Search apps...", appsCompute, appsDescribe, appsActivate};
 static const Screen kClipboardScreen{L"Search clipboard...", clipboardCompute, clipboardDescribe, clipboardActivate};
 static const Screen kFilesScreen{L"Search files...", filesCompute, filesDescribe, filesActivate};
+static const Screen kMenuScreen{L"Search menu items...", menuCompute, menuDescribe, menuActivate};
 static const Screen kWindowScreen{L"Search windows...", windowCompute, windowDescribe, windowActivate};
 static void snippetsCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
 static void snippetsDescribe(const Row&, RowView&);
@@ -163,6 +170,7 @@ static const Command kCommands[] = {
     {L"Switch Windows", L"tinycast:window", match::text(L"Switch Windows"), &kWindowScreen, nullptr, always},
     {L"Search Emoji", L"tinycast:emoji", match::text(L"Search Emoji"), &kEmojiScreen, nullptr, always},
     {L"Search Files", L"tinycast:files", match::text(L"Search Files"), &kFilesScreen, nullptr, always},
+    {L"Search Menu Items", L"tinycast:menu-search", match::text(L"Search Menu Items"), &kMenuScreen, nullptr, always},
     {L"Search Snippets", L"tinycast:snippets", match::text(L"Search Snippets"), &kSnippetsScreen, nullptr, always},
 };
 static std::optional<calc::Result> g_answer;
@@ -200,6 +208,16 @@ struct FileQueryDone {
 static std::vector<filesearch::Hit> g_files;
 static std::atomic<uint64_t> g_fileGeneration{0};
 static std::wstring g_fileQuery, g_home;
+struct MenuWalkDone {
+    uint64_t generation;
+    std::vector<menusearch::Item> items;
+    bool hasMenuBar;
+};
+static std::vector<menusearch::Item> g_menuItems;
+static std::atomic<uint64_t> g_menuGeneration{0};
+static bool g_menuReading, g_menuDone, g_menuHasMenuBar;
+static HWND g_menuTarget;
+static std::wstring g_menuApp;
 static std::wstring g_hotkey;  // as the user wrote it; empty when none could be registered
 static ranking::Table g_visits;
 static std::vector<userlists::Alias> g_aliases;  // [Aliases]
@@ -346,6 +364,7 @@ static void hide() {
     clearFileIcons();
     ShowWindow(g_wnd, SW_HIDE);
     clearWindowSnapshot();  // the snapshot lives only while the palette shows
+    clearMenuSnapshot();
     if (!g_snippetKeyHook) {  // without keyword expansion, snippets are only needed while the screen is open
         std::vector<snippets::Snippet>().swap(g_snippets);
         std::vector<snippets::KeywordMatcher::Keyword>().swap(g_snippetKeywords.keywords);
@@ -358,6 +377,7 @@ static void enterScreen(const Screen* screen) {
         cancelFiles();
         clearFileIcons();
     }
+    clearMenuSnapshot();
     g_switchingScreen = true;
     SendMessageW(g_edit, EM_SETCUEBANNER, TRUE, (LPARAM)screen->cue);
     SetWindowTextW(g_edit, L"");
@@ -812,6 +832,7 @@ static void appsDescribe(const Row& row, RowView& view) {
     case Row::Kind::Emoji:
     case Row::Kind::File:
     case Row::Kind::Snippet:
+    case Row::Kind::Menu:
         break;
     }
 }
@@ -915,6 +936,7 @@ static void appsActivate(const Row& row, bool) {
     case Row::Kind::Emoji:
     case Row::Kind::File:
     case Row::Kind::Snippet:
+    case Row::Kind::Menu:
         break;
     case Row::Kind::Quicklink: {
         const QuicklinkItem& q = g_quicklinks[row.index];
@@ -1136,6 +1158,110 @@ static void windowActivate(const Row& row, bool) {
     hide();
 }
 
+static void clearMenuSnapshot() {
+    g_menuGeneration.fetch_add(1);  // cancels an in-flight walk
+    std::vector<menusearch::Item>().swap(g_menuItems);  // release the buffer too, not just its contents
+    g_menuReading = g_menuDone = g_menuHasMenuBar = false;
+    g_menuTarget = nullptr;
+    g_menuApp.clear();
+}
+
+static void startMenuWalk() {
+    g_menuReading = true;
+    g_menuDone = false;
+    g_menuHasMenuBar = false;
+    g_menuItems.clear();
+    uint64_t generation = g_menuGeneration.fetch_add(1) + 1;
+    g_menuTarget = IsWindow(g_previous) ? g_previous : nullptr;
+    if (!g_menuTarget) {
+        g_menuReading = false;
+        g_menuDone = true;
+        g_menuApp.clear();
+        return;
+    }
+    DWORD pid = 0;
+    GetWindowThreadProcessId(g_menuTarget, &pid);
+    g_menuApp = processName(pid);
+    HWND target = g_menuTarget;
+    std::thread([target, generation] {
+        auto* done = new MenuWalkDone;
+        done->generation = generation;
+        bool hasBar = false;
+        done->items = menusearch::walkWin32(target, &hasBar);
+        if (done->items.empty()) {
+            bool uiaBar = false;
+            std::vector<menusearch::Item> uiaItems;
+            menuautomation::walkUia(target, uiaItems, &uiaBar);
+            if (uiaBar) hasBar = true;
+            if (done->items.empty()) done->items = std::move(uiaItems);
+        }
+        done->hasMenuBar = hasBar;
+        if (g_menuGeneration.load() != generation || !PostMessageW(g_wnd, WM_MENU_DONE, 0, (LPARAM)done))
+            delete done;
+    }).detach();
+}
+
+static void menuCompute(const std::wstring& trimmed, const match::SearchText& query, std::vector<Row>& out) {
+    if (!g_menuReading && !g_menuDone) startMenuWalk();
+    if (g_menuReading) {
+        out.push_back({Row::Kind::Menu, -1, L"Reading menu..."});
+        return;
+    }
+    if (!g_menuTarget) {
+        out.push_back({Row::Kind::Menu, -1, L"No application to search"});
+        return;
+    }
+    if (!g_menuHasMenuBar) {
+        out.push_back({Row::Kind::Menu, -1,
+                       g_menuApp.empty() ? L"No menu bar to search" : g_menuApp + L" has no menu bar to search"});
+        return;
+    }
+    if (g_menuItems.empty()) {
+        out.push_back({Row::Kind::Menu, -1,
+                       g_menuApp.empty() ? L"No menu items found" : L"No menu items found in " + g_menuApp});
+        return;
+    }
+    if (trimmed.empty()) {
+        for (int i = 0; i < (int)g_menuItems.size(); ++i) out.push_back({Row::Kind::Menu, i});
+        return;
+    }
+    for (int i : menusearch::rank(g_menuItems, query)) out.push_back({Row::Kind::Menu, i});
+}
+
+static void menuDescribe(const Row& row, RowView& view) {
+    view.title.clear();
+    view.detail.clear();
+    view.icon = nullptr;
+    view.lead = nullptr;
+    if (row.kind != Row::Kind::Menu) return;
+    if (row.index < 0) {
+        view.title = row.argument;
+        return;
+    }
+    if (row.index >= (int)g_menuItems.size()) return;
+    const menusearch::Item& item = g_menuItems[row.index];
+    view.title = item.path;
+    view.detail = item.shortcut;
+}
+
+static void menuActivate(const Row& row, bool) {
+    if (row.kind != Row::Kind::Menu || row.index < 0 || row.index >= (int)g_menuItems.size()) return;
+    HWND target = g_menuTarget;
+    if (!IsWindow(target)) return;
+    menusearch::Item item = g_menuItems[row.index];  // the snapshot is freed by hide()
+    if (IsIconic(target)) ShowWindow(target, SW_RESTORE);
+    // While the palette still owns the foreground, since Windows refuses it once hidden.
+    SetForegroundWindow(target);
+    hide();
+    if (item.uia) {
+        std::thread([target, parents = std::move(item.parents), title = item.title] {
+            menuautomation::invokeUia(target, parents, title);
+        }).detach();
+    } else {
+        menusearch::invokeWin32(target, item);
+    }
+}
+
 static void filesCompute(const std::wstring& trimmed, const match::SearchText&, std::vector<Row>& out) {
     if (g_wnd) KillTimer(g_wnd, kFilesTimer);
     g_fileGeneration.fetch_add(1);
@@ -1291,6 +1417,7 @@ static void actionsMenu() {
     case Row::Kind::Window: target.kind = actions::Kind::Window; break;
     case Row::Kind::Emoji: target.kind = actions::Kind::Emoji; break;
     case Row::Kind::Snippet: return;
+    case Row::Kind::Menu: return;
     case Row::Kind::Clip:
         target.kind = actions::Kind::Clip;
         target.pinned = g_clips.entries[row.index].isPinned();
@@ -1920,6 +2047,18 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             g_sel = 0;
             g_scroll = 0;
             layout();
+        }
+        delete done;
+        return 0;
+    }
+    case WM_MENU_DONE: {
+        auto* done = (MenuWalkDone*)l;
+        if (done->generation == g_menuGeneration.load() && !g_screens.empty() && g_screens.back() == &kMenuScreen) {
+            g_menuReading = false;
+            g_menuDone = true;
+            g_menuHasMenuBar = done->hasMenuBar;
+            g_menuItems = std::move(done->items);
+            refilter();
         }
         delete done;
         return 0;
