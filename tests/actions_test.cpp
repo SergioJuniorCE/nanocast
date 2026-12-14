@@ -31,7 +31,16 @@ int main() {
 
     checkList(itemsFor(Kind::Answer), {Id::CopyAnswer, Id::CopyAnswerGrouped}, 2);
     checkList(itemsFor(Kind::ClipboardCommand), {Id::Open}, 1);
-    checkList(itemsFor(Kind::Clip), {Id::Paste, Id::Copy, Id::DeleteEntry}, 3);
+    checkList(itemsFor(Kind::Clip), {Id::Paste, Id::Copy, Id::TogglePin, Id::DeleteEntry}, 4);
+    checkList(itemsFor(Kind::Clip, false, false, true), {Id::Paste, Id::Copy, Id::TogglePin, Id::DeleteEntry}, 4);
+    auto plain = [](const wchar_t* label) {
+        std::wstring out;
+        for (; *label; ++label)
+            if (*label != L'&') out += *label;
+        return out;
+    };
+    assert(plain(itemsFor(Kind::Clip)[2].label) == L"Pin");
+    assert(plain(itemsFor(Kind::Clip, false, false, true)[2].label) == L"Unpin");
 
     // An app's available shell verbs decide which two entries exist; store apps have neither.
     assert(itemsFor(Kind::App).size() == 3);

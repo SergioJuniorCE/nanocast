@@ -16,7 +16,7 @@ namespace actions {
 enum class Kind { App, Answer, ClipboardCommand, Clip };
 enum class Id {
     Open, RunAsAdmin, OpenFileLocation, CopyName, CopyAppId,
-    CopyAnswer, CopyAnswerGrouped, Paste, Copy, DeleteEntry,
+    CopyAnswer, CopyAnswerGrouped, Paste, Copy, DeleteEntry, TogglePin,
 };
 
 struct Item {
@@ -27,6 +27,7 @@ struct Item {
 struct Target {
     Kind kind = Kind::App;
     int row = 0;  // selected row in the palette, passed back to the handlers
+    bool pinned = false;  // Clip: whether the entry is pinned, so the menu offers Unpin instead of Pin
     const std::wstring* appName = nullptr;
     const std::wstring* appId = nullptr;
     const std::wstring* answerCopy = nullptr;
@@ -38,9 +39,11 @@ struct Handlers {
     void (*run)(void* ctx, int row, bool copyOnly) = nullptr;  // Enter / Ctrl+Enter on the row
     void (*copyText)(void* ctx, const std::wstring& text) = nullptr;
     void (*deleteClip)(void* ctx, int row) = nullptr;
+    void (*togglePin)(void* ctx, int row) = nullptr;
 };
 
-inline std::vector<Item> itemsFor(Kind kind, bool runAsAdministrator = false, bool openFileLocation = false) {
+inline std::vector<Item> itemsFor(Kind kind, bool runAsAdministrator = false, bool openFileLocation = false,
+                                  bool pinned = false) {
     std::vector<Item> out;
     switch (kind) {
     case Kind::App:
@@ -60,6 +63,7 @@ inline std::vector<Item> itemsFor(Kind kind, bool runAsAdministrator = false, bo
     case Kind::Clip:
         out.push_back({Id::Paste, L"&Paste"});
         out.push_back({Id::Copy, L"&Copy"});
+        out.push_back({Id::TogglePin, pinned ? L"&Unpin" : L"P&in"});
         out.push_back({Id::DeleteEntry, L"&Delete entry"});
         break;
     }
@@ -129,7 +133,7 @@ inline void invokeVerb(HWND owner, const std::wstring& appId, const char* verb) 
 inline void show(HWND owner, POINT at, const Target& target, const Handlers& handlers) {
     ShellVerbs verbs;
     if (target.kind == Kind::App && target.appId) verbs = queryVerbs(*target.appId);
-    auto items = itemsFor(target.kind, verbs.runAs, verbs.location);
+    auto items = itemsFor(target.kind, verbs.runAs, verbs.location, target.pinned);
     if (items.empty()) return;
 
     HMENU menu = CreatePopupMenu();
@@ -145,6 +149,9 @@ inline void show(HWND owner, POINT at, const Target& target, const Handlers& han
     case Id::Paste: handlers.run(handlers.ctx, target.row, false); break;
     case Id::Copy: handlers.run(handlers.ctx, target.row, true); break;
     case Id::DeleteEntry: handlers.deleteClip(handlers.ctx, target.row); break;
+    case Id::TogglePin:
+        if (handlers.togglePin) handlers.togglePin(handlers.ctx, target.row);
+        break;
     case Id::RunAsAdmin: invokeVerb(owner, *target.appId, "runas"); ShowWindow(owner, SW_HIDE); break;
     case Id::OpenFileLocation: invokeVerb(owner, *target.appId, "openfilelocation"); ShowWindow(owner, SW_HIDE); break;
     case Id::CopyName:

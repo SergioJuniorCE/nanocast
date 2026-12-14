@@ -7,6 +7,7 @@
 #include <shellapi.h>
 #include <shellscalingapi.h>
 #include <shlguid.h>
+#include <shlobj.h>
 #include <shobjidl.h>
 #include <atomic>
 #include <chrono>
@@ -17,6 +18,7 @@
 #include "bindings.h"
 #include "calc.h"
 #include "clipboard.h"
+#include "clipimage.h"
 #include "hotkey.h"
 #include "listview.h"
 #include "match.h"
@@ -97,7 +99,7 @@ static const Command kCommands[] = {
 };
 static std::optional<calc::Result> g_answer;
 static clip::History g_clips;
-static std::wstring g_clipsPath;
+static std::wstring g_clipsPath, g_clipsDir;
 static HWND g_previous;  // what had focus before the palette opened, where a paste lands
 constexpr UINT_PTR kSaveTimer = 1, kRetryTimer = 2;
 static int g_sel, g_scroll;
@@ -272,6 +274,67 @@ static void copyText(const std::wstring& text, bool internal = false) {
     CloseClipboard();
 }
 
+static UINT internalMarker() {
+    static UINT marker = RegisterClipboardFormatW(L"TinycastInternal");
+    return marker;
+}
+
+static void markInternal() {
+    if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, 1))
+        if (!SetClipboardData(internalMarker(), mem)) GlobalFree(mem);
+}
+
+static bool copyFiles(const std::vector<std::wstring>& paths, bool internal = false) {
+    if (paths.empty()) return false;
+    size_t bytes = sizeof(DROPFILES) + sizeof(wchar_t);  // final wchar_t makes the list double-NUL terminated
+    for (auto& p : paths) bytes += (p.size() + 1) * sizeof(wchar_t);
+    if (!OpenClipboard(g_wnd)) return false;
+    EmptyClipboard();
+    bool ok = false;
+    if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+        if (void* raw = GlobalLock(mem)) {
+            memset(raw, 0, bytes);
+            DROPFILES* df = (DROPFILES*)raw;
+            df->pFiles = sizeof(DROPFILES);
+            df->fWide = TRUE;
+            wchar_t* dst = (wchar_t*)((BYTE*)raw + sizeof(DROPFILES));
+            for (auto& p : paths) {
+                memcpy(dst, p.c_str(), (p.size() + 1) * sizeof(wchar_t));
+                dst += p.size() + 1;
+            }
+            GlobalUnlock(mem);
+        }
+        if (SetClipboardData(CF_HDROP, mem)) ok = true;
+        else GlobalFree(mem);
+    }
+    if (ok && internal) markInternal();
+    CloseClipboard();
+    return ok;
+}
+
+// Stored images are PNG on disk; apps expect a CF_DIB on paste.
+static bool copyImage(const std::wstring& hash) {
+    std::vector<BYTE> png, dib;
+    int width = 0, height = 0;
+    if (!clip::readImage(g_clipsDir, hash, png) || !clipimage::pngToDib(png.data(), png.size(), dib, width, height))
+        return false;
+    std::vector<BYTE>().swap(png);
+    if (!OpenClipboard(g_wnd)) return false;
+    EmptyClipboard();
+    bool ok = false;
+    if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, dib.size())) {
+        if (void* p = GlobalLock(mem)) {
+            memcpy(p, dib.data(), dib.size());
+            GlobalUnlock(mem);
+        }
+        if (SetClipboardData(CF_DIB, mem)) ok = true;
+        else GlobalFree(mem);
+    }
+    if (ok) markInternal();
+    CloseClipboard();
+    return ok;
+}
+
 static void saveClipsSoon() {
     g_clipsDirty = true;
     SetTimer(g_wnd, kSaveTimer, 2000, nullptr);  // one write for a burst of copies
@@ -283,15 +346,20 @@ static void saveClips() {
     g_clipsDirty = false;
 }
 
-// Records the clipboard's text, unless an app marked it as private or it is Tinycast's own write.
+// Records the clipboard's files, text or image, unless an app marked it as private or it is Tinycast's own write.
 static void captureClipboard() {
     static UINT marker = RegisterClipboardFormatW(L"TinycastInternal"),
                 // Password managers and Windows' own clipboard history agree on these.
                 exclude = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing"),
                 ignore = RegisterClipboardFormatW(L"Clipboard Viewer Ignore"),
-                canInclude = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
+                canInclude = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory"),
+                pngFormat = RegisterClipboardFormatW(L"PNG");
     static int retries;
-    if (!g_clipsOn || !IsClipboardFormatAvailable(CF_UNICODETEXT) || IsClipboardFormatAvailable(marker) ||
+    bool hasFiles = IsClipboardFormatAvailable(CF_HDROP) != 0;
+    bool hasText = IsClipboardFormatAvailable(CF_UNICODETEXT) != 0;
+    bool hasPng = IsClipboardFormatAvailable(pngFormat) != 0;
+    bool hasDib = IsClipboardFormatAvailable(CF_DIB) != 0 || IsClipboardFormatAvailable(CF_DIBV5) != 0;
+    if (!g_clipsOn || (!hasFiles && !hasText && !hasPng && !hasDib) || IsClipboardFormatAvailable(marker) ||
         IsClipboardFormatAvailable(exclude) || IsClipboardFormatAvailable(ignore))
         return;
     if (!OpenClipboard(g_wnd)) {  // the copying app may still hold it
@@ -306,15 +374,86 @@ static void captureClipboard() {
             GlobalUnlock(h);
         }
     }
+    std::vector<std::wstring> paths;
     std::wstring text;
-    if (HANDLE h = allowed ? GetClipboardData(CF_UNICODETEXT) : nullptr) {
-        if (auto p = (const wchar_t*)GlobalLock(h)) {
-            text.assign(p, wcsnlen(p, GlobalSize(h) / sizeof(wchar_t)));
-            GlobalUnlock(h);
+    std::vector<BYTE> image;
+    bool imageIsPng = false;
+    if (allowed && hasFiles) {
+        if (HANDLE h = GetClipboardData(CF_HDROP)) {
+            UINT count = DragQueryFileW((HDROP)h, 0xFFFFFFFF, nullptr, 0);
+            if (count > clip::kMaxFiles) count = (UINT)clip::kMaxFiles;
+            for (UINT i = 0; i < count; ++i) {
+                UINT len = DragQueryFileW((HDROP)h, i, nullptr, 0);
+                if (!len) continue;
+                std::wstring path(len + 1, L'\0');
+                UINT got = DragQueryFileW((HDROP)h, i, path.data(), len + 1);
+                if (got && got <= len) {
+                    path.resize(got);
+                    paths.push_back(std::move(path));
+                }
+            }
+        }
+    }
+    if (allowed && paths.empty() && hasText) {
+        if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+            if (auto p = (const wchar_t*)GlobalLock(h)) {
+                text.assign(p, wcsnlen(p, GlobalSize(h) / sizeof(wchar_t)));
+                GlobalUnlock(h);
+            }
+        }
+    }
+    if (allowed && paths.empty() && (text.empty() || text.find_first_not_of(L" \t\r\n") == std::wstring::npos)) {
+        if (hasPng) {
+            if (HANDLE h = GetClipboardData(pngFormat)) {
+                size_t size = GlobalSize(h);
+                if (size && size <= clip::kMaxImageBytes) {
+                    if (auto p = (const BYTE*)GlobalLock(h)) {
+                        image.assign(p, p + size);
+                        GlobalUnlock(h);
+                        imageIsPng = true;
+                    }
+                }
+            }
+        }
+        if (image.empty() && hasDib) {
+            UINT format = IsClipboardFormatAvailable(CF_DIBV5) ? CF_DIBV5 : CF_DIB;
+            if (HANDLE h = GetClipboardData(format)) {
+                size_t size = GlobalSize(h);
+                if (size && size < (256u << 20)) {
+                    if (auto p = (const BYTE*)GlobalLock(h)) {
+                        image.assign(p, p + size);
+                        GlobalUnlock(h);
+                    }
+                }
+            }
         }
     }
     CloseClipboard();
-    if (g_clips.add(text, now())) saveClipsSoon();
+    if (!allowed) return;
+    if (!paths.empty()) {
+        if (g_clips.addFiles(paths, now())) saveClipsSoon();
+        return;
+    }
+    if (!text.empty() && text.find_first_not_of(L" \t\r\n") != std::wstring::npos) {
+        if (g_clips.add(text, now())) saveClipsSoon();
+        return;
+    }
+    if (image.empty()) return;
+    std::vector<BYTE> png;
+    int width = 0, height = 0;
+    if (imageIsPng) {
+        if (!clipimage::pngSize(image.data(), image.size(), width, height)) return;
+        png = std::move(image);
+    } else if (!clipimage::dibToPng(image.data(), image.size(), png, width, height)) {
+        return;
+    } else {
+        std::vector<BYTE>().swap(image);  // drop the raw DIB before hashing and writing the PNG
+    }
+    if (png.empty() || png.size() > clip::kMaxImageBytes) return;
+    std::wstring hash = clip::hashBytes(png.data(), png.size());
+    if (hash.empty() || !clip::writeImage(g_clipsDir, hash, png)) return;
+    if (g_clips.addImage(hash, width, height, (UINT32)png.size(), now())) saveClipsSoon();
+    else clip::deleteImage(g_clipsDir, hash);
 }
 
 static void recordVisit(const std::wstring& id) {
@@ -324,10 +463,17 @@ static void recordVisit(const std::wstring& id) {
 
 // Enter pastes into the app that had focus; Ctrl+Enter only copies.
 static void useClip(int i, bool copyOnly) {
-    std::wstring text = g_clips.entries[i].text;
+    if (i < 0 || i >= (int)g_clips.entries.size()) return;
+    clip::Entry entry = g_clips.entries[i];
     g_clips.promote(i, now());
     saveClipsSoon();
-    copyText(text, true);
+    bool copied = true;
+    switch (entry.kind) {
+    case clip::Kind::Text: copyText(entry.text, true); break;
+    case clip::Kind::Files: copied = copyFiles(entry.paths, true); break;
+    case clip::Kind::Image: copied = copyImage(entry.hash); break;
+    }
+    if (!copied) return;
     // Hand focus back while Tinycast still owns the foreground, since Windows refuses it once hidden. A paste
     // only goes to the window it was meant for: otherwise the text stays copied and nothing is typed.
     bool back = !copyOnly && IsWindow(g_previous) && SetForegroundWindow(g_previous);
@@ -473,8 +619,8 @@ static void clipboardDescribe(const Row& row, RowView& view) {
     view.lead = nullptr;
     if (row.kind != Row::Kind::Clip) return;
     const clip::Entry& entry = g_clips.entries[row.index];
-    view.title = clip::preview(entry.text);
-    view.detail = clip::age(entry.copiedAt, now());
+    view.title = clip::title(entry);
+    view.detail = clip::subtitle(entry, now());
 }
 
 static void clipboardActivate(const Row& row, bool alternate) {
@@ -531,7 +677,10 @@ static void actionsMenu() {
         target.answerGrouped = &g_answer->display;
         break;
     case Row::Kind::Command: target.kind = actions::Kind::ClipboardCommand; break;
-    case Row::Kind::Clip: target.kind = actions::Kind::Clip; break;
+    case Row::Kind::Clip:
+        target.kind = actions::Kind::Clip;
+        target.pinned = g_clips.entries[row.index].isPinned();
+        break;
     }
     POINT at{S(kWidth) - S(kPad), S(kBar) + S(kPad) + (g_sel - g_scroll) * S(kRow)};
     ClientToScreen(g_wnd, &at);
@@ -540,9 +689,15 @@ static void actionsMenu() {
         [](void*, int i, bool alternate) { g_screens.back()->activate(g_rows[i], alternate); },
         [](void*, const std::wstring& text) { copyText(text); },
         [](void*, int i) {
-            g_clips.entries.erase(g_clips.entries.begin() + g_rows[i].index);
+            g_clips.remove(g_rows[i].index);
             g_clipsDirty = true;
             saveClips();  // a deletion is for privacy, so it reaches the disk at once
+            refilter();
+        },
+        [](void*, int i) {
+            g_clips.togglePin(g_rows[i].index, now());
+            g_clipsDirty = true;
+            saveClips();
             refilter();
         },
     });
@@ -817,7 +972,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (LOWORD(w) == 4) ShellExecuteW(nullptr, L"open", g_settingsPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         if (LOWORD(w) == 5) applySettings();
         if (LOWORD(w) == 6) {  // tray "Clear clipboard history": erased from disk at once, not on the save timer
-            g_clips.entries.clear();
+            g_clips.clear();  // pinned entries survive, as upstream's clearAll keeps them
             g_clipsDirty = true;
             saveClips();
         }
@@ -835,7 +990,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (l == WM_RBUTTONUP) {
             HMENU menu = CreatePopupMenu();
             AppendMenuW(menu, MF_STRING | (startsAtLogin() ? MF_CHECKED : 0), 3, L"Start at login");
-            AppendMenuW(menu, MF_STRING | (g_clips.entries.empty() ? MF_GRAYED : 0), 6, L"Clear clipboard history");
+            AppendMenuW(menu, MF_STRING | (g_clips.hasUnpinned() ? 0 : MF_GRAYED), 6, L"Clear clipboard history");
             AppendMenuW(menu, MF_STRING | (g_settingsPath.empty() ? MF_GRAYED : 0), 4, L"Edit settings");
             AppendMenuW(menu, MF_STRING, 5, L"Reload settings");
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -908,7 +1063,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         g_rankingPath = dir + L"\\launcher-ranking.tsv";
         g_visits = ranking::load(g_rankingPath, now());
         g_clipsPath = dir + L"\\clipboard.bin";
+        g_clipsDir = dir + L"\\clips";
+        CreateDirectoryW(g_clipsDir.c_str(), nullptr);
         g_clips = clip::load(g_clipsPath);
+        g_clips.dir = g_clipsDir;
         g_settingsPath = dir + L"\\settings.ini";
         // A first-run template, so Edit settings opens something that explains itself. Never overwrites.
         if (FILE* f; !_wfopen_s(&f, g_settingsPath.c_str(), L"wx")) {
