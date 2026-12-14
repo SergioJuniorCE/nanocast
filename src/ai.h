@@ -824,6 +824,8 @@ inline StreamHandle stream(const Request& request, DeltaFn onDelta, DoneFn onDon
         bool failed = false;
         std::wstring errorText;
         std::vector<std::wstring> deltas;
+        // shortcut: cancel is noticed on the next chunk or the 60 s receive timeout; use WinHTTP async I/O if
+        // stopping a stalled stream needs to be immediate.
         while (!handle->cancelled.load() && !decoder.isTerminal()) {
             DWORD avail = 0;
             if (!WinHttpQueryDataAvailable(handleReq, &avail)) {
