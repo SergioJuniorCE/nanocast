@@ -15,11 +15,11 @@
 
 namespace actions {
 
-enum class Kind { App, Answer, ClipboardCommand, Clip, Window, Emoji, File, Layout, Calendar };
+enum class Kind { App, Answer, ClipboardCommand, Clip, Window, Emoji, File, Layout, Calendar, Note };
 enum class Id {
     Open, RunAsAdmin, OpenFileLocation, CopyName, CopyAppId, Uninstall,
     CopyAnswer, CopyAnswerGrouped, Paste, Copy, DeleteEntry, TogglePin, CopyPath,
-    CloseWindow, MinimizeWindow, DeleteLayout, JoinMeeting, CopyMeetingLink,
+    CloseWindow, MinimizeWindow, DeleteLayout, JoinMeeting, CopyMeetingLink, CopyContents, DeleteNote,
 };
 
 struct Item {
@@ -37,6 +37,7 @@ struct Target {
     const std::wstring* answerGrouped = nullptr;
     const std::wstring* filePath = nullptr;
     const std::wstring* calendarLink = nullptr;
+    const std::wstring* noteText = nullptr;
 };
 
 struct Handlers {
@@ -47,6 +48,7 @@ struct Handlers {
     void (*windowAction)(void* ctx, int row, Id id) = nullptr;
     void (*togglePin)(void* ctx, int row) = nullptr;
     void (*deleteLayout)(void* ctx, int row) = nullptr;
+    void (*deleteNote)(void* ctx, int row) = nullptr;
 };
 
 inline std::vector<Item> itemsFor(Kind kind, bool runAsAdministrator = false, bool openFileLocation = false,
@@ -95,6 +97,11 @@ inline std::vector<Item> itemsFor(Kind kind, bool runAsAdministrator = false, bo
             out.push_back({Id::JoinMeeting, L"&Join meeting"});
             out.push_back({Id::CopyMeetingLink, L"Copy &link"});
         }
+        break;
+    case Kind::Note:
+        out.push_back({Id::Open, L"&Open"});
+        out.push_back({Id::CopyContents, L"Copy &contents"});
+        out.push_back({Id::DeleteNote, L"&Delete note"});
         break;
     }
     return out;
@@ -361,6 +368,13 @@ inline void show(HWND owner, POINT at, const Target& target, const Handlers& han
         break;
     case Id::CopyMeetingLink:
         handlers.run(handlers.ctx, target.row, true);
+        break;
+    case Id::CopyContents:
+        if (target.noteText) handlers.copyText(handlers.ctx, *target.noteText);
+        ShowWindow(owner, SW_HIDE);
+        break;
+    case Id::DeleteNote:
+        if (handlers.deleteNote) handlers.deleteNote(handlers.ctx, target.row);
         break;
     }
 }

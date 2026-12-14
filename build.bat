@@ -57,6 +57,8 @@ cl %FLAGS% /Fe:build\menusearch_test.exe tests\menusearch_test.cpp || exit /b 1
 build\menusearch_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\calendar_test.exe tests\calendar_test.cpp || exit /b 1
 build\calendar_test.exe || exit /b 1
+cl %FLAGS% /Fe:build\notes_test.exe tests\notes_test.cpp || exit /b 1
+build\notes_test.exe || exit /b 1
 rc /nologo /fo build\tinycast.res res\tinycast.rc || exit /b 1
 cl %FLAGS% /O1 /Fe:build\tinycast.exe src\main.cpp build\tinycast.res /link /SUBSYSTEM:WINDOWS || exit /b 1
 echo Built build\tinycast.exe
