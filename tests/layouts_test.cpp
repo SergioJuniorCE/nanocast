@@ -243,5 +243,14 @@ int main() {
     assert(parseState(L"bogus") == WindowState::Normal);
     assert(std::wstring(stateName(WindowState::Normal)) == L"normal");
 
+    // Launch target: packaged AppsFolder, classic exe path, then AppsFolder fallback.
+    Entry packaged = entry(L"C:\\Windows\\SystemApps\\Terminal.exe", L"Pkg!App", L"", L"", work);
+    assert(launchTarget(packaged) == L"shell:AppsFolder\\Pkg!App");
+    Entry classic = entry(L"C:\\Apps\\Code.exe", L"SomeAppId", L"", L"", work);
+    assert(launchTarget(classic) == L"C:\\Apps\\Code.exe");
+    Entry idOnly = entry(L"", L"SomeAppId", L"", L"", work);
+    assert(launchTarget(idOnly) == L"shell:AppsFolder\\SomeAppId");
+    assert(launchTarget(Entry{}).empty());
+
     std::puts("layouts_test: all passed");
 }

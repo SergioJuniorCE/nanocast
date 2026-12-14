@@ -5,6 +5,7 @@
 #pragma once
 #include <windows.h>
 #include <dwmapi.h>
+#include <shellapi.h>
 #include <propsys.h>
 #include <propkey.h>
 #include <algorithm>
@@ -31,6 +32,8 @@ using windowlayout::Rect;
 
 constexpr int kMaxEntries = 64;
 constexpr size_t kMaxLayouts = 128;
+constexpr UINT kLaunchPollMs = 200;
+constexpr ULONGLONG kLaunchDeadlineMs = 10000;
 
 enum class WindowState { Normal, Maximized, Minimized };
 
@@ -666,6 +669,45 @@ inline Layout captureLayout(const std::wstring& name) {
         layout.entries.push_back(std::move(entry));
     }
     return layout;
+}
+
+// ShellExecute target for a missing app: packaged AppUserModelIDs open through AppsFolder, classic
+// apps by path with an AppsFolder fallback.
+inline std::wstring launchTarget(const Entry& entry) {
+    if (!entry.appId.empty() && entry.appId.find(L'!') != std::wstring::npos)
+        return L"shell:AppsFolder\\" + entry.appId;
+    if (!entry.app.empty()) return entry.app;
+    if (!entry.appId.empty()) return L"shell:AppsFolder\\" + entry.appId;
+    return L"";
+}
+
+inline bool launchEntry(const Entry& entry) {
+    std::wstring target = launchTarget(entry);
+    if (target.empty()) return false;
+    if ((INT_PTR)ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL) > 32) return true;
+    if (target != entry.appId && !entry.appId.empty()) {
+        std::wstring fallback = L"shell:AppsFolder\\" + entry.appId;
+        if ((INT_PTR)ShellExecuteW(nullptr, L"open", fallback.c_str(), nullptr, nullptr, SW_SHOWNORMAL) > 32) return true;
+    }
+    return false;
+}
+
+// Moves a window to `visibleTarget` using windowlayout's invisible-border compensation, then
+// restores its maximized or minimized state.
+inline void placeWindow(HWND hwnd, Rect visibleTarget, WindowState state) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    if (IsIconic(hwnd) || IsZoomed(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+    RECT windowRect{}, extended{};
+    if (!GetWindowRect(hwnd, &windowRect)) return;
+    if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &extended, sizeof extended)) ||
+        extended.right <= extended.left || extended.bottom <= extended.top)
+        extended = windowRect;
+    Rect target = windowlayout::windowRectFor(visibleTarget, windowlayout::fromRECT(windowRect),
+                                              windowlayout::fromRECT(extended));
+    SetWindowPos(hwnd, nullptr, target.left, target.top, windowlayout::width(target), windowlayout::height(target),
+                 SWP_NOZORDER | SWP_NOACTIVATE);
+    if (state == WindowState::Maximized) ShowWindow(hwnd, SW_MAXIMIZE);
+    else if (state == WindowState::Minimized) ShowWindow(hwnd, SW_MINIMIZE);
 }
 
 }  // namespace layouts
