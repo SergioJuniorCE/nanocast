@@ -15,11 +15,11 @@
 
 namespace actions {
 
-enum class Kind { App, Answer, ClipboardCommand, Clip, Window, Emoji, File, Layout };
+enum class Kind { App, Answer, ClipboardCommand, Clip, Window, Emoji, File, Layout, Calendar };
 enum class Id {
     Open, RunAsAdmin, OpenFileLocation, CopyName, CopyAppId, Uninstall,
     CopyAnswer, CopyAnswerGrouped, Paste, Copy, DeleteEntry, TogglePin, CopyPath,
-    CloseWindow, MinimizeWindow, DeleteLayout,
+    CloseWindow, MinimizeWindow, DeleteLayout, JoinMeeting, CopyMeetingLink,
 };
 
 struct Item {
@@ -36,6 +36,7 @@ struct Target {
     const std::wstring* answerCopy = nullptr;
     const std::wstring* answerGrouped = nullptr;
     const std::wstring* filePath = nullptr;
+    const std::wstring* calendarLink = nullptr;
 };
 
 struct Handlers {
@@ -49,7 +50,7 @@ struct Handlers {
 };
 
 inline std::vector<Item> itemsFor(Kind kind, bool runAsAdministrator = false, bool openFileLocation = false,
-                                  bool pinned = false) {
+                                  bool pinned = false, bool calendarHasLink = false) {
     std::vector<Item> out;
     switch (kind) {
     case Kind::App:
@@ -88,6 +89,12 @@ inline std::vector<Item> itemsFor(Kind kind, bool runAsAdministrator = false, bo
         break;
     case Kind::Layout:
         out.push_back({Id::DeleteLayout, L"&Delete layout"});
+        break;
+    case Kind::Calendar:
+        if (calendarHasLink) {
+            out.push_back({Id::JoinMeeting, L"&Join meeting"});
+            out.push_back({Id::CopyMeetingLink, L"Copy &link"});
+        }
         break;
     }
     return out;
@@ -289,7 +296,7 @@ inline void uninstallApp(HWND owner, const std::wstring& name, const std::wstrin
 inline void show(HWND owner, POINT at, const Target& target, const Handlers& handlers) {
     ShellVerbs verbs;
     if (target.kind == Kind::App && target.appId) verbs = queryVerbs(*target.appId);
-    auto items = itemsFor(target.kind, verbs.runAs, verbs.location, target.pinned);
+    auto items = itemsFor(target.kind, verbs.runAs, verbs.location, target.pinned, target.calendarLink != nullptr);
     if (items.empty()) return;
 
     HMENU menu = CreatePopupMenu();
@@ -348,6 +355,12 @@ inline void show(HWND owner, POINT at, const Target& target, const Handlers& han
         break;
     case Id::DeleteLayout:
         if (handlers.deleteLayout) handlers.deleteLayout(handlers.ctx, target.row);
+        break;
+    case Id::JoinMeeting:
+        handlers.run(handlers.ctx, target.row, false);
+        break;
+    case Id::CopyMeetingLink:
+        handlers.run(handlers.ctx, target.row, true);
         break;
     }
 }

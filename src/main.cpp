@@ -20,6 +20,8 @@
 #include "actions.h"
 #include "bindings.h"
 #include "calc.h"
+#include "calendar.h"
+#include "calendarsource.h"
 #include "clipboard.h"
 #include "filesearch.h"
 #include "customcommands.h"
@@ -63,7 +65,7 @@ struct App {
 };
 
 struct Row {
-    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji, File, Snippet, Layout, Menu } kind;
+    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji, File, Snippet, Layout, Menu, Calendar } kind;
     int index;
     std::wstring argument;  // quicklink argument typed after its name
 };
@@ -94,7 +96,7 @@ struct Command {
 
 constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2, WM_FILES_DONE = WM_APP + 3,
                WM_UPDATE_CHECKED = WM_APP + 4, WM_UPDATE_INSTALLED = WM_APP + 5,
-               WM_MENU_DONE = WM_APP + 6;
+               WM_MENU_DONE = WM_APP + 6, WM_CALENDAR_DONE = WM_APP + 7;
 constexpr ULONG_PTR kLinkCopyData = 0x544C4E4B;  // "TLNK"
 constexpr int kWidth = 680, kBar = 56, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24, kMaxAppRows = 50;
 constexpr int kScrollRows = 3;
@@ -128,11 +130,16 @@ static void menuCompute(const std::wstring&, const match::SearchText&, std::vect
 static void menuDescribe(const Row&, RowView&);
 static void menuActivate(const Row&, bool);
 static void clearMenuSnapshot();
+static void calendarCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
+static void calendarDescribe(const Row&, RowView&);
+static void calendarActivate(const Row&, bool);
+static void joinNextMeeting();
 
 static const Screen kAppsScreen{L"Search apps...", appsCompute, appsDescribe, appsActivate};
 static const Screen kClipboardScreen{L"Search clipboard...", clipboardCompute, clipboardDescribe, clipboardActivate};
 static const Screen kFilesScreen{L"Search files...", filesCompute, filesDescribe, filesActivate};
 static const Screen kMenuScreen{L"Search menu items...", menuCompute, menuDescribe, menuActivate};
+static const Screen kCalendarScreen{L"Search calendar...", calendarCompute, calendarDescribe, calendarActivate};
 static const Screen kWindowScreen{L"Search windows...", windowCompute, windowDescribe, windowActivate};
 static const Screen kSaveLayoutScreen{L"Name this layout...", saveLayoutCompute, saveLayoutDescribe, saveLayoutActivate};
 static const Screen kLayoutsScreen{L"Search layouts...", layoutsCompute, layoutsDescribe, layoutsActivate};
@@ -194,6 +201,8 @@ static const Command kCommands[] = {
     {L"Search Snippets", L"tinycast:snippets", match::text(L"Search Snippets"), &kSnippetsScreen, nullptr, always},
     {L"Check for Updates", L"tinycast:check-updates", match::text(L"Check for Updates"), nullptr, checkForUpdates, always},
     {L"Import from Raycast", L"tinycast:raycast-import", match::text(L"Import from Raycast"), nullptr, importRaycast, always},
+    {L"My Schedule", L"tinycast:calendar", match::text(L"My Schedule"), &kCalendarScreen, nullptr, always},
+    {L"Join Next Meeting", L"tinycast:join-next-meeting", match::text(L"Join Next Meeting"), nullptr, joinNextMeeting, always},
 };
 static std::optional<calc::Result> g_answer;
 struct WindowRow : windowlist::Item {
@@ -238,6 +247,20 @@ struct FileQueryDone {
     uint64_t generation;
     std::vector<filesearch::Hit> hits;
 };
+struct CalendarDisplayRow {
+    bool header = false;
+    std::wstring label;
+    int event = -1;
+};
+struct CalendarDone {
+    uint64_t generation = 0;
+    calendarsource::Result result;
+};
+static std::vector<calendar::Event> g_calendarEvents;
+static std::vector<CalendarDisplayRow> g_calendarRows;
+static std::wstring g_calendarNotice;
+static bool g_calendarLoading, g_calendarLoaded, g_calendarAvailable;
+static std::atomic<uint64_t> g_calendarGeneration{0};
 static std::vector<filesearch::Hit> g_files;
 static std::atomic<uint64_t> g_fileGeneration{0};
 static std::wstring g_fileQuery, g_home;
@@ -395,8 +418,17 @@ static void cancelFiles() {
     g_files.clear();
 }
 
+static void cancelCalendar() {
+    g_calendarGeneration.fetch_add(1);
+    g_calendarLoading = g_calendarLoaded = g_calendarAvailable = false;
+    std::vector<calendar::Event>().swap(g_calendarEvents);
+    std::vector<CalendarDisplayRow>().swap(g_calendarRows);
+    std::wstring().swap(g_calendarNotice);
+}
+
 static void hide() {
     cancelFiles();
+    cancelCalendar();
     clearFileIcons();
     ShowWindow(g_wnd, SW_HIDE);
     clearWindowSnapshot();  // the snapshot lives only while the palette shows
@@ -415,6 +447,7 @@ static void enterScreen(const Screen* screen) {
         clearFileIcons();
     }
     clearMenuSnapshot();
+    if (screen != &kCalendarScreen) cancelCalendar();
     g_switchingScreen = true;
     SendMessageW(g_edit, EM_SETCUEBANNER, TRUE, (LPARAM)screen->cue);
     SetWindowTextW(g_edit, L"");
@@ -871,6 +904,7 @@ static void appsDescribe(const Row& row, RowView& view) {
     case Row::Kind::Snippet:
     case Row::Kind::Layout:
     case Row::Kind::Menu:
+    case Row::Kind::Calendar:
         break;
     }
 }
@@ -976,6 +1010,7 @@ static void appsActivate(const Row& row, bool) {
     case Row::Kind::Snippet:
     case Row::Kind::Layout:
     case Row::Kind::Menu:
+    case Row::Kind::Calendar:
         break;
     case Row::Kind::Quicklink: {
         const QuicklinkItem& q = g_quicklinks[row.index];
@@ -1332,6 +1367,89 @@ static void filesActivate(const Row& row, bool) {
     hide();
 }
 
+static void calendarCompute(const std::wstring& trimmed, const match::SearchText&, std::vector<Row>& out) {
+    if (!g_calendarLoaded && !g_calendarLoading) {
+        g_calendarLoading = true;
+        uint64_t generation = g_calendarGeneration.load();
+        double nowUtc = now();
+        std::thread([generation, nowUtc] {
+            auto* done = new CalendarDone;
+            done->generation = generation;
+            done->result = calendarsource::load(nowUtc, calendar::kSpanDays);
+            if (g_calendarGeneration.load() != generation || !PostMessageW(g_wnd, WM_CALENDAR_DONE, 0, (LPARAM)done))
+                delete done;
+        }).detach();
+    }
+    g_calendarRows.clear();
+    if (!g_calendarLoaded) {
+        g_calendarRows.push_back({true, L"Loading calendar...", -1});
+        out.push_back({Row::Kind::Calendar, 0});
+        return;
+    }
+    auto indices = calendar::rowIndicesFor(g_calendarEvents, now(), trimmed);
+    if (indices.empty()) {
+        std::wstring message;
+        if (!g_calendarAvailable) message = g_calendarNotice;
+        else if (!trimmed.empty()) message = L"No matching meetings";
+        else message = g_calendarNotice.empty() ? L"Nothing scheduled in the next 7 days" : g_calendarNotice;
+        g_calendarRows.push_back({true, message, -1});
+        out.push_back({Row::Kind::Calendar, 0});
+        return;
+    }
+    auto groups = calendar::groupIndicesByDay(g_calendarEvents, indices, calendar::todayIndexAt(now()));
+    auto ctx = dates::detail::defaultContext();
+    for (const auto& group : groups) {
+        g_calendarRows.push_back({true, calendar::dayTitle(group.day, ctx), -1});
+        for (size_t index : group.meetings) g_calendarRows.push_back({false, L"", (int)index});
+    }
+    for (int i = 0; i < (int)g_calendarRows.size(); ++i) out.push_back({Row::Kind::Calendar, i});
+}
+
+static void calendarDescribe(const Row& row, RowView& view) {
+    view.title.clear();
+    view.detail.clear();
+    view.icon = nullptr;
+    view.lead = nullptr;
+    if (row.kind != Row::Kind::Calendar || row.index < 0 || row.index >= (int)g_calendarRows.size()) return;
+    const CalendarDisplayRow& display = g_calendarRows[row.index];
+    if (display.header) {
+        view.title = display.label;
+        return;
+    }
+    if (display.event < 0 || display.event >= (int)g_calendarEvents.size()) return;
+    const calendar::Event& event = g_calendarEvents[display.event];
+    auto ctx = dates::detail::defaultContext();
+    view.title = calendar::timeRange(event, ctx) + L"  " + event.title;
+    if (event.link) view.detail = calendar::providerTitle(event.link->provider);
+    else view.detail = event.location;
+}
+
+static void calendarActivate(const Row& row, bool alternate) {
+    if (row.kind != Row::Kind::Calendar || row.index < 0 || row.index >= (int)g_calendarRows.size()) return;
+    const CalendarDisplayRow& display = g_calendarRows[row.index];
+    if (display.header || display.event < 0 || display.event >= (int)g_calendarEvents.size()) return;
+    const calendar::Event& event = g_calendarEvents[display.event];
+    if (!event.link) return;
+    if (alternate) {
+        copyText(event.link->url);
+        hide();
+        return;
+    }
+    ShellExecuteW(nullptr, L"open", event.link->url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    hide();
+}
+
+static void joinNextMeeting() {
+    // shortcut: reads synchronously after the palette hides; move to a worker if a slow Outlook profile stalls it.
+    auto result = calendarsource::load(now(), calendar::kSpanDays);
+    auto pick = calendar::nextMeetingIndex(result.events, now(), calendar::kJoinLeadMinutes);
+    if (!pick) {
+        MessageBoxW(nullptr, L"Nothing to join right now.", L"Tinycast", MB_ICONINFORMATION | MB_OK);
+        return;
+    }
+    ShellExecuteW(nullptr, L"open", result.events[*pick].link->url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
 static std::wstring snippetUUID() {
     GUID g{};
     if (FAILED(CoCreateGuid(&g))) return L"";
@@ -1615,6 +1733,16 @@ static void actionsMenu() {
         break;
     case Row::Kind::Snippet: return;
     case Row::Kind::Menu: return;
+    case Row::Kind::Calendar: {
+        if (row.index < 0 || row.index >= (int)g_calendarRows.size()) return;
+        const CalendarDisplayRow& display = g_calendarRows[row.index];
+        if (display.header || display.event < 0 || display.event >= (int)g_calendarEvents.size()) return;
+        const calendar::Event& event = g_calendarEvents[display.event];
+        if (!event.link) return;
+        target.kind = actions::Kind::Calendar;
+        target.calendarLink = &event.link->url;
+        break;
+    }
     case Row::Kind::Clip:
         target.kind = actions::Kind::Clip;
         target.pinned = g_clips.entries[row.index].isPinned();
@@ -2434,6 +2562,20 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             g_menuHasMenuBar = done->hasMenuBar;
             g_menuItems = std::move(done->items);
             refilter();
+        }
+        delete done;
+        return 0;
+    }
+    case WM_CALENDAR_DONE: {
+        auto* done = (CalendarDone*)l;
+        if (done->generation == g_calendarGeneration.load() && !g_screens.empty() &&
+            g_screens.back() == &kCalendarScreen) {
+            g_calendarLoading = false;
+            g_calendarLoaded = true;
+            g_calendarAvailable = done->result.hasCalendar;
+            g_calendarEvents = std::move(done->result.events);
+            g_calendarNotice = std::move(done->result.notice);
+            if (IsWindowVisible(h)) refilter();
         }
         delete done;
         return 0;
