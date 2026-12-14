@@ -10,14 +10,18 @@
 #include <shobjidl.h>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <thread>
 #include <unordered_map>
+#include "actions.h"
+#include "bindings.h"
 #include "calc.h"
 #include "clipboard.h"
 #include "hotkey.h"
 #include "listview.h"
 #include "match.h"
 #include "ranking.h"
+#include "userlists.h"
 
 #pragma comment(lib, "user32")
 #pragma comment(lib, "gdi32")
@@ -57,7 +61,7 @@ struct Screen {
 struct Command {
     std::wstring name, id;
     match::SearchText text;
-    void (*run)();
+    const Screen* screen;  // what it opens: pushed from the launcher, or opened directly by a hotkey
     bool (*enabled)();
 };
 
@@ -72,7 +76,6 @@ static void appsActivate(const Row&, bool);
 static void clipboardCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
 static void clipboardDescribe(const Row&, RowView&);
 static void clipboardActivate(const Row&, bool);
-static void openClipboardScreen();
 
 static const Screen kAppsScreen{L"Search apps...", appsCompute, appsDescribe, appsActivate};
 static const Screen kClipboardScreen{L"Search clipboard...", clipboardCompute, clipboardDescribe, clipboardActivate};
@@ -86,7 +89,7 @@ static bool g_switchingScreen;
 static bool g_clipsOn, g_clipsDirty;
 static bool clipsEnabled() { return g_clipsOn; }
 static const Command kCommands[] = {
-    {L"Clipboard History", L"tinycast:clipboard", match::text(L"Clipboard History"), openClipboardScreen, clipsEnabled},
+    {L"Clipboard History", L"tinycast:clipboard", match::text(L"Clipboard History"), &kClipboardScreen, clipsEnabled},
 };
 static std::optional<calc::Result> g_answer;
 static clip::History g_clips;
@@ -101,6 +104,8 @@ static std::unordered_map<std::wstring, HBITMAP> g_icons;
 static std::atomic_bool g_indexing;
 static std::wstring g_hotkey;  // as the user wrote it; empty when none could be registered
 static ranking::Table g_visits;
+static std::vector<userlists::Alias> g_aliases;  // [Aliases]
+static std::vector<std::wstring> g_favorites;     // [Favorites], listed in order when the query is empty
 static std::wstring g_rankingPath, g_settingsPath, g_query;  // g_query: the current query, folded
 
 static int S(int v) { return MulDiv(v, g_dpi, 96); }
@@ -215,10 +220,10 @@ static void enterScreen(const Screen* screen) {
     refilter();
 }
 
-static void openClipboardScreen() {
+static void pushScreen(const Screen* screen) {
     g_direct = false;
-    g_screens.push_back(&kClipboardScreen);
-    enterScreen(&kClipboardScreen);
+    g_screens.push_back(screen);
+    enterScreen(screen);
 }
 
 static void show(const Screen* screen, bool direct) {
@@ -337,13 +342,41 @@ static void useClip(int i, bool copyOnly) {
 static void appsCompute(const std::wstring& trimmed, const match::SearchText& query, std::vector<Row>& out) {
     g_answer = calc::evaluate(trimmed);
     if (g_answer) out.push_back({Row::Kind::Answer, 0});  // an answer leads, as in Tinycast
-    if (query.units.empty()) return;
+    // Aliases and favorites name an app or command; resolved every pass, since g_apps is replaced in the background.
+    auto resolveRow = [](const std::wstring& target) -> std::optional<Row> {
+        if (int i = userlists::resolve(g_apps, target); i >= 0) return Row{Row::Kind::App, i};
+        for (int i = 0; i < (int)std::size(kCommands); ++i)
+            if (kCommands[i].enabled() && userlists::matches(kCommands[i], target)) return Row{Row::Kind::Command, i};
+        return std::nullopt;
+    };
+    if (query.units.empty()) {
+        for (auto& target : g_favorites)
+            if (auto row = resolveRow(target)) out.push_back(*row);
+        return;
+    }
+    std::unordered_map<const std::wstring*, match::SearchText> aliases;  // keyed by the address of the entry's id string; the first listed wins
+    for (auto& a : g_aliases)
+        if (auto row = resolveRow(a.target)) {
+            const std::wstring& id = row->kind == Row::Kind::App ? g_apps[row->index].id : kCommands[row->index].id;
+            aliases.try_emplace(&id, match::text(a.name));
+        }
     double t = now();
     std::vector<std::pair<ranking::Candidate, Row>> scored;
     auto consider = [&](const std::wstring& name, const std::wstring& id, const match::SearchText& text, Row row) {
+        int length = (int)query.units.size();
         auto o = match::match(query, text);
-        if (!o || !match::accepts(*o, (int)query.units.size())) return;
-        ranking::Candidate c{o->value(), o->exact, text.units.starts_with(query.units), {}, 1, &name};
+        auto found = aliases.find(&id);
+        const match::SearchText* alias = found == aliases.end() ? nullptr : &found->second;
+        auto hit = alias ? ranking::aliasHit(alias->units, query.units) : ranking::AliasHit::None;
+        // An alias that is neither an exact nor a prefix hit still counts as one more title, as upstream's alternates do.
+        std::optional<match::Outcome> alt;
+        if (alias && hit == ranking::AliasHit::None) alt = match::match(query, *alias);
+        bool titleHit = o && match::accepts(*o, length), altHit = alt && match::accepts(*alt, length);
+        if (hit == ranking::AliasHit::None && !titleHit && !altHit) return;
+        long long title = (std::max)(o ? o->value() : LLONG_MIN, alt ? alt->value() : LLONG_MIN);
+        bool titleExact = (o && o->exact) || (alt && alt->exact);
+        bool titlePrefix = text.units.starts_with(query.units) || (alt && alias->units.starts_with(query.units));
+        ranking::Candidate c{title, titleExact, titlePrefix, {}, 1, &name, hit, alias != nullptr};
         if (auto v = g_visits.find(id); v != g_visits.end()) {
             c.frecency = ranking::frecency(v->second.anchor, t);
             c.term = ranking::termHit(ranking::recentTerms(v->second, t), query.units);
@@ -398,7 +431,7 @@ static void appsActivate(const Row& row, bool) {
         break;
     case Row::Kind::Command:
         recordVisit(kCommands[row.index].id);
-        kCommands[row.index].run();
+        pushScreen(kCommands[row.index].screen);
         break;
     case Row::Kind::App: {
         const App& app = g_apps[row.index];
@@ -465,6 +498,42 @@ static void goBack() {  // back out of a pushed screen, unless its own hotkey op
     enterScreen(g_screens.back());
 }
 
+// Ctrl+K: the selected row's secondary actions, in a native menu at the row's right edge.
+static void actionsMenu() {
+    if (g_sel < 0 || g_sel >= (int)g_rows.size()) return;
+    const Row& row = g_rows[g_sel];
+    actions::Target target;
+    target.row = g_sel;
+    switch (row.kind) {
+    case Row::Kind::App:
+        target.kind = actions::Kind::App;
+        target.appName = &g_apps[row.index].name;
+        target.appId = &g_apps[row.index].id;
+        break;
+    case Row::Kind::Answer:
+        target.kind = actions::Kind::Answer;
+        target.answerCopy = &g_answer->copy;
+        target.answerGrouped = &g_answer->display;
+        break;
+    case Row::Kind::Command: target.kind = actions::Kind::ClipboardCommand; break;
+    case Row::Kind::Clip: target.kind = actions::Kind::Clip; break;
+    }
+    POINT at{S(kWidth) - S(kPad), S(kBar) + S(kPad) + (g_sel - g_scroll) * S(kRow)};
+    ClientToScreen(g_wnd, &at);
+    actions::show(g_wnd, at, target, {
+        nullptr,
+        [](void*, int i, bool alternate) { g_screens.back()->activate(g_rows[i], alternate); },
+        [](void*, const std::wstring& text) { copyText(text); },
+        [](void*, int i) {
+            g_clips.entries.erase(g_clips.entries.begin() + g_rows[i].index);
+            g_clipsDirty = true;
+            saveClips();  // a deletion is for privacy, so it reaches the disk at once
+            refilter();
+        },
+    });
+    if (IsWindowVisible(g_wnd)) SetFocus(g_edit);
+}
+
 static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
     if (m == WM_KEYDOWN) {
         switch (w) {
@@ -477,6 +546,9 @@ static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
                 g_screens.back()->activate(g_rows[g_sel], GetKeyState(VK_CONTROL) < 0);
             return 0;
         case VK_ESCAPE: goBack(); return 0;
+        case 'K':
+            if (GetKeyState(VK_CONTROL) < 0) return actionsMenu(), 0;
+            break;
         }
     }
     if (m == WM_MOUSEWHEEL) {
@@ -588,7 +660,8 @@ static void trayIcon(DWORD action) {  // NIM_ADD, NIM_MODIFY or NIM_DELETE
     Shell_NotifyIconW(action, &nid);
 }
 
-constexpr int kLauncherHotkey = 1, kClipboardHotkey = 2;  // WM_HOTKEY ids
+constexpr int kLauncherHotkey = 1, kClipboardHotkey = 2, kFirstBindingHotkey = 100;  // WM_HOTKEY ids
+static std::vector<std::wstring> g_bindingTargets;  // [Hotkeys] targets; hotkey id = kFirstBindingHotkey + index
 
 static bool tryHotkey(const std::wstring& text, int id = kLauncherHotkey) {
     auto key = hotkey::parse(text);
@@ -608,9 +681,66 @@ static std::wstring setting(const wchar_t* key) {
     return text;
 }
 
+// A whole section as GetPrivateProfileSectionW gives it: NUL-separated "key=value" lines.
+static std::wstring settingSection(const wchar_t* name) {
+    if (g_settingsPath.empty()) return L"";
+    for (DWORD size = 1024;; size *= 2) {
+        std::wstring text(size, L'\0');
+        DWORD n = GetPrivateProfileSectionW(name, text.data(), size, g_settingsPath.c_str());
+        if (n < size - 2 || size >= 1u << 20) return text.resize(n), text;  // size - 2 means it was cut short
+    }
+}
+
+static std::vector<std::wstring> commandIds() {
+    std::vector<std::wstring> ids;
+    for (const Command& c : kCommands)
+        if (c.enabled()) ids.push_back(c.id);
+    return ids;
+}
+
+// [Hotkeys]: one global hotkey per app or command. Problems join applySettings' single warning.
+static void applyBindings(std::wstring& problem) {
+    for (int i = 0; i < (int)g_bindingTargets.size(); ++i) UnregisterHotKey(g_wnd, kFirstBindingHotkey + i);
+    g_bindingTargets.clear();
+    auto add = [&](const std::wstring& line) {
+        if (!problem.empty() && problem.back() != L'\n') problem += L'\n';
+        problem += line;
+    };
+    auto parsed = bindings::parseSection(settingSection(L"Hotkeys"));
+    for (auto& line : parsed.invalid) add(L"[Hotkeys] line \"" + line + L"\" is not one Tinycast can read.\n");
+    auto commands = commandIds();
+    for (auto& b : parsed.bindings) {
+        int id = kFirstBindingHotkey + (int)g_bindingTargets.size();
+        if (RegisterHotKey(g_wnd, id, b.key.mods | MOD_NOREPEAT, b.key.vk)) g_bindingTargets.push_back(b.target);
+        else add(hotkeyProblem(b.hotkeyText.c_str()));
+        // The app index fills in on a background thread, so before it has, nothing can be said to be missing.
+        if (!g_apps.empty() && bindings::resolve(b.target, g_apps, commands).kind == bindings::Resolved::Kind::None)
+            add(L"The hotkey \"" + b.hotkeyText + L"\" is for \"" + b.target + L"\", which matches no app or command.\n");
+    }
+}
+
+// Resolved when pressed, not when read, because the app index refreshes in the background.
+static void fireBinding(int index) {
+    if (index < 0 || index >= (int)g_bindingTargets.size()) return;
+    auto target = bindings::resolve(g_bindingTargets[index], g_apps, commandIds());
+    if (target.kind == bindings::Resolved::Kind::App) {
+        const App& app = g_apps[target.app];
+        ShellExecuteW(nullptr, nullptr, (L"shell:AppsFolder\\" + app.id).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        ranking::visit(g_visits, app.id, L"", now());  // no query typed, so no search term to learn
+        if (!g_rankingPath.empty()) ranking::save(g_visits, g_rankingPath);
+        hide();
+    } else if (target.kind == bindings::Resolved::Kind::Command) {
+        for (const Command& c : kCommands)
+            if (c.id == target.command)
+                IsWindowVisible(g_wnd) && !g_screens.empty() && g_screens.back() == c.screen ? hide() : show(c.screen, true);
+    }
+}
+
 // Reads settings.ini again: the hotkeys, with Alt+Space or else Ctrl+Alt+Space when none is set, and the clipboard.
 static void applySettings() {
     static bool listening;
+    g_aliases = userlists::parseAliases(settingSection(L"Aliases"));
+    g_favorites = userlists::parseFavorites(settingSection(L"Favorites"));
     g_clipsOn = _wcsicmp(setting(L"clipboardHistory").c_str(), L"off") != 0;  // on unless switched off
     if (g_clipsOn != listening)
         listening = g_clipsOn ? AddClipboardFormatListener(g_wnd) : !RemoveClipboardFormatListener(g_wnd);
@@ -630,6 +760,7 @@ static void applySettings() {
                    L"open Tinycast.";
     else if (fellBack)
         problem += L"Using " + g_hotkey + L" for now.";
+    applyBindings(problem);
     trayIcon(NIM_MODIFY);
     if (!problem.empty())
         MessageBoxW(nullptr, (problem + L"\n\nChange it with Edit settings in the tray menu.").c_str(), L"Tinycast",
@@ -644,6 +775,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     switch (m) {
     case WM_HOTKEY: {
+        if (w >= (WPARAM)kFirstBindingHotkey) return fireBinding((int)w - kFirstBindingHotkey), 0;
         const Screen* screen = w == kClipboardHotkey ? &kClipboardScreen : &kAppsScreen;
         bool direct = w == kClipboardHotkey;
         IsWindowVisible(h) && !g_screens.empty() && g_screens.back() == screen ? hide() : show(screen, direct);
@@ -773,7 +905,21 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                   "; A key that opens Clipboard History directly. Unset: open it from the launcher.\n"
                   "; clipboardHotkey=Alt+Shift+V\n"
                   "; off stops recording copies; what was kept stays until Clear clipboard history.\n"
-                  "; clipboardHistory=off\n",
+                  "; clipboardHistory=off\n"
+                  "\n"
+                  "; A global hotkey for any app or command, one per line: hotkey=app name, app ID or command ID.\n"
+                  "[Hotkeys]\n"
+                  "; Ctrl+Alt+T=Windows Terminal\n"
+                  "; Ctrl+Alt+C=tinycast:clipboard\n"
+                  "\n"
+                  "; Short names for an app or command: alias=app name or app ID.\n"
+                  "[Aliases]\n"
+                  "; vs=Visual Studio Code\n"
+                  "\n"
+                  "; Apps listed when the search is empty, in this order.\n"
+                  "[Favorites]\n"
+                  "; 1=Visual Studio Code\n"
+                  "; 2=Calculator\n",
                   f);
             fclose(f);
         }

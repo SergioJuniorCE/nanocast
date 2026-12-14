@@ -11,6 +11,12 @@ static Candidate cand(long long title, const std::wstring* name, double fre = 1,
     return {title, false, false, term, fre, name};
 }
 
+static Candidate aliased(Candidate c, AliasHit hit, bool has = true) {
+    c.alias = hit;
+    c.hasAlias = has;
+    return c;
+}
+
 int main() {
     const double t0 = 1'700'000'000;
     Table table;
@@ -61,6 +67,32 @@ int main() {
     assert(compare(cand(6, &a, 101, {TermHit::Exact, 2}), cand(9, &b), 2) < 0);
     // Names collate numerically.
     assert(compare(cand(6, &i2), cand(6, &i10), 2) < 0);
+
+    // Alias hits are measured on the folded alias.
+    assert(aliasHit(L"vs", L"vs") == AliasHit::Exact);
+    assert(aliasHit(L"vs", L"v") == AliasHit::Prefix);
+    assert(aliasHit(L"vs", L"vscode") == AliasHit::None);
+    assert(aliasHit(L"visual studio code", L"visual") == AliasHit::Prefix);
+
+    // An exact alias outranks everything, even an exact title and an exact past term.
+    Candidate strong = cand(LLONG_MAX, &b, 1000, {TermHit::Exact, 2});
+    strong.titleExact = true;
+    assert(compare(aliased(cand(6, &a), AliasHit::Exact), strong, 5) < 0);
+    assert(compare(strong, aliased(cand(6, &a), AliasHit::Exact), 5) > 0);
+
+    // An alias prefix sits after exact title/past term and before past-term prefixes and scores.
+    Candidate prefix = aliased(cand(1, &a), AliasHit::Prefix);
+    assert(compare(prefix, cand(9, &b, 500), 2) < 0);
+    assert(compare(prefix, cand(9, &b, 500, {TermHit::Prefix, 4}), 2) < 0);
+    assert(compare(prefix, cand(9, &b, 1, {TermHit::Exact, 2}), 2) > 0);
+    Candidate exactTitle = cand(LLONG_MAX, &b);
+    exactTitle.titleExact = true;
+    assert(compare(prefix, exactTitle, 4) > 0);
+    assert(compare(prefix, exactTitle, 3) < 0);  // the exact-title rule only applies past three characters
+
+    // An entry with an alias wins a full tie, after frecency.
+    assert(compare(aliased(cand(6, &a), AliasHit::None), cand(6, &b), 2) < 0);
+    assert(compare(aliased(cand(6, &a), AliasHit::None), cand(6, &b, 2), 2) > 0);
 
     std::puts("ranking_test: all passed");
 }

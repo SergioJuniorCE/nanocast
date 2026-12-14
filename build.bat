@@ -11,6 +11,8 @@ cl %FLAGS% /Fe:build\match_test.exe tests\match_test.cpp || exit /b 1
 build\match_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\ranking_test.exe tests\ranking_test.cpp || exit /b 1
 build\ranking_test.exe || exit /b 1
+cl %FLAGS% /Fe:build\userlists_test.exe tests\userlists_test.cpp || exit /b 1
+build\userlists_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\hotkey_test.exe tests\hotkey_test.cpp || exit /b 1
 build\hotkey_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\calc_test.exe tests\calc_test.cpp || exit /b 1
@@ -19,6 +21,10 @@ cl %FLAGS% /Fe:build\clipboard_test.exe tests\clipboard_test.cpp || exit /b 1
 build\clipboard_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\listview_test.exe tests\listview_test.cpp || exit /b 1
 build\listview_test.exe || exit /b 1
+cl %FLAGS% /Fe:build\actions_test.exe tests\actions_test.cpp || exit /b 1
+build\actions_test.exe || exit /b 1
+cl %FLAGS% /Fe:build\bindings_test.exe tests\bindings_test.cpp || exit /b 1
+build\bindings_test.exe || exit /b 1
 rc /nologo /fo build\tinycast.res res\tinycast.rc || exit /b 1
 cl %FLAGS% /O1 /Fe:build\tinycast.exe src\main.cpp build\tinycast.res /link /SUBSYSTEM:WINDOWS || exit /b 1
 echo Built build\tinycast.exe

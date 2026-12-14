@@ -1,5 +1,5 @@
 // Port of Tinycast's Features/Launcher/Model/LauncherRankingStore.swift and the parts of LauncherOrder.swift
-// an app list needs (no aliases, subtitles, keywords, boosts or kind priority). AGPL-3.0, as Tinycast.
+// an app list needs (no subtitles, keywords, boosts or kind priority). AGPL-3.0, as Tinycast.
 #pragma once
 #include <windows.h>
 #include <algorithm>
@@ -118,12 +118,22 @@ inline TermHit termHit(const std::vector<std::wstring>* terms, const std::wstrin
     return best;
 }
 
+// How a user alias relates to the query, both folded. A prefix hit leaves some of the alias untyped.
+enum class AliasHit { None, Prefix, Exact };
+
+inline AliasHit aliasHit(const std::wstring& alias, const std::wstring& query) {
+    if (alias.size() > query.size()) return alias.starts_with(query) ? AliasHit::Prefix : AliasHit::None;
+    return alias == query ? AliasHit::Exact : AliasHit::None;
+}
+
 struct Candidate {
     long long title;  // match::Outcome::value(), exact is LLONG_MAX
     bool titleExact, titlePrefix;
     TermHit term;
     double frecency;
     const std::wstring* name;
+    AliasHit alias = AliasHit::None;
+    bool hasAlias = false;
 };
 
 template <class T> int descending(T a, T b) { return a == b ? 0 : (a > b ? -1 : 1); }
@@ -137,12 +147,15 @@ inline int collate(const Candidate& a, const Candidate& b) {
 
 inline int tiebreak(const Candidate& a, const Candidate& b) {
     if (int o = descending(a.frecency, b.frecency)) return o;
+    if (int o = descending(a.hasAlias, b.hasAlias)) return o;
     return collate(a, b);
 }
 
 // Negative puts `x` first; the first rule that separates the two decides. `length` is the query's.
 inline int compare(const Candidate& x, const Candidate& y, size_t length) {
     using K = TermHit::Kind;
+    if (x.alias != y.alias && (x.alias == AliasHit::Exact || y.alias == AliasHit::Exact))
+        return x.alias == AliasHit::Exact ? -1 : 1;
     if (length > 3 && (x.titleExact || y.titleExact)) {
         if (x.titleExact != y.titleExact) return x.titleExact ? -1 : 1;
         if (int o = descending(x.term.kind, y.term.kind)) return o;
@@ -154,6 +167,8 @@ inline int compare(const Candidate& x, const Candidate& y, size_t length) {
         if (x.term.kind != y.term.kind) return x.term.kind == K::Exact ? -1 : 1;
         return tiebreak(x, y);
     }
+    if ((x.alias == AliasHit::Prefix) != (y.alias == AliasHit::Prefix))
+        return x.alias == AliasHit::Prefix ? -1 : 1;
     if ((x.term.kind == K::Prefix) != (y.term.kind == K::Prefix)) return x.term.kind == K::Prefix ? -1 : 1;
     if (x.term.kind != K::None && y.term.kind != K::None) {
         if (x.term.kind == K::Prefix && y.term.kind == K::Prefix)
