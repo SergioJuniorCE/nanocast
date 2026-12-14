@@ -53,6 +53,7 @@
 #include "quicklinks.h"
 #include "ranking.h"
 #include "raycastui.h"
+#include "settingsui.h"
 #include "snippets.h"
 #include "system.h"
 #include "userlists.h"
@@ -267,6 +268,7 @@ static const Command kCommands[] = {
     {L"Open Notes", L"tinycast:notes", match::text(L"Open Notes"), nullptr, [] { notesui::openLast(); }, always},
     {L"New Note", L"tinycast:new-note", match::text(L"New Note"), nullptr, [] { notesui::newNote(); }, always},
     {L"Search Notes", L"tinycast:search-notes", match::text(L"Search Notes"), &kNotesScreen, nullptr, always},
+    {L"Settings", L"tinycast:settings", match::text(L"Settings"), nullptr, [] { settingsui::open(); }, always},
     {L"Quick AI", L"tinycast:quick-ai", match::text(L"Quick AI"), &kQuickAIScreen, nullptr, aiEnabled},
     {L"AI Chat", L"tinycast:ai-chat", match::text(L"AI Chat"), nullptr, [] { aiui::open(); }, aiEnabled},
     {L"Set AI API Key", L"tinycast:set-ai-api-key", match::text(L"Set AI API Key"), nullptr, [] { aiui::promptApiKey(); }, aiEnabled},
@@ -3187,6 +3189,21 @@ static void beginInstall(const updates::Release& release) {
 }
 
 // Reads settings.ini again: the hotkeys, with Alt+Space or else Ctrl+Alt+Space when none is set, and the clipboard.
+static bool settingsHotkeyFree(const std::wstring& text) {
+    auto key = hotkey::parse(text);
+    if (!key) return false;
+    auto same = [&](const std::wstring& other) {
+        auto current = hotkey::parse(other);
+        return current && current->mods == key->mods && current->vk == key->vk;
+    };
+    if (same(g_hotkey)) return true;
+    if (g_clipsOn && same(setting(L"clipboardHotkey"))) return true;
+    constexpr int kProbeHotkey = 0x7FF0;
+    if (!RegisterHotKey(nullptr, kProbeHotkey, key->mods | MOD_NOREPEAT, key->vk)) return false;
+    UnregisterHotKey(nullptr, kProbeHotkey);
+    return true;
+}
+
 static void applySettings() {
     static bool listening;
     g_aliases = userlists::parseAliases(settingSection(L"Aliases"));
@@ -3296,8 +3313,9 @@ static void applySettings() {
     }
     trayIcon(NIM_MODIFY);
     if (!problem.empty())
-        MessageBoxW(nullptr, (problem + L"\n\nChange it with Edit settings in the tray menu.").c_str(), L"Tinycast",
-                    MB_ICONWARNING);
+        MessageBoxW(nullptr,
+                    (problem + L"\n\nChange it with Settings or Open settings.ini in the tray menu.").c_str(),
+                    L"Tinycast", MB_ICONWARNING);
 }
 
 static void importRaycast() {
@@ -3418,35 +3436,7 @@ static void restoreBackup() {
 
 static void setSyncFolder() {
     if (g_settingsPath.empty()) return;
-    IFileDialog* dialog = nullptr;
-    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) {
-        MessageBoxW(nullptr, L"Couldn't open the folder dialog.", L"Tinycast", MB_ICONERROR);
-        return;
-    }
-    DWORD options = 0;
-    if (SUCCEEDED(dialog->GetOptions(&options)))
-        dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
-    dialog->SetTitle(L"Choose a synced folder (OneDrive or Dropbox)");
-    if (wchar_t oneDrive[MAX_PATH];
-        GetEnvironmentVariableW(L"OneDrive", oneDrive, MAX_PATH) > 0 && oneDrive[0] &&
-        GetFileAttributesW(oneDrive) != INVALID_FILE_ATTRIBUTES) {
-        IShellItem* item = nullptr;
-        if (SUCCEEDED(SHCreateItemFromParsingName(oneDrive, nullptr, IID_PPV_ARGS(&item)))) {
-            dialog->SetDefaultFolder(item);
-            item->Release();
-        }
-    }
-    std::optional<std::wstring> chosen;
-    if (SUCCEEDED(dialog->Show(g_wnd))) {
-        IShellItem* item = nullptr;
-        if (SUCCEEDED(dialog->GetResult(&item))) {
-            PWSTR path = nullptr;
-            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) chosen = path;
-            CoTaskMemFree(path);
-            item->Release();
-        }
-    }
-    dialog->Release();
+    auto chosen = settingsui::chooseFolder(g_wnd);
     if (!chosen) return;
     std::vector<BYTE> bytes;
     std::wstring existing;
@@ -3625,6 +3615,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             saveClips();
         }
         if (LOWORD(w) == 7) checkForUpdates();
+        if (LOWORD(w) == 8) settingsui::open();
         return 0;
     case WM_APPS_INDEXED: {
         auto apps = (std::vector<App>*)l;
@@ -3891,7 +3882,8 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             HMENU menu = CreatePopupMenu();
             AppendMenuW(menu, MF_STRING | (startsAtLogin() ? MF_CHECKED : 0), 3, L"Start at login");
             AppendMenuW(menu, MF_STRING | (g_clips.hasUnpinned() ? 0 : MF_GRAYED), 6, L"Clear clipboard history");
-            AppendMenuW(menu, MF_STRING | (g_settingsPath.empty() ? MF_GRAYED : 0), 4, L"Edit settings");
+            AppendMenuW(menu, MF_STRING, 8, L"Settings...");
+            AppendMenuW(menu, MF_STRING | (g_settingsPath.empty() ? MF_GRAYED : 0), 4, L"Open settings.ini");
             AppendMenuW(menu, MF_STRING, 5, L"Reload settings");
             AppendMenuW(menu, MF_STRING, 7, L"Check for Updates");
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -4012,7 +4004,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         g_aiKeysPath = dir + L"\\ai-keys.bin";
         g_aiChatsDir = dir + L"\\chats";
         aiui::configure(g_aiChatsDir, g_aiKeysPath);
-        // A first-run template, so Edit settings opens something that explains itself. Never overwrites.
+        settingsui::configure(
+            g_settingsPath, g_dataDir,
+            {[] { return startsAtLogin(); }, [](bool on) { setStartAtLogin(on); }, [] { applySettings(); },
+             [] { aiui::promptApiKey(); },
+             [](const std::wstring& text) { return settingsHotkeyFree(text); }});
+        // A first-run template, so Open settings.ini opens something that explains itself. Never overwrites.
         if (FILE* f; !_wfopen_s(&f, g_settingsPath.c_str(), L"wx")) {
             fputs("; Tinycast settings. After editing, choose Reload settings in the tray menu.\n"
                   "[General]\n"
@@ -4153,6 +4150,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
+        if (settingsui::handleMessage(&msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
