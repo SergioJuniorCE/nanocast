@@ -21,6 +21,7 @@
 #include "listview.h"
 #include "match.h"
 #include "ranking.h"
+#include "system.h"
 #include "userlists.h"
 
 #pragma comment(lib, "user32")
@@ -94,6 +95,20 @@ static bool g_clipsOn, g_clipsDirty;
 static bool clipsEnabled() { return g_clipsOn; }
 static const Command kCommands[] = {
     {L"Clipboard History", L"tinycast:clipboard", match::text(L"Clipboard History"), &kClipboardScreen, nullptr, clipsEnabled},
+    {L"Lock Screen", L"tinycast:lock-screen", match::text(L"Lock Screen"), nullptr, sys::lockScreen, sys::always},
+    {L"Sleep", L"tinycast:sleep", match::text(L"Sleep"), nullptr, sys::sleep, sys::sleepEnabled},
+    {L"Hibernate", L"tinycast:hibernate", match::text(L"Hibernate"), nullptr, sys::hibernate, sys::hibernateEnabled},
+    {L"Shut Down", L"tinycast:shut-down", match::text(L"Shut Down"), nullptr, sys::shutDown, sys::always},
+    {L"Restart", L"tinycast:restart", match::text(L"Restart"), nullptr, sys::restart, sys::always},
+    {L"Sign Out", L"tinycast:sign-out", match::text(L"Sign Out"), nullptr, sys::signOut, sys::always},
+    {L"Empty Recycle Bin", L"tinycast:empty-recycle-bin", match::text(L"Empty Recycle Bin"), nullptr, sys::emptyRecycleBin, sys::always},
+    {L"Show Desktop", L"tinycast:show-desktop", match::text(L"Show Desktop"), nullptr, sys::showDesktop, sys::always},
+    {L"Toggle Mute", L"tinycast:toggle-mute", match::text(L"Toggle Mute"), nullptr, sys::toggleMute, sys::always},
+    {L"Turn Volume Up", L"tinycast:volume-up", match::text(L"Turn Volume Up"), nullptr, sys::volumeUp, sys::always},
+    {L"Turn Volume Down", L"tinycast:volume-down", match::text(L"Turn Volume Down"), nullptr, sys::volumeDown, sys::always},
+    {L"Toggle Dark Mode", L"tinycast:toggle-dark-mode", match::text(L"Toggle Dark Mode"), nullptr, sys::toggleDarkMode, sys::always},
+    {L"Open Windows Settings", L"tinycast:open-windows-settings", match::text(L"Open Windows Settings"), nullptr, sys::openWindowsSettings, sys::always},
+    {L"Turn Off Display", L"tinycast:turn-off-display", match::text(L"Turn Off Display"), nullptr, sys::turnOffDisplay, sys::always},
 };
 static std::optional<calc::Result> g_answer;
 static clip::History g_clips;
@@ -757,6 +772,7 @@ static void applySettings() {
     static bool listening;
     g_aliases = userlists::parseAliases(settingSection(L"Aliases"));
     g_favorites = userlists::parseFavorites(settingSection(L"Favorites"));
+    sys::setConfirm(sys::confirmEnabled(setting(L"confirmSystemCommands")));
     g_clipsOn = _wcsicmp(setting(L"clipboardHistory").c_str(), L"off") != 0;  // on unless switched off
     if (g_clipsOn != listening)
         listening = g_clipsOn ? AddClipboardFormatListener(g_wnd) : !RemoveClipboardFormatListener(g_wnd);
@@ -922,6 +938,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                   "; clipboardHotkey=Alt+Shift+V\n"
                   "; off stops recording copies; what was kept stays until Clear clipboard history.\n"
                   "; clipboardHistory=off\n"
+                  "; 0 skips confirmation for Shut Down, Restart, Sign Out and Empty Recycle Bin.\n"
+                  "; confirmSystemCommands=0\n"
                   "\n"
                   "; A global hotkey for any app or command, one per line: hotkey=app name, app ID or command ID.\n"
                   "[Hotkeys]\n"
