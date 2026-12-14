@@ -233,7 +233,7 @@ inline void openWindowsSettings() {
 }
 
 inline void turnOffDisplay() {
-    SendMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, 2);
+    PostMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, 2);  // posted: a hung window must not freeze the palette
 }
 
 }  // namespace sys
