@@ -2831,7 +2831,8 @@ inline std::wstring iniValue(const std::wstring& text, const wchar_t* section, c
     return L"";
 }
 
-inline void iniSetGeneralKey(std::vector<std::wstring>& lines, const wchar_t* key, const std::wstring& value) {
+inline void iniSetSectionKey(std::vector<std::wstring>& lines, const wchar_t* sectionName, const wchar_t* key,
+                             const std::wstring& value) {
     size_t header = (size_t)-1, end = lines.size();
     std::wstring section;
     for (size_t i = 0; i < lines.size(); ++i) {
@@ -2840,12 +2841,12 @@ inline void iniSetGeneralKey(std::vector<std::wstring>& lines, const wchar_t* ke
                 end = i;
                 break;
             }
-            if (_wcsicmp(section.c_str(), L"General") == 0) header = i;
+            if (_wcsicmp(section.c_str(), sectionName) == 0) header = i;
         }
     }
     if (header == (size_t)-1) {
         if (!lines.empty() && !userlists::trim(lines.back()).empty()) lines.push_back(L"");
-        lines.push_back(L"[General]");
+        lines.push_back(std::wstring(L"[") + sectionName + L"]");
         lines.push_back(std::wstring(key) + L"=" + value);
         return;
     }
@@ -2857,6 +2858,10 @@ inline void iniSetGeneralKey(std::vector<std::wstring>& lines, const wchar_t* ke
         }
     }
     lines.insert(lines.begin() + (ptrdiff_t)end, std::wstring(key) + L"=" + value);
+}
+
+inline void iniSetGeneralKey(std::vector<std::wstring>& lines, const wchar_t* key, const std::wstring& value) {
+    iniSetSectionKey(lines, L"General", key, value);
 }
 
 inline std::wstring applySettingsIniText(const std::wstring& existing, const ModelPatch& patch) {
