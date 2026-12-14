@@ -39,6 +39,7 @@
 #include "menusearch.h"
 #include "notes.h"
 #include "notesui.h"
+#include "quickactions.h"
 #include "quicklinks.h"
 #include "ranking.h"
 #include "raycastui.h"
@@ -101,7 +102,8 @@ struct Command {
 
 constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2, WM_FILES_DONE = WM_APP + 3,
                WM_UPDATE_CHECKED = WM_APP + 4, WM_UPDATE_INSTALLED = WM_APP + 5,
-               WM_MENU_DONE = WM_APP + 6, WM_CALENDAR_DONE = WM_APP + 7, WM_EXT_EVENT = WM_APP + 8;
+               WM_MENU_DONE = WM_APP + 6, WM_CALENDAR_DONE = WM_APP + 7, WM_EXT_EVENT = WM_APP + 8,
+               WM_QUICK_DONE = WM_APP + 9;
 constexpr ULONG_PTR kLinkCopyData = 0x544C4E4B;  // "TLNK"
 constexpr int kWidth = 680, kBar = 56, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24, kMaxAppRows = 50;
 constexpr int kScrollRows = 3;
@@ -168,6 +170,7 @@ static void dictionaryDescribe(const Row&, RowView&);
 static void dictionaryActivate(const Row&, bool);
 static const Screen kDictionaryScreen{L"Define a word...", dictionaryCompute, dictionaryDescribe, dictionaryActivate};
 static const Screen kExtensionScreen{L"Search...", extensionCompute, extensionDescribe, extensionActivate};
+static void runQuickAction(quickactions::Id id);
 
 static HWND g_wnd, g_edit;
 static std::vector<App> g_apps;
@@ -175,8 +178,9 @@ static std::vector<Row> g_rows;
 static std::vector<const Screen*> g_screens;
 static bool g_direct;  // opened straight into this screen by its hotkey, so Esc closes rather than goes back
 static bool g_switchingScreen;
-static bool g_clipsOn, g_clipsDirty;
+static bool g_clipsOn, g_clipsDirty, g_quickActionsOn;
 static bool clipsEnabled() { return g_clipsOn; }
+static bool quickEnabled() { return g_quickActionsOn; }
 static void checkForUpdates();
 static const Command kCommands[] = {
     {L"Clipboard History", L"tinycast:clipboard", match::text(L"Clipboard History"), &kClipboardScreen, nullptr, clipsEnabled},
@@ -229,6 +233,14 @@ static const Command kCommands[] = {
     {L"Define Word", L"tinycast:define-word", match::text(L"Define Word"), &kDictionaryScreen, nullptr, always},
     {L"Export Backup", L"tinycast:export-backup", match::text(L"Export Backup"), nullptr, exportBackup, always},
     {L"Restore Backup", L"tinycast:restore-backup", match::text(L"Restore Backup"), nullptr, restoreBackup, always},
+    {L"Fix Grammar", L"tinycast:fix-grammar", match::text(L"Fix Grammar"), nullptr, [] { runQuickAction(quickactions::Id::FixGrammar); }, quickEnabled},
+    {L"Rewrite", L"tinycast:rewrite", match::text(L"Rewrite"), nullptr, [] { runQuickAction(quickactions::Id::Rewrite); }, quickEnabled},
+    {L"Translate", L"tinycast:translate", match::text(L"Translate"), nullptr, [] { runQuickAction(quickactions::Id::Translate); }, quickEnabled},
+    {L"Summarize", L"tinycast:summarize", match::text(L"Summarize"), nullptr, [] { runQuickAction(quickactions::Id::Summarize); }, quickEnabled},
+    {L"Uppercase", L"tinycast:uppercase", match::text(L"Uppercase"), nullptr, [] { runQuickAction(quickactions::Id::Uppercase); }, quickEnabled},
+    {L"Lowercase", L"tinycast:lowercase", match::text(L"Lowercase"), nullptr, [] { runQuickAction(quickactions::Id::Lowercase); }, quickEnabled},
+    {L"Title Case", L"tinycast:title-case", match::text(L"Title Case"), nullptr, [] { runQuickAction(quickactions::Id::TitleCase); }, quickEnabled},
+    {L"Sentence Case", L"tinycast:sentence-case", match::text(L"Sentence Case"), nullptr, [] { runQuickAction(quickactions::Id::SentenceCase); }, quickEnabled},
 };
 static std::optional<calc::Result> g_answer;
 struct WindowRow : windowlist::Item {
@@ -266,8 +278,10 @@ static std::optional<std::wstring> g_clipRestoreText;
 static DWORD g_clipRestoreSeq;
 static bool g_clipRestorePending;
 static HWND g_previous;  // what had focus before the palette opened, where a paste lands
+static bool g_quickCapturing, g_quickBusy;
+static quickactions::Transform g_quickTransform = nullptr;
 constexpr UINT_PTR kSaveTimer = 1, kRetryTimer = 2, kFilesTimer = 3, kClipRestoreTimer = 4, kSnippetTimer = 5,
-                   kUpdateTimer = 6, kLayoutTimer = 7;
+                   kUpdateTimer = 6, kLayoutTimer = 7, kQuickTimer = 8;
 static int g_sel, g_scroll;
 static UINT g_dpi;
 static HFONT g_barFont, g_rowFont;
@@ -649,8 +663,8 @@ static void captureClipboard() {
     bool hasText = IsClipboardFormatAvailable(CF_UNICODETEXT) != 0;
     bool hasPng = IsClipboardFormatAvailable(pngFormat) != 0;
     bool hasDib = IsClipboardFormatAvailable(CF_DIB) != 0 || IsClipboardFormatAvailable(CF_DIBV5) != 0;
-    if (!g_clipsOn || (!hasFiles && !hasText && !hasPng && !hasDib) || IsClipboardFormatAvailable(marker) ||
-        IsClipboardFormatAvailable(exclude) || IsClipboardFormatAvailable(ignore))
+    if (!g_clipsOn || g_quickCapturing || (!hasFiles && !hasText && !hasPng && !hasDib) ||
+        IsClipboardFormatAvailable(marker) || IsClipboardFormatAvailable(exclude) || IsClipboardFormatAvailable(ignore))
         return;
     if (!OpenClipboard(g_wnd)) {  // the copying app may still hold it
         if (retries++ < 5) SetTimer(g_wnd, kRetryTimer, 100, nullptr);
@@ -845,6 +859,195 @@ static void pasteCopied(bool copyOnly) {
     else pasteInto(g_previous, 0);
 }
 
+// ---- Quick actions: borrow the clipboard, Ctrl+C the selection, restore, transform, paste back ----
+
+struct QuickDone {
+    bool ok = false;
+    std::wstring result;
+};
+static const quickactions::Action* g_quickAction = nullptr;
+static quickactions::Lease g_quickLease;
+static quickactions::SequenceWait g_quickWait;
+
+// shortcut: only plain-text clipboard contents are saved and restored; snapshot all formats via OLE if images matter.
+static bool quickClipSnapshot(void*, std::optional<std::wstring>& text) {
+    if (!OpenClipboard(g_wnd)) return false;
+    text.reset();
+    if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+        if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+            if (auto p = (const wchar_t*)GlobalLock(h)) {
+                text = std::wstring(p, wcsnlen(p, GlobalSize(h) / sizeof(wchar_t)));
+                GlobalUnlock(h);
+            }
+        }
+    }
+    CloseClipboard();
+    return true;
+}
+
+static bool quickClipRead(void*, std::wstring& text) {
+    if (!IsClipboardFormatAvailable(CF_UNICODETEXT) || !OpenClipboard(g_wnd)) return false;
+    bool got = false;
+    if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) {
+        if (auto p = (const wchar_t*)GlobalLock(h)) {
+            text.assign(p, wcsnlen(p, GlobalSize(h) / sizeof(wchar_t)));
+            GlobalUnlock(h);
+            got = true;
+        }
+    }
+    CloseClipboard();
+    return got;
+}
+
+static void quickClipWrite(void*, const std::wstring& text) { copyText(text, true); }
+
+static void quickClipClear(void*) {
+    if (OpenClipboard(g_wnd)) {
+        EmptyClipboard();
+        CloseClipboard();
+    }
+}
+
+static DWORD quickClipSequence(void*) { return GetClipboardSequenceNumber(); }
+
+static quickactions::Clipboard quickClipboard() {
+    return {nullptr, &quickClipSnapshot, &quickClipRead, &quickClipWrite, &quickClipClear, &quickClipSequence};
+}
+
+static bool sendQuickCopy() {
+    INPUT keys[4]{};
+    auto key = [&](int i, WORD vk, DWORD flags) {
+        keys[i].type = INPUT_KEYBOARD;
+        keys[i].ki.wVk = vk;
+        keys[i].ki.dwFlags = flags;
+    };
+    key(0, VK_CONTROL, 0);
+    key(1, 'C', 0);
+    key(2, 'C', KEYEVENTF_KEYUP);
+    key(3, VK_CONTROL, KEYEVENTF_KEYUP);
+    return SendInput(4, keys, sizeof(INPUT)) == 4;
+}
+
+static bool quickNeedsAi(const std::wstring& commandId) {
+    if (g_quickTransform) return false;
+    for (const quickactions::Action& action : quickactions::kActions)
+        if (action.kind == quickactions::Kind::Ai && commandId == action.commandId) return true;
+    return false;
+}
+
+static void quickAiDone(void*, bool ok, const std::wstring& result) {
+    auto* done = new QuickDone{ok, result};
+    if (!g_wnd || !PostMessageW(g_wnd, WM_QUICK_DONE, 0, (LPARAM)done)) delete done;
+}
+
+static void deliverQuick(const quickactions::Action& action, const std::wstring& result) {
+    g_quickBusy = false;
+    if (result.empty()) return;
+    if (action.previewsResult) {  // upstream shows a panel with Copy/Replace; here the result is shown and copied
+        copyText(result);
+        std::wstring title = std::wstring(L"Tinycast - ") + action.title + L" (copied)";
+        MessageBoxW(nullptr, result.c_str(), title.c_str(), MB_ICONINFORMATION | MB_OK);
+        return;
+    }
+    if (!IsWindow(g_previous)) {
+        copyText(result);
+        return;
+    }
+    copyForPaste(result, true);
+    if (pasteInto(g_previous, 0)) return;
+    finishClipboardRestore();  // the paste never landed, so keep the reply instead
+    copyText(result);
+    MessageBoxW(nullptr, L"The result couldn't replace the selection - copied instead.", L"Tinycast",
+                MB_ICONINFORMATION);
+}
+
+static void tickQuickAction() {
+    if (!g_quickAction) {
+        KillTimer(g_wnd, kQuickTimer);
+        return;
+    }
+    auto clipboard = quickClipboard();
+    auto state = g_quickWait.poll(clipboard.sequence(clipboard.ctx), GetTickCount64());
+    if (state == quickactions::SequenceWait::State::Waiting) return;
+    KillTimer(g_wnd, kQuickTimer);
+    std::wstring selection;
+    bool copied = false;
+    if (state == quickactions::SequenceWait::State::Changed) {
+        g_quickLease.copied = true;
+        g_quickLease.copiedSequence = g_quickWait.sequence;
+        copied = clipboard.readText(clipboard.ctx, selection);
+    }
+    quickactions::endBorrow(clipboard, g_quickLease);
+    g_quickCapturing = false;
+    const quickactions::Action* action = g_quickAction;
+    g_quickAction = nullptr;
+    if (!copied || selection.empty()) {
+        g_quickBusy = false;
+        MessageBoxW(nullptr, L"Select some text first.", L"Tinycast", MB_ICONINFORMATION);
+        return;
+    }
+    if (!quickactions::acceptedSelection(selection)) {
+        g_quickBusy = false;
+        MessageBoxW(nullptr,
+                    selection.find_first_not_of(L" \t\r\n") == std::wstring::npos
+                        ? L"Select some text first."
+                        : L"That selection is too long to work on.",
+                    L"Tinycast", MB_ICONINFORMATION);
+        return;
+    }
+    if (action->kind == quickactions::Kind::Local) {
+        deliverQuick(*action, quickactions::applyCase(action->id, selection));
+        return;
+    }
+    if (!g_quickTransform) {  // row detail already says it needs AI
+        g_quickBusy = false;
+        return;
+    }
+    g_quickAction = action;
+    g_quickTransform(quickactions::instructions(action->id), quickactions::message(action->id, selection), &quickAiDone,
+                     nullptr);
+}
+
+static void runQuickAction(quickactions::Id id) {
+    if (!g_quickActionsOn || g_quickBusy) return;
+    const quickactions::Action* action = quickactions::find(id);
+    if (!action) return;
+    if (action->kind == quickactions::Kind::Ai && !g_quickTransform) return;
+    if (!IsWindow(g_previous) || (GetForegroundWindow() != g_previous && !SetForegroundWindow(g_previous))) {
+        MessageBoxW(nullptr, L"Select text in another app first.", L"Tinycast", MB_ICONINFORMATION);
+        return;
+    }
+    auto clipboard = quickClipboard();
+    if (!quickactions::beginBorrow(clipboard, g_quickLease)) {
+        MessageBoxW(nullptr, L"Tinycast couldn't read the clipboard.", L"Tinycast", MB_ICONINFORMATION);
+        return;
+    }
+    g_quickAction = action;
+    g_quickCapturing = true;
+    g_quickBusy = true;
+    if (!sendQuickCopy()) {
+        quickactions::endBorrow(clipboard, g_quickLease);
+        g_quickCapturing = false;
+        g_quickBusy = false;
+        g_quickAction = nullptr;
+        MessageBoxW(nullptr, L"Tinycast couldn't copy the selection.", L"Tinycast", MB_ICONINFORMATION);
+        return;
+    }
+    g_quickWait.begin(g_quickLease.originalSequence, GetTickCount64());
+    SetTimer(g_wnd, kQuickTimer, quickactions::kPollIntervalMs, nullptr);
+}
+
+static void cancelQuickAction() {
+    if (g_wnd) KillTimer(g_wnd, kQuickTimer);
+    if (g_quickLease.active) {
+        auto clipboard = quickClipboard();
+        quickactions::endBorrow(clipboard, g_quickLease);
+    }
+    g_quickCapturing = false;
+    g_quickBusy = false;
+    g_quickAction = nullptr;
+}
+
 static void appsCompute(const std::wstring& trimmed, const match::SearchText& query, std::vector<Row>& out) {
     g_answer = dates::evaluate(trimmed);
     if (!g_answer) g_answer = calc::evaluate(trimmed);
@@ -946,10 +1149,12 @@ static void appsDescribe(const Row& row, RowView& view) {
         view.detail = L"Copy answer";
         view.lead = L"=";
         break;
-    case Row::Kind::Command:
-        view.title = kCommands[row.index].name;
-        view.detail = L"Command";
+    case Row::Kind::Command: {
+        const Command& command = kCommands[row.index];
+        view.title = command.name;
+        view.detail = quickNeedsAi(command.id) ? L"Needs AI (set up AI chat)" : L"Command";
         break;
+    }
     case Row::Kind::ExtensionCommand:
         view.title = g_extCommands[row.index].name;
         view.detail = g_extCommands[row.index].extensionTitle;
@@ -1059,6 +1264,7 @@ static void appsActivate(const Row& row, bool) {
         hide();
         break;
     case Row::Kind::Command:
+        if (quickNeedsAi(kCommands[row.index].id)) break;
         recordVisit(kCommands[row.index].id);
         if (kCommands[row.index].screen) pushScreen(kCommands[row.index].screen);
         else runCommand(kCommands[row.index]);
@@ -2214,6 +2420,12 @@ static std::wstring setting(const wchar_t* key) {
     return text;
 }
 
+static std::wstring sectionSetting(const wchar_t* section, const wchar_t* key) {
+    wchar_t text[64] = L"";
+    if (!g_settingsPath.empty()) GetPrivateProfileStringW(section, key, L"", text, 64, g_settingsPath.c_str());
+    return text;
+}
+
 // A whole section as GetPrivateProfileSectionW gives it: NUL-separated "key=value" lines.
 static std::wstring settingSection(const wchar_t* name) {
     if (g_settingsPath.empty()) return L"";
@@ -2632,6 +2844,8 @@ static void applySettings() {
     g_clipsOn = _wcsicmp(setting(L"clipboardHistory").c_str(), L"off") != 0;  // on unless switched off
     if (g_clipsOn != listening)
         listening = g_clipsOn ? AddClipboardFormatListener(g_wnd) : !RemoveClipboardFormatListener(g_wnd);
+    g_quickActionsOn = quickactions::enabled(sectionSetting(L"QuickActions", L"enabled"));
+    if (!g_quickActionsOn) cancelQuickAction();
 
     std::wstring keywordSetting = setting(L"snippetKeywords");
     bool keywordsOn = _wcsicmp(keywordSetting.c_str(), L"1") == 0 || _wcsicmp(keywordSetting.c_str(), L"on") == 0 ||
@@ -2847,6 +3061,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
         }
         if (w == kLayoutTimer) tickLayoutPending();
+        if (w == kQuickTimer) tickQuickAction();
         if (w == kFilesTimer) {
             KillTimer(h, kFilesTimer);
             if (!g_screens.empty() && g_screens.back() == &kFilesScreen && filesearch::wantsSearch(g_fileQuery)) {
@@ -3030,6 +3245,22 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     }
+    case WM_QUICK_DONE: {
+        auto* done = (QuickDone*)l;
+        const quickactions::Action* action = g_quickAction;
+        g_quickAction = nullptr;
+        if (!done->ok) {
+            g_quickBusy = false;
+            MessageBoxW(nullptr, done->result.empty() ? L"The quick action failed." : done->result.c_str(), L"Tinycast",
+                        MB_ICONWARNING);
+        } else if (action && g_quickActionsOn) {
+            deliverQuick(*action, done->result);
+        } else {
+            g_quickBusy = false;
+        }
+        delete done;
+        return 0;
+    }
     case WM_TRAY:
         if (l == WM_LBUTTONUP) show(&kAppsScreen, false);
         if (l == WM_RBUTTONUP) {
@@ -3086,6 +3317,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_ENDSESSION:  // sign-out and shutdown end the process without WM_DESTROY
         if (w) {
+            cancelQuickAction();
             finishClipboardRestore();
             saveClips();
             notesui::flush();
@@ -3095,6 +3327,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         g_ext.close();
         if (g_snippetKeyHook) UnhookWindowsHookEx(g_snippetKeyHook);
         if (g_snippetMouseHook) UnhookWindowsHookEx(g_snippetMouseHook);
+        cancelQuickAction();
         finishClipboardRestore();
         saveClips();  // a copy from the last two seconds is still only in memory
         notesui::flush();
@@ -3174,6 +3407,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                   "\n"
                   "; 1 turns on installed Raycast extensions in %APPDATA%\\Tinycast\\extensions (off by default).\n"
                   "[Extensions]\n"
+                  "; enabled=1\n"
+                  "\n"
+                  "; Quick actions act on the text selected in the previous app (off by default). Fix Grammar,\n"
+                  "; Rewrite, Translate and Summarize need AI chat; case changes run locally. 1 turns them on.\n"
+                  "[QuickActions]\n"
                   "; enabled=1\n"
                   "\n"
                   "; Custom commands: Name=command line. {query} becomes the text typed after the name, as one\n"
