@@ -2,6 +2,7 @@
 // AGPL-3.0, as Tinycast. No UI beyond a tracked popup menu; state lives in main.cpp.
 #pragma once
 #include <windows.h>
+#include <shellapi.h>
 #include <shlguid.h>
 #include <shobjidl.h>
 #include <cwchar>
@@ -10,12 +11,13 @@
 #pragma comment(lib, "shell32")
 #pragma comment(lib, "ole32")
 #pragma comment(lib, "uuid")
+#pragma comment(lib, "advapi32")
 
 namespace actions {
 
 enum class Kind { App, Answer, ClipboardCommand, Clip };
 enum class Id {
-    Open, RunAsAdmin, OpenFileLocation, CopyName, CopyAppId,
+    Open, RunAsAdmin, OpenFileLocation, CopyName, CopyAppId, Uninstall,
     CopyAnswer, CopyAnswerGrouped, Paste, Copy, DeleteEntry,
 };
 
@@ -49,6 +51,7 @@ inline std::vector<Item> itemsFor(Kind kind, bool runAsAdministrator = false, bo
         if (openFileLocation) out.push_back({Id::OpenFileLocation, L"Open &file location"});
         out.push_back({Id::CopyName, L"&Copy name"});
         out.push_back({Id::CopyAppId, L"Copy app &ID"});
+        out.push_back({Id::Uninstall, L"&Uninstall"});
         break;
     case Kind::Answer:
         out.push_back({Id::CopyAnswer, L"&Copy answer"});
@@ -126,6 +129,139 @@ inline void invokeVerb(HWND owner, const std::wstring& appId, const char* verb) 
     if (item) item->Release();
 }
 
+struct UninstallEntry {
+    std::wstring displayName, installLocation, uninstallString;
+};
+
+inline std::wstring trim(const std::wstring& s) {
+    size_t a = s.find_first_not_of(L" \t\r\n");
+    if (a == std::wstring::npos) return L"";
+    size_t b = s.find_last_not_of(L" \t\r\n");
+    return s.substr(a, b - a + 1);
+}
+
+inline std::wstring normalizeLocation(const std::wstring& s) {
+    std::wstring out = trim(s);
+    for (auto& c : out) {
+        if (c == L'/') c = L'\\';
+        else if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+    }
+    while (!out.empty() && out.back() == L'\\') out.pop_back();
+    return out;
+}
+
+// Display name match wins; else the longest InstallLocation containing the hint. Entries without an
+// UninstallString are skipped (QuietUninstallString is never used).
+inline int findUninstallEntry(const std::vector<UninstallEntry>& entries, const std::wstring& appName,
+                              const std::wstring& locationHint = {}) {
+    std::wstring name = trim(appName);
+    if (!name.empty()) {
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (trim(entries[i].uninstallString).empty()) continue;
+            if (_wcsicmp(trim(entries[i].displayName).c_str(), name.c_str()) == 0) return static_cast<int>(i);
+        }
+    }
+    std::wstring hint = normalizeLocation(locationHint);
+    if (!hint.empty()) {
+        int best = -1;
+        size_t bestLen = 0;
+        for (size_t i = 0; i < entries.size(); ++i) {
+            if (trim(entries[i].uninstallString).empty()) continue;
+            std::wstring loc = normalizeLocation(entries[i].installLocation);
+            if (loc.empty() || loc.size() < bestLen) continue;
+            bool contains = hint == loc || (hint.size() > loc.size() && hint.compare(0, loc.size(), loc) == 0 &&
+                                            hint[loc.size()] == L'\\');
+            if (contains) {
+                best = static_cast<int>(i);
+                bestLen = loc.size();
+            }
+        }
+        if (best >= 0) return best;
+    }
+    return -1;
+}
+
+// Packaged (UWP/MSIX) apps have an AppUserModelID of the form PackageFamilyName!AppId.
+inline bool isPackagedAppId(const std::wstring& appId) {
+    return appId.find(L'!') != std::wstring::npos;
+}
+
+inline std::wstring regValue(HKEY key, const wchar_t* name) {
+    DWORD type = 0, size = 0;
+    constexpr DWORD flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+    if (RegGetValueW(key, nullptr, name, flags, &type, nullptr, &size) != ERROR_SUCCESS || size <= sizeof(wchar_t))
+        return L"";
+    std::wstring value(size / sizeof(wchar_t), L'\0');
+    if (RegGetValueW(key, nullptr, name, flags, &type, value.data(), &size) != ERROR_SUCCESS) return L"";
+    value.resize(wcsnlen(value.c_str(), value.size()));
+    return value;
+}
+
+inline void collectUninstallEntries(HKEY root, const wchar_t* path, std::vector<UninstallEntry>& out) {
+    HKEY key;
+    if (RegOpenKeyExW(root, path, 0, KEY_READ, &key) != ERROR_SUCCESS) return;
+    for (DWORD index = 0;; ++index) {
+        wchar_t name[256];
+        DWORD len = static_cast<DWORD>(ARRAYSIZE(name));
+        LONG r = RegEnumKeyExW(key, index, name, &len, nullptr, nullptr, nullptr, nullptr);
+        if (r == ERROR_NO_MORE_ITEMS) break;
+        if (r != ERROR_SUCCESS) continue;
+        HKEY sub;
+        if (RegOpenKeyExW(key, name, 0, KEY_READ, &sub) != ERROR_SUCCESS) continue;
+        DWORD component = 0, size = sizeof component, type = 0;
+        bool hidden = RegQueryValueExW(sub, L"SystemComponent", nullptr, &type,
+                                       reinterpret_cast<LPBYTE>(&component), &size) == ERROR_SUCCESS &&
+                      type == REG_DWORD && component == 1;
+        if (!hidden) {
+            UninstallEntry entry{regValue(sub, L"DisplayName"), regValue(sub, L"InstallLocation"),
+                                 regValue(sub, L"UninstallString")};
+            if (!entry.displayName.empty() || !entry.installLocation.empty()) out.push_back(std::move(entry));
+        }
+        RegCloseKey(sub);
+    }
+    RegCloseKey(key);
+}
+
+inline std::vector<UninstallEntry> uninstallEntries() {
+    std::vector<UninstallEntry> entries;
+    const wchar_t* uninstall = L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+    const wchar_t* wow = L"Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+    collectUninstallEntries(HKEY_CURRENT_USER, uninstall, entries);
+    collectUninstallEntries(HKEY_LOCAL_MACHINE, uninstall, entries);
+    collectUninstallEntries(HKEY_CURRENT_USER, wow, entries);
+    collectUninstallEntries(HKEY_LOCAL_MACHINE, wow, entries);
+    return entries;
+}
+
+inline bool confirmUninstall(HWND owner, const std::wstring& name) {
+    std::wstring text =
+        L"Uninstall \"" + name + L"\"?\n\nThe app's own uninstaller will open and may ask for confirmation.";
+    return MessageBoxW(owner, text.c_str(), L"Uninstall app", MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) == IDYES;
+}
+
+inline bool runUninstallString(const std::wstring& command) {
+    std::wstring cmd = trim(command);
+    if (cmd.empty()) return false;
+    STARTUPINFOW si{sizeof si};
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+inline void uninstallApp(HWND owner, const std::wstring& name, const std::wstring& appId) {
+    if (!confirmUninstall(owner, name)) return;
+    std::wstring command;
+    if (!isPackagedAppId(appId)) {
+        auto entries = uninstallEntries();
+        int i = findUninstallEntry(entries, name, appId);
+        if (i >= 0) command = entries[static_cast<size_t>(i)].uninstallString;
+    }
+    if (!runUninstallString(command))
+        ShellExecuteW(owner, L"open", L"ms-settings:appsfeatures", nullptr, nullptr, SW_SHOWNORMAL);
+}
+
 inline void show(HWND owner, POINT at, const Target& target, const Handlers& handlers) {
     ShellVerbs verbs;
     if (target.kind == Kind::App && target.appId) verbs = queryVerbs(*target.appId);
@@ -153,6 +289,10 @@ inline void show(HWND owner, POINT at, const Target& target, const Handlers& han
         break;
     case Id::CopyAppId:
         if (target.appId) handlers.copyText(handlers.ctx, *target.appId);
+        ShowWindow(owner, SW_HIDE);
+        break;
+    case Id::Uninstall:
+        if (target.appName && target.appId) uninstallApp(owner, *target.appName, *target.appId);
         ShowWindow(owner, SW_HIDE);
         break;
     case Id::CopyAnswer:
