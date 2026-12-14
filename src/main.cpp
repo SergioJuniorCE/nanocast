@@ -18,6 +18,7 @@
 #include "bindings.h"
 #include "calc.h"
 #include "clipboard.h"
+#include "customcommands.h"
 #include "hotkey.h"
 #include "listview.h"
 #include "match.h"
@@ -47,7 +48,7 @@ struct App {
 };
 
 struct Row {
-    enum class Kind { App, Command, Answer, Clip, Quicklink, Window } kind;
+    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom } kind;
     int index;
     std::wstring argument;  // quicklink argument typed after its name
 };
@@ -166,7 +167,8 @@ struct QuicklinkItem {
     match::SearchText text;
 };
 static std::vector<QuicklinkItem> g_quicklinks;  // [Quicklinks]
-static std::wstring g_rankingPath, g_settingsPath, g_query;  // g_query: the current query, folded
+static std::vector<customcommands::Entry> g_custom;  // [Commands] and %APPDATA%\Tinycast\scripts
+static std::wstring g_rankingPath, g_settingsPath, g_query, g_scriptsDir;  // g_query: the current query, folded
 
 static int S(int v) { return MulDiv(v, g_dpi, 96); }
 
@@ -412,6 +414,8 @@ static void appsCompute(const std::wstring& trimmed, const match::SearchText& qu
             if (kCommands[i].enabled() && userlists::matches(kCommands[i], target)) return Row{Row::Kind::Command, i};
         for (int i = 0; i < (int)g_quicklinks.size(); ++i)
             if (userlists::matches(g_quicklinks[i], target)) return Row{Row::Kind::Quicklink, i};
+        for (int i = 0; i < (int)g_custom.size(); ++i)
+            if (userlists::matches(g_custom[i], target)) return Row{Row::Kind::Custom, i};
         return std::nullopt;
     };
     if (query.units.empty()) {
@@ -422,15 +426,23 @@ static void appsCompute(const std::wstring& trimmed, const match::SearchText& qu
     std::unordered_map<const std::wstring*, match::SearchText> aliases;  // keyed by the address of the entry's id string; the first listed wins
     for (auto& a : g_aliases)
         if (auto row = resolveRow(a.target)) {
-            const std::wstring& id = row->kind == Row::Kind::App ? g_apps[row->index].id
-                                    : row->kind == Row::Kind::Quicklink ? g_quicklinks[row->index].id
-                                                                        : kCommands[row->index].id;
+            const std::wstring& id = row->kind == Row::Kind::App         ? g_apps[row->index].id
+                                     : row->kind == Row::Kind::Quicklink ? g_quicklinks[row->index].id
+                                     : row->kind == Row::Kind::Custom    ? g_custom[row->index].id
+                                                                         : kCommands[row->index].id;
             aliases.try_emplace(&id, match::text(a.name));
         }
     for (int i = 0; i < (int)g_quicklinks.size(); ++i) {
         if (!quicklinks::hasQuery(g_quicklinks[i].target)) continue;
         if (auto arg = quicklinks::argumentFor(trimmed, g_quicklinks[i].name); arg && !arg->empty()) {
             out.push_back({Row::Kind::Quicklink, i, *arg});
+            break;
+        }
+    }
+    for (int i = 0; i < (int)g_custom.size(); ++i) {
+        if (!customcommands::hasPlaceholder(g_custom[i].line)) continue;
+        if (auto arg = quicklinks::argumentFor(trimmed, g_custom[i].name); arg && !arg->empty()) {
+            out.push_back({Row::Kind::Custom, i, *arg});
             break;
         }
     }
@@ -466,6 +478,8 @@ static void appsCompute(const std::wstring& trimmed, const match::SearchText& qu
     }
     for (int i = 0; i < (int)g_quicklinks.size(); ++i)
         consider(g_quicklinks[i].name, g_quicklinks[i].id, g_quicklinks[i].text, {Row::Kind::Quicklink, i});
+    for (int i = 0; i < (int)g_custom.size(); ++i)
+        consider(g_custom[i].name, g_custom[i].id, match::text(g_custom[i].name), {Row::Kind::Custom, i});
     size_t length = query.units.size();
     std::stable_sort(scored.begin(), scored.end(),
                      [&](auto& a, auto& b) { return ranking::compare(a.first, b.first, length) < 0; });
@@ -490,6 +504,10 @@ static void appsDescribe(const Row& row, RowView& view) {
     case Row::Kind::Quicklink:
         view.title = g_quicklinks[row.index].name;
         view.detail = L"Quicklink";
+        break;
+    case Row::Kind::Custom:
+        view.title = g_custom[row.index].name;
+        view.detail = L"Command";
         break;
     case Row::Kind::App: {
         const App& app = g_apps[row.index];
@@ -526,9 +544,9 @@ static std::wstring clipboardText() {
     return text;
 }
 
-// Argument mode: leave the quicklink's name plus a space in the edit box so typing continues as its argument.
-static void promptQuicklinkArgument(const QuicklinkItem& q) {
-    std::wstring text = q.name + L" ";
+// Argument mode: leave the name plus a space in the edit box so typing continues as its argument.
+static void promptArgument(const std::wstring& name) {
+    std::wstring text = name + L" ";
     g_switchingScreen = true;
     SetWindowTextW(g_edit, text.c_str());
     SendMessageW(g_edit, EM_SETSEL, (WPARAM)text.size(), (LPARAM)text.size());
@@ -548,6 +566,42 @@ static void openQuicklink(const QuicklinkItem& q, const std::wstring& argument) 
     hide();
 }
 
+static void runCustom(const customcommands::Entry& entry, const std::wstring& arg) {
+    std::wstring line = customcommands::expand(entry.line, arg);
+    if (line.empty()) return;
+    wchar_t profile[MAX_PATH] = L"";
+    GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH);
+    STARTUPINFOW si{sizeof si};
+    PROCESS_INFORMATION pi{};
+    DWORD flags = customcommands::showsOutput(entry.line) ? CREATE_NEW_CONSOLE : CREATE_NO_WINDOW;
+    if (CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, flags, nullptr, *profile ? profile : nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return;
+    }
+    DWORD error = GetLastError();
+    wchar_t* message = nullptr;
+    FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr,
+                   error, 0, (LPWSTR)&message, 0, nullptr);
+    std::wstring text = L"Could not run \"" + entry.name + L"\".\n\n";
+    if (message) {
+        text += message;
+        LocalFree(message);
+    } else {
+        text += L"Error " + std::to_wstring(error);
+    }
+    MessageBoxW(nullptr, text.c_str(), L"Tinycast", MB_ICONERROR);
+}
+
+static void launchCustom(int index, const std::wstring& arg) {
+    if (index < 0 || index >= (int)g_custom.size()) return;
+    if (IsWindowVisible(g_wnd)) {
+        if (IsWindow(g_previous)) SetForegroundWindow(g_previous);
+        hide();
+    }
+    runCustom(g_custom[index], arg);
+}
+
 static void appsActivate(const Row& row, bool) {
     switch (row.kind) {
     case Row::Kind::Answer:  // the answer: copied ungrouped, so it pastes back as a number
@@ -558,6 +612,14 @@ static void appsActivate(const Row& row, bool) {
         recordVisit(kCommands[row.index].id);
         if (kCommands[row.index].screen) pushScreen(kCommands[row.index].screen);
         else runCommand(kCommands[row.index]);
+        break;
+    case Row::Kind::Custom:
+        if (customcommands::hasPlaceholder(g_custom[row.index].line) && row.argument.empty()) {
+            promptArgument(g_custom[row.index].name);
+            break;
+        }
+        recordVisit(g_custom[row.index].id);
+        launchCustom(row.index, row.argument);
         break;
     case Row::Kind::App: {
         const App& app = g_apps[row.index];
@@ -571,7 +633,7 @@ static void appsActivate(const Row& row, bool) {
         break;
     case Row::Kind::Quicklink: {
         const QuicklinkItem& q = g_quicklinks[row.index];
-        if (quicklinks::hasQuery(q.target) && row.argument.empty()) promptQuicklinkArgument(q);
+        if (quicklinks::hasQuery(q.target) && row.argument.empty()) promptArgument(q.name);
         else openQuicklink(q, row.argument);
         break;
     }
@@ -810,6 +872,7 @@ static void actionsMenu() {
         break;
     case Row::Kind::Command: target.kind = actions::Kind::ClipboardCommand; break;
     case Row::Kind::Quicklink: target.kind = actions::Kind::ClipboardCommand; break;  // Open only
+    case Row::Kind::Custom: target.kind = actions::Kind::ClipboardCommand; break;
     case Row::Kind::Clip: target.kind = actions::Kind::Clip; break;
     case Row::Kind::Window: target.kind = actions::Kind::Window; break;
     }
@@ -999,6 +1062,7 @@ static std::vector<std::wstring> commandIds() {
     for (const Command& c : kCommands)
         if (c.enabled()) ids.push_back(c.id);
     for (const QuicklinkItem& q : g_quicklinks) ids.push_back(q.id);
+    for (const auto& c : g_custom) ids.push_back(c.id);
     return ids;
 }
 
@@ -1043,9 +1107,11 @@ static void fireBinding(int index) {
                 if (!quicklinks::hasQuery(q.target)) openQuicklink(q, L"");
                 else {
                     show(&kAppsScreen, false);
-                    promptQuicklinkArgument(q);
+                    promptArgument(q.name);
                 }
             }
+        for (int i = 0; i < (int)g_custom.size(); ++i)
+            if (g_custom[i].id == target.command) launchCustom(i, L"");
     }
 }
 
@@ -1058,6 +1124,8 @@ static void applySettings() {
     g_quicklinks.clear();
     for (auto& [name, target] : quicklinks::parse(settingSection(L"Quicklinks")))
         g_quicklinks.push_back({name, target, L"quicklink:" + name, match::text(name)});
+    g_custom = customcommands::parseSection(settingSection(L"Commands"));
+    if (!g_scriptsDir.empty()) customcommands::appendScripts(g_custom, g_scriptsDir);
     g_clipsOn = _wcsicmp(setting(L"clipboardHistory").c_str(), L"off") != 0;  // on unless switched off
     if (g_clipsOn != listening)
         listening = g_clipsOn ? AddClipboardFormatListener(g_wnd) : !RemoveClipboardFormatListener(g_wnd);
@@ -1211,6 +1279,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         g_clipsPath = dir + L"\\clipboard.bin";
         g_clips = clip::load(g_clipsPath);
         g_settingsPath = dir + L"\\settings.ini";
+        g_scriptsDir = dir + L"\\scripts";
+        CreateDirectoryW(g_scriptsDir.c_str(), nullptr);
         // A first-run template, so Edit settings opens something that explains itself. Never overwrites.
         if (FILE* f; !_wfopen_s(&f, g_settingsPath.c_str(), L"wx")) {
             fputs("; Tinycast settings. After editing, choose Reload settings in the tray menu.\n"
@@ -1225,6 +1295,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                   "; clipboardHistory=off\n"
                   "; 0 skips confirmation for Shut Down, Restart, Sign Out and Empty Recycle Bin.\n"
                   "; confirmSystemCommands=0\n"
+                  "\n"
+                  "; Custom commands: Name=command line. {query} becomes the text typed after the name, as one\n"
+                  "; quoted argument. A leading ! opens a console window to show output; otherwise it runs hidden.\n"
+                  "; Scripts in %APPDATA%\\Tinycast\\scripts (*.cmd, *.bat, *.ps1, *.exe, *.lnk) are commands too.\n"
+                  "[Commands]\n"
+                  "; Say=cmd.exe /d /c echo {query}\n"
                   "\n"
                   "; A global hotkey for any app or command, one per line: hotkey=app name, app ID or command ID.\n"
                   "[Hotkeys]\n"

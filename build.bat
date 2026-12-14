@@ -35,6 +35,8 @@ cl %FLAGS% /Fe:build\quicklinks_test.exe tests\quicklinks_test.cpp || exit /b 1
 build\quicklinks_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\windowlist_test.exe tests\windowlist_test.cpp || exit /b 1
 build\windowlist_test.exe || exit /b 1
+cl %FLAGS% /Fe:build\customcommands_test.exe tests\customcommands_test.cpp || exit /b 1
+build\customcommands_test.exe || exit /b 1
 rc /nologo /fo build\tinycast.res res\tinycast.rc || exit /b 1
 cl %FLAGS% /O1 /Fe:build\tinycast.exe src\main.cpp build\tinycast.res /link /SUBSYSTEM:WINDOWS || exit /b 1
 echo Built build\tinycast.exe
