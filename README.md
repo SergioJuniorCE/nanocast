@@ -29,3 +29,6 @@ build\tinycast.exe
 ## License
 
 AGPL-3.0, as a derived work of Tinycast.
+
+The dictionary data (`dictionary.bin`) is a subset of WordNet 3.1, Copyright 2006 by Princeton
+University, distributed under the WordNet license (see `res/WORDNET-LICENSE.txt`).

@@ -65,13 +65,14 @@ struct Builder {
             uint32_t exOff = append(s.examples);
             uint32_t synOff = append(s.synonyms);
             size_t r = senseOff + i * kSenseSize;
+            assert(s.def.size() <= kMaxFieldLength && s.examples.size() <= kMaxFieldLength &&
+                   s.synonyms.size() <= kMaxFieldLength);
             putU32(b, r, defOff);
             putU32(b, r + 4, exOff);
             putU32(b, r + 8, synOff);
-            putU16(b, r + 12, (uint16_t)s.def.size());
-            putU16(b, r + 14, (uint16_t)s.examples.size());
-            putU16(b, r + 16, (uint16_t)s.synonyms.size());
-            b[r + 18] = s.pos;
+            uint32_t packed = (uint32_t)s.def.size() | ((uint32_t)s.examples.size() << 10) |
+                              ((uint32_t)s.synonyms.size() << 20) | ((uint32_t)s.pos << 30);
+            putU32(b, r + 12, packed);
         }
         std::memcpy(b.data(), kMagic, 4);
         putU32(b, 4, kVersion);
@@ -231,10 +232,8 @@ int main() {
     corrupt = bytes;
     {
         uint32_t off = readU32(corrupt.data() + 20);
-        // The first sense record's length fields are at +12/+14/+16; set definition length to 0xFFFF.
-        corrupt[off + 12] = 0xFF;
-        corrupt[off + 13] = 0xFF;
-        corrupt[off + 18] = 9;  // invalid part of speech too
+        // Max out the packed 10-bit lengths in the first sense record; they run past the end of the file.
+        for (int i = 0; i < 4; ++i) corrupt[off + 12 + i] = 0xFF;
     }
     assert(bad.openView(corrupt.data(), corrupt.size()));
     assert(!bad.senseAt(1, 0, s));

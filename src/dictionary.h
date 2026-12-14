@@ -1,7 +1,8 @@
 // WordNet dictionary file reader: compact sorted index, memory-mapped on demand.
 // AGPL-3.0, as Tinycast. Dictionary data is WordNet 3.1 (Princeton license, see res/WORDNET-LICENSE.txt).
-// Format matches res/make-dictionary.ps1: 32-byte header, sorted 16-byte index entries, 20-byte sense
-// records and UTF-8 string blobs. All reads are bounds-checked so a corrupt file cannot crash the app.
+// Format matches res/make-dictionary.ps1: 32-byte header, sorted 12-byte index entries, 16-byte sense
+// records (three offsets plus packed lengths and part of speech) and UTF-8 string blobs. All reads are
+// bounds-checked so a corrupt file cannot crash the app.
 #pragma once
 #include <windows.h>
 #include <algorithm>
@@ -16,8 +17,9 @@ namespace dictionary {
 inline constexpr char kMagic[4] = {'T', 'C', 'D', 'B'};
 inline constexpr uint32_t kVersion = 1;
 inline constexpr size_t kHeaderSize = 32;
-inline constexpr size_t kIndexSize = 16;
-inline constexpr size_t kSenseSize = 20;
+inline constexpr size_t kIndexSize = 12;
+inline constexpr size_t kSenseSize = 16;
+inline constexpr uint32_t kMaxFieldLength = 1023;  // 10-bit lengths in the packed sense word
 
 inline uint16_t readU16(const uint8_t* p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
@@ -98,8 +100,10 @@ public:
         if (recOff > size_ || size_ - recOff < kSenseSize) return false;
         const uint8_t* r = data_ + recOff;
         uint32_t defOff = readU32(r), exOff = readU32(r + 4), synOff = readU32(r + 8);
-        uint16_t defLen = readU16(r + 12), exLen = readU16(r + 14), synLen = readU16(r + 16);
-        uint8_t pos = r[18];
+        uint32_t packed = readU32(r + 12);
+        uint16_t defLen = (uint16_t)(packed & 0x3FF), exLen = (uint16_t)((packed >> 10) & 0x3FF),
+                 synLen = (uint16_t)((packed >> 20) & 0x3FF);
+        uint8_t pos = (uint8_t)(packed >> 30);
         if (pos > 3) return false;
         if (!slice(defOff, defLen, out.definition)) return false;
         if (!slice(exOff, exLen, out.examples)) return false;
