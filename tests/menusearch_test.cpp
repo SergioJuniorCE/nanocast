@@ -7,6 +7,32 @@
 
 using namespace menusearch;
 
+static UINT g_command = 0, g_commandNotify = 0xFFFF, g_system = 0;
+static int g_commands = 0, g_systems = 0;
+
+static LRESULT CALLBACK menuTestProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_COMMAND) {
+        g_command = LOWORD(w);
+        g_commandNotify = HIWORD(w);
+        ++g_commands;
+        return 0;
+    }
+    if (m == WM_SYSCOMMAND) {
+        g_system = (UINT)w;
+        ++g_systems;
+        return 0;  // don't let SC_CLOSE destroy the window
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static void pumpMessages() {
+    MSG msg;
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
 static Node leaf(std::wstring title, std::wstring shortcut = {}, bool enabled = true, bool hidden = false,
                  bool separator = false, bool canPress = true) {
     Node n;
@@ -163,5 +189,73 @@ int main() {
     std::vector<Item> many(250, makeItem(L"Window", {L"View"}));
     assert(rank(many, match::text(L"window")).size() == kResultLimit);
 
+    // Classic Win32 walker against a window and menu this test creates itself.
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = menuTestProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"TinycastMenuSearchTest";
+    assert(RegisterClassW(&wc));
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Menu test", WS_OVERLAPPEDWINDOW, 0, 0, 200, 160, nullptr,
+                                nullptr, wc.hInstance, nullptr);
+    assert(hwnd);
+
+    bool hasBar = false;
+    assert(walkWin32(hwnd, &hasBar).empty() && !hasBar);  // no application menu yet
+
+    HMENU exportMenu = CreatePopupMenu();
+    HMENU fileMenu = CreatePopupMenu();
+    HMENU bar = CreateMenu();
+    assert(exportMenu && fileMenu && bar);
+    AppendMenuW(exportMenu, MF_STRING, 102, L"&PDF\tCtrl+S");
+    AppendMenuW(exportMenu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(exportMenu, MF_STRING | MF_GRAYED, 104, L"Disabled");
+    AppendMenuW(fileMenu, MF_STRING, 101, L"&New\tCtrl+N");
+    AppendMenuW(fileMenu, MF_POPUP, (UINT_PTR)exportMenu, L"&Export");
+    AppendMenuW(fileMenu, MF_STRING, 103, L"Save &As");
+    AppendMenuW(bar, MF_POPUP, (UINT_PTR)fileMenu, L"&File");
+    assert(SetMenu(hwnd, bar));
+
+    hasBar = false;
+    auto walked = walkWin32(hwnd, &hasBar);
+    assert(hasBar);
+    auto byPath = [&](const std::wstring& path) -> const Item* {
+        for (const auto& item : walked)
+            if (item.path == path) return &item;
+        return nullptr;
+    };
+    const Item* newItem = byPath(L"File > New");
+    assert(newItem && newItem->shortcut == L"Ctrl+N" && newItem->commandId == 101 && !newItem->systemMenu &&
+           !newItem->uia);
+    const Item* pdfItem = byPath(L"File > Export > PDF");
+    assert(pdfItem && pdfItem->shortcut == L"Ctrl+S" && pdfItem->commandId == 102 &&
+           pdfItem->menu() == L"File" && pdfItem->submenuPath() == L"Export");
+    const Item* saveItem = byPath(L"File > Save As");
+    assert(saveItem && saveItem->shortcut.empty() && saveItem->commandId == 103);
+    assert(!byPath(L"File > Export > Disabled"));  // disabled leaves are not eligible, as upstream
+    for (const auto& item : walked)
+        assert(item.title.find(L'\t') == std::wstring::npos && item.title.find(L'&') == std::wstring::npos);
+
+    // Posting WM_COMMAND reaches the window with the menu item id.
+    assert(invokeWin32(hwnd, *pdfItem));
+    pumpMessages();
+    assert(g_commands == 1 && g_command == 102 && g_commandNotify == 0);
+
+    // The system menu rides along as "System" and posts WM_SYSCOMMAND.
+    const Item* closeItem = nullptr;
+    for (const auto& item : walked)
+        if (item.systemMenu && item.commandId == SC_CLOSE) closeItem = &item;
+    assert(closeItem && closeItem->path.starts_with(L"System > "));
+    assert(invokeWin32(hwnd, *closeItem));
+    pumpMessages();
+    assert(g_systems == 1 && g_system == SC_CLOSE);
+
+    // A UIA item is never posted as a Win32 command.
+    Item uiaItem = *pdfItem;
+    uiaItem.uia = true;
+    assert(!invokeWin32(hwnd, uiaItem));
+    pumpMessages();
+    assert(g_commands == 1);
+
+    DestroyWindow(hwnd);
     std::puts("menusearch_test: all passed");
 }

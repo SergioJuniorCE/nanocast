@@ -9,6 +9,7 @@
 #include <utility>
 #include <vector>
 #include "match.h"
+#pragma comment(lib, "user32")
 
 namespace menusearch {
 
@@ -166,6 +167,73 @@ inline std::vector<Item> collect(const std::vector<Node>& roots, Cancelled cance
 inline std::vector<Item> collect(const std::vector<Node>& roots) {
     auto never = [] { return false; };
     return collect(roots, never);
+}
+
+namespace detail {
+
+inline std::wstring menuText(HMENU menu, UINT index) {
+    UINT length = GetMenuStringW(menu, index, nullptr, 0, MF_BYPOSITION);
+    if (!length) return L"";
+    std::wstring text((size_t)length + 1, L'\0');
+    UINT copied = GetMenuStringW(menu, index, text.data(), (int)text.size(), MF_BYPOSITION);
+    text.resize(wcsnlen(text.c_str(), (std::min)(text.size(), (size_t)copied)));
+    return text;
+}
+
+inline void walkMenu(HMENU menu, int depth, bool system, std::vector<Node>& out) {
+    if (!menu || depth >= kMaxDepth) return;
+    int count = GetMenuItemCount(menu);
+    for (int i = 0; i < count; ++i) {
+        MENUITEMINFOW info{sizeof info};
+        info.fMask = MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_SUBMENU;
+        if (!GetMenuItemInfoW(menu, (UINT)i, TRUE, &info)) continue;
+        if (info.fType & MFT_SEPARATOR) continue;
+        Label label = parseLabel(menuText(menu, (UINT)i));
+        Node node;
+        node.title = std::move(label.title);
+        node.shortcut = std::move(label.shortcut);
+        node.enabled = (info.fState & MFS_DISABLED) == 0;
+        node.canPress = node.enabled;
+        node.commandId = info.wID;
+        node.systemMenu = system;
+        node.hasSubmenu = info.hSubMenu != nullptr;
+        if (info.hSubMenu) walkMenu(info.hSubMenu, depth + 1, system, node.children);
+        out.push_back(std::move(node));
+    }
+}
+
+}  // namespace detail
+
+// Classic Win32 menus of a window: GetMenu, plus its system menu as "System" when there is a real menu bar.
+// Submenus filled lazily in WM_INITMENUPOPUP look empty here; UIA handles apps whose menu bar is not an HMENU.
+// shortcut: lazy-popup menus are only listed when the app fills them without opening the menu; raise with a
+// WM_INITMENUPOPUP probe if classic apps need their dynamic entries.
+inline std::vector<Item> walkWin32(HWND hwnd, bool* hasMenuBar = nullptr) {
+    if (hasMenuBar) *hasMenuBar = false;
+    if (!hwnd || !IsWindow(hwnd)) return {};
+    HMENU menu = GetMenu(hwnd);
+    if (!menu || GetMenuItemCount(menu) <= 0) return {};
+    std::vector<Node> roots;
+    detail::walkMenu(menu, 0, false, roots);
+    if (HMENU system = GetSystemMenu(hwnd, FALSE)) {
+        std::vector<Node> children;
+        detail::walkMenu(system, 0, true, children);
+        if (!children.empty()) {
+            Node root;
+            root.title = L"System";
+            root.hasSubmenu = true;
+            root.children = std::move(children);
+            roots.push_back(std::move(root));
+        }
+    }
+    if (hasMenuBar) *hasMenuBar = true;
+    return collect(roots);
+}
+
+inline bool invokeWin32(HWND hwnd, const Item& item) {
+    if (!hwnd || !IsWindow(hwnd) || item.uia) return false;
+    if (item.systemMenu) return PostMessageW(hwnd, WM_SYSCOMMAND, (WPARAM)item.commandId, 0) != 0;
+    return PostMessageW(hwnd, WM_COMMAND, MAKEWPARAM(item.commandId, 0), 0) != 0;
 }
 
 inline std::vector<std::wstring> queryTerms(const std::wstring& units) {
