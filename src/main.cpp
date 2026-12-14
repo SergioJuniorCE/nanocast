@@ -111,6 +111,9 @@ static void filesActivate(const Row&, bool);
 static void saveLayoutCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
 static void saveLayoutDescribe(const Row&, RowView&);
 static void saveLayoutActivate(const Row&, bool);
+static void layoutsCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
+static void layoutsDescribe(const Row&, RowView&);
+static void layoutsActivate(const Row&, bool);
 static void saveWindowLayout();
 
 static const Screen kAppsScreen{L"Search apps...", appsCompute, appsDescribe, appsActivate};
@@ -118,6 +121,7 @@ static const Screen kClipboardScreen{L"Search clipboard...", clipboardCompute, c
 static const Screen kFilesScreen{L"Search files...", filesCompute, filesDescribe, filesActivate};
 static const Screen kWindowScreen{L"Search windows...", windowCompute, windowDescribe, windowActivate};
 static const Screen kSaveLayoutScreen{L"Name this layout...", saveLayoutCompute, saveLayoutDescribe, saveLayoutActivate};
+static const Screen kLayoutsScreen{L"Search layouts...", layoutsCompute, layoutsDescribe, layoutsActivate};
 static void snippetsCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
 static void snippetsDescribe(const Row&, RowView&);
 static void snippetsActivate(const Row&, bool);
@@ -167,6 +171,7 @@ static const Command kCommands[] = {
     {L"Move to Previous Display", L"tinycast:window-previous-display", match::text(L"Move to Previous Display"), nullptr, [] { windowlayout::perform(windowlayout::Command::PreviousDisplay); }, always},
     {L"Restore Window", L"tinycast:window-restore", match::text(L"Restore Window"), nullptr, [] { windowlayout::perform(windowlayout::Command::Restore); }, always},
     {L"Save Window Layout", L"tinycast:save-window-layout", match::text(L"Save Window Layout"), nullptr, saveWindowLayout, always},
+    {L"Restore Layout", L"tinycast:restore-layout", match::text(L"Restore Layout"), &kLayoutsScreen, nullptr, always},
     {L"Switch Windows", L"tinycast:window", match::text(L"Switch Windows"), &kWindowScreen, nullptr, always},
     {L"Search Emoji", L"tinycast:emoji", match::text(L"Search Emoji"), &kEmojiScreen, nullptr, always},
     {L"Search Files", L"tinycast:files", match::text(L"Search Files"), &kFilesScreen, nullptr, always},
@@ -181,6 +186,14 @@ struct WindowRow : windowlist::Item {
 static std::vector<WindowRow> g_windows;  // snapshot per open
 static std::vector<layouts::Layout> g_layouts;
 static layouts::Layout g_layoutDraft;
+struct PendingLayoutWindow {
+    layouts::Entry entry;
+    layouts::Rect target;
+    layouts::WindowState state = layouts::WindowState::Normal;
+};
+static std::vector<PendingLayoutWindow> g_layoutPending;
+static std::vector<HWND> g_layoutBound;
+static ULONGLONG g_layoutDeadline;
 static clip::History g_clips;
 static std::wstring g_clipsPath, g_clipsDir;
 static std::vector<snippets::Snippet> g_snippets;
@@ -195,7 +208,8 @@ static std::optional<std::wstring> g_clipRestoreText;
 static DWORD g_clipRestoreSeq;
 static bool g_clipRestorePending;
 static HWND g_previous;  // what had focus before the palette opened, where a paste lands
-constexpr UINT_PTR kSaveTimer = 1, kRetryTimer = 2, kFilesTimer = 3, kClipRestoreTimer = 4, kSnippetTimer = 5;
+constexpr UINT_PTR kSaveTimer = 1, kRetryTimer = 2, kFilesTimer = 3, kClipRestoreTimer = 4, kSnippetTimer = 5,
+                   kLayoutTimer = 6;
 static int g_sel, g_scroll;
 static UINT g_dpi;
 static HFONT g_barFont, g_rowFont;
@@ -355,6 +369,7 @@ static void hide() {
     clearFileIcons();
     ShowWindow(g_wnd, SW_HIDE);
     clearWindowSnapshot();  // the snapshot lives only while the palette shows
+    std::vector<layouts::Entry>().swap(g_layoutDraft.entries);
     if (!g_snippetKeyHook) {  // without keyword expansion, snippets are only needed while the screen is open
         std::vector<snippets::Snippet>().swap(g_snippets);
         std::vector<snippets::KeywordMatcher::Keyword>().swap(g_snippetKeywords.keywords);
@@ -1261,8 +1276,13 @@ static void saveLayoutDescribe(const Row& row, RowView& view) {
     view.icon = nullptr;
     view.lead = nullptr;
     if (row.kind != Row::Kind::Layout) return;
-    view.title = row.argument;
-    view.detail = L"Save layout";
+    if (row.index < 0) {
+        view.title = row.argument;
+        view.detail = L"Save layout";
+    } else if (row.index < (int)g_layouts.size()) {
+        view.title = g_layouts[row.index].name;
+        view.detail = layouts::summary(g_layouts[row.index]);
+    }
 }
 
 static void saveLayoutNamed(const std::wstring& rawName) {
@@ -1279,16 +1299,17 @@ static void saveLayoutNamed(const std::wstring& rawName) {
         return;
     }
     g_layoutDraft.name = name;
-    g_layouts.push_back(g_layoutDraft);
-    std::stable_sort(g_layouts.begin(), g_layouts.end(), [](const layouts::Layout& a, const layouts::Layout& b) {
+    auto updated = g_layouts;
+    updated.push_back(g_layoutDraft);
+    std::stable_sort(updated.begin(), updated.end(), [](const layouts::Layout& a, const layouts::Layout& b) {
         return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
     });
-    if (!layouts::save(g_layouts, g_layoutsPath)) {
-        g_layouts.pop_back();
+    if (!layouts::save(updated, g_layoutsPath)) {
         MessageBoxW(g_wnd, L"Could not write layouts.ini.", L"Tinycast", MB_ICONERROR);
         SetFocus(g_edit);
         return;
     }
+    g_layouts = std::move(updated);
     std::vector<layouts::Entry>().swap(g_layoutDraft.entries);
     hide();
 }
@@ -1296,6 +1317,98 @@ static void saveLayoutNamed(const std::wstring& rawName) {
 static void saveLayoutActivate(const Row& row, bool) {
     if (row.kind != Row::Kind::Layout) return;
     if (row.index < 0) saveLayoutNamed(row.argument);
+}
+
+static void clearLayoutPending() {
+    if (g_wnd) KillTimer(g_wnd, kLayoutTimer);
+    std::vector<PendingLayoutWindow>().swap(g_layoutPending);
+    std::vector<HWND>().swap(g_layoutBound);
+}
+
+static void restoreLayout(const layouts::Layout& layout) {
+    clearLayoutPending();
+    auto displays = layouts::connectedDisplays();
+    if (displays.empty()) return;
+    auto windows = layouts::snapshotWindows();
+    std::vector<layouts::LiveWindow> live;
+    live.reserve(windows.size());
+    for (auto& w : windows) live.push_back(w.live);
+    for (auto& item : layouts::plan(layout, displays, live)) {
+        if (item.entry < 0 || item.entry >= (int)layout.entries.size()) continue;
+        const layouts::Entry& entry = layout.entries[item.entry];
+        if (item.live >= 0 && item.live < (int)windows.size() && IsWindow(windows[item.live].hwnd)) {
+            HWND hwnd = windows[item.live].hwnd;
+            layouts::placeWindow(hwnd, item.target, item.state);
+            g_layoutBound.push_back(hwnd);
+            continue;
+        }
+        bool already = false;
+        for (auto& p : g_layoutPending)
+            if (layouts::sameApp(p.entry, entry)) already = true;
+        if (already || !layouts::launchEntry(entry)) continue;
+        g_layoutPending.push_back({entry, item.target, item.state});
+    }
+    if (!g_layoutPending.empty()) {
+        g_layoutDeadline = GetTickCount64() + layouts::kLaunchDeadlineMs;
+        SetTimer(g_wnd, kLayoutTimer, layouts::kLaunchPollMs, nullptr);
+    }
+}
+
+static void runLayout(const layouts::Layout& layout) {
+    if (IsWindowVisible(g_wnd)) hide();
+    restoreLayout(layout);
+}
+
+static void tickLayoutPending() {
+    if (g_layoutPending.empty()) {
+        KillTimer(g_wnd, kLayoutTimer);
+        return;
+    }
+    if (GetTickCount64() >= g_layoutDeadline) {
+        clearLayoutPending();
+        return;
+    }
+    auto windows = layouts::snapshotWindows();
+    std::vector<layouts::LiveWindow> live;
+    live.reserve(windows.size());
+    for (auto& w : windows) live.push_back(w.live);
+    std::vector<bool> used(windows.size(), false);
+    for (size_t i = 0; i < windows.size(); ++i)
+        for (HWND hwnd : g_layoutBound)
+            if (hwnd == windows[i].hwnd) used[i] = true;
+    for (size_t p = 0; p < g_layoutPending.size();) {
+        int found = layouts::findWindow(g_layoutPending[p].entry, live, used);
+        if (found < 0) {
+            ++p;
+            continue;
+        }
+        HWND hwnd = windows[found].hwnd;
+        layouts::placeWindow(hwnd, g_layoutPending[p].target, g_layoutPending[p].state);
+        g_layoutBound.push_back(hwnd);
+        used[found] = true;
+        g_layoutPending.erase(g_layoutPending.begin() + (ptrdiff_t)p);
+    }
+    if (g_layoutPending.empty()) clearLayoutPending();
+}
+
+static void layoutsCompute(const std::wstring& trimmed, const match::SearchText&, std::vector<Row>& out) {
+    if (trimmed.empty()) g_layouts = layouts::load(g_layoutsPath);
+    for (int i : layouts::search(g_layouts, trimmed)) out.push_back({Row::Kind::Layout, i});
+}
+
+static void layoutsDescribe(const Row& row, RowView& view) {
+    view.title.clear();
+    view.detail.clear();
+    view.icon = nullptr;
+    view.lead = nullptr;
+    if (row.kind != Row::Kind::Layout || row.index < 0 || row.index >= (int)g_layouts.size()) return;
+    view.title = g_layouts[row.index].name;
+    view.detail = layouts::summary(g_layouts[row.index]);
+}
+
+static void layoutsActivate(const Row& row, bool) {
+    if (row.kind != Row::Kind::Layout || row.index < 0 || row.index >= (int)g_layouts.size()) return;
+    runLayout(g_layouts[row.index]);
 }
 
 
@@ -1357,7 +1470,10 @@ static void actionsMenu() {
     case Row::Kind::Custom: target.kind = actions::Kind::ClipboardCommand; break;
     case Row::Kind::Window: target.kind = actions::Kind::Window; break;
     case Row::Kind::Emoji: target.kind = actions::Kind::Emoji; break;
-    case Row::Kind::Layout: return;
+    case Row::Kind::Layout:
+        if (row.index < 0 || row.index >= (int)g_layouts.size()) return;
+        target.kind = actions::Kind::Layout;
+        break;
     case Row::Kind::Snippet: return;
     case Row::Kind::Clip:
         target.kind = actions::Kind::Clip;
@@ -1388,6 +1504,15 @@ static void actionsMenu() {
             g_clips.togglePin(g_rows[i].index, now());
             g_clipsDirty = true;
             saveClips();
+            refilter();
+        },
+        [](void*, int i) {
+            if (i < 0 || i >= (int)g_rows.size() || g_rows[i].kind != Row::Kind::Layout) return;
+            int index = g_rows[i].index;
+            if (index < 0 || index >= (int)g_layouts.size()) return;
+            g_layouts.erase(g_layouts.begin() + index);
+            if (!layouts::save(g_layouts, g_layoutsPath))
+                MessageBoxW(g_wnd, L"Could not write layouts.ini.", L"Tinycast", MB_ICONERROR);
             refilter();
         },
     });
@@ -1557,6 +1682,7 @@ static std::vector<std::wstring> commandIds() {
         if (c.enabled()) ids.push_back(c.id);
     for (const QuicklinkItem& q : g_quicklinks) ids.push_back(q.id);
     for (const auto& c : g_custom) ids.push_back(c.id);
+    for (const auto& l : g_layouts) ids.push_back(layouts::id(l.name));
     return ids;
 }
 
@@ -1604,6 +1730,8 @@ static void fireTarget(const bindings::Resolved& target) {
             }
         for (int i = 0; i < (int)g_custom.size(); ++i)
             if (g_custom[i].id == target.command) launchCustom(i, L"");
+        for (const auto& l : g_layouts)
+            if (layouts::id(l.name) == target.command) runLayout(l);
     }
 }
 
@@ -1841,6 +1969,7 @@ static void applySettings() {
     g_quicklinks.clear();
     for (auto& [name, target] : quicklinks::parse(settingSection(L"Quicklinks")))
         g_quicklinks.push_back({name, target, L"quicklink:" + name, match::text(name)});
+    g_layouts = layouts::load(g_layoutsPath);
     g_custom = customcommands::parseSection(settingSection(L"Commands"));
     if (!g_scriptsDir.empty()) customcommands::appendScripts(g_custom, g_scriptsDir);
     g_clipsOn = _wcsicmp(setting(L"clipboardHistory").c_str(), L"off") != 0;  // on unless switched off
@@ -1935,6 +2064,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 pasteInto(target, arrows, (int)(std::min)(deletes, (size_t)256));
             }
         }
+        if (w == kLayoutTimer) tickLayoutPending();
         if (w == kFilesTimer) {
             KillTimer(h, kFilesTimer);
             if (!g_screens.empty() && g_screens.back() == &kFilesScreen && filesearch::wantsSearch(g_fileQuery)) {
@@ -2090,6 +2220,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         g_snippetsPath = dir + L"\\snippets.ini";
         g_layoutsPath = dir + L"\\layouts.ini";
         g_layouts = layouts::load(g_layoutsPath);
+        if (GetFileAttributesW(g_layoutsPath.c_str()) == INVALID_FILE_ATTRIBUTES) layouts::save({}, g_layoutsPath);
         g_settingsPath = dir + L"\\settings.ini";
         g_scriptsDir = dir + L"\\scripts";
         CreateDirectoryW(g_scriptsDir.c_str(), nullptr);
@@ -2123,6 +2254,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                   "[Hotkeys]\n"
                   "; Ctrl+Alt+T=Windows Terminal\n"
                   "; Ctrl+Alt+C=tinycast:clipboard\n"
+                  "; Ctrl+Alt+L=layout:Office\n"
                   "\n"
                   "; Short names for an app or command: alias=app name or app ID.\n"
                   "[Aliases]\n"

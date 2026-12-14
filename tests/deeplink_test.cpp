@@ -16,6 +16,11 @@ int main() {
     link = parse(L"tinycast://commands/tinycast:clipboard");
     assert(link && link->target == L"tinycast:clipboard");
 
+    link = parse(L"tinycast://commands/layout:Office");
+    assert(link && link->kind == Link::Kind::Command && link->target == L"layout:Office");
+    link = parse(L"tinycast://commands/layout:My%20Office");
+    assert(link && link->kind == Link::Kind::Command && link->target == L"layout:My Office");
+
     link = parse(L"TINYCAST://Commands/Clipboard");
     assert(link && link->kind == Link::Kind::Command && link->target == L"tinycast:Clipboard");
 
