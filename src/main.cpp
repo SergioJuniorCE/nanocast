@@ -1,4 +1,4 @@
-// Tinycast for Windows: a launcher palette in plain Win32 + GDI, for the smallest footprint.
+﻿// Tinycast for Windows: a launcher palette in plain Win32 + GDI, for the smallest footprint.
 // AGPL-3.0, as a port of Tinycast.
 #include <windows.h>
 #include <windowsx.h>
@@ -67,7 +67,7 @@ struct Command {
     bool (*enabled)();
 };
 
-static bool always() { return true; }
+[[maybe_unused]] static bool always() { return true; }  // for commands with no switch
 
 constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2;
 constexpr int kWidth = 680, kBar = 56, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24, kMaxAppRows = 50;
