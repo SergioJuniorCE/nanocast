@@ -1,97 +1,368 @@
-// Text clipboard history: the store and search behind Tinycast's Features/Clipboard, cut to text.
-// AGPL-3.0, as Tinycast. No UI; capture and paste live in main.cpp.
-// shortcut: text only (no images, files, pins, edit or paste sequentially), and a substring search over the
-// in-memory list rather than upstream's SQLite FTS; port ClipboardStore.swift when history outgrows a list.
+// Clipboard history: the store and search behind Tinycast's Features/Clipboard, with text, files, images and
+// pins. AGPL-3.0, as Tinycast. No UI; capture and paste live in main.cpp.
+// shortcut: a substring search over the in-memory list rather than upstream's SQLite FTS, and image capture
+// has no OCR; port ClipboardStore.swift when history outgrows a list.
 #pragma once
 #include <windows.h>
+#include <bcrypt.h>
 #include <dpapi.h>
+#include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <string>
 #include <vector>
 #pragma comment(lib, "crypt32")
+#pragma comment(lib, "bcrypt")
 
 namespace clip {
 
-// Bounds memory: at most 200 entries of 32K characters, about 12 MB in the worst case.
-constexpr size_t kMaxEntries = 200, kMaxChars = 32768;
+// Bounds memory: at most 200 unpinned entries of 32K characters (about 12 MB worst case), 100 paths per file
+// entry and 50 image files on disk whose bytes are never resident.
+constexpr size_t kMaxEntries = 200, kMaxChars = 32768, kMaxFiles = 100;
+constexpr size_t kMaxImageBytes = 20u << 20, kMaxImages = 50;
+constexpr size_t kMaxStoredEntries = kMaxEntries * 4;
+
+enum class Kind : UINT8 { Text = 0, Image = 1, Files = 2 };
 
 struct Entry {
-    std::wstring text;
-    double copiedAt;  // seconds since the Unix epoch
+    Kind kind = Kind::Text;
+    std::wstring text;                // Text: the copied text
+    std::vector<std::wstring> paths;  // Files: CF_HDROP paths
+    std::wstring hash;                // Image: key of the encrypted blob in clips/
+    int width = 0, height = 0;        // Image dimensions
+    UINT32 bytes = 0;                 // Image: PNG size on disk
+    double copiedAt = 0;              // seconds since the Unix epoch
+    double pinnedAt = 0;              // 0 when not pinned; pins sort first and outlive pruning and Clear
+
+    bool isPinned() const { return pinnedAt != 0; }
 };
 
+inline bool safeName(const std::wstring& name) {
+    if (name.empty() || name.size() > 128) return false;
+    for (wchar_t c : name)
+        if (!((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || c == L'_' ||
+              c == L'-'))
+            return false;
+    return true;
+}
+
+inline std::wstring imagePath(const std::wstring& dir, const std::wstring& hash) {
+    return dir + L"\\" + hash + L".bin";
+}
+
+inline bool samePaths(const std::vector<std::wstring>& a, const std::vector<std::wstring>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (_wcsicmp(a[i].c_str(), b[i].c_str()) != 0) return false;
+    return true;
+}
+
 struct History {
-    std::vector<Entry> entries;  // newest first
+    std::vector<Entry> entries;  // storage order: newest first for unpinned; pinned entries keep their place
+    std::wstring dir;            // clips/ directory; empty keeps image operations in memory only
+
+    size_t unpinnedCount() const {
+        size_t n = 0;
+        for (auto& e : entries)
+            if (!e.isPinned()) ++n;
+        return n;
+    }
+    bool hasUnpinned() const { return unpinnedCount() != 0; }
+
+    void removeImageBlob(const std::wstring& hash) {
+        if (!dir.empty()) DeleteFileW(imagePath(dir, hash).c_str());
+    }
+
+    void eraseAt(size_t i) {
+        if (entries[i].kind == Kind::Image) removeImageBlob(entries[i].hash);
+        entries.erase(entries.begin() + i);
+    }
+
+    // Pinned entries are never evicted by the 200-entry cap.
+    void trim() {
+        while (unpinnedCount() > kMaxEntries)
+            for (size_t i = entries.size(); i-- > 0;)
+                if (!entries[i].isPinned()) {
+                    eraseAt(i);
+                    break;
+                }
+    }
 
     // False when the text is not worth keeping: blank, or too long to hold.
     bool add(const std::wstring& text, double now) {
         if (text.size() > kMaxChars || text.find_first_not_of(L" \t\r\n") == std::wstring::npos) return false;
         for (size_t i = 0; i < entries.size(); ++i)
-            if (entries[i].text == text) return promote(i, now), true;  // copied again: back on top
-        entries.insert(entries.begin(), {text, now});
-        if (entries.size() > kMaxEntries) entries.pop_back();
+            if (entries[i].kind == Kind::Text && entries[i].text == text) return promote(i, now), true;
+        Entry e;
+        e.kind = Kind::Text;
+        e.text = text;
+        e.copiedAt = now;
+        entries.insert(entries.begin(), std::move(e));
+        trim();
+        return true;
+    }
+
+    bool addFiles(const std::vector<std::wstring>& paths, double now) {
+        if (paths.empty() || paths.size() > kMaxFiles) return false;
+        size_t total = 0;
+        for (auto& p : paths) {
+            if (p.empty()) return false;
+            total += p.size();
+            if (total > kMaxChars) return false;
+        }
+        for (size_t i = 0; i < entries.size(); ++i)
+            if (entries[i].kind == Kind::Files && samePaths(entries[i].paths, paths)) return promote(i, now), true;
+        Entry e;
+        e.kind = Kind::Files;
+        e.paths = paths;
+        e.copiedAt = now;
+        entries.insert(entries.begin(), std::move(e));
+        trim();
+        return true;
+    }
+
+    bool addImage(const std::wstring& hash, int width, int height, UINT32 bytes, double now) {
+        if (!safeName(hash) || width <= 0 || height <= 0 || bytes == 0 || bytes > kMaxImageBytes) return false;
+        for (size_t i = 0; i < entries.size(); ++i)
+            if (entries[i].kind == Kind::Image && entries[i].hash == hash) return promote(i, now), true;
+        size_t images = 0;
+        for (auto& e : entries)
+            if (e.kind == Kind::Image) ++images;
+        if (images >= kMaxImages) {
+            int victim = -1;
+            for (size_t i = entries.size(); i-- > 0;)
+                if (entries[i].kind == Kind::Image && !entries[i].isPinned()) {
+                    victim = (int)i;
+                    break;
+                }
+            if (victim < 0) return false;
+            eraseAt((size_t)victim);
+        }
+        Entry e;
+        e.kind = Kind::Image;
+        e.hash = hash;
+        e.width = width;
+        e.height = height;
+        e.bytes = bytes;
+        e.copiedAt = now;
+        entries.insert(entries.begin(), std::move(e));
+        trim();
         return true;
     }
 
     void promote(size_t i, double now) {
+        if (i >= entries.size() || entries[i].isPinned()) return;
         Entry e = std::move(entries[i]);
         e.copiedAt = now;
         entries.erase(entries.begin() + i);
         entries.insert(entries.begin(), std::move(e));
     }
+
+    void togglePin(size_t i, double now) {
+        if (i >= entries.size()) return;
+        entries[i].pinnedAt = entries[i].isPinned() ? 0.0 : now;
+    }
+
+    void remove(size_t i) {
+        if (i >= entries.size()) return;
+        eraseAt(i);
+    }
+
+    // Clear history: pinned entries survive, as upstream's clearAll keeps them.
+    void clear() {
+        std::vector<Entry> kept;
+        for (auto& e : entries) {
+            if (e.isPinned()) {
+                kept.push_back(std::move(e));
+            } else if (e.kind == Kind::Image) {
+                removeImageBlob(e.hash);
+            }
+        }
+        entries = std::move(kept);
+    }
 };
 
-// Newest first; case- and accent-blind substring, as upstream's search reads to a person.
-inline std::vector<int> search(const History& h, const std::wstring& query, size_t limit) {
-    std::vector<int> found;
-    for (int i = 0; i < (int)h.entries.size() && found.size() < limit; ++i) {
-        const std::wstring& t = h.entries[i].text;
-        if (query.empty() || FindNLSStringEx(LOCALE_NAME_INVARIANT, FIND_FROMSTART | LINGUISTIC_IGNORECASE |
-                                                 LINGUISTIC_IGNOREDIACRITIC, t.c_str(), (int)t.size(),
-                                             query.c_str(), (int)query.size(), nullptr, nullptr, nullptr, 0) >= 0)
-            found.push_back(i);
+// SHA-256 as lowercase hex, used as the content key for identical-image dedupe and blob file names.
+inline std::wstring hashBytes(const void* data, size_t size) {
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    BYTE digest[32] = {};
+    DWORD got = 0;
+    bool ok = SUCCEEDED(BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0)) &&
+              SUCCEEDED(BCryptGetProperty(alg, BCRYPT_HASH_LENGTH, (PUCHAR)&got, sizeof got, &got, 0)) &&
+              got == sizeof digest && SUCCEEDED(BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0));
+    if (ok) {
+        const BYTE* p = (const BYTE*)data;
+        size_t left = size;
+        while (ok && left) {
+            ULONG chunk = (ULONG)(left > 0x40000000 ? 0x40000000 : left);
+            ok = SUCCEEDED(BCryptHashData(hash, const_cast<PUCHAR>(p), chunk, 0));
+            p += chunk;
+            left -= chunk;
+        }
+        ok = ok && SUCCEEDED(BCryptFinishHash(hash, digest, sizeof digest, 0));
     }
-    return found;
-}
-
-// One line for a row: the text from its first non-blank character, whitespace runs folded to one space.
-inline std::wstring preview(const std::wstring& text, size_t max = 200) {
+    if (hash) BCryptDestroyHash(hash);
+    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+    if (!ok) return {};
+    static const wchar_t* hex = L"0123456789abcdef";
     std::wstring out;
-    bool space = false;
-    for (wchar_t c : text) {
-        if (out.size() >= max) break;
-        if (c == ' ' || (c >= 9 && c <= 13)) { space = !out.empty(); continue; }
-        if (space) out += L' ';
-        space = false;
-        out += c;
+    out.reserve(64);
+    for (BYTE b : digest) {
+        out += hex[b >> 4];
+        out += hex[b & 15];
     }
     return out;
 }
 
-inline std::wstring age(double copiedAt, double now) {
-    double s = now - copiedAt;
-    if (s < 60) return L"Just now";
-    if (s < 3600) return std::to_wstring((int)(s / 60)) + L" min ago";
-    if (s < 86400) return std::to_wstring((int)(s / 3600)) + L" hr ago";
-    return std::to_wstring((int)(s / 86400)) + L" d ago";
+inline bool protectData(const std::vector<BYTE>& plain, std::vector<BYTE>& out) {
+    if (plain.size() > MAXDWORD) return false;
+    DATA_BLOB in{(DWORD)plain.size(), const_cast<BYTE*>(plain.data())}, blob{};
+    if (!CryptProtectData(&in, L"Tinycast clipboard", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &blob))
+        return false;
+    out.assign(blob.pbData, blob.pbData + blob.cbData);
+    LocalFree(blob.pbData);
+    return true;
 }
 
-// Each entry as its time, its length and its UTF-16 text.
+inline bool unprotectData(const BYTE* data, size_t size, std::vector<BYTE>& out) {
+    if (!data || !size || size > MAXDWORD) return false;
+    DATA_BLOB in{(DWORD)size, const_cast<BYTE*>(data)}, blob{};
+    if (!CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &blob)) return false;
+    out.assign(blob.pbData, blob.pbData + blob.cbData);
+    SecureZeroMemory(blob.pbData, blob.cbData);
+    LocalFree(blob.pbData);
+    return true;
+}
+
+inline bool writeBytesAtomic(const std::wstring& path, const void* data, size_t size) {
+    if (size > MAXDWORD) return false;
+    std::wstring tmp = path + L".tmp";
+    HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD written = 0;
+    bool ok = f != INVALID_HANDLE_VALUE &&
+              (size == 0 || (WriteFile(f, data, (DWORD)size, &written, nullptr) && written == size));
+    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    if (!ok) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+inline bool readFileBytes(const std::wstring& path, size_t maxSize, std::vector<BYTE>& out) {
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                           nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size;
+    bool ok = GetFileSizeEx(f, &size) && size.QuadPart >= 0 && (unsigned long long)size.QuadPart <= maxSize;
+    DWORD read = 0;
+    if (ok) {
+        out.resize((size_t)size.QuadPart);
+        ok = out.empty() || (ReadFile(f, out.data(), (DWORD)out.size(), &read, nullptr) && read == out.size());
+    }
+    CloseHandle(f);
+    if (!ok) out.clear();
+    return ok;
+}
+
+// Each entry as its time, pin, kind and payload. "TCB2" distinguishes this from legacy text-only files.
 inline std::vector<BYTE> serialize(const History& h) {
     std::vector<BYTE> out;
     auto put = [&](const void* p, size_t n) { out.insert(out.end(), (const BYTE*)p, (const BYTE*)p + n); };
+    static const BYTE magic[4] = {'T', 'C', 'B', '2'};
+    put(magic, sizeof magic);
     for (auto& e : h.entries) {
-        UINT32 n = (UINT32)e.text.size();
+        UINT8 kind = (UINT8)e.kind;
         put(&e.copiedAt, sizeof e.copiedAt);
-        put(&n, sizeof n);
-        put(e.text.data(), n * sizeof(wchar_t));
+        put(&e.pinnedAt, sizeof e.pinnedAt);
+        put(&kind, sizeof kind);
+        if (e.kind == Kind::Text) {
+            UINT32 n = (UINT32)e.text.size();
+            put(&n, sizeof n);
+            put(e.text.data(), n * sizeof(wchar_t));
+        } else if (e.kind == Kind::Files) {
+            UINT32 count = (UINT32)e.paths.size();
+            put(&count, sizeof count);
+            for (auto& p : e.paths) {
+                UINT32 n = (UINT32)p.size();
+                put(&n, sizeof n);
+                put(p.data(), n * sizeof(wchar_t));
+            }
+        } else {
+            UINT32 n = (UINT32)e.hash.size();
+            INT32 w = e.width, hh = e.height;
+            put(&n, sizeof n);
+            put(e.hash.data(), n * sizeof(wchar_t));
+            put(&w, sizeof w);
+            put(&hh, sizeof hh);
+            put(&e.bytes, sizeof e.bytes);
+        }
     }
     return out;
 }
 
-// Stops at the first entry that does not fit, keeping those before it.
+// Parses "TCB2"; falls back to the legacy text-only layout so old clipboard.bin files still load.
 inline History deserialize(const BYTE* p, size_t size) {
     History h;
+    static const BYTE magic[4] = {'T', 'C', 'B', '2'};
+    auto get = [&](size_t& at, void* dst, size_t n) {
+        if (at > size || n > size - at) return false;
+        memcpy(dst, p + at, n);
+        at += n;
+        return true;
+    };
+    if (size >= sizeof magic && memcmp(p, magic, sizeof magic) == 0) {
+        size_t at = sizeof magic;
+        while (at < size && h.entries.size() < kMaxStoredEntries) {
+            Entry e;
+            UINT8 kind;
+            if (!get(at, &e.copiedAt, sizeof e.copiedAt) || !get(at, &e.pinnedAt, sizeof e.pinnedAt) ||
+                !get(at, &kind, sizeof kind) || kind > (UINT8)Kind::Files)
+                break;
+            e.kind = (Kind)kind;
+            if (e.kind == Kind::Text) {
+                UINT32 n;
+                if (!get(at, &n, sizeof n) || n > kMaxChars || at > size || (size - at) / sizeof(wchar_t) < n) break;
+                e.text.assign((const wchar_t*)(p + at), n);
+                at += (size_t)n * sizeof(wchar_t);
+            } else if (e.kind == Kind::Files) {
+                UINT32 count;
+                if (!get(at, &count, sizeof count) || count > kMaxFiles) break;
+                size_t chars = 0;
+                bool ok = true;
+                for (UINT32 i = 0; i < count; ++i) {
+                    UINT32 n;
+                    if (!get(at, &n, sizeof n) || n > kMaxChars || at > size ||
+                        (size - at) / sizeof(wchar_t) < n || chars + n > kMaxChars) {
+                        ok = false;
+                        break;
+                    }
+                    chars += n;
+                    e.paths.emplace_back((const wchar_t*)(p + at), n);
+                    at += (size_t)n * sizeof(wchar_t);
+                }
+                if (!ok) break;
+            } else {
+                UINT32 n;
+                if (!get(at, &n, sizeof n) || n == 0 || n > 128 || at > size ||
+                    (size - at) / sizeof(wchar_t) < n)
+                    break;
+                e.hash.assign((const wchar_t*)(p + at), n);
+                at += (size_t)n * sizeof(wchar_t);
+                INT32 w, hh;
+                if (!get(at, &w, sizeof w) || !get(at, &hh, sizeof hh) || !get(at, &e.bytes, sizeof e.bytes)) break;
+                e.width = w;
+                e.height = hh;
+            }
+            h.entries.push_back(std::move(e));
+        }
+        return h;
+    }
     size_t at = 0;
     while (at + 12 <= size && h.entries.size() < kMaxEntries) {
         Entry e;
@@ -109,37 +380,126 @@ inline History deserialize(const BYTE* p, size_t size) {
 
 // Encrypted with DPAPI for this Windows user, since copied text often holds secrets.
 inline bool save(const History& h, const std::wstring& path) {
-    std::vector<BYTE> plain = serialize(h);
-    DATA_BLOB in{(DWORD)plain.size(), plain.data()}, out{};
-    if (!CryptProtectData(&in, L"Tinycast clipboard", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
-        return false;
+    std::vector<BYTE> plain = serialize(h), enc;
+    bool ok = protectData(plain, enc);
     SecureZeroMemory(plain.data(), plain.size());
-    std::wstring tmp = path + L".tmp";
-    HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    DWORD written = 0;
-    bool ok = f != INVALID_HANDLE_VALUE && WriteFile(f, out.pbData, out.cbData, &written, nullptr) && written == out.cbData;
-    if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
-    LocalFree(out.pbData);
-    return ok && MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+    return ok && writeBytesAtomic(path, enc.data(), enc.size());
 }
 
 inline History load(const std::wstring& path) {
-    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return {};
-    LARGE_INTEGER size;
     std::vector<BYTE> data;
-    DWORD read = 0;
-    if (GetFileSizeEx(f, &size) && size.QuadPart < 64 << 20) {
-        data.resize((size_t)size.QuadPart);
-        if (!ReadFile(f, data.data(), (DWORD)data.size(), &read, nullptr)) read = 0;
-    }
-    CloseHandle(f);
-    DATA_BLOB in{read, data.data()}, out{};
-    if (!read || !CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out)) return {};
-    History h = deserialize(out.pbData, out.cbData);
-    SecureZeroMemory(out.pbData, out.cbData);
-    LocalFree(out.pbData);
+    if (!readFileBytes(path, (64u << 20) - 1, data)) return {};
+    std::vector<BYTE> plain;
+    if (!unprotectData(data.data(), data.size(), plain)) return {};
+    History h = deserialize(plain.data(), plain.size());
+    SecureZeroMemory(plain.data(), plain.size());
     return h;
+}
+
+// Image blobs live encrypted in clips/<hash>.bin; only this metadata stays in the history.
+inline bool writeImage(const std::wstring& dir, const std::wstring& hash, const std::vector<BYTE>& bytes) {
+    if (dir.empty() || !safeName(hash) || bytes.empty() || bytes.size() > kMaxImageBytes) return false;
+    CreateDirectoryW(dir.c_str(), nullptr);
+    std::vector<BYTE> enc;
+    if (!protectData(bytes, enc)) return false;
+    return writeBytesAtomic(imagePath(dir, hash), enc.data(), enc.size());
+}
+
+inline bool readImage(const std::wstring& dir, const std::wstring& hash, std::vector<BYTE>& out) {
+    if (dir.empty() || !safeName(hash)) return false;
+    std::vector<BYTE> enc;
+    if (!readFileBytes(imagePath(dir, hash), 64u << 20, enc)) return false;
+    if (!unprotectData(enc.data(), enc.size(), out) || out.size() > kMaxImageBytes) {
+        SecureZeroMemory(out.data(), out.size());
+        out.clear();
+        return false;
+    }
+    return true;
+}
+
+inline bool deleteImage(const std::wstring& dir, const std::wstring& hash) {
+    if (dir.empty() || !safeName(hash)) return false;
+    return DeleteFileW(imagePath(dir, hash).c_str()) != 0;
+}
+
+inline bool contains(const std::wstring& hay, const std::wstring& query) {
+    if (query.empty()) return true;
+    return FindNLSStringEx(LOCALE_NAME_INVARIANT, FIND_FROMSTART | LINGUISTIC_IGNORECASE | LINGUISTIC_IGNOREDIACRITIC,
+                           hay.c_str(), (int)hay.size(), query.c_str(), (int)query.size(), nullptr, nullptr,
+                           nullptr, 0) >= 0;
+}
+
+inline bool matches(const Entry& e, const std::wstring& query) {
+    if (query.empty()) return true;
+    if (e.kind == Kind::Text) return contains(e.text, query);
+    if (e.kind == Kind::Files) {
+        for (auto& p : e.paths)
+            if (contains(p, query)) return true;
+        return false;
+    }
+    std::wstring label = L"Image " + std::to_wstring(e.width) + L"x" + std::to_wstring(e.height);
+    return contains(label, query);
+}
+
+// Pinned matches first in pin order, then unpinned newest first, as upstream's search does.
+inline std::vector<int> search(const History& h, const std::wstring& query, size_t limit) {
+    std::vector<int> pinned, rest;
+    for (int i = 0; i < (int)h.entries.size(); ++i)
+        if (matches(h.entries[i], query)) (h.entries[i].isPinned() ? pinned : rest).push_back(i);
+    std::stable_sort(pinned.begin(), pinned.end(),
+                     [&](int a, int b) { return h.entries[a].pinnedAt < h.entries[b].pinnedAt; });
+    std::vector<int> found;
+    for (int i : pinned)
+        if (found.size() < limit) found.push_back(i);
+    for (int i : rest)
+        if (found.size() < limit) found.push_back(i);
+    return found;
+}
+
+// One line for a row: the text from its first non-blank character, whitespace runs folded to one space.
+inline std::wstring preview(const std::wstring& text, size_t max = 200) {
+    std::wstring out;
+    bool space = false;
+    for (wchar_t c : text) {
+        if (out.size() >= max) break;
+        if (c == ' ' || (c >= 9 && c <= 13)) {
+            space = !out.empty();
+            continue;
+        }
+        if (space) out += L' ';
+        space = false;
+        out += c;
+    }
+    return out;
+}
+
+inline std::wstring fileName(const std::wstring& path) {
+    size_t at = path.find_last_of(L"\\/");
+    return at == std::wstring::npos ? path : path.substr(at + 1);
+}
+
+inline std::wstring title(const Entry& e) {
+    if (e.kind == Kind::Text) return preview(e.text);
+    if (e.kind == Kind::Image) return L"Image " + std::to_wstring(e.width) + L"×" + std::to_wstring(e.height);
+    if (e.paths.empty()) return L"File";
+    std::wstring first = fileName(e.paths[0]);
+    if (first.empty()) first = e.paths[0];
+    return e.paths.size() == 1 ? first : first + L" +" + std::to_wstring(e.paths.size() - 1);
+}
+
+inline std::wstring age(double copiedAt, double now) {
+    double s = now - copiedAt;
+    if (s < 60) return L"Just now";
+    if (s < 3600) return std::to_wstring((int)(s / 60)) + L" min ago";
+    if (s < 86400) return std::to_wstring((int)(s / 3600)) + L" hr ago";
+    return std::to_wstring((int)(s / 86400)) + L" d ago";
+}
+
+inline std::wstring subtitle(const Entry& e, double now) {
+    std::wstring base = e.kind == Kind::Files && e.paths.size() > 1
+                            ? std::to_wstring(e.paths.size()) + L" files"
+                            : age(e.copiedAt, now);
+    return e.isPinned() ? L"Pinned · " + base : base;
 }
 
 }  // namespace clip
