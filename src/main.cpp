@@ -8,6 +8,7 @@
 #include <shellscalingapi.h>
 #include <shlguid.h>
 #include <shobjidl.h>
+#include <winver.h>
 #include <atomic>
 #include <chrono>
 #include <climits>
@@ -22,6 +23,7 @@
 #include "match.h"
 #include "ranking.h"
 #include "userlists.h"
+#include "windowlist.h"
 
 #pragma comment(lib, "user32")
 #pragma comment(lib, "gdi32")
@@ -33,6 +35,7 @@
 #pragma comment(lib, "shcore")
 #pragma comment(lib, "uuid")
 #pragma comment(lib, "advapi32")
+#pragma comment(lib, "version")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 struct App {
@@ -41,7 +44,7 @@ struct App {
 };
 
 struct Row {
-    enum class Kind { App, Command, Answer, Clip } kind;
+    enum class Kind { App, Command, Answer, Clip, Window } kind;
     int index;
 };
 
@@ -80,9 +83,14 @@ static void appsActivate(const Row&, bool);
 static void clipboardCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
 static void clipboardDescribe(const Row&, RowView&);
 static void clipboardActivate(const Row&, bool);
+static void windowCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
+static void windowDescribe(const Row&, RowView&);
+static void windowActivate(const Row&, bool);
+static void clearWindowSnapshot();
 
 static const Screen kAppsScreen{L"Search apps...", appsCompute, appsDescribe, appsActivate};
 static const Screen kClipboardScreen{L"Search clipboard...", clipboardCompute, clipboardDescribe, clipboardActivate};
+static const Screen kWindowScreen{L"Search windows...", windowCompute, windowDescribe, windowActivate};
 
 static HWND g_wnd, g_edit;
 static std::vector<App> g_apps;
@@ -94,8 +102,15 @@ static bool g_clipsOn, g_clipsDirty;
 static bool clipsEnabled() { return g_clipsOn; }
 static const Command kCommands[] = {
     {L"Clipboard History", L"tinycast:clipboard", match::text(L"Clipboard History"), &kClipboardScreen, nullptr, clipsEnabled},
+    {L"Switch Windows", L"tinycast:window", match::text(L"Switch Windows"), &kWindowScreen, nullptr, always},
 };
 static std::optional<calc::Result> g_answer;
+struct WindowRow : windowlist::Item {
+    HWND hwnd = nullptr;
+    HBITMAP icon = nullptr;
+    bool iconTried = false;
+};
+static std::vector<WindowRow> g_windows;  // snapshot per open
 static clip::History g_clips;
 static std::wstring g_clipsPath;
 static HWND g_previous;  // what had focus before the palette opened, where a paste lands
@@ -214,7 +229,10 @@ static void refilter() {
     layout();
 }
 
-static void hide() { ShowWindow(g_wnd, SW_HIDE); }
+static void hide() {
+    ShowWindow(g_wnd, SW_HIDE);
+    clearWindowSnapshot();  // the snapshot lives only while the palette shows
+}
 
 static void enterScreen(const Screen* screen) {
     g_switchingScreen = true;
@@ -423,6 +441,7 @@ static void appsDescribe(const Row& row, RowView& view) {
         break;
     }
     case Row::Kind::Clip:
+    case Row::Kind::Window:
         break;
     }
 }
@@ -456,6 +475,7 @@ static void appsActivate(const Row& row, bool) {
         break;
     }
     case Row::Kind::Clip:
+    case Row::Kind::Window:
         break;
     }
 }
@@ -479,6 +499,166 @@ static void clipboardDescribe(const Row& row, RowView& view) {
 
 static void clipboardActivate(const Row& row, bool alternate) {
     if (row.kind == Row::Kind::Clip) useClip(row.index, alternate);
+}
+
+static std::wstring exeStem(const std::wstring& path) {
+    size_t slash = path.find_last_of(L"\\/");
+    size_t start = slash == std::wstring::npos ? 0 : slash + 1;
+    size_t dot = path.rfind(L'.');
+    if (dot == std::wstring::npos || dot < start) dot = path.size();
+    return path.substr(start, dot - start);
+}
+
+static std::wstring fileDescription(const std::wstring& path) {
+    DWORD unused = 0;
+    DWORD bytes = GetFileVersionInfoSizeW(path.c_str(), &unused);
+    if (bytes) {
+        std::vector<BYTE> data(bytes);
+        if (GetFileVersionInfoW(path.c_str(), 0, bytes, data.data())) {
+            struct Translation { WORD language, codepage; } * translations = nullptr;
+            UINT count = 0;
+            if (VerQueryValueW(data.data(), L"\\VarFileInfo\\Translation", (void**)&translations, &count) &&
+                count >= sizeof(Translation)) {
+                wchar_t key[64];
+                swprintf_s(key, L"\\StringFileInfo\\%04x%04x\\FileDescription", translations->language,
+                           translations->codepage);
+                wchar_t* desc = nullptr;
+                UINT descLen = 0;
+                if (VerQueryValueW(data.data(), key, (void**)&desc, &descLen) && descLen && desc[0])
+                    return desc;
+            }
+        }
+    }
+    return exeStem(path);
+}
+
+static std::wstring processName(DWORD pid) {
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) return L"";
+    wchar_t path[2048];  // shortcut: longer exe paths fall back to an empty subtitle, upgrade to a growing buffer if one shows up
+    DWORD size = (DWORD)std::size(path);
+    std::wstring name;
+    if (QueryFullProcessImageNameW(proc, 0, path, &size)) name = fileDescription(std::wstring(path, size));
+    CloseHandle(proc);
+    return name;
+}
+
+// Alt+Tab lists one window per root owner: the owner, or its visible last active popup.
+static bool ownedByAnother(HWND hwnd) {
+    HWND walk = GetAncestor(hwnd, GA_ROOTOWNER);
+    if (!walk) return true;
+    for (HWND popup; (popup = GetLastActivePopup(walk)) != walk;) {
+        if (IsWindowVisible(popup)) break;
+        walk = popup;
+    }
+    return walk != hwnd;
+}
+
+static BOOL CALLBACK collectWindow(HWND hwnd, LPARAM l) {
+    windowlist::Facts facts;
+    facts.visible = IsWindowVisible(hwnd) != 0;
+    if (!facts.visible) return TRUE;
+    BOOL cloaked = FALSE;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof cloaked))) facts.cloaked = cloaked != 0;
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    facts.toolWindow = (ex & WS_EX_TOOLWINDOW) != 0;
+    facts.appWindow = (ex & WS_EX_APPWINDOW) != 0;
+    facts.owned = ownedByAnother(hwnd);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    facts.self = pid == GetCurrentProcessId();
+    int len = GetWindowTextLengthW(hwnd);
+    facts.hasTitle = len > 0;
+    if (!windowlist::eligible(facts)) return TRUE;
+    std::wstring title(len + 1, L'\0');
+    int n = GetWindowTextW(hwnd, title.data(), len + 1);
+    if (n <= 0) return TRUE;
+    title.resize(n);
+    if (title.find_first_not_of(L" \t\r\n") == std::wstring::npos) return TRUE;
+    WindowRow row;
+    row.hwnd = hwnd;
+    row.title = std::move(title);
+    row.app = processName(pid);
+    row.titleText = match::text(row.title);
+    row.appText = match::text(row.app);
+    ((std::vector<WindowRow>*)l)->push_back(std::move(row));
+    return TRUE;
+}
+
+static void clearWindowSnapshot() {
+    for (auto& w : g_windows)
+        if (w.icon) DeleteObject(w.icon);
+    std::vector<WindowRow>().swap(g_windows);  // release the buffer too, not just its contents
+}
+
+static void refreshWindows() {
+    clearWindowSnapshot();
+    EnumWindows(collectWindow, (LPARAM)&g_windows);
+}
+
+static HBITMAP bitmapFromIcon(HICON icon) {
+    if (!icon) return nullptr;
+    HDC screen = GetDC(nullptr);
+    BITMAPINFO bi{};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = S(kIcon);
+    bi.bmiHeader.biHeight = -S(kIcon);
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (bmp) {
+        HDC mem = CreateCompatibleDC(screen);
+        HGDIOBJ old = SelectObject(mem, bmp);
+        DrawIconEx(mem, 0, 0, icon, S(kIcon), S(kIcon), 0, nullptr, DI_NORMAL);
+        SelectObject(mem, old);
+        DeleteDC(mem);
+    }
+    ReleaseDC(nullptr, screen);
+    return bmp;
+}
+
+static void windowCompute(const std::wstring& trimmed, const match::SearchText& query, std::vector<Row>& out) {
+    if (trimmed.empty()) refreshWindows();  // one sweep per open; EnumWindows order is the recency order
+    auto found = windowlist::search(g_windows, query);
+    out.reserve(out.size() + found.size());
+    for (int i : found) out.push_back({Row::Kind::Window, i});
+}
+
+static void windowDescribe(const Row& row, RowView& view) {
+    view.title.clear();
+    view.detail.clear();
+    view.icon = nullptr;
+    view.lead = nullptr;
+    if (row.kind != Row::Kind::Window || row.index < 0 || row.index >= (int)g_windows.size()) return;
+    WindowRow& w = g_windows[row.index];
+    if (!w.iconTried) {
+        w.iconTried = true;
+        HICON icon = nullptr;
+        DWORD_PTR found = 0;
+        if (SendMessageTimeoutW(w.hwnd, WM_GETICON, ICON_SMALL2, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 50, &found) && found)
+            icon = (HICON)found;
+        found = 0;
+        if (!icon && SendMessageTimeoutW(w.hwnd, WM_GETICON, ICON_SMALL, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 50, &found) &&
+            found)
+            icon = (HICON)found;
+        if (!icon) icon = (HICON)GetClassLongPtrW(w.hwnd, GCLP_HICONSM);
+        w.icon = bitmapFromIcon(icon);
+    }
+    view.title = w.title;
+    view.detail = w.app;
+    view.icon = w.icon;
+}
+
+static void windowActivate(const Row& row, bool) {
+    if (row.kind != Row::Kind::Window || row.index < 0 || row.index >= (int)g_windows.size()) return;
+    HWND target = g_windows[row.index].hwnd;
+    if (!IsWindow(target)) return;
+    if (IsIconic(target)) ShowWindow(target, SW_RESTORE);
+    // While the palette still owns the foreground, since Windows refuses it once hidden.
+    SetForegroundWindow(target);
+    hide();
 }
 
 static void selectRow(int row) {
@@ -532,6 +712,7 @@ static void actionsMenu() {
         break;
     case Row::Kind::Command: target.kind = actions::Kind::ClipboardCommand; break;
     case Row::Kind::Clip: target.kind = actions::Kind::Clip; break;
+    case Row::Kind::Window: target.kind = actions::Kind::Window; break;
     }
     POINT at{S(kWidth) - S(kPad), S(kBar) + S(kPad) + (g_sel - g_scroll) * S(kRow)};
     ClientToScreen(g_wnd, &at);
@@ -544,6 +725,14 @@ static void actionsMenu() {
             g_clipsDirty = true;
             saveClips();  // a deletion is for privacy, so it reaches the disk at once
             refilter();
+        },
+        [](void*, int i, actions::Id id) {
+            if (i < 0 || i >= (int)g_rows.size() || g_rows[i].kind != Row::Kind::Window) return;
+            HWND target = g_windows[g_rows[i].index].hwnd;
+            if (!IsWindow(target)) return;
+            if (id == actions::Id::CloseWindow) PostMessageW(target, WM_CLOSE, 0, 0);
+            if (id == actions::Id::MinimizeWindow) ShowWindow(target, SW_MINIMIZE);
+            hide();
         },
     });
     if (IsWindowVisible(g_wnd)) SetFocus(g_edit);

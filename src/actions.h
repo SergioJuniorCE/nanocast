@@ -13,10 +13,11 @@
 
 namespace actions {
 
-enum class Kind { App, Answer, ClipboardCommand, Clip };
+enum class Kind { App, Answer, ClipboardCommand, Clip, Window };
 enum class Id {
     Open, RunAsAdmin, OpenFileLocation, CopyName, CopyAppId,
     CopyAnswer, CopyAnswerGrouped, Paste, Copy, DeleteEntry,
+    CloseWindow, MinimizeWindow,
 };
 
 struct Item {
@@ -38,6 +39,7 @@ struct Handlers {
     void (*run)(void* ctx, int row, bool copyOnly) = nullptr;  // Enter / Ctrl+Enter on the row
     void (*copyText)(void* ctx, const std::wstring& text) = nullptr;
     void (*deleteClip)(void* ctx, int row) = nullptr;
+    void (*windowAction)(void* ctx, int row, Id id) = nullptr;
 };
 
 inline std::vector<Item> itemsFor(Kind kind, bool runAsAdministrator = false, bool openFileLocation = false) {
@@ -61,6 +63,10 @@ inline std::vector<Item> itemsFor(Kind kind, bool runAsAdministrator = false, bo
         out.push_back({Id::Paste, L"&Paste"});
         out.push_back({Id::Copy, L"&Copy"});
         out.push_back({Id::DeleteEntry, L"&Delete entry"});
+        break;
+    case Kind::Window:
+        out.push_back({Id::CloseWindow, L"&Close window"});
+        out.push_back({Id::MinimizeWindow, L"&Minimize"});
         break;
     }
     return out;
@@ -162,6 +168,10 @@ inline void show(HWND owner, POINT at, const Target& target, const Handlers& han
     case Id::CopyAnswerGrouped:
         if (target.answerGrouped) handlers.copyText(handlers.ctx, *target.answerGrouped);
         ShowWindow(owner, SW_HIDE);
+        break;
+    case Id::CloseWindow:
+    case Id::MinimizeWindow:
+        if (handlers.windowAction) handlers.windowAction(handlers.ctx, target.row, items[cmd - 1].id);
         break;
     }
 }
