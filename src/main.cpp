@@ -23,6 +23,8 @@
 #include "calc.h"
 #include "calendar.h"
 #include "calendarsource.h"
+#include "camera.h"
+#include "cameraui.h"
 #include "clipboard.h"
 #include "filesearch.h"
 #include "customcommands.h"
@@ -170,7 +172,9 @@ static std::vector<const Screen*> g_screens;
 static bool g_direct;  // opened straight into this screen by its hotkey, so Esc closes rather than goes back
 static bool g_switchingScreen;
 static bool g_clipsOn, g_clipsDirty;
+static bool g_cameraOn;
 static bool clipsEnabled() { return g_clipsOn; }
+static bool cameraEnabled() { return g_cameraOn; }
 static void checkForUpdates();
 static const Command kCommands[] = {
     {L"Clipboard History", L"tinycast:clipboard", match::text(L"Clipboard History"), &kClipboardScreen, nullptr, clipsEnabled},
@@ -223,6 +227,7 @@ static const Command kCommands[] = {
     {L"Define Word", L"tinycast:define-word", match::text(L"Define Word"), &kDictionaryScreen, nullptr, always},
     {L"Export Backup", L"tinycast:export-backup", match::text(L"Export Backup"), nullptr, exportBackup, always},
     {L"Restore Backup", L"tinycast:restore-backup", match::text(L"Restore Backup"), nullptr, restoreBackup, always},
+    {L"Camera", L"tinycast:camera", match::text(L"Camera"), nullptr, [] { cameraui::open(); }, cameraEnabled},
 };
 static std::optional<calc::Result> g_answer;
 struct WindowRow : windowlist::Item {
@@ -2528,6 +2533,7 @@ static void applySettings() {
     g_layouts = layouts::load(g_layoutsPath);
     g_custom = customcommands::parseSection(settingSection(L"Commands"));
     if (!g_scriptsDir.empty()) customcommands::appendScripts(g_custom, g_scriptsDir);
+    g_cameraOn = camera::enabledFromSection(settingSection(L"Camera"));
     g_clipsOn = _wcsicmp(setting(L"clipboardHistory").c_str(), L"off") != 0;  // on unless switched off
     if (g_clipsOn != listening)
         listening = g_clipsOn ? AddClipboardFormatListener(g_wnd) : !RemoveClipboardFormatListener(g_wnd);
@@ -3012,6 +3018,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                   "; 1 turns on checking GitHub Releases for a newer Tinycast, at most twice a day (off by default).\n"
                   "; Check for Updates in the tray menu or launcher always works.\n"
                   "; checkUpdates=1\n"
+                  "\n"
+                  "; Camera: live preview from the default webcam; Space or Enter takes a photo to the clipboard\n"
+                  "; and saves a PNG in Pictures\\Tinycast. Off by default.\n"
+                  "[Camera]\n"
+                  "enabled=0\n"
                   "\n"
                   "; Custom commands: Name=command line. {query} becomes the text typed after the name, as one\n"
                   "; quoted argument. A leading ! opens a console window to show output; otherwise it runs hidden.\n"
