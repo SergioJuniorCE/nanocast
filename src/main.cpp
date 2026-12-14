@@ -24,6 +24,7 @@
 #pragma comment(lib, "msimg32")
 #pragma comment(lib, "shcore")
 #pragma comment(lib, "uuid")
+#pragma comment(lib, "advapi32")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 struct App {
@@ -270,6 +271,31 @@ static void paint(HDC dc, const RECT& rc) {
     DeleteObject(sel);
 }
 
+// The registry is the only record, so Settings > Apps > Startup and this menu always agree.
+static const wchar_t *kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+                     *kApprovedKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+
+static bool startsAtLogin() {
+    if (RegGetValueW(HKEY_CURRENT_USER, kRunKey, L"Tinycast", RRF_RT_REG_SZ, nullptr, nullptr, nullptr)) return false;
+    BYTE approved[12];
+    DWORD size = sizeof approved;
+    // Settings' Startup page turns an entry off by setting the low bit of this value's first byte.
+    return RegGetValueW(HKEY_CURRENT_USER, kApprovedKey, L"Tinycast", RRF_RT_REG_BINARY, nullptr, approved, &size) ||
+           !(approved[0] & 1);
+}
+
+static void setStartAtLogin(bool on) {
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, kApprovedKey, L"Tinycast");  // drop a stale "off" from Settings
+    if (!on) {
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, kRunKey, L"Tinycast");
+        return;
+    }
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring cmd = L"\"" + std::wstring(exe) + L"\"";
+    RegSetKeyValueW(HKEY_CURRENT_USER, kRunKey, L"Tinycast", REG_SZ, cmd.c_str(), DWORD((cmd.size() + 1) * sizeof(wchar_t)));
+}
+
 static void addTrayIcon(bool add) {
     NOTIFYICONDATAW nid{sizeof nid};
     nid.hWnd = g_wnd;
@@ -297,6 +323,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_COMMAND:
         if (HIWORD(w) == EN_CHANGE) refilter();
         if (LOWORD(w) == 2) DestroyWindow(h);  // tray "Quit"
+        if (LOWORD(w) == 3) setStartAtLogin(!startsAtLogin());
         return 0;
     case WM_APPS_INDEXED: {
         auto apps = (std::vector<App>*)l;
@@ -310,6 +337,8 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (l == WM_LBUTTONUP) show();
         if (l == WM_RBUTTONUP) {
             HMENU menu = CreatePopupMenu();
+            AppendMenuW(menu, MF_STRING | (startsAtLogin() ? MF_CHECKED : 0), 3, L"Start at login");
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, MF_STRING, 2, L"Quit Tinycast");
             POINT p;
             GetCursorPos(&p);
@@ -401,6 +430,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         }
     }
     addTrayIcon(true);
+    if (startsAtLogin()) setStartAtLogin(true);  // follow the exe if it moved
     startIndexing();
 
     MSG msg;
