@@ -539,6 +539,194 @@ int main() {
         assert(m.snippets.size() == 1 && m.snippets[0].name == L"Old" && m.snippets[0].text == L"body");
     }
 
+    // Settings INI editing preserves comments and unrelated keys; restoring replaces libraries.
+    {
+        std::wstring original =
+            L"; top comment\r\n[General]\r\n; keep this comment\r\nhotkey=Alt+Space\r\nclipboardHistory=off\r\n"
+            L"other=keep\r\n\r\n[Aliases]\r\n; alias comment\r\naa=old\r\n\r\n[Favorites]\r\n1=Old\r\n\r\n"
+            L"[Quicklinks]\r\nOld=https://old\r\n\r\n[Commands]\r\nOld=old.exe\r\n\r\n[Hotkeys]\r\n"
+            L"Ctrl+Alt+T=Windows Terminal\r\n\r\n[Other]\r\nx=y\r\n";
+        ModelPatch patch;
+        patch.clipboardHistory = true;
+        patch.hotkey = L"Ctrl+Shift+Space";
+        patch.clipboardHotkey = L"Alt+Shift+V";
+        patch.aliases = std::vector<userlists::Alias>{{L"vs", L"Visual Studio Code"}};
+        patch.favorites = std::vector<std::wstring>{L"Calculator", L"Notepad"};
+        patch.quicklinks = std::vector<std::pair<std::wstring, std::wstring>>{{L"Google", L"https://google.com"}};
+        patch.commands = std::vector<customcommands::Entry>{{L"Say", L"!cmd.exe /c echo hi", L"command:Say"}};
+        patch.hotkeyLines = std::vector<std::pair<std::wstring, std::wstring>>{
+            {L"Ctrl+Alt+T", L"Windows Terminal"}, {L"Ctrl+Alt+C", L"tinycast:clipboard"}};
+        std::wstring updated = applySettingsIniText(original, patch);
+        assert(updated.find(L"; top comment\r\n") == 0);
+        assert(updated.find(L"; keep this comment\r\n") != std::wstring::npos);
+        assert(updated.find(L"hotkey=Ctrl+Shift+Space\r\n") != std::wstring::npos);
+        assert(updated.find(L"clipboardHistory=on\r\n") != std::wstring::npos);
+        assert(updated.find(L"clipboardHotkey=Alt+Shift+V\r\n") != std::wstring::npos);
+        assert(updated.find(L"other=keep\r\n") != std::wstring::npos);
+        assert(updated.find(L"aa=old") == std::wstring::npos && updated.find(L"vs=Visual Studio Code\r\n") != std::wstring::npos);
+        assert(updated.find(L"; alias comment\r\n") != std::wstring::npos);
+        assert(updated.find(L"1=Calculator\r\n2=Notepad\r\n") != std::wstring::npos);
+        assert(updated.find(L"Old=https://old") == std::wstring::npos &&
+               updated.find(L"Google=https://google.com\r\n") != std::wstring::npos);
+        assert(updated.find(L"Old=old.exe") == std::wstring::npos &&
+               updated.find(L"Say=!cmd.exe /c echo hi\r\n") != std::wstring::npos);
+        assert(updated.find(L"[Hotkeys]\r\nCtrl+Alt+T=Windows Terminal\r\nCtrl+Alt+C=tinycast:clipboard\r\n") !=
+               std::wstring::npos);
+        assert(updated.find(L"[Other]\r\nx=y\r\n") != std::wstring::npos);
+        assert(iniValue(updated, L"General", L"hotkey") == L"Ctrl+Shift+Space");
+        auto aliases = userlists::parseAliases(iniEntriesText(iniEntries(updated, L"Aliases")));
+        assert(aliases.size() == 1 && aliases[0].name == L"vs" && aliases[0].target == L"Visual Studio Code");
+
+        // Win32 profile APIs read back the UTF-16LE file the editor writes.
+        wchar_t temp[MAX_PATH];
+        GetTempPathW(MAX_PATH, temp);
+        std::wstring path = std::wstring(temp) + L"tinycast_backup_ini_" + std::to_wstring(GetCurrentProcessId()) + L".ini";
+        assert(writeFileTextAtomic(path, updated, true));
+        wchar_t value[128] = L"";
+        GetPrivateProfileStringW(L"General", L"hotkey", L"", value, 128, path.c_str());
+        assert(std::wstring(value) == L"Ctrl+Shift+Space");
+        DeleteFileW(path.c_str());
+    }
+
+    // Disk round-trip: gather -> export -> restore into a modified folder, with an automatic backup first.
+    {
+        wchar_t temp[MAX_PATH];
+        GetTempPathW(MAX_PATH, temp);
+        std::wstring dir = std::wstring(temp) + L"tinycast_backup_dir_" + std::to_wstring(GetCurrentProcessId());
+        auto cleanup = [&](const std::wstring& root) {
+            auto removeFiles = [&](auto&& self, const std::wstring& folder, const wchar_t* pattern) -> void {
+                WIN32_FIND_DATAW fd;
+                HANDLE h = FindFirstFileW((folder + L"\\" + pattern).c_str(), &fd);
+                if (h != INVALID_HANDLE_VALUE) {
+                    do {
+                        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+                            DeleteFileW((folder + L"\\" + fd.cFileName).c_str());
+                        else if (wcscmp(fd.cFileName, L".") != 0 && wcscmp(fd.cFileName, L"..") != 0) {
+                            self(self, folder + L"\\" + fd.cFileName, L"*");
+                            DeleteFileW((folder + L"\\" + fd.cFileName).c_str());
+                        }
+                    } while (FindNextFileW(h, &fd));
+                    FindClose(h);
+                }
+                RemoveDirectoryW(folder.c_str());
+            };
+            removeFiles(removeFiles, root, L"*");
+        };
+        cleanup(dir);
+        CreateDirectoryW(dir.c_str(), nullptr);
+        std::wstring settingsPath = dir + L"\\settings.ini";
+        std::wstring snippetsPath = dir + L"\\snippets.ini";
+        std::wstring rankingPath = dir + L"\\launcher-ranking.tsv";
+        std::wstring clipsPath = dir + L"\\clipboard.bin";
+        std::wstring notesDir = dir + L"\\notes";
+        CreateDirectoryW(notesDir.c_str(), nullptr);
+        std::wstring settingsText =
+            L"; keep this comment\r\n[General]\r\nhotkey=Ctrl+Shift+Space\r\nclipboardHotkey=Alt+Shift+V\r\n"
+            L"clipboardHistory=off\r\n\r\n[Aliases]\r\nvs=Visual Studio Code\r\n\r\n[Favorites]\r\n1=Calculator\r\n\r\n"
+            L"[Quicklinks]\r\nSearch=https://example.com/?q={query}\r\n\r\n[Commands]\r\nSay=!cmd.exe /d /c echo {query}\r\n\r\n"
+            L"[Hotkeys]\r\nCtrl+Alt+T=Windows Terminal\r\nCtrl+Alt+G=quicklink:Search\r\n";
+        assert(writeFileTextAtomic(settingsPath, settingsText, false));
+        snippets::Snippet sn1{L"Signature", L"!sig", L"Best,\r\nMe"};
+        snippets::Snippet sn2{L"Hi", L"", L"Hello"};
+        std::wstring snippetsIni = L"[Signature]\r\nkeyword=!sig\r\n---\r\nBest,\r\nMe\r\n===\r\n\r\n[Hi]\r\n---\r\nHello\r\n===\r\n";
+        assert(writeFileTextAtomic(snippetsPath, snippetsIni, false));
+        const double now = 1700000000;
+        ranking::Table visits;
+        visits[L"server:index"] = ranking::Visit{now + 1000, now, {L"term"}};
+        assert(ranking::save(visits, rankingPath));
+        auto png = testPng(4, 5, "disk-image");
+        std::wstring hash = clip::hashBytes(png.data(), png.size());
+        clip::History clips;
+        clips.dir = dir + L"\\clips";
+        clip::Entry te;
+        te.kind = clip::Kind::Text;
+        te.text = L"clip text";
+        te.copiedAt = now + 2;
+        te.pinnedAt = now + 3;
+        clips.entries.push_back(te);
+        clip::Entry ie;
+        ie.kind = clip::Kind::Image;
+        ie.hash = hash;
+        ie.width = 4;
+        ie.height = 5;
+        ie.bytes = (UINT32)png.size();
+        ie.copiedAt = now + 1;
+        clips.entries.push_back(ie);
+        assert(clip::writeImage(dir + L"\\clips", hash, png));
+        assert(clip::save(clips, clipsPath));
+        assert(writeFileTextAtomic(notesDir + L"\\Hello.md", L"# Hello\r\nbody", false));
+
+        std::wstring werror;
+        Model gathered;
+        assert(gatherFromDisk(dir, now, true, gathered, werror));
+        assert(gathered.hotkey == L"Ctrl+Shift+Space" && !gathered.clipboardHistory);
+        assert(gathered.aliases.size() == 1 && gathered.quicklinks.size() == 1 && gathered.commands.size() == 1);
+        assert(gathered.hotkeys.size() == 2 && gathered.snippets.size() == 2 && gathered.notes.size() == 1);
+        assert(gathered.clips.entries.size() == 2 && gathered.images[hash] == png);
+        assert(gathered.ranking.size() == 1);
+
+        std::wstring backupFile = dir + L"\\out.tinycast";
+        ExportSummary exported;
+        assert(exportToFile(dir, backupFile, now, exported, werror));
+        assert(exported.manifest.count("clipboard") == 2 && exported.manifest.count("snippets") == 2 &&
+               exported.manifest.count("notes") == 1 && exported.manifest.count("learning") == 1 &&
+               exported.manifest.count("quicklinks") == 1 && exported.manifest.count("customCommands") == 1);
+        assert(GetFileAttributesW(backupFile.c_str()) != INVALID_FILE_ATTRIBUTES);
+
+        // Modify the live data before restore: settings/ranking should be replaced, snippets/notes/clips merged.
+        std::wstring modifiedSettings = settingsText;
+        modifiedSettings.replace(modifiedSettings.find(L"Ctrl+Shift+Space"), 16, L"Ctrl+Alt+Space");
+        assert(writeFileTextAtomic(settingsPath, modifiedSettings, false));
+        ranking::Table otherVisits;
+        otherVisits[L"wrong"] = ranking::Visit{now + 5000, now, {}};
+        assert(ranking::save(otherVisits, rankingPath));
+        assert(writeFileTextAtomic(snippetsPath, L"[Existing]\r\n---\r\nOld\r\n===\r\n", false));
+        DeleteFileW((notesDir + L"\\Hello.md").c_str());
+        assert(writeFileTextAtomic(notesDir + L"\\Existing.md", L"existing note", false));
+        clip::History existingClips;
+        existingClips.dir = dir + L"\\clips";
+        clip::Entry ec;
+        ec.kind = clip::Kind::Text;
+        ec.text = L"existing clip";
+        ec.copiedAt = now + 100;
+        existingClips.entries.push_back(ec);
+        assert(clip::save(existingClips, clipsPath));
+
+        PreparedRestore prepared;
+        assert(prepareRestoreFile(backupFile, prepared, werror));
+        assert(prepared.manifest.count("clipboard") == 2 && prepared.patch.notes.size() == 1);
+        ImportSummary summary;
+        std::wstring backupDir;
+        assert(applyRestoreDisk(dir, prepared, summary, now, backupDir, werror));
+        assert(GetFileAttributesW(backupDir.c_str()) != INVALID_FILE_ATTRIBUTES);
+        assert(GetFileAttributesW((backupDir + L"\\settings.ini").c_str()) != INVALID_FILE_ATTRIBUTES);
+        assert(GetFileAttributesW((backupDir + L"\\snippets.ini").c_str()) != INVALID_FILE_ATTRIBUTES);
+        assert(GetFileAttributesW((backupDir + L"\\notes\\Existing.md").c_str()) != INVALID_FILE_ATTRIBUTES);
+        assert(GetFileAttributesW((backupDir + L"\\clips\\" + hash + L".bin").c_str()) != INVALID_FILE_ATTRIBUTES);
+
+        Model restored;
+        assert(gatherFromDisk(dir, now, true, restored, werror));
+        assert(restored.hotkey == L"Ctrl+Shift+Space" && restored.clipboardHotkey == L"Alt+Shift+V");
+        assert(!restored.clipboardHistory);
+        assert(restored.aliases.size() == 1 && restored.favorites.size() == 1);
+        assert(restored.quicklinks.size() == 1 && restored.commands.size() == 1 && restored.hotkeys.size() == 2);
+        assert(restored.snippets.size() == 3 && restored.notes.size() == 2);
+        assert(restored.clips.entries.size() == 3);  // existing clip deleted? none existed before; new restored rows added
+        assert(restored.images.size() == 1 && restored.images[hash] == png);
+        assert(restored.ranking.size() == 1 && restored.ranking.count(L"server:index") == 1);
+        std::vector<BYTE> settingsBytes;
+        assert(readFileAll(settingsPath, settingsBytes));
+        assert(decodeText(settingsBytes).find(L"; keep this comment") != std::wstring::npos);
+        wchar_t value[128] = L"";
+        GetPrivateProfileStringW(L"General", L"hotkey", L"", value, 128, settingsPath.c_str());
+        assert(std::wstring(value) == L"Ctrl+Shift+Space");
+        assert(summary.hotkeys == 4 && summary.clipboard == 2 && summary.snippets == 2 && summary.notes == 1 &&
+               summary.learning == 1);
+        auto summaryText = restoreSummaryText(summary);
+        assert(summaryText.find(L"Applied") != std::wstring::npos);
+        cleanup(dir);
+    }
+
     printf("backup_test: format tests passed\n");
     return 0;
 }

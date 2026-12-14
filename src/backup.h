@@ -33,6 +33,7 @@
 #include "ranking.h"
 #include "snippets.h"
 #include "userlists.h"
+#include "../res/version.h"
 
 namespace backup {
 
@@ -2711,6 +2712,643 @@ inline void applyPatch(Model& model, const ModelPatch& patch, ImportSummary& sum
         summary.learning = (int)patch.ranking->size();
     }
     (void)now;
+}
+
+// ---- Settings INI text editing (preserves comments and unrelated keys) ----
+
+inline std::vector<std::wstring> splitIniLines(const std::wstring& text) {
+    std::vector<std::wstring> lines;
+    size_t start = 0, i = 0;
+    while (i < text.size()) {
+        if (text[i] == L'\r' || text[i] == L'\n') {
+            lines.push_back(text.substr(start, i - start));
+            if (text[i] == L'\r' && i + 1 < text.size() && text[i + 1] == L'\n') ++i;
+            ++i;
+            start = i;
+        } else {
+            ++i;
+        }
+    }
+    if (start < text.size()) lines.push_back(text.substr(start));
+    return lines;
+}
+
+inline std::wstring joinIniLines(const std::vector<std::wstring>& lines) {
+    std::wstring out;
+    for (auto& line : lines) {
+        out += line;
+        out += L"\r\n";
+    }
+    return out;
+}
+
+inline bool iniCommentOrBlank(const std::wstring& line) {
+    std::wstring t = userlists::trim(line);
+    return t.empty() || t[0] == L';' || t[0] == L'#';
+}
+
+inline bool iniKeyValue(const std::wstring& line, std::wstring& key, std::wstring& value) {
+    if (iniCommentOrBlank(line)) return false;
+    size_t eq = line.find(L'=');
+    if (eq == std::wstring::npos) return false;
+    key = userlists::trim(line.substr(0, eq));
+    value = userlists::trim(line.substr(eq + 1));
+    return !key.empty();
+}
+
+inline bool iniSectionHeader(const std::wstring& line, std::wstring& name) {
+    std::wstring t = userlists::trim(line);
+    if (t.size() >= 2 && t.front() == L'[' && t.back() == L']') {
+        name = userlists::trim(t.substr(1, t.size() - 2));
+        return true;
+    }
+    return false;
+}
+
+inline std::vector<std::pair<std::wstring, std::wstring>> iniEntries(const std::wstring& text, const wchar_t* section) {
+    std::vector<std::pair<std::wstring, std::wstring>> entries;
+    std::wstring current;
+    bool in = false;
+    for (auto& line : splitIniLines(text)) {
+        std::wstring name;
+        if (iniSectionHeader(line, name)) {
+            in = _wcsicmp(name.c_str(), section) == 0;
+            continue;
+        }
+        if (!in) continue;
+        std::wstring key, value;
+        if (iniKeyValue(line, key, value) && !value.empty()) entries.push_back({key, value});
+    }
+    return entries;
+}
+
+inline std::wstring iniEntriesText(const std::vector<std::pair<std::wstring, std::wstring>>& entries) {
+    std::wstring out;
+    for (auto& [key, value] : entries) {
+        out += key;
+        out += L'=';
+        out += value;
+        out += L'\n';
+    }
+    return out;
+}
+
+inline std::wstring iniValue(const std::wstring& text, const wchar_t* section, const wchar_t* key) {
+    for (auto& [k, v] : iniEntries(text, section))
+        if (_wcsicmp(k.c_str(), key) == 0) return v;
+    return L"";
+}
+
+inline void iniSetGeneralKey(std::vector<std::wstring>& lines, const wchar_t* key, const std::wstring& value) {
+    size_t header = (size_t)-1, end = lines.size();
+    std::wstring section;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (iniSectionHeader(lines[i], section)) {
+            if (header != (size_t)-1) {
+                end = i;
+                break;
+            }
+            if (_wcsicmp(section.c_str(), L"General") == 0) header = i;
+        }
+    }
+    if (header == (size_t)-1) {
+        if (!lines.empty() && !userlists::trim(lines.back()).empty()) lines.push_back(L"");
+        lines.push_back(L"[General]");
+        lines.push_back(std::wstring(key) + L"=" + value);
+        return;
+    }
+    for (size_t i = header + 1; i < end; ++i) {
+        std::wstring k, v;
+        if (iniKeyValue(lines[i], k, v) && _wcsicmp(k.c_str(), key) == 0) {
+            lines[i] = std::wstring(key) + L"=" + value;
+            return;
+        }
+    }
+    lines.insert(lines.begin() + (ptrdiff_t)end, std::wstring(key) + L"=" + value);
+}
+
+inline std::wstring applySettingsIniText(const std::wstring& existing, const ModelPatch& patch) {
+    std::vector<std::wstring> lines = splitIniLines(existing);
+    if (patch.clipboardHistory)
+        iniSetGeneralKey(lines, L"clipboardHistory", *patch.clipboardHistory ? L"on" : L"off");
+    if (patch.hotkey) iniSetGeneralKey(lines, L"hotkey", *patch.hotkey);
+    if (patch.clipboardHotkey) iniSetGeneralKey(lines, L"clipboardHotkey", *patch.clipboardHotkey);
+
+    auto replaceSection = [&](const wchar_t* section, const std::vector<std::pair<std::wstring, std::wstring>>& entries,
+                              bool mergeTargets) {
+        size_t header = (size_t)-1, end = lines.size();
+        std::wstring name;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            if (iniSectionHeader(lines[i], name)) {
+                if (header != (size_t)-1) {
+                    end = i;
+                    break;
+                }
+                if (_wcsicmp(name.c_str(), section) == 0) header = i;
+            }
+        }
+        std::vector<std::wstring> kept;
+        size_t insertAt = 0;
+        if (header == (size_t)-1) {
+            if (!lines.empty() && !userlists::trim(lines.back()).empty()) lines.push_back(L"");
+            lines.push_back(std::wstring(L"[") + section + L"]");
+            header = lines.size() - 1;
+            end = lines.size();
+            insertAt = lines.size();
+        } else {
+            insertAt = end;
+            bool sawKey = false;
+            for (size_t i = header + 1; i < end; ++i) {
+                std::wstring k, v;
+                if (!iniCommentOrBlank(lines[i]) && iniKeyValue(lines[i], k, v)) {
+                    bool drop = !mergeTargets;
+                    if (mergeTargets) {
+                        drop = false;
+                        for (auto& [nk, nv] : entries)
+                            if (_wcsicmp(v.c_str(), nv.c_str()) == 0) {
+                                drop = true;
+                                break;
+                            }
+                    }
+                    if (drop) {
+                        if (!sawKey) insertAt = i;
+                        sawKey = true;
+                        continue;
+                    }
+                }
+                kept.push_back(lines[i]);
+            }
+            // Preserve trailing comments outside the key block; new entries go where old keys were.
+            if (!sawKey) {
+                while (!kept.empty() && userlists::trim(kept.back()).empty()) kept.pop_back();
+                insertAt = header + 1 + kept.size();
+            }
+            lines.erase(lines.begin() + (ptrdiff_t)(header + 1), lines.begin() + (ptrdiff_t)end);
+            lines.insert(lines.begin() + (ptrdiff_t)(header + 1), kept.begin(), kept.end());
+            end = header + 1 + kept.size();
+            insertAt = (std::min)(insertAt, end);
+        }
+        std::vector<std::wstring> add;
+        for (auto& [k, v] : entries) add.push_back(k + L"=" + v);
+        lines.insert(lines.begin() + (ptrdiff_t)insertAt, add.begin(), add.end());
+    };
+
+    if (patch.aliases) {
+        std::vector<std::pair<std::wstring, std::wstring>> e;
+        for (auto& a : *patch.aliases) e.push_back({a.name, a.target});
+        replaceSection(L"Aliases", e, false);
+    }
+    if (patch.favorites) {
+        std::vector<std::pair<std::wstring, std::wstring>> e;
+        for (size_t i = 0; i < patch.favorites->size(); ++i)
+            e.push_back({std::to_wstring(i + 1), (*patch.favorites)[i]});
+        replaceSection(L"Favorites", e, false);
+    }
+    if (patch.quicklinks) {
+        std::vector<std::pair<std::wstring, std::wstring>> e;
+        for (auto& [name, target] : *patch.quicklinks) e.push_back({name, target});
+        replaceSection(L"Quicklinks", e, false);
+    }
+    if (patch.commands) {
+        std::vector<std::pair<std::wstring, std::wstring>> e;
+        for (auto& c : *patch.commands) e.push_back({c.name, c.line});
+        replaceSection(L"Commands", e, false);
+    }
+    if (patch.hotkeyLines) {
+        std::vector<std::pair<std::wstring, std::wstring>> e;
+        for (auto& [key, target] : *patch.hotkeyLines) e.push_back({key, target});
+        replaceSection(L"Hotkeys", e, true);
+    }
+    return joinIniLines(lines);
+}
+
+// ---- Win32 file helpers for the app's data folder ----
+
+inline bool readFileAll(const std::wstring& path, std::vector<BYTE>& out, size_t maxSize = 2ull << 30) {
+    out.clear();
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size{};
+    bool ok = GetFileSizeEx(f, &size) && size.QuadPart >= 0 && (uint64_t)size.QuadPart <= maxSize &&
+              (uint64_t)size.QuadPart <= MAXDWORD;
+    DWORD read = 0;
+    if (ok) {
+        out.resize((size_t)size.QuadPart);
+        ok = out.empty() || (ReadFile(f, out.data(), (DWORD)out.size(), &read, nullptr) && read == out.size());
+    }
+    CloseHandle(f);
+    if (!ok) out.clear();
+    return ok;
+}
+
+inline std::wstring decodeText(const std::vector<BYTE>& bytes) {
+    if (bytes.size() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE) {
+        size_t n = (bytes.size() - 2) / 2;
+        std::wstring out(n, L'\0');
+        if (n) memcpy(out.data(), bytes.data() + 2, n * 2);
+        return out;
+    }
+    const BYTE* data = bytes.data();
+    size_t size = bytes.size();
+    if (size >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF) {
+        data += 3;
+        size -= 3;
+    }
+    if (!size) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, (const char*)data, (int)size, nullptr, 0);
+    UINT cp = CP_UTF8;
+    if (n <= 0) {
+        cp = CP_ACP;
+        n = MultiByteToWideChar(cp, 0, (const char*)data, (int)size, nullptr, 0);
+    }
+    if (n <= 0) return L"";
+    std::wstring out((size_t)n, L'\0');
+    MultiByteToWideChar(cp, 0, (const char*)data, (int)size, out.data(), n);
+    return out;
+}
+
+inline bool writeFileTextAtomic(const std::wstring& path, const std::wstring& text, bool utf16) {
+    if (utf16) {
+        std::vector<BYTE> bytes;
+        bytes.reserve(2 + text.size() * 2);
+        bytes.push_back(0xFF);
+        bytes.push_back(0xFE);
+        for (wchar_t c : text) {
+            bytes.push_back((BYTE)(c & 0xFF));
+            bytes.push_back((BYTE)((c >> 8) & 0xFF));
+        }
+        return clip::writeBytesAtomic(path, bytes.data(), bytes.size());
+    }
+    std::string s = utf8(text);
+    return clip::writeBytesAtomic(path, s.data(), s.size());
+}
+
+inline bool writeFileBytesAtomic(const std::wstring& path, const void* data, size_t size) {
+    return clip::writeBytesAtomic(path, data, size);
+}
+
+inline bool copyFileIfExists(const std::wstring& source, const std::wstring& dest) {
+    if (GetFileAttributesW(source.c_str()) == INVALID_FILE_ATTRIBUTES) return true;
+    if (CopyFileW(source.c_str(), dest.c_str(), FALSE)) return true;
+    return false;
+}
+
+inline std::vector<std::wstring> listDirectoryFiles(const std::wstring& dir, const wchar_t* pattern) {
+    std::vector<std::wstring> names;
+    WIN32_FIND_DATAW data;
+    HANDLE find = FindFirstFileW((dir + L"\\" + pattern).c_str(), &data);
+    if (find == INVALID_HANDLE_VALUE) return names;
+    do {
+        if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) names.push_back(data.cFileName);
+    } while (FindNextFileW(find, &data));
+    FindClose(find);
+    std::sort(names.begin(), names.end(), [](auto& a, auto& b) {
+        int c = _wcsicmp(a.c_str(), b.c_str());
+        return c ? c < 0 : a < b;
+    });
+    return names;
+}
+
+inline int64_t fileTimeToUnix(const FILETIME& ft) {
+    ULARGE_INTEGER u{};
+    u.LowPart = ft.dwLowDateTime;
+    u.HighPart = ft.dwHighDateTime;
+    if (u.QuadPart < 116444736000000000ULL) return 0;
+    return (int64_t)((u.QuadPart - 116444736000000000ULL) / 10000000ULL);
+}
+
+inline bool ensureDirectory(const std::wstring& dir) {
+    if (dir.empty()) return false;
+    if (CreateDirectoryW(dir.c_str(), nullptr)) return true;
+    return GetLastError() == ERROR_ALREADY_EXISTS;
+}
+
+// Reads the Windows data folder into the export model. Notes and snippets are optional.
+inline bool gatherFromDisk(const std::wstring& dataDir, double now, bool includeImages, Model& model,
+                           std::wstring& error) {
+    model = Model{};
+    std::wstring settingsPath = dataDir + L"\\settings.ini";
+    std::wstring snippetsPath = dataDir + L"\\snippets.ini";
+    std::wstring rankingPath = dataDir + L"\\launcher-ranking.tsv";
+    std::wstring clipsPath = dataDir + L"\\clipboard.bin";
+    std::wstring clipsDir = dataDir + L"\\clips";
+    std::wstring notesDir = dataDir + L"\\notes";
+    std::vector<BYTE> bytes;
+    std::wstring settingsText;
+    if (GetFileAttributesW(settingsPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        if (!readFileAll(settingsPath, bytes, 16u << 20)) {
+            error = L"Couldn't read settings.ini.";
+            return false;
+        }
+        settingsText = decodeText(bytes);
+    }
+    model.hotkey = iniValue(settingsText, L"General", L"hotkey");
+    model.clipboardHotkey = iniValue(settingsText, L"General", L"clipboardHotkey");
+    std::wstring history = iniValue(settingsText, L"General", L"clipboardHistory");
+    model.clipboardHistory = _wcsicmp(history.c_str(), L"off") != 0;
+    auto hotkeys = iniEntries(settingsText, L"Hotkeys");
+    for (auto& [key, target] : hotkeys) model.hotkeys.push_back({key, target});
+    auto aliasEntries = iniEntries(settingsText, L"Aliases");
+    model.aliases = userlists::parseAliases(iniEntriesText(aliasEntries));
+    model.favorites = userlists::parseFavorites(iniEntriesText(iniEntries(settingsText, L"Favorites")));
+    model.quicklinks = quicklinks::parse(iniEntriesText(iniEntries(settingsText, L"Quicklinks")));
+    model.commands = customcommands::parseSection(iniEntriesText(iniEntries(settingsText, L"Commands")));
+    if (GetFileAttributesW(snippetsPath.c_str()) != INVALID_FILE_ATTRIBUTES)
+        model.snippets = snippets::load(snippetsPath);
+    if (GetFileAttributesW(rankingPath.c_str()) != INVALID_FILE_ATTRIBUTES)
+        model.ranking = ranking::load(rankingPath, now);
+    if (GetFileAttributesW(clipsPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        model.clips = clip::load(clipsPath);
+        model.clips.dir = clipsDir;
+        if (includeImages) {
+            for (auto& entry : model.clips.entries) {
+                if (entry.kind != clip::Kind::Image) continue;
+                std::vector<BYTE> png;
+                if (clip::readImage(clipsDir, entry.hash, png)) model.images[entry.hash] = std::move(png);
+            }
+        }
+    }
+    if (GetFileAttributesW(notesDir.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        for (auto& rawName : listDirectoryFiles(notesDir, L"*.md")) {
+            if (rawName.size() < 3 || _wcsicmp(rawName.c_str() + rawName.size() - 3, L".md") != 0) continue;
+            if (!safeWindowsFileName(rawName)) continue;
+            std::wstring full = notesDir + L"\\" + rawName;
+            if (!readFileAll(full, bytes, 32u << 20)) continue;
+            int64_t mtime = 0;
+            WIN32_FILE_ATTRIBUTE_DATA fad{};
+            if (GetFileAttributesExW(full.c_str(), GetFileExInfoStandard, &fad)) mtime = fileTimeToUnix(fad.ftLastWriteTime);
+            NoteFile note{rawName, std::string((const char*)bytes.data(), bytes.size()), mtime};
+            model.notes.push_back(std::move(note));
+        }
+    }
+    return true;
+}
+
+inline std::wstring wideError(const std::string& text) { return wide(text); }
+
+inline bool exportToFile(const std::wstring& dataDir, const std::wstring& outPath, double now,
+                         ExportSummary& summary, std::wstring& error) {
+    Model model;
+    if (!gatherFromDisk(dataDir, now, true, model, error)) return false;
+    Bundle bundle;
+    if (!buildBundle(model, TINYCAST_VERSION_STR, now, bundle, summary)) {
+        error = L"Couldn't build the backup.";
+        return false;
+    }
+    std::vector<uint8_t> bytes;
+    std::string packError;
+    if (!packArchive(bundle, bytes, packError)) {
+        error = L"Couldn't write the backup file.";
+        return false;
+    }
+    if (!writeFileBytesAtomic(outPath, bytes.data(), bytes.size())) {
+        error = L"Couldn't write the backup file.";
+        return false;
+    }
+    return true;
+}
+
+struct PreparedRestore {
+    Bundle bundle;
+    ModelPatch patch;
+    ImportSummary summary;
+    Manifest manifest;
+};
+
+inline bool prepareRestoreFile(const std::wstring& path, PreparedRestore& out, std::wstring& error) {
+    out = PreparedRestore{};
+    std::vector<BYTE> bytes;
+    if (!readFileAll(path, bytes)) {
+        error = L"Couldn't read the backup file.";
+        return false;
+    }
+    std::string err;
+    if (!unpackArchive(bytes, out.bundle, err)) {
+        error = wideError(err);
+        return false;
+    }
+    if (!readManifest(out.bundle, out.manifest, err)) {
+        error = wideError(err);
+        return false;
+    }
+    if (!parseBundle(out.bundle, out.patch, out.summary, err)) {
+        error = wideError(err);
+        return false;
+    }
+    return true;
+}
+
+inline bool patchHasSettings(const ModelPatch& patch) {
+    return patch.hotkey || patch.clipboardHotkey || patch.clipboardHistory || patch.aliases || patch.favorites ||
+           patch.quicklinks || patch.commands || patch.hotkeyLines;
+}
+
+inline bool copyCurrentFiles(const std::wstring& dataDir, double now, std::wstring& backupDir, std::wstring& error) {
+    (void)now;
+    std::wstring root = dataDir + L"\\backups";
+    if (!ensureDirectory(root)) {
+        error = L"Couldn't create the backups folder.";
+        return false;
+    }
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t ts[32];
+    swprintf_s(ts, L"%04u%02u%02u-%02u%02u%02u", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    std::wstring dir = root + L"\\" + ts;
+    for (int n = 2; GetFileAttributesW(dir.c_str()) != INVALID_FILE_ATTRIBUTES; ++n)
+        dir = root + L"\\" + ts + L"-" + std::to_wstring(n);
+    if (!CreateDirectoryW(dir.c_str(), nullptr)) {
+        error = L"Couldn't create the backup folder.";
+        return false;
+    }
+    backupDir = dir;
+    for (auto* name : {L"settings.ini", L"snippets.ini", L"launcher-ranking.tsv", L"clipboard.bin"}) {
+        if (!copyFileIfExists(dataDir + L"\\" + name, dir + L"\\" + name)) {
+            error = L"Couldn't copy current files into the backup folder.";
+            return false;
+        }
+    }
+    for (auto& [sub, pattern] : {std::pair<const wchar_t*, const wchar_t*>{L"clips", L"*"},
+                                 std::pair<const wchar_t*, const wchar_t*>{L"notes", L"*.md"}}) {
+        std::wstring srcDir = dataDir + L"\\" + sub;
+        if (GetFileAttributesW(srcDir.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+        std::vector<std::wstring> names = listDirectoryFiles(srcDir, pattern);
+        if (names.empty()) continue;
+        std::wstring dstDir = dir + L"\\" + sub;
+        if (!CreateDirectoryW(dstDir.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
+            error = L"Couldn't copy current files into the backup folder.";
+            return false;
+        }
+        for (auto& name : names)
+            if (!copyFileIfExists(srcDir + L"\\" + name, dstDir + L"\\" + name)) {
+                error = L"Couldn't copy current files into the backup folder.";
+                return false;
+            }
+    }
+    return true;
+}
+
+inline bool applyRestoreDisk(const std::wstring& dataDir, const PreparedRestore& prepared, ImportSummary& summary,
+                             double now, std::wstring& backupDir, std::wstring& error) {
+    if (!copyCurrentFiles(dataDir, now, backupDir, error)) return false;
+    Model current;
+    if (!gatherFromDisk(dataDir, now, false, current, error)) return false;
+    std::wstring settingsPath = dataDir + L"\\settings.ini";
+    std::wstring snippetsPath = dataDir + L"\\snippets.ini";
+    std::wstring rankingPath = dataDir + L"\\launcher-ranking.tsv";
+    std::wstring clipsPath = dataDir + L"\\clipboard.bin";
+    std::wstring clipsDir = dataDir + L"\\clips";
+    std::wstring notesDir = dataDir + L"\\notes";
+    std::vector<BYTE> bytes;
+    std::wstring originalSettings;
+    if (readFileAll(settingsPath, bytes, 16u << 20)) originalSettings = decodeText(bytes);
+    std::wstring originalSnippets;
+    if (readFileAll(snippetsPath, bytes, 4u << 20)) originalSnippets = decodeText(bytes);
+    size_t originalSnippetsCount = current.snippets.size();
+    size_t originalNotesCount = current.notes.size();
+
+    summary = prepared.summary;
+    applyPatch(current, prepared.patch, summary, now);
+
+    // Images are new files; write them first so a failure leaves the old history intact.
+    if (!prepared.patch.clips.empty()) {
+        ensureDirectory(clipsDir);
+        for (auto& imp : prepared.patch.clips) {
+            if (imp.entry.kind == clip::Kind::Image && !imp.png.empty())
+                if (!clip::writeImage(clipsDir, imp.entry.hash, imp.png)) {
+                    error = L"Couldn't write the restored clipboard images.";
+                    return false;
+                }
+        }
+        if (!clip::save(current.clips, clipsPath)) {
+            error = L"Couldn't save the restored clipboard history.";
+            return false;
+        }
+    }
+    if (prepared.patch.ranking) {
+        if (!ranking::save(current.ranking, rankingPath)) {
+            error = L"Couldn't save the restored launcher ranking.";
+            return false;
+        }
+    }
+    if (patchHasSettings(prepared.patch)) {
+        std::wstring updated = applySettingsIniText(originalSettings, prepared.patch);
+        if (!writeFileTextAtomic(settingsPath, updated, true)) {
+            error = L"Couldn't write settings.ini.";
+            return false;
+        }
+    }
+    if (summary.snippets > 0) {
+        std::wstring append;
+        for (size_t i = originalSnippetsCount; i < current.snippets.size(); ++i) {
+            auto& s = current.snippets[i];
+            if (!s.name.empty() && s.name.find(L'\n') == std::wstring::npos && s.name.find(L'\r') == std::wstring::npos &&
+                s.name.find(L'[') == std::wstring::npos && s.name.find(L']') == std::wstring::npos) {
+                append += L"[";
+                append += s.name;
+                append += L"]\r\n";
+                if (!s.keyword.empty()) {
+                    append += L"keyword=";
+                    append += s.keyword;
+                    append += L"\r\n";
+                }
+                append += L"---\r\n";
+                append += s.text;
+                append += L"\r\n===\r\n";
+            }
+        }
+        if (!originalSnippets.empty() && originalSnippets.back() != L'\n' && originalSnippets.back() != L'\r')
+            originalSnippets += L"\r\n";
+        if (!writeFileTextAtomic(snippetsPath, originalSnippets + append, false)) {
+            error = L"Couldn't write snippets.ini.";
+            return false;
+        }
+    }
+    if (summary.notes > 0) {
+        ensureDirectory(notesDir);
+        for (size_t i = originalNotesCount; i < current.notes.size(); ++i) {
+            auto& note = current.notes[i];
+            if (!safeWindowsFileName(note.name)) continue;
+            std::wstring path = notesDir + L"\\" + note.name;
+            if (!writeFileBytesAtomic(path, note.data.data(), note.data.size())) {
+                error = L"Couldn't write notes.";
+                return false;
+            }
+            if (note.mtime > 0) {
+                HANDLE f = CreateFileW(path.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE |
+                                                                          FILE_SHARE_DELETE,
+                                       nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (f != INVALID_HANDLE_VALUE) {
+                    ULARGE_INTEGER u{};
+                    u.QuadPart = (uint64_t)note.mtime * 10000000ULL + 116444736000000000ULL;
+                    FILETIME ft{u.LowPart, u.HighPart};
+                    SetFileTime(f, nullptr, nullptr, &ft);
+                    CloseHandle(f);
+                }
+            }
+        }
+    }
+    return true;
+}
+
+// ---- Human-readable summaries ----
+
+inline std::wstring exportSummaryText(const ExportSummary& s) {
+    std::wstring out = L"Saved a Tinycast backup (format 2).\n\n";
+    out += L"Settings & Shortcuts\n";
+    out += L"Clipboard History: " + std::to_wstring(s.manifest.count("clipboard")) + L" clips\n";
+    out += L"Snippets: " + std::to_wstring(s.manifest.count("snippets")) + L"\n";
+    out += L"Notes: " + std::to_wstring(s.manifest.count("notes")) + L"\n";
+    out += L"Quicklinks: " + std::to_wstring(s.manifest.count("quicklinks")) + L"\n";
+    out += L"Custom Commands: " + std::to_wstring(s.manifest.count("customCommands")) + L"\n";
+    out += L"Window Management: empty (Windows has no layouts or rooms)\n";
+    out += L"Launcher Learning: " + std::to_wstring(s.manifest.count("learning")) + L" records\n";
+    if (s.missingImages > 0)
+        out += L"\n" + std::to_wstring(s.missingImages) + L" clipboard images were unavailable and skipped.";
+    if (s.skippedHotkeys > 0)
+        out += L"\n" + std::to_wstring(s.skippedHotkeys) + L" shortcuts couldn't be converted and were skipped.";
+    return out;
+}
+
+inline std::wstring restoreSummaryText(const ImportSummary& s) {
+    std::wstring out;
+    auto addLine = [&](const std::wstring& line) {
+        if (!out.empty()) out += L"\n";
+        out += line;
+    };
+    if (s.settingsFields > 0) addLine(L"Applied " + std::to_wstring(s.settingsFields) + L" settings.");
+    if (s.hotkeys > 0) addLine(L"Applied " + std::to_wstring(s.hotkeys) + L" shortcuts.");
+    if (s.favorites > 0) addLine(L"Applied " + std::to_wstring(s.favorites) + L" favorites.");
+    if (s.aliases > 0) addLine(L"Applied " + std::to_wstring(s.aliases) + L" aliases.");
+    if (s.quicklinks > 0) addLine(L"Applied " + std::to_wstring(s.quicklinks) + L" quicklinks.");
+    if (s.customCommands > 0) addLine(L"Applied " + std::to_wstring(s.customCommands) + L" custom commands.");
+    if (s.clipboard > 0) addLine(L"Imported " + std::to_wstring(s.clipboard) + L" clipboard clips.");
+    if (s.snippets > 0) addLine(L"Imported " + std::to_wstring(s.snippets) + L" snippets.");
+    if (s.notes > 0) addLine(L"Imported " + std::to_wstring(s.notes) + L" notes.");
+    if (s.learning > 0) addLine(L"Replaced launcher learning with " + std::to_wstring(s.learning) + L" records.");
+
+    int ignoredTotal = s.ignoredSettings + s.ignoredHotkeys + s.ignoredCommands + s.ignoredSnippets +
+                       s.ignoredNotes + s.ignoredWindowItems + s.ignoredLearning;
+    if (ignoredTotal > 0) {
+        std::wstring line = L"Skipped items Windows doesn't support:";
+        if (s.ignoredSettings) line += L" " + std::to_wstring(s.ignoredSettings) + L" settings/items,";
+        if (s.ignoredHotkeys) line += L" " + std::to_wstring(s.ignoredHotkeys) + L" shortcuts,";
+        if (s.ignoredCommands) line += L" " + std::to_wstring(s.ignoredCommands) + L" custom-command options,";
+        if (s.ignoredSnippets) line += L" " + std::to_wstring(s.ignoredSnippets) + L" snippet options,";
+        if (s.ignoredNotes) line += L" " + std::to_wstring(s.ignoredNotes) + L" notes,";
+        if (s.ignoredWindowItems) line += L" " + std::to_wstring(s.ignoredWindowItems) + L" window layouts/rooms/sizes,";
+        if (s.ignoredLearning) line += L" " + std::to_wstring(s.ignoredLearning) + L" emoji/calculator learning records,";
+        if (!line.empty() && line.back() == L',') line.pop_back();
+        line += L".";
+        addLine(line);
+    }
+    if (s.duplicateHotkeys > 0) addLine(L"Skipped " + std::to_wstring(s.duplicateHotkeys) + L" duplicate shortcuts.");
+    if (s.missingImages > 0)
+        addLine(std::to_wstring(s.missingImages) + L" clipboard images were missing from the backup.");
+    if (s.skippedClips > 0) addLine(L"Skipped " + std::to_wstring(s.skippedClips) + L" unreadable or missing file clips.");
+    if (out.empty()) out = L"Nothing to import from this file.";
+    return out;
 }
 
 }  // namespace backup
