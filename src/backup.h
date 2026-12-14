@@ -2289,6 +2289,8 @@ inline void parseHotkeyMaps(const Json* hotkeys, int mode, std::optional<std::ws
     }
 }
 
+inline bool hasNewline(const std::wstring& s) { return s.find_first_of(L"\r\n") != std::wstring::npos; }
+
 inline void parseConfiguration(const Bundle& bundle, ModelPatch& patch, ImportSummary& summary) {
     const BundleFile* file = bundleFile(bundle, "settings.json");
     if (!file) return;
@@ -2305,15 +2307,28 @@ inline void parseConfiguration(const Bundle& bundle, ModelPatch& patch, ImportSu
     }
     if (const Json* favorites = json->get("favoriteApps"); favorites && favorites->kind == Json::Kind::Array) {
         std::vector<std::wstring> list;
-        for (auto& item : favorites->array)
-            if (item.kind == Json::Kind::String) list.push_back(wide(item.string));
+        for (auto& item : favorites->array) {
+            if (item.kind != Json::Kind::String) continue;
+            std::wstring value = wide(item.string);
+            if (value.empty() || hasNewline(value)) {
+                ++summary.ignoredSettings;
+                continue;
+            }
+            list.push_back(std::move(value));
+        }
         patch.favorites = std::move(list);
     }
     if (const Json* aliases = json->get("launcherAliases"); aliases && aliases->kind == Json::Kind::Object) {
         std::vector<userlists::Alias> list;
-        for (auto& [name, target] : aliases->object)
-            if (target.kind == Json::Kind::String && !name.empty() && !target.string.empty())
-                list.push_back({wide(name), wide(target.string)});
+        for (auto& [name, target] : aliases->object) {
+            if (target.kind != Json::Kind::String) continue;
+            std::wstring n = wide(name), t = wide(target.string);
+            if (n.empty() || t.empty() || hasNewline(n) || hasNewline(t) || n.find(L'=') != std::wstring::npos) {
+                ++summary.ignoredSettings;
+                continue;
+            }
+            list.push_back({std::move(n), std::move(t)});
+        }
         patch.aliases = std::move(list);
     }
     if (const Json* hidden = json->get("hiddenLauncherItems"); hidden && hidden->kind == Json::Kind::Array)
@@ -2344,6 +2359,10 @@ inline void parseQuicklinks(const Bundle& bundle, ModelPatch& patch, ImportSumma
             auto name = jsonWide(&item, "name");
             auto link = jsonWide(&item, "link");
             if (!name || !link || name->empty() || link->empty()) continue;
+            if (hasNewline(*name) || hasNewline(*link) || name->find(L'=') != std::wstring::npos) {
+                ++summary.ignoredSettings;
+                continue;
+            }
             std::string id;
             if (auto idStr = jsonWide(&item, "id"); idStr && !idStr->empty()) id = utf8(*idStr);
             else id = uuidFor("quicklink:", *name);
@@ -2363,6 +2382,10 @@ inline void parseQuicklinks(const Bundle& bundle, ModelPatch& patch, ImportSumma
             auto it = idToName.find(id);
             if (it == idToName.end()) {
                 ++summary.ignoredHotkeys;
+                continue;
+            }
+            if (hasNewline(it->second) || it->second.find(L'=') != std::wstring::npos) {
+                ++summary.ignoredSettings;
                 continue;
             }
             lines.push_back({wide(textUtf8), L"quicklink:" + it->second});
@@ -2389,6 +2412,10 @@ inline void parseCustomCommands(const Bundle& bundle, ModelPatch& patch, ImportS
             if (!name || !command) continue;
             std::wstring n = customcommands::trim(*name), cmd = customcommands::trim(*command);
             if (n.empty() || cmd.empty()) continue;
+            if (hasNewline(n) || hasNewline(cmd) || n.find(L'=') != std::wstring::npos) {
+                ++summary.ignoredCommands;
+                continue;
+            }
             bool duplicate = false;
             for (auto& e : entries)
                 if (_wcsicmp(e.name.c_str(), n.c_str()) == 0) duplicate = true;
@@ -2534,6 +2561,11 @@ inline void parseSnippets(const Bundle& bundle, ModelPatch& patch, ImportSummary
             continue;
         }
         if (!parsed.enabled || parsed.showsConfirmation || parsed.pinned) ++summary.ignoredSnippets;
+        if (hasNewline(parsed.snippet.name) || parsed.snippet.name.find_first_of(L"[]") != std::wstring::npos ||
+            hasNewline(parsed.snippet.keyword)) {
+            ++summary.ignoredSnippets;
+            continue;
+        }
         patch.snippets.push_back(std::move(parsed.snippet));
     }
 }
