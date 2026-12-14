@@ -17,6 +17,7 @@
 #include "bindings.h"
 #include "calc.h"
 #include "clipboard.h"
+#include "customcommands.h"
 #include "hotkey.h"
 #include "listview.h"
 #include "match.h"
@@ -41,7 +42,7 @@ struct App {
 };
 
 struct Row {
-    enum class Kind { App, Command, Answer, Clip } kind;
+    enum class Kind { App, Command, Answer, Clip, Custom } kind;
     int index;
 };
 
@@ -110,7 +111,9 @@ static std::wstring g_hotkey;  // as the user wrote it; empty when none could be
 static ranking::Table g_visits;
 static std::vector<userlists::Alias> g_aliases;  // [Aliases]
 static std::vector<std::wstring> g_favorites;     // [Favorites], listed in order when the query is empty
-static std::wstring g_rankingPath, g_settingsPath, g_query;  // g_query: the current query, folded
+static std::vector<customcommands::Entry> g_custom;  // [Commands] and %APPDATA%\Tinycast\scripts
+static std::wstring g_rankingPath, g_settingsPath, g_query, g_trimmed, g_scriptsDir;
+// g_query: the current query, folded; g_trimmed: the current query as typed.
 
 static int S(int v) { return MulDiv(v, g_dpi, 96); }
 
@@ -207,6 +210,7 @@ static void refilter() {
     std::wstring trimmed = start == std::wstring::npos ? L"" : raw.substr(start, end - start + 1);
     auto query = match::text(trimmed);
     g_query = query.units;
+    g_trimmed = trimmed;
     g_rows.clear();
     g_sel = 0;
     g_scroll = 0;
@@ -351,6 +355,8 @@ static void appsCompute(const std::wstring& trimmed, const match::SearchText& qu
         if (int i = userlists::resolve(g_apps, target); i >= 0) return Row{Row::Kind::App, i};
         for (int i = 0; i < (int)std::size(kCommands); ++i)
             if (kCommands[i].enabled() && userlists::matches(kCommands[i], target)) return Row{Row::Kind::Command, i};
+        for (int i = 0; i < (int)g_custom.size(); ++i)
+            if (userlists::matches(g_custom[i], target)) return Row{Row::Kind::Custom, i};
         return std::nullopt;
     };
     if (query.units.empty()) {
@@ -361,38 +367,57 @@ static void appsCompute(const std::wstring& trimmed, const match::SearchText& qu
     std::unordered_map<const std::wstring*, match::SearchText> aliases;  // keyed by the address of the entry's id string; the first listed wins
     for (auto& a : g_aliases)
         if (auto row = resolveRow(a.target)) {
-            const std::wstring& id = row->kind == Row::Kind::App ? g_apps[row->index].id : kCommands[row->index].id;
+            const std::wstring& id = row->kind == Row::Kind::App   ? g_apps[row->index].id
+                                      : row->kind == Row::Kind::Custom ? g_custom[row->index].id
+                                                                       : kCommands[row->index].id;
             aliases.try_emplace(&id, match::text(a.name));
         }
     double t = now();
     std::vector<std::pair<ranking::Candidate, Row>> scored;
-    auto consider = [&](const std::wstring& name, const std::wstring& id, const match::SearchText& text, Row row) {
-        int length = (int)query.units.size();
-        auto o = match::match(query, text);
+    auto consider = [&](const std::wstring& name, const std::wstring& id, const match::SearchText& text, Row row,
+                        const match::SearchText& q) {
+        int length = (int)q.units.size();
+        auto o = match::match(q, text);
         auto found = aliases.find(&id);
         const match::SearchText* alias = found == aliases.end() ? nullptr : &found->second;
-        auto hit = alias ? ranking::aliasHit(alias->units, query.units) : ranking::AliasHit::None;
+        auto hit = alias ? ranking::aliasHit(alias->units, q.units) : ranking::AliasHit::None;
         // An alias that is neither an exact nor a prefix hit still counts as one more title, as upstream's alternates do.
         std::optional<match::Outcome> alt;
-        if (alias && hit == ranking::AliasHit::None) alt = match::match(query, *alias);
+        if (alias && hit == ranking::AliasHit::None) alt = match::match(q, *alias);
         bool titleHit = o && match::accepts(*o, length), altHit = alt && match::accepts(*alt, length);
         if (hit == ranking::AliasHit::None && !titleHit && !altHit) return;
         long long title = (std::max)(o ? o->value() : LLONG_MIN, alt ? alt->value() : LLONG_MIN);
         bool titleExact = (o && o->exact) || (alt && alt->exact);
-        bool titlePrefix = text.units.starts_with(query.units) || (alt && alias->units.starts_with(query.units));
+        bool titlePrefix = text.units.starts_with(q.units) || (alt && alias->units.starts_with(q.units));
         ranking::Candidate c{title, titleExact, titlePrefix, {}, 1, &name, hit, alias != nullptr};
         if (auto v = g_visits.find(id); v != g_visits.end()) {
             c.frecency = ranking::frecency(v->second.anchor, t);
-            c.term = ranking::termHit(ranking::recentTerms(v->second, t), query.units);
+            c.term = ranking::termHit(ranking::recentTerms(v->second, t), q.units);
         }
         scored.push_back({c, row});
     };
     for (int i = 0; i < (int)g_apps.size(); ++i)
-        consider(g_apps[i].name, g_apps[i].id, g_apps[i].text, {Row::Kind::App, i});
+        consider(g_apps[i].name, g_apps[i].id, g_apps[i].text, {Row::Kind::App, i}, query);
     int commandIndex = 0;
     for (const Command& command : kCommands) {
-        if (command.enabled()) consider(command.name, command.id, command.text, {Row::Kind::Command, commandIndex});
+        if (command.enabled())
+            consider(command.name, command.id, command.text, {Row::Kind::Command, commandIndex}, query);
         ++commandIndex;
+    }
+    for (int i = 0; i < (int)g_custom.size(); ++i) {
+        const auto& entry = g_custom[i];
+        auto text = match::text(entry.name);
+        std::wstring head, arg;
+        bool takesArg = customcommands::hasPlaceholder(entry.line) &&
+                        customcommands::takeArgument(trimmed, entry.name, head, arg);
+        if (!takesArg && customcommands::hasPlaceholder(entry.line))
+            for (const auto& a : g_aliases)
+                if (userlists::matches(entry, a.target) && customcommands::takeArgument(trimmed, a.name, head, arg)) {
+                    takesArg = true;
+                    break;
+                }
+        auto q = takesArg ? match::text(head) : query;
+        consider(entry.name, entry.id, text, {Row::Kind::Custom, i}, q);
     }
     size_t length = query.units.size();
     std::stable_sort(scored.begin(), scored.end(),
@@ -413,6 +438,10 @@ static void appsDescribe(const Row& row, RowView& view) {
         break;
     case Row::Kind::Command:
         view.title = kCommands[row.index].name;
+        view.detail = L"Command";
+        break;
+    case Row::Kind::Custom:
+        view.title = g_custom[row.index].name;
         view.detail = L"Command";
         break;
     case Row::Kind::App: {
@@ -437,6 +466,51 @@ static void runCommand(const Command& c) {
     c.run();
 }
 
+static std::wstring customArgument(const customcommands::Entry& entry) {
+    if (!customcommands::hasPlaceholder(entry.line)) return L"";
+    std::wstring head, arg;
+    if (customcommands::takeArgument(g_trimmed, entry.name, head, arg)) return arg;
+    for (const auto& a : g_aliases)
+        if (userlists::matches(entry, a.target) && customcommands::takeArgument(g_trimmed, a.name, head, arg)) return arg;
+    return L"";
+}
+
+static void runCustom(const customcommands::Entry& entry, const std::wstring& arg) {
+    std::wstring line = customcommands::expand(entry.line, arg);
+    if (line.empty()) return;
+    wchar_t profile[MAX_PATH] = L"";
+    GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH);
+    STARTUPINFOW si{sizeof si};
+    PROCESS_INFORMATION pi{};
+    DWORD flags = customcommands::showsOutput(entry.line) ? CREATE_NEW_CONSOLE : CREATE_NO_WINDOW;
+    if (CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, flags, nullptr, *profile ? profile : nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return;
+    }
+    DWORD error = GetLastError();
+    wchar_t* message = nullptr;
+    FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr,
+                   error, 0, (LPWSTR)&message, 0, nullptr);
+    std::wstring text = L"Could not run \"" + entry.name + L"\".\n\n";
+    if (message) {
+        text += message;
+        LocalFree(message);
+    } else {
+        text += L"Error " + std::to_wstring(error);
+    }
+    MessageBoxW(nullptr, text.c_str(), L"Tinycast", MB_ICONERROR);
+}
+
+static void launchCustom(int index, const std::wstring& arg) {
+    if (index < 0 || index >= (int)g_custom.size()) return;
+    if (IsWindowVisible(g_wnd)) {
+        if (IsWindow(g_previous)) SetForegroundWindow(g_previous);
+        hide();
+    }
+    runCustom(g_custom[index], arg);
+}
+
 static void appsActivate(const Row& row, bool) {
     switch (row.kind) {
     case Row::Kind::Answer:  // the answer: copied ungrouped, so it pastes back as a number
@@ -447,6 +521,10 @@ static void appsActivate(const Row& row, bool) {
         recordVisit(kCommands[row.index].id);
         if (kCommands[row.index].screen) pushScreen(kCommands[row.index].screen);
         else runCommand(kCommands[row.index]);
+        break;
+    case Row::Kind::Custom:
+        recordVisit(g_custom[row.index].id);
+        launchCustom(row.index, customArgument(g_custom[row.index]));
         break;
     case Row::Kind::App: {
         const App& app = g_apps[row.index];
@@ -531,6 +609,7 @@ static void actionsMenu() {
         target.answerGrouped = &g_answer->display;
         break;
     case Row::Kind::Command: target.kind = actions::Kind::ClipboardCommand; break;
+    case Row::Kind::Custom: target.kind = actions::Kind::ClipboardCommand; break;
     case Row::Kind::Clip: target.kind = actions::Kind::Clip; break;
     }
     POINT at{S(kWidth) - S(kPad), S(kBar) + S(kPad) + (g_sel - g_scroll) * S(kRow)};
@@ -710,6 +789,7 @@ static std::vector<std::wstring> commandIds() {
     std::vector<std::wstring> ids;
     for (const Command& c : kCommands)
         if (c.enabled()) ids.push_back(c.id);
+    for (const auto& c : g_custom) ids.push_back(c.id);
     return ids;
 }
 
@@ -745,10 +825,16 @@ static void fireBinding(int index) {
         if (!g_rankingPath.empty()) ranking::save(g_visits, g_rankingPath);
         hide();
     } else if (target.kind == bindings::Resolved::Kind::Command) {
-        for (const Command& c : kCommands)
+        bool found = false;
+        for (const Command& c : kCommands) {
+            if (c.id == target.command) found = true;
             if (c.id == target.command && !c.screen) runCommand(c);
             else if (c.id == target.command)
                 IsWindowVisible(g_wnd) && !g_screens.empty() && g_screens.back() == c.screen ? hide() : show(c.screen, true);
+        }
+        if (!found)
+            for (int i = 0; i < (int)g_custom.size(); ++i)
+                if (g_custom[i].id == target.command) launchCustom(i, L"");
     }
 }
 
@@ -757,6 +843,8 @@ static void applySettings() {
     static bool listening;
     g_aliases = userlists::parseAliases(settingSection(L"Aliases"));
     g_favorites = userlists::parseFavorites(settingSection(L"Favorites"));
+    g_custom = customcommands::parseSection(settingSection(L"Commands"));
+    if (!g_scriptsDir.empty()) customcommands::appendScripts(g_custom, g_scriptsDir);
     g_clipsOn = _wcsicmp(setting(L"clipboardHistory").c_str(), L"off") != 0;  // on unless switched off
     if (g_clipsOn != listening)
         listening = g_clipsOn ? AddClipboardFormatListener(g_wnd) : !RemoveClipboardFormatListener(g_wnd);
@@ -910,6 +998,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         g_clipsPath = dir + L"\\clipboard.bin";
         g_clips = clip::load(g_clipsPath);
         g_settingsPath = dir + L"\\settings.ini";
+        g_scriptsDir = dir + L"\\scripts";
+        CreateDirectoryW(g_scriptsDir.c_str(), nullptr);
         // A first-run template, so Edit settings opens something that explains itself. Never overwrites.
         if (FILE* f; !_wfopen_s(&f, g_settingsPath.c_str(), L"wx")) {
             fputs("; Tinycast settings. After editing, choose Reload settings in the tray menu.\n"
@@ -922,6 +1012,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                   "; clipboardHotkey=Alt+Shift+V\n"
                   "; off stops recording copies; what was kept stays until Clear clipboard history.\n"
                   "; clipboardHistory=off\n"
+                  "\n"
+                  "; Custom commands: Name=command line. {query} becomes the text typed after the name, as one\n"
+                  "; quoted argument. A leading ! opens a console window to show output; otherwise it runs hidden.\n"
+                  "; Scripts in %APPDATA%\\Tinycast\\scripts (*.cmd, *.bat, *.ps1, *.exe, *.lnk) are commands too.\n"
+                  "[Commands]\n"
+                  "; Say=cmd.exe /d /c echo {query}\n"
                   "\n"
                   "; A global hotkey for any app or command, one per line: hotkey=app name, app ID or command ID.\n"
                   "[Hotkeys]\n"
