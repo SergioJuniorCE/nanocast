@@ -402,8 +402,15 @@ inline std::wstring grouped(const std::wstring& text) {
 
 }  // namespace detail
 
+}  // namespace calc
+
+#include "units.h"
+
+namespace calc {
+
 // The answer to a query that reads as arithmetic; nil for anything else, including a lone number.
 inline std::optional<Result> evaluate(const std::wstring& query) {
+    if (auto unitsAnswer = units::evaluate(query)) return unitsAnswer;
     if (query.size() > 256) return std::nullopt;
     auto tokens = detail::tokenize(query);
     if (!tokens || tokens->empty()) return std::nullopt;
