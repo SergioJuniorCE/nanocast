@@ -409,6 +409,7 @@ static std::wstring g_extensionsDir, g_extensionDataDir;
 static std::wstring g_updateCheckPath, g_updateDir, g_updateNotified;
 static std::atomic_bool g_updateBusy{false};
 static bool g_checkUpdates, g_restartAfterExit;
+static hotkey::Hotkey g_uninstallKey{0, VK_DELETE};  // [General] uninstallKey; vk 0 turns it off
 static std::wstring g_dictationLanguage;
 static std::shared_ptr<dictationsource::Session> g_dictationSession;
 static HWND g_dictationTarget;
@@ -2599,7 +2600,27 @@ static void actionsMenu() {
     if (IsWindowVisible(g_wnd)) SetFocus(g_edit);
 }
 
+// The uninstallKey on an app row: asks, then runs the app's uninstaller (the same path as Ctrl+K > Uninstall).
+static bool uninstallSelectedApp(HWND edit) {
+    UINT mods = (GetKeyState(VK_CONTROL) < 0 ? MOD_CONTROL : 0) | (GetKeyState(VK_MENU) < 0 ? MOD_ALT : 0) |
+                (GetKeyState(VK_SHIFT) < 0 ? MOD_SHIFT : 0) |
+                (GetKeyState(VK_LWIN) < 0 || GetKeyState(VK_RWIN) < 0 ? MOD_WIN : 0);
+    if (mods != g_uninstallKey.mods) return false;
+    if (g_sel < 0 || g_sel >= (int)g_rows.size() || g_rows[g_sel].kind != Row::Kind::App) return false;
+    if (!mods) {  // a bare key such as Delete still edits the query unless the caret is at its end
+        DWORD start = 0, end = 0;
+        SendMessageW(edit, EM_GETSEL, (WPARAM)&start, (LPARAM)&end);
+        if (start != end || end != (DWORD)GetWindowTextLengthW(edit)) return false;
+    }
+    App app = g_apps[g_rows[g_sel].index];  // a copy: re-indexing may replace g_apps while the prompt is open
+    actions::uninstallApp(g_wnd, app.name, app.id);
+    hide();
+    return true;
+}
+
 static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
+    if ((m == WM_KEYDOWN || m == WM_SYSKEYDOWN) && g_uninstallKey.vk && w == g_uninstallKey.vk && uninstallSelectedApp(h))
+        return 0;  // SYSKEYDOWN carries Alt combinations
     if (m == WM_KEYDOWN) {
         switch (w) {
         case VK_DOWN: moveSelection(1); return 0;
@@ -3242,6 +3263,14 @@ static void applySettings() {
     else if (fellBack)
         problem += L"Using " + g_hotkey + L" for now.";
     applyBindings(problem);
+    {
+        wchar_t key[64] = L"Delete";  // default when the line is missing; an empty value turns it off
+        if (!g_settingsPath.empty())
+            GetPrivateProfileStringW(L"General", L"uninstallKey", L"Delete", key, 64, g_settingsPath.c_str());
+        auto parsed = hotkey::parse(key);
+        g_uninstallKey = parsed ? *parsed : hotkey::Hotkey{};
+        if (*key && !parsed) problem += std::wstring(L"uninstallKey=") + key + L" is not a key, so it is off.\n";
+    }
     bool wasSyncOn = g_syncOn;
     std::wstring wasSyncFolder = g_syncFolder;
     std::wstring syncValue = setting(L"syncEnabled");
@@ -4005,6 +4034,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                   "; 1 turns on checking GitHub Releases for a newer Tinycast, at most twice a day (off by default).\n"
                   "; Check for Updates in the tray menu or launcher always works.\n"
                   "; checkUpdates=1\n"
+                  "; The key that uninstalls the selected app, after asking. Modifiers work (Shift+Delete); empty turns it off.\n"
+                  "; uninstallKey=Delete\n"
                   "; 1 turns on Sync through a synced folder such as OneDrive (off by default). Set Sync Folder in\n"
                   "; the launcher picks and enables it; Sync Now and Sync Status are in the launcher too.\n"
                   "; syncEnabled=1\n"
