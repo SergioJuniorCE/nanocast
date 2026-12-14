@@ -21,6 +21,7 @@
 #include "listview.h"
 #include "match.h"
 #include "ranking.h"
+#include "snippets.h"
 #include "userlists.h"
 
 #pragma comment(lib, "user32")
@@ -41,7 +42,7 @@ struct App {
 };
 
 struct Row {
-    enum class Kind { App, Command, Answer, Clip } kind;
+    enum class Kind { App, Command, Answer, Clip, Snippet } kind;
     int index;
 };
 
@@ -80,9 +81,13 @@ static void appsActivate(const Row&, bool);
 static void clipboardCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
 static void clipboardDescribe(const Row&, RowView&);
 static void clipboardActivate(const Row&, bool);
+static void snippetsCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
+static void snippetsDescribe(const Row&, RowView&);
+static void snippetsActivate(const Row&, bool);
 
 static const Screen kAppsScreen{L"Search apps...", appsCompute, appsDescribe, appsActivate};
 static const Screen kClipboardScreen{L"Search clipboard...", clipboardCompute, clipboardDescribe, clipboardActivate};
+static const Screen kSnippetsScreen{L"Search snippets...", snippetsCompute, snippetsDescribe, snippetsActivate};
 
 static HWND g_wnd, g_edit;
 static std::vector<App> g_apps;
@@ -94,12 +99,24 @@ static bool g_clipsOn, g_clipsDirty;
 static bool clipsEnabled() { return g_clipsOn; }
 static const Command kCommands[] = {
     {L"Clipboard History", L"tinycast:clipboard", match::text(L"Clipboard History"), &kClipboardScreen, nullptr, clipsEnabled},
+    {L"Search Snippets", L"tinycast:snippets", match::text(L"Search Snippets"), &kSnippetsScreen, nullptr, always},
 };
 static std::optional<calc::Result> g_answer;
 static clip::History g_clips;
 static std::wstring g_clipsPath;
+static std::vector<snippets::Snippet> g_snippets;
+static std::wstring g_snippetsPath;
+static bool g_snippetsDirty = true;
+static snippets::KeywordMatcher g_snippetKeywords;
+static HHOOK g_snippetKeyHook, g_snippetMouseHook;
+static HWND g_snippetTarget, g_snippetLastForeground, g_snippetLastFocus;
+static int g_snippetPending = -1;
+static size_t g_snippetPendingDelete = 0;
+static std::optional<std::wstring> g_clipRestoreText;
+static DWORD g_clipRestoreSeq;
+static bool g_clipRestorePending;
 static HWND g_previous;  // what had focus before the palette opened, where a paste lands
-constexpr UINT_PTR kSaveTimer = 1, kRetryTimer = 2;
+constexpr UINT_PTR kSaveTimer = 1, kRetryTimer = 2, kClipRestoreTimer = 3, kSnippetTimer = 4;
 static int g_sel, g_scroll;
 static UINT g_dpi;
 static HFONT g_barFont, g_rowFont;
@@ -214,7 +231,14 @@ static void refilter() {
     layout();
 }
 
-static void hide() { ShowWindow(g_wnd, SW_HIDE); }
+static void hide() {
+    ShowWindow(g_wnd, SW_HIDE);
+    if (!g_snippetKeyHook) {  // without keyword expansion, snippets are only needed while the screen is open
+        std::vector<snippets::Snippet>().swap(g_snippets);
+        std::vector<snippets::KeywordMatcher::Keyword>().swap(g_snippetKeywords.keywords);
+        g_snippetsDirty = true;
+    }
+}
 
 static void enterScreen(const Screen* screen) {
     g_switchingScreen = true;
@@ -322,25 +346,80 @@ static void recordVisit(const std::wstring& id) {
     if (!g_rankingPath.empty()) ranking::save(g_visits, g_rankingPath);  // a few KB, written after the launch
 }
 
+static std::optional<std::wstring> readClipboardText() {
+    if (!IsClipboardFormatAvailable(CF_UNICODETEXT) || !OpenClipboard(g_wnd)) return std::nullopt;
+    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    std::optional<std::wstring> text;
+    if (h) if (auto p = (const wchar_t*)GlobalLock(h)) {
+        text.emplace(p, wcsnlen(p, GlobalSize(h) / sizeof(wchar_t)));
+        GlobalUnlock(h);
+    }
+    CloseClipboard();
+    return text;
+}
+
+// Upstream lends the clipboard for a paste and restores it afterwards.
+// shortcut: only plain-text clipboard contents are restored; snapshot all formats through OLE if images matter.
+static void finishClipboardRestore() {
+    KillTimer(g_wnd, kClipRestoreTimer);
+    if (g_clipRestorePending && g_clipRestoreText && GetClipboardSequenceNumber() == g_clipRestoreSeq)
+        copyText(*g_clipRestoreText, true);
+    g_clipRestorePending = false;
+    g_clipRestoreText.reset();
+}
+
+static void copyForPaste(const std::wstring& text, bool restore) {
+    if (restore) {
+        if (g_clipRestorePending) finishClipboardRestore();
+        g_clipRestoreText = readClipboardText();
+    }
+    copyText(text, true);
+    if (restore && g_clipRestoreText) {
+        g_clipRestoreSeq = GetClipboardSequenceNumber();
+        g_clipRestorePending = true;
+        SetTimer(g_wnd, kClipRestoreTimer, 400, nullptr);  // let the target app read it before restoring
+    }
+}
+
+// Hand focus back while Tinycast still owns the foreground, since Windows refuses it once hidden. A paste only
+// goes to the window it was meant for: otherwise the text stays copied and nothing is typed.
+static bool pasteInto(HWND target, int leftArrows, int backspaces = 0) {
+    bool back = IsWindow(target) && (GetForegroundWindow() == target || SetForegroundWindow(target));
+    hide();
+    if (!back || GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) != GetAncestor(target, GA_ROOTOWNER)) return false;
+    std::vector<INPUT> keys;
+    keys.reserve(4 + ((size_t)(leftArrows > 0 ? leftArrows : 0) + (size_t)(backspaces > 0 ? backspaces : 0)) * 2);
+    auto key = [&](WORD vk, DWORD flags) {
+        INPUT in{};
+        in.type = INPUT_KEYBOARD;
+        in.ki.wVk = vk;
+        in.ki.dwFlags = flags;
+        keys.push_back(in);
+    };
+    for (int i = 0; i < backspaces; ++i) {
+        key(VK_BACK, 0);
+        key(VK_BACK, KEYEVENTF_KEYUP);
+    }
+    key(VK_CONTROL, 0);
+    key('V', 0);
+    key('V', KEYEVENTF_KEYUP);
+    key(VK_CONTROL, KEYEVENTF_KEYUP);
+    for (int i = 0; i < leftArrows; ++i) {
+        key(VK_LEFT, KEYEVENTF_EXTENDEDKEY);
+        key(VK_LEFT, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP);
+    }
+    SendInput((UINT)keys.size(), keys.data(), sizeof(INPUT));
+    return true;
+}
+
 // Enter pastes into the app that had focus; Ctrl+Enter only copies.
 static void useClip(int i, bool copyOnly) {
     std::wstring text = g_clips.entries[i].text;
     g_clips.promote(i, now());
     saveClipsSoon();
     copyText(text, true);
-    // Hand focus back while Tinycast still owns the foreground, since Windows refuses it once hidden. A paste
-    // only goes to the window it was meant for: otherwise the text stays copied and nothing is typed.
-    bool back = !copyOnly && IsWindow(g_previous) && SetForegroundWindow(g_previous);
-    hide();
-    if (!back || GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) != GetAncestor(g_previous, GA_ROOTOWNER)) return;
-    INPUT keys[4] = {};
-    WORD vk[4] = {VK_CONTROL, 'V', 'V', VK_CONTROL};
-    for (int k = 0; k < 4; ++k) {
-        keys[k].type = INPUT_KEYBOARD;
-        keys[k].ki.wVk = vk[k];
-        keys[k].ki.dwFlags = k >= 2 ? KEYEVENTF_KEYUP : 0;
-    }
-    SendInput(4, keys, sizeof(INPUT));
+    if (copyOnly) hide();
+    else pasteInto(g_previous, 0);
 }
 
 static void appsCompute(const std::wstring& trimmed, const match::SearchText& query, std::vector<Row>& out) {
@@ -423,6 +502,7 @@ static void appsDescribe(const Row& row, RowView& view) {
         break;
     }
     case Row::Kind::Clip:
+    case Row::Kind::Snippet:
         break;
     }
 }
@@ -456,6 +536,7 @@ static void appsActivate(const Row& row, bool) {
         break;
     }
     case Row::Kind::Clip:
+    case Row::Kind::Snippet:
         break;
     }
 }
@@ -479,6 +560,70 @@ static void clipboardDescribe(const Row& row, RowView& view) {
 
 static void clipboardActivate(const Row& row, bool alternate) {
     if (row.kind == Row::Kind::Clip) useClip(row.index, alternate);
+}
+
+static std::wstring snippetUUID() {
+    GUID g{};
+    if (FAILED(CoCreateGuid(&g))) return L"";
+    wchar_t buf[40];
+    swprintf_s(buf, L"%08lX-%04hX-%04hX-%02X%02X-%02X%02X%02X%02X%02X%02X", g.Data1, g.Data2, g.Data3, g.Data4[0],
+               g.Data4[1], g.Data4[2], g.Data4[3], g.Data4[4], g.Data4[5], g.Data4[6], g.Data4[7]);
+    return buf;
+}
+
+static snippets::Context snippetContext(std::wstring& currentClipboard) {
+    snippets::Context ctx;
+    if (auto clip = readClipboardText()) {
+        currentClipboard = std::move(*clip);
+        ctx.clipboardHistory.push_back(currentClipboard);
+    }
+    for (auto& entry : g_clips.entries)
+        if (ctx.clipboardHistory.empty() || ctx.clipboardHistory.back() != std::wstring_view(entry.text))
+            ctx.clipboardHistory.push_back(entry.text);
+    GetLocalTime(&ctx.now);
+    ctx.makeUUID = &snippetUUID;
+    return ctx;
+}
+
+static void loadSnippets() {
+    g_snippets = snippets::load(g_snippetsPath);
+    std::vector<snippets::KeywordMatcher::Keyword> keywords;
+    for (int i = 0; i < (int)g_snippets.size(); ++i)
+        if (!g_snippets[i].keyword.empty()) keywords.emplace_back(i, g_snippets[i].keyword);
+    g_snippetKeywords.update(std::move(keywords));
+    g_snippetsDirty = false;
+}
+
+static void snippetsCompute(const std::wstring& trimmed, const match::SearchText&, std::vector<Row>& out) {
+    if (g_snippetsDirty) loadSnippets();
+    for (int i : snippets::search(g_snippets, trimmed)) out.push_back({Row::Kind::Snippet, i});
+}
+
+static void snippetsDescribe(const Row& row, RowView& view) {
+    view.title.clear();
+    view.detail.clear();
+    view.icon = nullptr;
+    view.lead = nullptr;
+    if (row.kind != Row::Kind::Snippet) return;
+    const snippets::Snippet& snippet = g_snippets[row.index];
+    view.title = snippet.name;
+    view.detail = snippets::preview(snippet.text);
+}
+
+static void snippetsActivate(const Row& row, bool alternate) {
+    if (row.kind != Row::Kind::Snippet || row.index < 0 || row.index >= (int)g_snippets.size()) return;
+    std::wstring currentClipboard;
+    auto ctx = snippetContext(currentClipboard);
+    auto expanded = snippets::expand(g_snippets[row.index], ctx);
+    if (alternate) {  // Ctrl+Enter copies the expanded text, like the clipboard screen
+        copyText(expanded.text);
+        hide();
+        return;
+    }
+    // shortcut: {cursor} only moves left from the paste end, capped at 200 arrows; wait for the target if it drifts.
+    int arrows = expanded.cursorOffsetFromEnd ? (int)(std::min)(*expanded.cursorOffsetFromEnd, (size_t)200) : 0;
+    copyForPaste(expanded.text, true);
+    pasteInto(g_previous, arrows);
 }
 
 static void selectRow(int row) {
@@ -532,6 +677,7 @@ static void actionsMenu() {
         break;
     case Row::Kind::Command: target.kind = actions::Kind::ClipboardCommand; break;
     case Row::Kind::Clip: target.kind = actions::Kind::Clip; break;
+    case Row::Kind::Snippet: return;
     }
     POINT at{S(kWidth) - S(kPad), S(kBar) + S(kPad) + (g_sel - g_scroll) * S(kRow)};
     ClientToScreen(g_wnd, &at);
@@ -752,7 +898,139 @@ static void fireBinding(int index) {
     }
 }
 
-// Reads settings.ini again: the hotkeys, with Alt+Space or else Ctrl+Alt+Space when none is set, and the clipboard.
+static bool processElevated(DWORD pid) {
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return true;  // cannot inspect it, so treat it as above us
+    HANDLE token = nullptr;
+    bool elevated = true;
+    if (OpenProcessToken(process, TOKEN_QUERY, &token)) {
+        TOKEN_ELEVATION info{};
+        DWORD size = 0;
+        elevated = !GetTokenInformation(token, TokenElevation, &info, sizeof info, &size) || info.TokenIsElevated != 0;
+        CloseHandle(token);
+    }
+    CloseHandle(process);
+    return elevated;
+}
+
+// Never record keys in Tinycast itself, an elevated app, or a password field.
+static bool foregroundBlocked(HWND& foreground, HWND& focus, DWORD& threadId) {
+    foreground = GetForegroundWindow();
+    focus = nullptr;
+    threadId = 0;
+    if (!foreground) return true;
+    DWORD pid = 0;
+    threadId = GetWindowThreadProcessId(foreground, &pid);
+    if (pid == GetCurrentProcessId()) return true;
+    static DWORD cachedPid = 0;
+    static bool cachedElevated = false;
+    if (pid != cachedPid) {
+        cachedPid = pid;
+        static int selfElevated = -1;
+        if (selfElevated < 0) selfElevated = processElevated(GetCurrentProcessId()) ? 1 : 0;
+        cachedElevated = !selfElevated && processElevated(pid);
+    }
+    if (cachedElevated) return true;
+    GUITHREADINFO gti{sizeof gti};
+    focus = threadId && GetGUIThreadInfo(threadId, &gti) && gti.hwndFocus ? gti.hwndFocus : foreground;
+    return (GetWindowLongPtrW(focus, GWL_STYLE) & ES_PASSWORD) != 0 ||
+           (GetWindowLongPtrW(foreground, GWL_STYLE) & ES_PASSWORD) != 0;
+}
+
+static LRESULT CALLBACK snippetKeyProc(int code, WPARAM w, LPARAM l) {
+    if (code == HC_ACTION && (w == WM_KEYDOWN || w == WM_SYSKEYDOWN)) {
+        const KBDLLHOOKSTRUCT* k = (const KBDLLHOOKSTRUCT*)l;
+        if (!(k->flags & LLKHF_INJECTED)) {
+            if (g_snippetPending >= 0 && g_wnd) {  // any real key cancels a match still waiting to expand
+                KillTimer(g_wnd, kSnippetTimer);
+                g_snippetPending = -1;
+            }
+            HWND foreground = nullptr, focus = nullptr;
+            DWORD threadId = 0;
+            bool blocked = foregroundBlocked(foreground, focus, threadId);
+            if (foreground != g_snippetLastForeground || focus != g_snippetLastFocus) {
+                g_snippetKeywords.reset();
+                g_snippetLastForeground = foreground;
+                g_snippetLastFocus = focus;
+            }
+            if (blocked) {
+                g_snippetKeywords.reset();
+            } else {
+                UINT vk = k->vkCode;
+                bool shortcut = (GetAsyncKeyState(VK_CONTROL) & 0x8000) || (GetAsyncKeyState(VK_MENU) & 0x8000) ||
+                                (GetAsyncKeyState(VK_LWIN) & 0x8000) || (GetAsyncKeyState(VK_RWIN) & 0x8000) ||
+                                vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL || vk == VK_MENU ||
+                                vk == VK_LMENU || vk == VK_RMENU || vk == VK_LWIN || vk == VK_RWIN;
+                std::optional<snippets::KeywordMatcher::Match> match;
+                if (shortcut) g_snippetKeywords.process(snippets::KeywordMatcher::resetInput(), now());
+                else if (snippets::isModifierKey(vk)) {
+                } else if (vk == VK_BACK) {
+                    g_snippetKeywords.process(snippets::KeywordMatcher::deleteInput(), now());
+                } else if (snippets::isKeywordResetKey(vk)) {
+                    g_snippetKeywords.process(snippets::KeywordMatcher::resetInput(), now());
+                } else {
+                    BYTE state[256]{};
+                    GetKeyboardState(state);
+                    wchar_t buf[8];
+                    HKL layout = GetKeyboardLayout(threadId);
+                    int n = ToUnicodeEx(vk, k->scanCode, state, buf, 8, 0, layout);
+                    if (n > 0) {
+                        std::wstring text;
+                        for (int i = 0; i < n; ++i)
+                            if (buf[i] >= 0x20 && buf[i] != 0x7F) text += buf[i];
+                        if (!text.empty())
+                            match = g_snippetKeywords.process(snippets::KeywordMatcher::textInput(text), now());
+                    } else if (n < 0) {
+                        g_snippetKeywords.process(snippets::KeywordMatcher::resetInput(), now());  // dead key
+                    }
+                }
+                if (match && g_wnd) {
+                    g_snippetPending = match->snippet;
+                    g_snippetPendingDelete = match->deletionCount;
+                    g_snippetTarget = foreground;
+                    SetTimer(g_wnd, kSnippetTimer, 30, nullptr);  // let the triggering key reach the app first
+                }
+            }
+        }
+    }
+    return CallNextHookEx(nullptr, code, w, l);
+}
+
+static LRESULT CALLBACK snippetMouseProc(int code, WPARAM w, LPARAM l) {
+    if (code == HC_ACTION && (w == WM_LBUTTONDOWN || w == WM_RBUTTONDOWN || w == WM_MBUTTONDOWN)) {
+        const MSLLHOOKSTRUCT* m = (const MSLLHOOKSTRUCT*)l;
+        if (!(m->flags & LLMHF_INJECTED)) {
+            g_snippetKeywords.reset();  // a click relocates the caret
+            if (g_snippetPending >= 0 && g_wnd) {
+                KillTimer(g_wnd, kSnippetTimer);
+                g_snippetPending = -1;
+            }
+        }
+    }
+    return CallNextHookEx(nullptr, code, w, l);
+}
+
+static void applySnippetKeywords(bool enabled) {
+    if (enabled && !g_snippetKeyHook && g_wnd) {
+        g_snippetKeyHook = SetWindowsHookExW(WH_KEYBOARD_LL, snippetKeyProc, GetModuleHandleW(nullptr), 0);
+        if (g_snippetKeyHook) {
+            g_snippetMouseHook = SetWindowsHookExW(WH_MOUSE_LL, snippetMouseProc, GetModuleHandleW(nullptr), 0);
+            if (!g_snippetMouseHook) {
+                UnhookWindowsHookEx(g_snippetKeyHook);
+                g_snippetKeyHook = nullptr;
+            }
+        }
+    }
+    if (!enabled || !g_snippetKeyHook) {
+        if (g_snippetKeyHook) UnhookWindowsHookEx(g_snippetKeyHook);
+        if (g_snippetMouseHook) UnhookWindowsHookEx(g_snippetMouseHook);
+        g_snippetKeyHook = g_snippetMouseHook = nullptr;
+        g_snippetKeywords.reset();
+        g_snippetLastForeground = g_snippetLastFocus = nullptr;
+    }
+}
+
+// Reads settings.ini again: the hotkeys, with Alt+Space or else Ctrl+Alt+Space when none is set, the clipboard and snippets.
 static void applySettings() {
     static bool listening;
     g_aliases = userlists::parseAliases(settingSection(L"Aliases"));
@@ -760,6 +1038,18 @@ static void applySettings() {
     g_clipsOn = _wcsicmp(setting(L"clipboardHistory").c_str(), L"off") != 0;  // on unless switched off
     if (g_clipsOn != listening)
         listening = g_clipsOn ? AddClipboardFormatListener(g_wnd) : !RemoveClipboardFormatListener(g_wnd);
+
+    std::wstring keywordSetting = setting(L"snippetKeywords");
+    bool keywordsOn = _wcsicmp(keywordSetting.c_str(), L"1") == 0 || _wcsicmp(keywordSetting.c_str(), L"on") == 0 ||
+                      _wcsicmp(keywordSetting.c_str(), L"true") == 0;
+    applySnippetKeywords(keywordsOn);
+    g_snippetsDirty = true;
+    if (keywordsOn && g_snippetKeyHook) {
+        loadSnippets();  // the hook matches keywords while no screen is open
+    } else {
+        std::vector<snippets::Snippet>().swap(g_snippets);
+        std::vector<snippets::KeywordMatcher::Keyword>().swap(g_snippetKeywords.keywords);
+    }
 
     UnregisterHotKey(g_wnd, kLauncherHotkey);
     UnregisterHotKey(g_wnd, kClipboardHotkey);
@@ -805,6 +1095,26 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w == kRetryTimer) {
             KillTimer(h, kRetryTimer);
             captureClipboard();
+        }
+        if (w == kClipRestoreTimer) finishClipboardRestore();
+        if (w == kSnippetTimer) {
+            KillTimer(h, kSnippetTimer);
+            int index = g_snippetPending;
+            size_t deletes = g_snippetPendingDelete;
+            HWND target = g_snippetTarget;
+            g_snippetPending = -1;
+            HWND foreground = nullptr, focus = nullptr;
+            DWORD threadId = 0;
+            if (index >= 0 && index < (int)g_snippets.size() && IsWindow(target) &&
+                !foregroundBlocked(foreground, focus, threadId) && foreground == target) {
+                std::wstring currentClipboard;
+                auto ctx = snippetContext(currentClipboard);
+                auto expanded = snippets::expand(g_snippets[index], ctx);
+                int arrows =
+                    expanded.cursorOffsetFromEnd ? (int)(std::min)(*expanded.cursorOffsetFromEnd, (size_t)200) : 0;
+                copyForPaste(expanded.text, true);
+                pasteInto(target, arrows, (int)(std::min)(deletes, (size_t)256));
+            }
         }
         return 0;
     case WM_ACTIVATE:
@@ -884,9 +1194,15 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_ENDSESSION:  // sign-out and shutdown end the process without WM_DESTROY
-        if (w) saveClips();
+        if (w) {
+            finishClipboardRestore();
+            saveClips();
+        }
         return 0;
     case WM_DESTROY:
+        if (g_snippetKeyHook) UnhookWindowsHookEx(g_snippetKeyHook);
+        if (g_snippetMouseHook) UnhookWindowsHookEx(g_snippetMouseHook);
+        finishClipboardRestore();
         saveClips();  // a copy from the last two seconds is still only in memory
         trayIcon(NIM_DELETE);
         PostQuitMessage(0);
@@ -909,6 +1225,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         g_visits = ranking::load(g_rankingPath, now());
         g_clipsPath = dir + L"\\clipboard.bin";
         g_clips = clip::load(g_clipsPath);
+        g_snippetsPath = dir + L"\\snippets.ini";
         g_settingsPath = dir + L"\\settings.ini";
         // A first-run template, so Edit settings opens something that explains itself. Never overwrites.
         if (FILE* f; !_wfopen_s(&f, g_settingsPath.c_str(), L"wx")) {
@@ -922,6 +1239,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                   "; clipboardHotkey=Alt+Shift+V\n"
                   "; off stops recording copies; what was kept stays until Clear clipboard history.\n"
                   "; clipboardHistory=off\n"
+                  "; Snippets live in snippets.ini beside this file: [Name], an optional keyword= line, a ---\n"
+                  "; line, the text to paste, and a line of === to end it. Placeholders include {clipboard},\n"
+                  "; {date}, {time}, {datetime}, {day}, {uuid}, {cursor}, and format= / offset= options.\n"
+                  "; 1 turns on expanding snippet keywords while typing in other apps (off by default).\n"
+                  "; snippetKeywords=1\n"
                   "\n"
                   "; A global hotkey for any app or command, one per line: hotkey=app name, app ID or command ID.\n"
                   "[Hotkeys]\n"
@@ -936,6 +1258,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                   "[Favorites]\n"
                   "; 1=Visual Studio Code\n"
                   "; 2=Calculator\n",
+                  f);
+            fclose(f);
+        }
+        if (FILE* f; !_wfopen_s(&f, g_snippetsPath.c_str(), L"wx")) {
+            fputs("; Tinycast snippets. Each snippet starts with its name in [brackets], an optional\n"
+                  "; keyword= line, then --- on its own line, the text to paste, and === to end it.\n"
+                  "; Placeholders: {clipboard}, {date}, {time}, {datetime}, {day}, {uuid}, {cursor},\n"
+                  "; and {date format=\"yyyy-MM-dd\"} or {time offset=\"+1h\"}. For example:\n"
+                  "; [Signature]\n"
+                  "; keyword=!sig\n"
+                  "; ---\n"
+                  "; Best,\n"
+                  "; Sergi\n"
+                  "; ===\n",
                   f);
             fclose(f);
         }
