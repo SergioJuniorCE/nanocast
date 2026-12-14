@@ -142,6 +142,18 @@ inline bool isCaptureEdit(HWND h) {
     return g && (h == g->hotkey || h == g->clipHotkey || h == g->uninstallKey);
 }
 
+inline void unregisterIfClosed() {
+    if (!g && g_classRegistered) {
+        if (UnregisterClassW(kWindowClass, GetModuleHandleW(nullptr))) g_classRegistered = false;
+    }
+}
+
+inline void closeRequested() {
+    if (!g || !g->hwnd) return;
+    DestroyWindow(g->hwnd);
+    unregisterIfClosed();
+}
+
 inline void updateBaseUrlCue() {
     if (!g || !g->aiBaseUrl || !g->aiProvider) return;
     int sel = (int)SendMessageW(g->aiProvider, CB_GETCURSEL, 0, 0);
@@ -423,11 +435,11 @@ inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_COMMAND: {
         int id = LOWORD(w);
         if (id == IDOK) {
-            if (commitSettings()) DestroyWindow(h);
+            if (commitSettings()) closeRequested();
             return 0;
         }
         if (id == IDCANCEL) {
-            DestroyWindow(h);
+            closeRequested();
             return 0;
         }
         if (!g) return 0;
@@ -517,16 +529,12 @@ inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         break;
     case WM_CLOSE:
-        DestroyWindow(h);
+        closeRequested();
         return 0;
     case WM_DESTROY: {
         if (!g) return 0;
         State* state = g;
         g = nullptr;
-        if (g_classRegistered) {
-            UnregisterClassW(kWindowClass, GetModuleHandleW(nullptr));
-            g_classRegistered = false;
-        }
         if (state->font) DeleteObject(state->font);
         if (state->bgBrush) DeleteObject(state->bgBrush);
         if (state->fieldBrush) DeleteObject(state->fieldBrush);
@@ -734,6 +742,7 @@ inline bool ensureWindow() {
         !state->dictationLanguage || !state->camera || !state->syncEnabled || !state->syncFolder ||
         !state->syncBrowse || !state->openIni || !state->openData || !state->note || !state->ok || !state->cancel) {
         DestroyWindow(state->hwnd);
+        unregisterIfClosed();
         return false;
     }
     state->startAtLogin = g_hooks.startsAtLogin ? g_hooks.startsAtLogin() : false;
