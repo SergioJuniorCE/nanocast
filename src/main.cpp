@@ -18,6 +18,7 @@
 #include <thread>
 #include <unordered_map>
 #include "actions.h"
+#include "backup.h"
 #include "bindings.h"
 #include "calc.h"
 #include "calendar.h"
@@ -152,6 +153,8 @@ static const Screen kLayoutsScreen{L"Search layouts...", layoutsCompute, layouts
 static void snippetsCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
 static void snippetsDescribe(const Row&, RowView&);
 static void snippetsActivate(const Row&, bool);
+static void exportBackup();
+static void restoreBackup();
 static const Screen kEmojiScreen{L"Search emoji...", emojiCompute, emojiDescribe, emojiActivate};
 static const Screen kSnippetsScreen{L"Search snippets...", snippetsCompute, snippetsDescribe, snippetsActivate};
 static const Screen kNotesScreen{L"Search notes...", notesCompute, notesDescribe, notesActivate};
@@ -218,6 +221,8 @@ static const Command kCommands[] = {
     {L"New Note", L"tinycast:new-note", match::text(L"New Note"), nullptr, [] { notesui::newNote(); }, always},
     {L"Search Notes", L"tinycast:search-notes", match::text(L"Search Notes"), &kNotesScreen, nullptr, always},
     {L"Define Word", L"tinycast:define-word", match::text(L"Define Word"), &kDictionaryScreen, nullptr, always},
+    {L"Export Backup", L"tinycast:export-backup", match::text(L"Export Backup"), nullptr, exportBackup, always},
+    {L"Restore Backup", L"tinycast:restore-backup", match::text(L"Restore Backup"), nullptr, restoreBackup, always},
 };
 static std::optional<calc::Result> g_answer;
 struct WindowRow : windowlist::Item {
@@ -304,7 +309,7 @@ struct QuicklinkItem {
 };
 static std::vector<QuicklinkItem> g_quicklinks;  // [Quicklinks]
 static std::vector<customcommands::Entry> g_custom;  // [Commands] and %APPDATA%\Tinycast\scripts
-static std::wstring g_rankingPath, g_settingsPath, g_query, g_scriptsDir, g_layoutsPath;  // g_query: the current query, folded
+static std::wstring g_rankingPath, g_settingsPath, g_query, g_scriptsDir, g_layoutsPath, g_dataDir;  // g_query: the current query, folded
 static std::wstring g_pendingLink;  // an app deeplink waiting for the first app index
 static std::wstring g_updateCheckPath, g_updateDir, g_updateNotified;
 static std::atomic_bool g_updateBusy{false};
@@ -2576,6 +2581,107 @@ static void importRaycast() {
     raycastui::showSummary(outcome.summary);
 }
 
+static std::optional<std::wstring> chooseBackupPath(bool save, std::wstring& error) {
+    IFileDialog* dialog = nullptr;
+    if (FAILED(CoCreateInstance(save ? CLSID_FileSaveDialog : CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&dialog)))) {
+        error = L"Couldn't open the file dialog.";
+        return std::nullopt;
+    }
+    COMDLG_FILTERSPEC types[] = {{L"Tinycast Backup", L"*.tinycast"}};
+    dialog->SetFileTypes(1, types);
+    dialog->SetFileTypeIndex(1);
+    dialog->SetDefaultExtension(L"tinycast");
+    if (save) {
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        wchar_t name[64];
+        swprintf_s(name, L"Tinycast-%04u-%02u-%02u.tinycast", st.wYear, st.wMonth, st.wDay);
+        dialog->SetFileName(name);
+        dialog->SetOptions(FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+    } else {
+        dialog->SetOptions(FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
+    }
+    std::optional<std::wstring> result;
+    if (SUCCEEDED(dialog->Show(g_wnd))) {
+        IShellItem* item = nullptr;
+        if (SUCCEEDED(dialog->GetResult(&item))) {
+            PWSTR path = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) result = path;
+            CoTaskMemFree(path);
+            item->Release();
+        }
+    }
+    dialog->Release();
+    return result;
+}
+
+static void exportBackup() {
+    std::wstring error;
+    auto path = chooseBackupPath(true, error);
+    if (!path) {
+        if (!error.empty()) MessageBoxW(nullptr, error.c_str(), L"Export Failed", MB_ICONERROR);
+        return;
+    }
+    backup::ExportSummary summary;
+    if (!backup::exportToFile(g_dataDir, *path, now(), summary, error)) {
+        MessageBoxW(nullptr, error.c_str(), L"Export Failed", MB_ICONERROR);
+        return;
+    }
+    std::wstring text = backup::exportSummaryText(summary);
+    MessageBoxW(nullptr, text.c_str(), L"Backup Exported", MB_ICONINFORMATION);
+}
+
+static void restoreBackup() {
+    std::wstring error;
+    auto path = chooseBackupPath(false, error);
+    if (!path) {
+        if (!error.empty()) MessageBoxW(nullptr, error.c_str(), L"Restore Failed", MB_ICONERROR);
+        return;
+    }
+    backup::PreparedRestore prepared;
+    if (!backup::prepareRestoreFile(*path, prepared, error)) {
+        MessageBoxW(nullptr, error.c_str(), L"Restore Failed", MB_ICONERROR);
+        return;
+    }
+    const auto& m = prepared.manifest;
+    std::wstring prompt = L"Restoring this backup will:\n\n";
+    if (m.has("configuration"))
+        prompt += L"• Replace settings, hotkeys, aliases and favorites.\n";
+    if (m.has("quicklinks"))
+        prompt += L"• Replace quicklinks (" + std::to_wstring(m.count("quicklinks")) + L").\n";
+    if (m.has("customCommands"))
+        prompt += L"• Replace custom commands (" + std::to_wstring(m.count("customCommands")) +
+                  L"). Custom commands can run arbitrary programs.\n";
+    if (m.has("clipboard"))
+        prompt += L"• Merge clipboard history (" + std::to_wstring(m.count("clipboard")) + L" clips).\n";
+    if (m.has("snippets"))
+        prompt += L"• Merge snippets (" + std::to_wstring(m.count("snippets")) + L").\n";
+    if (m.has("notes")) prompt += L"• Merge notes (" + std::to_wstring(m.count("notes")) + L").\n";
+    if (m.has("learning"))
+        prompt += L"• Replace launcher ranking (" + std::to_wstring(m.count("learning")) + L" records).\n";
+    if (m.has("windowManagement") && m.count("windowManagement") > 0)
+        prompt += L"• Window layouts, rooms and sizes aren't supported on Windows and will be skipped.\n";
+    prompt += L"\nYour current files will first be copied to %APPDATA%\\Tinycast\\backups\\<timestamp>\\.\n\nContinue?";
+    if (MessageBoxW(nullptr, prompt.c_str(), L"Restore Backup", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+        return;
+    backup::ImportSummary summary;
+    std::wstring backupDir;
+    if (!backup::applyRestoreDisk(g_dataDir, prepared, summary, now(), backupDir, error)) {
+        MessageBoxW(nullptr, error.c_str(), L"Restore Failed", MB_ICONERROR);
+        return;
+    }
+    applySettings();
+    g_visits = ranking::load(g_rankingPath, now());
+    g_clips = clip::load(g_clipsPath);
+    g_clips.dir = g_clipsDir;
+    g_clipsDirty = false;
+    g_snippetsDirty = true;
+    std::wstring text = backup::restoreSummaryText(summary);
+    if (!backupDir.empty()) text += L"\n\nPrevious files were copied to:\n" + backupDir;
+    MessageBoxW(nullptr, text.c_str(), L"Backup Restored", MB_ICONINFORMATION);
+}
+
 static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     static UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     if (m == taskbarCreated) {  // Explorer restarted and dropped our tray icon
@@ -2860,6 +2966,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     if (wchar_t appData[MAX_PATH]; GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH) - 1u < MAX_PATH - 1u) {
         std::wstring dir = std::wstring(appData) + L"\\Tinycast";
         CreateDirectoryW(dir.c_str(), nullptr);
+        g_dataDir = dir;
         if (wchar_t profile[MAX_PATH]; GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH) - 1u < MAX_PATH - 1u)
             g_home = profile;
         g_rankingPath = dir + L"\\launcher-ranking.tsv";
