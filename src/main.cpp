@@ -14,6 +14,7 @@
 #include <chrono>
 #include <climits>
 #include <cstdint>
+#include <ctime>
 #include <thread>
 #include <unordered_map>
 #include "actions.h"
@@ -36,6 +37,8 @@
 #include "userlists.h"
 #include "windowlayout.h"
 #include "windowlist.h"
+#include "updates.h"
+#include "../res/version.h"
 
 #pragma comment(lib, "user32")
 #pragma comment(lib, "gdi32")
@@ -85,7 +88,8 @@ struct Command {
 
 [[maybe_unused]] static bool always() { return true; }  // for commands with no switch
 
-constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2, WM_FILES_DONE = WM_APP + 3;
+constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2, WM_FILES_DONE = WM_APP + 3,
+               WM_UPDATE_CHECKED = WM_APP + 4, WM_UPDATE_INSTALLED = WM_APP + 5;
 constexpr ULONG_PTR kLinkCopyData = 0x544C4E4B;  // "TLNK"
 constexpr int kWidth = 680, kBar = 56, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24, kMaxAppRows = 50;
 constexpr int kScrollRows = 3;
@@ -126,6 +130,7 @@ static bool g_direct;  // opened straight into this screen by its hotkey, so Esc
 static bool g_switchingScreen;
 static bool g_clipsOn, g_clipsDirty;
 static bool clipsEnabled() { return g_clipsOn; }
+static void checkForUpdates();
 static const Command kCommands[] = {
     {L"Clipboard History", L"tinycast:clipboard", match::text(L"Clipboard History"), &kClipboardScreen, nullptr, clipsEnabled},
     {L"Lock Screen", L"tinycast:lock-screen", match::text(L"Lock Screen"), nullptr, sys::lockScreen, sys::always},
@@ -164,6 +169,7 @@ static const Command kCommands[] = {
     {L"Search Emoji", L"tinycast:emoji", match::text(L"Search Emoji"), &kEmojiScreen, nullptr, always},
     {L"Search Files", L"tinycast:files", match::text(L"Search Files"), &kFilesScreen, nullptr, always},
     {L"Search Snippets", L"tinycast:snippets", match::text(L"Search Snippets"), &kSnippetsScreen, nullptr, always},
+    {L"Check for Updates", L"tinycast:check-updates", match::text(L"Check for Updates"), nullptr, checkForUpdates, always},
 };
 static std::optional<calc::Result> g_answer;
 struct WindowRow : windowlist::Item {
@@ -186,7 +192,8 @@ static std::optional<std::wstring> g_clipRestoreText;
 static DWORD g_clipRestoreSeq;
 static bool g_clipRestorePending;
 static HWND g_previous;  // what had focus before the palette opened, where a paste lands
-constexpr UINT_PTR kSaveTimer = 1, kRetryTimer = 2, kFilesTimer = 3, kClipRestoreTimer = 4, kSnippetTimer = 5;
+constexpr UINT_PTR kSaveTimer = 1, kRetryTimer = 2, kFilesTimer = 3, kClipRestoreTimer = 4, kSnippetTimer = 5,
+                   kUpdateTimer = 6;
 static int g_sel, g_scroll;
 static UINT g_dpi;
 static HFONT g_barFont, g_rowFont;
@@ -212,6 +219,9 @@ static std::vector<QuicklinkItem> g_quicklinks;  // [Quicklinks]
 static std::vector<customcommands::Entry> g_custom;  // [Commands] and %APPDATA%\Tinycast\scripts
 static std::wstring g_rankingPath, g_settingsPath, g_query, g_scriptsDir;  // g_query: the current query, folded
 static std::wstring g_pendingLink;  // an app deeplink waiting for the first app index
+static std::wstring g_updateCheckPath, g_updateDir, g_updateNotified;
+static std::atomic_bool g_updateBusy{false};
+static bool g_checkUpdates, g_restartAfterExit;
 
 static int S(int v) { return MulDiv(v, g_dpi, 96); }
 
@@ -1764,12 +1774,100 @@ static void applySnippetKeywords(bool enabled) {
     }
 }
 
+struct UpdateCheckDone {
+    bool automatic = false, answered = false, newer = false;
+    updates::Release release;
+};
+struct UpdateInstallDone {
+    bool ok = false, needsPage = false;
+    std::wstring error, version, releasePage;
+};
+
+static std::wstring currentExePath() {
+    wchar_t exe[MAX_PATH] = L"";
+    return GetModuleFileNameW(nullptr, exe, MAX_PATH) ? std::wstring(exe) : L"";
+}
+
+static void trayBalloon(const std::wstring& title, const std::wstring& text) {
+    NOTIFYICONDATAW nid{sizeof nid};
+    nid.hWnd = g_wnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_INFO;
+    wcsncpy_s(nid.szInfoTitle, title.c_str(), _TRUNCATE);
+    wcsncpy_s(nid.szInfo, text.c_str(), _TRUNCATE);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+// Network calls always run off the UI thread; the result comes back as a posted message.
+static void startUpdateCheck(bool automatic) {
+    if (g_updateBusy.exchange(true)) return;
+    if (automatic && (!g_checkUpdates ||
+                      !updates::checkDue(updates::readLastCheck(g_updateCheckPath), (long long)time(nullptr)))) {
+        g_updateBusy = false;
+        return;
+    }
+    std::wstring checkPath = g_updateCheckPath;
+    std::thread([automatic, checkPath] {
+        auto* done = new UpdateCheckDone;
+        done->automatic = automatic;
+        std::string body;
+        done->answered = updates::httpFetch(updates::kApiUrl, updates::kGitHubHeaders, &body, L"");
+        if (done->answered || automatic) updates::writeLastCheck(checkPath, (long long)time(nullptr));
+        if (done->answered) {
+            auto release = updates::parseReleaseJson(updates::widen(body));
+            auto running = updates::parseVersion(updates::widen(TINYCAST_VERSION_STR));
+            if (release && running && updates::isNewer(*release, *running)) {
+                done->newer = true;
+                done->release = std::move(*release);
+            }
+        }
+        if (!PostMessageW(g_wnd, WM_UPDATE_CHECKED, 0, (LPARAM)done)) {
+            delete done;
+            g_updateBusy = false;
+        }
+    }).detach();
+}
+
+static void checkForUpdates() { startUpdateCheck(false); }
+
+static void beginInstall(const updates::Release& release) {
+    if (g_updateBusy.exchange(true)) return;
+    std::wstring exe = currentExePath(), updateDir = g_updateDir;
+    if (exe.empty() || updateDir.empty() || !updates::folderWritable(updates::folderOf(exe))) {
+        g_updateBusy = false;
+        std::wstring page = updates::releasePage(release);
+        MessageBoxW(nullptr,
+                    L"Tinycast cannot replace its executable because its folder is not writable.\n\nOpening the "
+                    L"release page instead.",
+                    L"Tinycast", MB_ICONINFORMATION);
+        ShellExecuteW(nullptr, L"open", page.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    std::thread([release, exe, updateDir] {
+        auto* done = new UpdateInstallDone;
+        done->version = release.versionText;
+        done->releasePage = updates::releasePage(release);
+        done->ok = updates::prepareAndSwap(release, updateDir, exe, done->error, done->needsPage);
+        if (!PostMessageW(g_wnd, WM_UPDATE_INSTALLED, 0, (LPARAM)done)) {
+            delete done;
+            g_updateBusy = false;
+        }
+    }).detach();
+}
+
 // Reads settings.ini again: the hotkeys, with Alt+Space or else Ctrl+Alt+Space when none is set, and the clipboard.
 static void applySettings() {
     static bool listening;
     g_aliases = userlists::parseAliases(settingSection(L"Aliases"));
     g_favorites = userlists::parseFavorites(settingSection(L"Favorites"));
     sys::setConfirm(sys::confirmEnabled(setting(L"confirmSystemCommands")));
+    g_checkUpdates = updates::settingEnabled(setting(L"checkUpdates"));
+    KillTimer(g_wnd, kUpdateTimer);
+    if (g_checkUpdates) {
+        SetTimer(g_wnd, kUpdateTimer, 3600000, nullptr);
+        startUpdateCheck(true);
+    }
     g_quicklinks.clear();
     for (auto& [name, target] : quicklinks::parse(settingSection(L"Quicklinks")))
         g_quicklinks.push_back({name, target, L"quicklink:" + name, match::text(name)});
@@ -1881,6 +1979,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 }).detach();
             }
         }
+        if (w == kUpdateTimer) startUpdateCheck(true);
         return 0;
     case WM_ACTIVATE:
         if (LOWORD(w) == WA_INACTIVE) hide();
@@ -1896,6 +1995,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             g_clipsDirty = true;
             saveClips();
         }
+        if (LOWORD(w) == 7) checkForUpdates();
         return 0;
     case WM_APPS_INDEXED: {
         auto apps = (std::vector<App>*)l;
@@ -1924,6 +2024,59 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         delete done;
         return 0;
     }
+    case WM_UPDATE_CHECKED: {
+        auto* done = (UpdateCheckDone*)l;
+        g_updateBusy = false;
+        if (!done->automatic || g_checkUpdates) {
+            if (!done->answered) {
+                if (!done->automatic)
+                    MessageBoxW(nullptr, L"Tinycast could not reach GitHub to check for updates.", L"Tinycast",
+                                MB_ICONWARNING);
+            } else if (!done->newer) {
+                if (!done->automatic)
+                    MessageBoxW(nullptr,
+                                (L"Tinycast " + updates::widen(TINYCAST_VERSION_STR) + L" is up to date.").c_str(),
+                                L"Tinycast", MB_ICONINFORMATION);
+            } else if (done->automatic) {
+                if (g_updateNotified != done->release.versionText) {
+                    g_updateNotified = done->release.versionText;
+                    trayBalloon(L"Tinycast update available",
+                                L"Version " + done->release.versionText +
+                                    L" is available. Choose Check for Updates in the tray menu to install.");
+                }
+            } else {
+                std::wstring text = L"Tinycast " + done->release.versionText + L" is available (you have " +
+                                    updates::widen(TINYCAST_VERSION_STR) + L").\n\nInstall it now?";
+                if (MessageBoxW(nullptr, text.c_str(), L"Tinycast", MB_YESNO | MB_ICONINFORMATION) == IDYES)
+                    beginInstall(done->release);
+            }
+        }
+        delete done;
+        return 0;
+    }
+    case WM_UPDATE_INSTALLED: {
+        auto* done = (UpdateInstallDone*)l;
+        g_updateBusy = false;
+        if (done->ok) {
+            std::wstring text = L"Tinycast " + done->version +
+                                L" is installed. The new version starts the next time you open Tinycast.\n\nRestart "
+                                L"now?";
+            if (MessageBoxW(nullptr, text.c_str(), L"Tinycast", MB_YESNO | MB_ICONINFORMATION) == IDYES) {
+                g_restartAfterExit = true;
+                DestroyWindow(h);
+            }
+        } else if (done->needsPage) {
+            std::wstring text =
+                L"Tinycast could not install the update.\n\n" + done->error + L"\n\nOpening the release page instead.";
+            MessageBoxW(nullptr, text.c_str(), L"Tinycast", MB_ICONWARNING);
+            ShellExecuteW(nullptr, L"open", done->releasePage.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        } else {
+            std::wstring text = L"The update failed.\n\n" + done->error;
+            MessageBoxW(nullptr, text.c_str(), L"Tinycast", MB_ICONERROR);
+        }
+        delete done;
+        return 0;
+    }
     case WM_TRAY:
         if (l == WM_LBUTTONUP) show(&kAppsScreen, false);
         if (l == WM_RBUTTONUP) {
@@ -1932,6 +2085,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             AppendMenuW(menu, MF_STRING | (g_clips.hasUnpinned() ? 0 : MF_GRAYED), 6, L"Clear clipboard history");
             AppendMenuW(menu, MF_STRING | (g_settingsPath.empty() ? MF_GRAYED : 0), 4, L"Edit settings");
             AppendMenuW(menu, MF_STRING, 5, L"Reload settings");
+            AppendMenuW(menu, MF_STRING, 7, L"Check for Updates");
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, MF_STRING, 2, L"Quit Tinycast");
             POINT p;
@@ -1996,13 +2150,15 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
-    CreateMutexW(nullptr, TRUE, L"TinycastWin.SingleInstance");
+    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"TinycastWin.SingleInstance");
     bool alreadyRunning = GetLastError() == ERROR_ALREADY_EXISTS;
     std::wstring link = linkArgument();
     if (alreadyRunning) {
         if (!link.empty()) forwardLink(link);
+        CloseHandle(mutex);
         return 0;
     }
+    updates::removeOldExe(currentExePath());
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
 
@@ -2021,6 +2177,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         g_clips.dir = g_clipsDir;
         g_snippetsPath = dir + L"\\snippets.ini";
         g_settingsPath = dir + L"\\settings.ini";
+        g_updateCheckPath = dir + L"\\" + updates::kCheckFileName;
+        if (wchar_t local[MAX_PATH]; GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH) - 1u < MAX_PATH - 1u)
+            g_updateDir = std::wstring(local) + L"\\Tinycast\\update";
         g_scriptsDir = dir + L"\\scripts";
         CreateDirectoryW(g_scriptsDir.c_str(), nullptr);
         // A first-run template, so Edit settings opens something that explains itself. Never overwrites.
@@ -2042,6 +2201,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                   "; snippetKeywords=1\n"
                   "; 0 skips confirmation for Shut Down, Restart, Sign Out and Empty Recycle Bin.\n"
                   "; confirmSystemCommands=0\n"
+                  "; 1 turns on checking GitHub Releases for a newer Tinycast, at most twice a day (off by default).\n"
+                  "; Check for Updates in the tray menu or launcher always works.\n"
+                  "; checkUpdates=1\n"
                   "\n"
                   "; Custom commands: Name=command line. {query} becomes the text typed after the name, as one\n"
                   "; quoted argument. A leading ! opens a console window to show output; otherwise it runs hidden.\n"
@@ -2122,5 +2284,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         DispatchMessageW(&msg);
     }
     CoUninitialize();
+    CloseHandle(mutex);
+    if (g_restartAfterExit) {
+        std::wstring exe = currentExePath();
+        if (!exe.empty()) ShellExecuteW(nullptr, L"open", exe.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    }
     return 0;
 }
