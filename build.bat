@@ -53,6 +53,8 @@ cl %FLAGS% /Fe:build\updates_test.exe tests\updates_test.cpp || exit /b 1
 build\updates_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\raycastimport_test.exe tests\raycastimport_test.cpp || exit /b 1
 build\raycastimport_test.exe || exit /b 1
+cl %FLAGS% /Fe:build\menusearch_test.exe tests\menusearch_test.cpp || exit /b 1
+build\menusearch_test.exe || exit /b 1
 rc /nologo /fo build\tinycast.res res\tinycast.rc || exit /b 1
 cl %FLAGS% /O1 /Fe:build\tinycast.exe src\main.cpp build\tinycast.res /link /SUBSYSTEM:WINDOWS || exit /b 1
 echo Built build\tinycast.exe
