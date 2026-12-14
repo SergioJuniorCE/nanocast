@@ -38,6 +38,8 @@ int main() {
     checkList(itemsFor(Kind::Emoji), {Id::Paste, Id::Copy}, 2);
     checkList(itemsFor(Kind::Clip), {Id::Paste, Id::Copy, Id::TogglePin, Id::DeleteEntry}, 4);
     checkList(itemsFor(Kind::Clip, false, false, true), {Id::Paste, Id::Copy, Id::TogglePin, Id::DeleteEntry}, 4);
+    checkList(itemsFor(Kind::Calendar, false, false, false, true), {Id::JoinMeeting, Id::CopyMeetingLink}, 2);
+    assert(itemsFor(Kind::Calendar).empty());
     auto plain = [](const wchar_t* label) {
         std::wstring out;
         for (; *label; ++label)

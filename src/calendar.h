@@ -261,16 +261,28 @@ inline bool containsFolded(const std::wstring& text, const std::wstring& foldedN
     return dates::detail::foldLower(text).find(foldedNeedle) != std::wstring::npos;
 }
 
+inline int64_t todayIndexAt(double nowUtc) {
+    const dates::TimeZones& zones = dates::detail::windowsTimeZones();
+    auto civil = zones.toLocal(nowUtc, zones.home());
+    return civil ? localDay(*civil) : 0;
+}
+
 // ScheduleScreen.rows: the agenda, narrowed to title or calendar name when a query is typed.
-inline std::vector<Event> rowsFor(const std::vector<Event>& events, double now, const std::wstring& query) {
+inline std::vector<size_t> rowIndicesFor(const std::vector<Event>& events, double now, const std::wstring& query) {
     std::wstring needle = dates::detail::foldLower(dates::detail::trim(query));
-    std::vector<Event> out;
+    std::vector<size_t> out;
     for (size_t i : agendaIndices(events, now)) {
         const Event& event = events[i];
         if (!needle.empty() && !containsFolded(event.title, needle) && !containsFolded(event.calendarName, needle))
             continue;
-        out.push_back(event);
+        out.push_back(i);
     }
+    return out;
+}
+
+inline std::vector<Event> rowsFor(const std::vector<Event>& events, double now, const std::wstring& query) {
+    std::vector<Event> out;
+    for (size_t i : rowIndicesFor(events, now, query)) out.push_back(events[i]);
     return out;
 }
 
@@ -290,6 +302,28 @@ inline std::vector<DayGroup> groupByDay(const std::vector<Event>& ordered, int64
             DayGroup group;
             group.day = day;
             group.meetings.push_back(event);
+            groups.push_back(std::move(group));
+        }
+    }
+    return groups;
+}
+
+struct IndexDayGroup {
+    Day day;
+    std::vector<size_t> meetings;
+};
+
+inline std::vector<IndexDayGroup> groupIndicesByDay(const std::vector<Event>& events, const std::vector<size_t>& ordered,
+                                                    int64_t todayIndex) {
+    std::vector<IndexDayGroup> groups;
+    for (size_t index : ordered) {
+        Day day = meetingDay(events[index], todayIndex);
+        if (!groups.empty() && groups.back().day == day) {
+            groups.back().meetings.push_back(index);
+        } else {
+            IndexDayGroup group;
+            group.day = day;
+            group.meetings.push_back(index);
             groups.push_back(std::move(group));
         }
     }

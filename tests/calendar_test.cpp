@@ -117,6 +117,11 @@ static void agendaAndGrouping() {
     assert(rowsFor(events, now, L"stand").size() == 1);
     assert(rowsFor(events, now, L"PERSONAL").size() == 1);
     assert(rowsFor(events, now, L"nothing").empty());
+    auto rowIndices = rowIndicesFor(events, now, L"");
+    assert(rowIndices.size() == 3);
+    auto indexedGroups = groupIndicesByDay(events, rowIndices, todayIndex);
+    assert(indexedGroups.size() == 3 && indexedGroups[0].meetings.size() == 1 &&
+           indexedGroups[2].day.offset == 2);
 
     // A meeting carried past midnight counts as today, as upstream MeetingDay clamps to offset 0.
     Event carried = event(L"Late", 13, 23, 30, 23, 59);
