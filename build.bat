@@ -17,6 +17,8 @@ cl %FLAGS% /Fe:build\hotkey_test.exe tests\hotkey_test.cpp || exit /b 1
 build\hotkey_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\calc_test.exe tests\calc_test.cpp || exit /b 1
 build\calc_test.exe || exit /b 1
+cl %FLAGS% /Fe:build\dates_test.exe tests\dates_test.cpp || exit /b 1
+build\dates_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\clipboard_test.exe tests\clipboard_test.cpp || exit /b 1
 build\clipboard_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\listview_test.exe tests\listview_test.cpp || exit /b 1
