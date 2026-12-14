@@ -25,6 +25,8 @@ cl %FLAGS% /Fe:build\listview_test.exe tests\listview_test.cpp || exit /b 1
 build\listview_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\actions_test.exe tests\actions_test.cpp || exit /b 1
 build\actions_test.exe || exit /b 1
+cl %FLAGS% /Fe:build\filesearch_test.exe tests\filesearch_test.cpp || exit /b 1
+build\filesearch_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\bindings_test.exe tests\bindings_test.cpp || exit /b 1
 build\bindings_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\system_test.exe tests\system_test.cpp || exit /b 1

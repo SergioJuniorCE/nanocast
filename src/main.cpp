@@ -13,12 +13,14 @@
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <cstdint>
 #include <thread>
 #include <unordered_map>
 #include "actions.h"
 #include "bindings.h"
 #include "calc.h"
 #include "clipboard.h"
+#include "filesearch.h"
 #include "customcommands.h"
 #include "clipimage.h"
 #include "deeplink.h"
@@ -52,7 +54,7 @@ struct App {
 };
 
 struct Row {
-    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji } kind;
+    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji, File } kind;
     int index;
     std::wstring argument;  // quicklink argument typed after its name
 };
@@ -81,7 +83,7 @@ struct Command {
 
 [[maybe_unused]] static bool always() { return true; }  // for commands with no switch
 
-constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2;
+constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2, WM_FILES_DONE = WM_APP + 3;
 constexpr ULONG_PTR kLinkCopyData = 0x544C4E4B;  // "TLNK"
 constexpr int kWidth = 680, kBar = 56, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24, kMaxAppRows = 50;
 constexpr int kScrollRows = 3;
@@ -100,9 +102,13 @@ static void clearWindowSnapshot();
 static void emojiCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
 static void emojiDescribe(const Row&, RowView&);
 static void emojiActivate(const Row&, bool);
+static void filesCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
+static void filesDescribe(const Row&, RowView&);
+static void filesActivate(const Row&, bool);
 
 static const Screen kAppsScreen{L"Search apps...", appsCompute, appsDescribe, appsActivate};
 static const Screen kClipboardScreen{L"Search clipboard...", clipboardCompute, clipboardDescribe, clipboardActivate};
+static const Screen kFilesScreen{L"Search files...", filesCompute, filesDescribe, filesActivate};
 static const Screen kWindowScreen{L"Search windows...", windowCompute, windowDescribe, windowActivate};
 static const Screen kEmojiScreen{L"Search emoji...", emojiCompute, emojiDescribe, emojiActivate};
 
@@ -150,6 +156,7 @@ static const Command kCommands[] = {
     {L"Restore Window", L"tinycast:window-restore", match::text(L"Restore Window"), nullptr, [] { windowlayout::perform(windowlayout::Command::Restore); }, always},
     {L"Switch Windows", L"tinycast:window", match::text(L"Switch Windows"), &kWindowScreen, nullptr, always},
     {L"Search Emoji", L"tinycast:emoji", match::text(L"Search Emoji"), &kEmojiScreen, nullptr, always},
+    {L"Search Files", L"tinycast:files", match::text(L"Search Files"), &kFilesScreen, nullptr, always},
 };
 static std::optional<calc::Result> g_answer;
 struct WindowRow : windowlist::Item {
@@ -161,13 +168,20 @@ static std::vector<WindowRow> g_windows;  // snapshot per open
 static clip::History g_clips;
 static std::wstring g_clipsPath, g_clipsDir;
 static HWND g_previous;  // what had focus before the palette opened, where a paste lands
-constexpr UINT_PTR kSaveTimer = 1, kRetryTimer = 2;
+constexpr UINT_PTR kSaveTimer = 1, kRetryTimer = 2, kFilesTimer = 3;
 static int g_sel, g_scroll;
 static UINT g_dpi;
 static HFONT g_barFont, g_rowFont;
 static HBRUSH g_bgBrush;
-static std::unordered_map<std::wstring, HBITMAP> g_icons;
+static std::unordered_map<std::wstring, HBITMAP> g_icons, g_fileIcons;
 static std::atomic_bool g_indexing;
+struct FileQueryDone {
+    uint64_t generation;
+    std::vector<filesearch::Hit> hits;
+};
+static std::vector<filesearch::Hit> g_files;
+static std::atomic<uint64_t> g_fileGeneration{0};
+static std::wstring g_fileQuery, g_home;
 static std::wstring g_hotkey;  // as the user wrote it; empty when none could be registered
 static ranking::Table g_visits;
 static std::vector<userlists::Alias> g_aliases;  // [Aliases]
@@ -222,20 +236,39 @@ static void startIndexing() {
 }
 
 // shortcut: icons load on the UI thread, at most kMaxRows per keystroke and cached; move off-thread if a slow icon stalls typing.
-static HBITMAP iconFor(const std::wstring& id) {
-    if (auto it = g_icons.find(id); it != g_icons.end()) return it->second;
+static HBITMAP iconForParsingName(const std::wstring& parsingName) {
     HBITMAP bmp = nullptr;
     IShellItemImageFactory* factory;
-    if (SUCCEEDED(SHCreateItemFromParsingName((L"shell:AppsFolder\\" + id).c_str(), nullptr, IID_PPV_ARGS(&factory)))) {
+    if (SUCCEEDED(SHCreateItemFromParsingName(parsingName.c_str(), nullptr, IID_PPV_ARGS(&factory)))) {
         factory->GetImage({S(kIcon), S(kIcon)}, SIIGBF_ICONONLY, &bmp);
         factory->Release();
     }
-    return g_icons[id] = bmp;
+    return bmp;
+}
+
+static HBITMAP iconFor(const std::wstring& id) {
+    if (auto it = g_icons.find(id); it != g_icons.end()) return it->second;
+    return g_icons[id] = iconForParsingName(L"shell:AppsFolder\\" + id);
+}
+
+static HBITMAP fileIconFor(const std::wstring& path) {
+    if (auto it = g_fileIcons.find(path); it != g_fileIcons.end()) return it->second;
+    if (g_fileIcons.size() >= 64) {  // keep file icons from accumulating across searches
+        for (auto& [key, bmp] : g_fileIcons) if (bmp) DeleteObject(bmp);
+        g_fileIcons.clear();
+    }
+    return g_fileIcons[path] = iconForParsingName(path);
+}
+
+static void clearFileIcons() {
+    for (auto& [path, bmp] : g_fileIcons) if (bmp) DeleteObject(bmp);
+    g_fileIcons.clear();
 }
 
 static void clearIcons() {
     for (auto& [id, bmp] : g_icons) if (bmp) DeleteObject(bmp);
     g_icons.clear();
+    clearFileIcons();
 }
 
 static void layout() {
@@ -283,12 +316,25 @@ static void refilter() {
     layout();
 }
 
+static void cancelFiles() {
+    if (g_wnd) KillTimer(g_wnd, kFilesTimer);
+    g_fileGeneration.fetch_add(1);
+    g_fileQuery.clear();
+    g_files.clear();
+}
+
 static void hide() {
+    cancelFiles();
+    clearFileIcons();
     ShowWindow(g_wnd, SW_HIDE);
     clearWindowSnapshot();  // the snapshot lives only while the palette shows
 }
 
 static void enterScreen(const Screen* screen) {
+    if (screen != &kFilesScreen) {
+        cancelFiles();
+        clearFileIcons();
+    }
     g_switchingScreen = true;
     SendMessageW(g_edit, EM_SETCUEBANNER, TRUE, (LPARAM)screen->cue);
     SetWindowTextW(g_edit, L"");
@@ -685,6 +731,7 @@ static void appsDescribe(const Row& row, RowView& view) {
     case Row::Kind::Clip:
     case Row::Kind::Window:
     case Row::Kind::Emoji:
+    case Row::Kind::File:
         break;
     }
 }
@@ -798,6 +845,7 @@ static void appsActivate(const Row& row, bool) {
     case Row::Kind::Clip:
     case Row::Kind::Window:
     case Row::Kind::Emoji:
+    case Row::Kind::File:
         break;
     case Row::Kind::Quicklink: {
         const QuicklinkItem& q = g_quicklinks[row.index];
@@ -1019,6 +1067,37 @@ static void windowActivate(const Row& row, bool) {
     hide();
 }
 
+static void filesCompute(const std::wstring& trimmed, const match::SearchText&, std::vector<Row>& out) {
+    if (g_wnd) KillTimer(g_wnd, kFilesTimer);
+    g_fileGeneration.fetch_add(1);
+    g_fileQuery = trimmed;
+    if (!filesearch::wantsSearch(trimmed)) {
+        g_files.clear();
+        return;
+    }
+    for (int i = 0; i < (int)g_files.size(); ++i) out.push_back({Row::Kind::File, i});
+    if (g_wnd) SetTimer(g_wnd, kFilesTimer, filesearch::kDebounceMs, nullptr);
+}
+
+static void filesDescribe(const Row& row, RowView& view) {
+    view.title.clear();
+    view.detail.clear();
+    view.icon = nullptr;
+    view.lead = nullptr;
+    if (row.kind != Row::Kind::File || row.index < 0 || row.index >= (int)g_files.size()) return;
+    const filesearch::Hit& hit = g_files[row.index];
+    view.title = hit.name;
+    view.detail = hit.parent;
+    view.icon = fileIconFor(hit.path);
+}
+
+static void filesActivate(const Row& row, bool) {
+    if (row.kind != Row::Kind::File || row.index < 0 || row.index >= (int)g_files.size()) return;
+    const std::wstring path = g_files[row.index].path;
+    ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    hide();
+}
+
 static void selectRow(int row) {
     g_sel = row;
     g_scroll = listview::reveal(g_scroll, g_sel, (int)g_rows.size(), kMaxRows);
@@ -1070,6 +1149,10 @@ static void actionsMenu() {
         break;
     case Row::Kind::Command: target.kind = actions::Kind::ClipboardCommand; break;
     case Row::Kind::Quicklink: target.kind = actions::Kind::ClipboardCommand; break;  // Open only
+    case Row::Kind::File:
+        target.kind = actions::Kind::File;
+        target.filePath = &g_files[row.index].path;
+        break;
     case Row::Kind::Custom: target.kind = actions::Kind::ClipboardCommand; break;
     case Row::Kind::Window: target.kind = actions::Kind::Window; break;
     case Row::Kind::Emoji: target.kind = actions::Kind::Emoji; break;
@@ -1186,7 +1269,7 @@ static void paint(HDC dc, const RECT& rc) {
         SetTextColor(dc, kText);
         DrawTextW(dc, view.title.c_str(), -1, &name, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
         SetTextColor(dc, kSub);
-        DrawTextW(dc, view.detail.c_str(), -1, &kind, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+        DrawTextW(dc, view.detail.c_str(), -1, &kind, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_PATH_ELLIPSIS | DT_NOPREFIX);
     }
     DeleteDC(iconDc);
     SelectObject(dc, oldPen);
@@ -1480,6 +1563,20 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             KillTimer(h, kRetryTimer);
             captureClipboard();
         }
+        if (w == kFilesTimer) {
+            KillTimer(h, kFilesTimer);
+            if (!g_screens.empty() && g_screens.back() == &kFilesScreen && filesearch::wantsSearch(g_fileQuery)) {
+                uint64_t generation = g_fileGeneration.load();
+                std::wstring query = g_fileQuery, profile = g_home;
+                std::thread([query, profile, generation] {
+                    auto* done = new FileQueryDone;
+                    done->generation = generation;
+                    done->hits = filesearch::queryIndex(query, profile).hits;
+                    if (g_fileGeneration.load() != generation || !PostMessageW(g_wnd, WM_FILES_DONE, 0, (LPARAM)done))
+                        delete done;
+                }).detach();
+            }
+        }
         return 0;
     case WM_ACTIVATE:
         if (LOWORD(w) == WA_INACTIVE) hide();
@@ -1507,6 +1604,20 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             g_pendingLink.clear();
             openLink(link);
         }
+        return 0;
+    }
+    case WM_FILES_DONE: {
+        auto* done = (FileQueryDone*)l;
+        if (done->generation == g_fileGeneration.load() && !g_screens.empty() && g_screens.back() == &kFilesScreen) {
+            clearFileIcons();
+            g_files = std::move(done->hits);
+            g_rows.clear();
+            for (int i = 0; i < (int)g_files.size(); ++i) g_rows.push_back({Row::Kind::File, i});
+            g_sel = 0;
+            g_scroll = 0;
+            layout();
+        }
+        delete done;
         return 0;
     }
     case WM_TRAY:
@@ -1589,6 +1700,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     if (wchar_t appData[MAX_PATH]; GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH) - 1u < MAX_PATH - 1u) {
         std::wstring dir = std::wstring(appData) + L"\\Tinycast";
         CreateDirectoryW(dir.c_str(), nullptr);
+        if (wchar_t profile[MAX_PATH]; GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH) - 1u < MAX_PATH - 1u)
+            g_home = profile;
         g_rankingPath = dir + L"\\launcher-ranking.tsv";
         g_visits = ranking::load(g_rankingPath, now());
         g_clipsPath = dir + L"\\clipboard.bin";
