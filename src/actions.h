@@ -15,11 +15,12 @@
 
 namespace actions {
 
-enum class Kind { App, Answer, ClipboardCommand, Clip, Window, Emoji, File, Layout, Calendar, Note };
+enum class Kind { App, Answer, ClipboardCommand, Clip, Window, Emoji, File, Layout, Calendar, Note, Dictionary };
 enum class Id {
     Open, RunAsAdmin, OpenFileLocation, CopyName, CopyAppId, Uninstall,
     CopyAnswer, CopyAnswerGrouped, Paste, Copy, DeleteEntry, TogglePin, CopyPath,
-    CloseWindow, MinimizeWindow, DeleteLayout, JoinMeeting, CopyMeetingLink, CopyContents, DeleteNote,
+    CloseWindow, MinimizeWindow, DeleteLayout, JoinMeeting, CopyMeetingLink, CopyContents, DeleteNote, CopyWord,
+    CopyDefinition,
 };
 
 struct Item {
@@ -38,6 +39,8 @@ struct Target {
     const std::wstring* filePath = nullptr;
     const std::wstring* calendarLink = nullptr;
     const std::wstring* noteText = nullptr;
+    const std::wstring* word = nullptr;
+    const std::wstring* definition = nullptr;
 };
 
 struct Handlers {
@@ -49,6 +52,7 @@ struct Handlers {
     void (*togglePin)(void* ctx, int row) = nullptr;
     void (*deleteLayout)(void* ctx, int row) = nullptr;
     void (*deleteNote)(void* ctx, int row) = nullptr;
+    void (*dismiss)(void* ctx) = nullptr;
 };
 
 inline std::vector<Item> itemsFor(Kind kind, bool runAsAdministrator = false, bool openFileLocation = false,
@@ -102,6 +106,10 @@ inline std::vector<Item> itemsFor(Kind kind, bool runAsAdministrator = false, bo
         out.push_back({Id::Open, L"&Open"});
         out.push_back({Id::CopyContents, L"Copy &contents"});
         out.push_back({Id::DeleteNote, L"&Delete note"});
+        break;
+    case Kind::Dictionary:
+        out.push_back({Id::CopyWord, L"Copy &word"});
+        out.push_back({Id::CopyDefinition, L"Copy &definition"});
         break;
     }
     return out;
@@ -375,6 +383,16 @@ inline void show(HWND owner, POINT at, const Target& target, const Handlers& han
         break;
     case Id::DeleteNote:
         if (handlers.deleteNote) handlers.deleteNote(handlers.ctx, target.row);
+        break;
+    case Id::CopyWord:
+        if (target.word) handlers.copyText(handlers.ctx, *target.word);
+        if (handlers.dismiss) handlers.dismiss(handlers.ctx);
+        else ShowWindow(owner, SW_HIDE);
+        break;
+    case Id::CopyDefinition:
+        if (target.definition) handlers.copyText(handlers.ctx, *target.definition);
+        if (handlers.dismiss) handlers.dismiss(handlers.ctx);
+        else ShowWindow(owner, SW_HIDE);
         break;
     }
 }
