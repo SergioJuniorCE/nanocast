@@ -27,6 +27,8 @@ cl %FLAGS% /Fe:build\bindings_test.exe tests\bindings_test.cpp || exit /b 1
 build\bindings_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\system_test.exe tests\system_test.cpp || exit /b 1
 build\system_test.exe || exit /b 1
+cl %FLAGS% /Fe:build\windowlayout_test.exe tests\windowlayout_test.cpp || exit /b 1
+build\windowlayout_test.exe || exit /b 1
 rc /nologo /fo build\tinycast.res res\tinycast.rc || exit /b 1
 cl %FLAGS% /O1 /Fe:build\tinycast.exe src\main.cpp build\tinycast.res /link /SUBSYSTEM:WINDOWS || exit /b 1
 echo Built build\tinycast.exe

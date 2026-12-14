@@ -23,6 +23,7 @@
 #include "ranking.h"
 #include "system.h"
 #include "userlists.h"
+#include "windowlayout.h"
 
 #pragma comment(lib, "user32")
 #pragma comment(lib, "gdi32")
@@ -109,6 +110,24 @@ static const Command kCommands[] = {
     {L"Toggle Dark Mode", L"tinycast:toggle-dark-mode", match::text(L"Toggle Dark Mode"), nullptr, sys::toggleDarkMode, sys::always},
     {L"Open Windows Settings", L"tinycast:open-windows-settings", match::text(L"Open Windows Settings"), nullptr, sys::openWindowsSettings, sys::always},
     {L"Turn Off Display", L"tinycast:turn-off-display", match::text(L"Turn Off Display"), nullptr, sys::turnOffDisplay, sys::always},
+    {L"Left Half", L"tinycast:window-left-half", match::text(L"Left Half"), nullptr, [] { windowlayout::perform(windowlayout::Command::LeftHalf); }, always},
+    {L"Right Half", L"tinycast:window-right-half", match::text(L"Right Half"), nullptr, [] { windowlayout::perform(windowlayout::Command::RightHalf); }, always},
+    {L"Top Half", L"tinycast:window-top-half", match::text(L"Top Half"), nullptr, [] { windowlayout::perform(windowlayout::Command::TopHalf); }, always},
+    {L"Bottom Half", L"tinycast:window-bottom-half", match::text(L"Bottom Half"), nullptr, [] { windowlayout::perform(windowlayout::Command::BottomHalf); }, always},
+    {L"Top Left Quarter", L"tinycast:window-top-left-quarter", match::text(L"Top Left Quarter"), nullptr, [] { windowlayout::perform(windowlayout::Command::TopLeftQuarter); }, always},
+    {L"Top Right Quarter", L"tinycast:window-top-right-quarter", match::text(L"Top Right Quarter"), nullptr, [] { windowlayout::perform(windowlayout::Command::TopRightQuarter); }, always},
+    {L"Bottom Left Quarter", L"tinycast:window-bottom-left-quarter", match::text(L"Bottom Left Quarter"), nullptr, [] { windowlayout::perform(windowlayout::Command::BottomLeftQuarter); }, always},
+    {L"Bottom Right Quarter", L"tinycast:window-bottom-right-quarter", match::text(L"Bottom Right Quarter"), nullptr, [] { windowlayout::perform(windowlayout::Command::BottomRightQuarter); }, always},
+    {L"First Third", L"tinycast:window-first-third", match::text(L"First Third"), nullptr, [] { windowlayout::perform(windowlayout::Command::FirstThird); }, always},
+    {L"Center Third", L"tinycast:window-center-third", match::text(L"Center Third"), nullptr, [] { windowlayout::perform(windowlayout::Command::CenterThird); }, always},
+    {L"Last Third", L"tinycast:window-last-third", match::text(L"Last Third"), nullptr, [] { windowlayout::perform(windowlayout::Command::LastThird); }, always},
+    {L"Maximize", L"tinycast:window-maximize", match::text(L"Maximize"), nullptr, [] { windowlayout::perform(windowlayout::Command::Maximize); }, always},
+    {L"Almost Maximize", L"tinycast:window-almost-maximize", match::text(L"Almost Maximize"), nullptr, [] { windowlayout::perform(windowlayout::Command::AlmostMaximize); }, always},
+    {L"Center", L"tinycast:window-center", match::text(L"Center"), nullptr, [] { windowlayout::perform(windowlayout::Command::Center); }, always},
+    {L"Reasonable Size", L"tinycast:window-reasonable-size", match::text(L"Reasonable Size"), nullptr, [] { windowlayout::perform(windowlayout::Command::ReasonableSize); }, always},
+    {L"Move to Next Display", L"tinycast:window-next-display", match::text(L"Move to Next Display"), nullptr, [] { windowlayout::perform(windowlayout::Command::NextDisplay); }, always},
+    {L"Move to Previous Display", L"tinycast:window-previous-display", match::text(L"Move to Previous Display"), nullptr, [] { windowlayout::perform(windowlayout::Command::PreviousDisplay); }, always},
+    {L"Restore Window", L"tinycast:window-restore", match::text(L"Restore Window"), nullptr, [] { windowlayout::perform(windowlayout::Command::Restore); }, always},
 };
 static std::optional<calc::Result> g_answer;
 static clip::History g_clips;
