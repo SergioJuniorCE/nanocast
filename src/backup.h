@@ -2859,6 +2859,65 @@ inline void iniSetGeneralKey(std::vector<std::wstring>& lines, const wchar_t* ke
     lines.insert(lines.begin() + (ptrdiff_t)end, std::wstring(key) + L"=" + value);
 }
 
+inline void iniReplaceSection(std::vector<std::wstring>& lines, const wchar_t* section,
+                              const std::vector<std::pair<std::wstring, std::wstring>>& entries, bool mergeTargets) {
+    size_t header = (size_t)-1, end = lines.size();
+    std::wstring name;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (iniSectionHeader(lines[i], name)) {
+            if (header != (size_t)-1) {
+                end = i;
+                break;
+            }
+            if (_wcsicmp(name.c_str(), section) == 0) header = i;
+        }
+    }
+    std::vector<std::wstring> kept;
+    size_t insertAt = 0;
+    if (header == (size_t)-1) {
+        if (!lines.empty() && !userlists::trim(lines.back()).empty()) lines.push_back(L"");
+        lines.push_back(std::wstring(L"[") + section + L"]");
+        header = lines.size() - 1;
+        end = lines.size();
+        insertAt = lines.size();
+    } else {
+        insertAt = end;
+        bool sawKey = false;
+        for (size_t i = header + 1; i < end; ++i) {
+            std::wstring k, v;
+            if (!iniCommentOrBlank(lines[i]) && iniKeyValue(lines[i], k, v)) {
+                bool drop = !mergeTargets;
+                if (mergeTargets) {
+                    drop = false;
+                    for (auto& [nk, nv] : entries)
+                        if (_wcsicmp(v.c_str(), nv.c_str()) == 0) {
+                            drop = true;
+                            break;
+                        }
+                }
+                if (drop) {
+                    if (!sawKey) insertAt = i;
+                    sawKey = true;
+                    continue;
+                }
+            }
+            kept.push_back(lines[i]);
+        }
+        // Preserve trailing comments outside the key block; new entries go where old keys were.
+        if (!sawKey) {
+            while (!kept.empty() && userlists::trim(kept.back()).empty()) kept.pop_back();
+            insertAt = header + 1 + kept.size();
+        }
+        lines.erase(lines.begin() + (ptrdiff_t)(header + 1), lines.begin() + (ptrdiff_t)end);
+        lines.insert(lines.begin() + (ptrdiff_t)(header + 1), kept.begin(), kept.end());
+        end = header + 1 + kept.size();
+        insertAt = (std::min)(insertAt, end);
+    }
+    std::vector<std::wstring> add;
+    for (auto& [k, v] : entries) add.push_back(k + L"=" + v);
+    lines.insert(lines.begin() + (ptrdiff_t)insertAt, add.begin(), add.end());
+}
+
 inline std::wstring applySettingsIniText(const std::wstring& existing, const ModelPatch& patch) {
     std::vector<std::wstring> lines = splitIniLines(existing);
     if (patch.clipboardHistory)
@@ -2866,90 +2925,31 @@ inline std::wstring applySettingsIniText(const std::wstring& existing, const Mod
     if (patch.hotkey) iniSetGeneralKey(lines, L"hotkey", *patch.hotkey);
     if (patch.clipboardHotkey) iniSetGeneralKey(lines, L"clipboardHotkey", *patch.clipboardHotkey);
 
-    auto replaceSection = [&](const wchar_t* section, const std::vector<std::pair<std::wstring, std::wstring>>& entries,
-                              bool mergeTargets) {
-        size_t header = (size_t)-1, end = lines.size();
-        std::wstring name;
-        for (size_t i = 0; i < lines.size(); ++i) {
-            if (iniSectionHeader(lines[i], name)) {
-                if (header != (size_t)-1) {
-                    end = i;
-                    break;
-                }
-                if (_wcsicmp(name.c_str(), section) == 0) header = i;
-            }
-        }
-        std::vector<std::wstring> kept;
-        size_t insertAt = 0;
-        if (header == (size_t)-1) {
-            if (!lines.empty() && !userlists::trim(lines.back()).empty()) lines.push_back(L"");
-            lines.push_back(std::wstring(L"[") + section + L"]");
-            header = lines.size() - 1;
-            end = lines.size();
-            insertAt = lines.size();
-        } else {
-            insertAt = end;
-            bool sawKey = false;
-            for (size_t i = header + 1; i < end; ++i) {
-                std::wstring k, v;
-                if (!iniCommentOrBlank(lines[i]) && iniKeyValue(lines[i], k, v)) {
-                    bool drop = !mergeTargets;
-                    if (mergeTargets) {
-                        drop = false;
-                        for (auto& [nk, nv] : entries)
-                            if (_wcsicmp(v.c_str(), nv.c_str()) == 0) {
-                                drop = true;
-                                break;
-                            }
-                    }
-                    if (drop) {
-                        if (!sawKey) insertAt = i;
-                        sawKey = true;
-                        continue;
-                    }
-                }
-                kept.push_back(lines[i]);
-            }
-            // Preserve trailing comments outside the key block; new entries go where old keys were.
-            if (!sawKey) {
-                while (!kept.empty() && userlists::trim(kept.back()).empty()) kept.pop_back();
-                insertAt = header + 1 + kept.size();
-            }
-            lines.erase(lines.begin() + (ptrdiff_t)(header + 1), lines.begin() + (ptrdiff_t)end);
-            lines.insert(lines.begin() + (ptrdiff_t)(header + 1), kept.begin(), kept.end());
-            end = header + 1 + kept.size();
-            insertAt = (std::min)(insertAt, end);
-        }
-        std::vector<std::wstring> add;
-        for (auto& [k, v] : entries) add.push_back(k + L"=" + v);
-        lines.insert(lines.begin() + (ptrdiff_t)insertAt, add.begin(), add.end());
-    };
-
     if (patch.aliases) {
         std::vector<std::pair<std::wstring, std::wstring>> e;
         for (auto& a : *patch.aliases) e.push_back({a.name, a.target});
-        replaceSection(L"Aliases", e, false);
+        iniReplaceSection(lines, L"Aliases", e, false);
     }
     if (patch.favorites) {
         std::vector<std::pair<std::wstring, std::wstring>> e;
         for (size_t i = 0; i < patch.favorites->size(); ++i)
             e.push_back({std::to_wstring(i + 1), (*patch.favorites)[i]});
-        replaceSection(L"Favorites", e, false);
+        iniReplaceSection(lines, L"Favorites", e, false);
     }
     if (patch.quicklinks) {
         std::vector<std::pair<std::wstring, std::wstring>> e;
         for (auto& [name, target] : *patch.quicklinks) e.push_back({name, target});
-        replaceSection(L"Quicklinks", e, false);
+        iniReplaceSection(lines, L"Quicklinks", e, false);
     }
     if (patch.commands) {
         std::vector<std::pair<std::wstring, std::wstring>> e;
         for (auto& c : *patch.commands) e.push_back({c.name, c.line});
-        replaceSection(L"Commands", e, false);
+        iniReplaceSection(lines, L"Commands", e, false);
     }
     if (patch.hotkeyLines) {
         std::vector<std::pair<std::wstring, std::wstring>> e;
         for (auto& [key, target] : *patch.hotkeyLines) e.push_back({key, target});
-        replaceSection(L"Hotkeys", e, true);
+        iniReplaceSection(lines, L"Hotkeys", e, true);
     }
     return joinIniLines(lines);
 }

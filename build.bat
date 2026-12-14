@@ -46,6 +46,8 @@ cl %FLAGS% /Fe:build\windowlayout_test.exe tests\windowlayout_test.cpp || exit /
 build\windowlayout_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\quicklinks_test.exe tests\quicklinks_test.cpp || exit /b 1
 build\quicklinks_test.exe || exit /b 1
+cl %FLAGS% /Fe:build\listeditors_test.exe tests\listeditors_test.cpp || exit /b 1
+build\listeditors_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\windowlist_test.exe tests\windowlist_test.cpp || exit /b 1
 build\windowlist_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\layouts_test.exe tests\layouts_test.cpp || exit /b 1
