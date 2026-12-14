@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <string>
 #include "../src/dictation.h"
+#include "../src/dictationsource.h"  // compile check: the raw WinRT header must stay warning-free
 
 using namespace dictation;
 
@@ -208,8 +209,9 @@ static void errorMapping() {
 
     assert(message(Error::None).empty());
     assert(message(Error::Cancelled).empty());
-    const Error cases[] = {Error::OnlineSpeechOff, Error::MicrophoneDenied, Error::NoMicrophone,
-                           Error::LanguageNotInstalled, Error::Network, Error::Generic};
+    const dictation::Error cases[] = {dictation::Error::OnlineSpeechOff, dictation::Error::MicrophoneDenied,
+                                      dictation::Error::NoMicrophone, dictation::Error::LanguageNotInstalled,
+                                      dictation::Error::Network, dictation::Error::Generic};
     for (size_t i = 0; i < std::size(cases); ++i) {
         assert(!message(cases[i]).empty());
         for (size_t j = i + 1; j < std::size(cases); ++j) assert(message(cases[i]) != message(cases[j]));
