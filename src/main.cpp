@@ -13,6 +13,7 @@
 #include <thread>
 #include <unordered_map>
 #include "calc.h"
+#include "clipboard.h"
 #include "hotkey.h"
 #include "match.h"
 #include "ranking.h"
@@ -40,8 +41,20 @@ constexpr COLORREF kBg = RGB(30, 30, 32), kSel = RGB(56, 56, 62), kText = RGB(23
 
 static HWND g_wnd, g_edit;
 static std::vector<App> g_apps;
-static std::vector<int> g_results;  // indices into g_apps, best first; -1 is the calculator's answer
+// The palette lists apps, or, after the Clipboard History command, the clipboard history.
+enum class Mode { Apps, Clipboard };
+static Mode g_mode = Mode::Apps;
+static bool g_direct;  // opened straight into this mode by its hotkey, so Esc closes rather than goes back
+constexpr int kAnswerRow = -1, kClipboardRow = -2;
+// Apps mode: indices into g_apps, best first, or kAnswerRow or kClipboardRow. Clipboard mode: into g_clips.
+static std::vector<int> g_results;
 static std::optional<calc::Result> g_answer;
+static const App kClipboardCommand{L"Clipboard History", L"tinycast:clipboard", match::text(L"Clipboard History")};
+static clip::History g_clips;
+static bool g_clipsOn, g_clipsDirty;
+static std::wstring g_clipsPath;
+static HWND g_previous;  // what had focus before the palette opened, where a paste lands
+constexpr UINT_PTR kSaveTimer = 1, kRetryTimer = 2;
 static int g_sel;
 static UINT g_dpi;
 static HFONT g_barFont, g_rowFont;
@@ -148,22 +161,28 @@ static void refilter() {
     g_query = query.units;
     g_results.clear();
     g_sel = 0;
+    if (g_mode == Mode::Clipboard) {
+        g_results = clip::search(g_clips, trimmed, kMaxRows);
+        layout();
+        return;
+    }
     g_answer = calc::evaluate(trimmed);
-    if (g_answer) g_results.push_back(-1);  // an answer leads, as in Tinycast
+    if (g_answer) g_results.push_back(kAnswerRow);  // an answer leads, as in Tinycast
     if (!query.units.empty()) {
         double t = now();
         std::vector<std::pair<ranking::Candidate, int>> scored;
-        for (int i = 0; i < (int)g_apps.size(); ++i) {
-            auto o = match::match(query, g_apps[i].text);
-            if (!o || !match::accepts(*o, (int)query.units.size())) continue;
-            const std::wstring& title = g_apps[i].text.units;
-            ranking::Candidate c{o->value(), o->exact, title.starts_with(query.units), {}, 1, &g_apps[i].name};
-            if (auto v = g_visits.find(g_apps[i].id); v != g_visits.end()) {
+        auto consider = [&](const App& app, int row) {
+            auto o = match::match(query, app.text);
+            if (!o || !match::accepts(*o, (int)query.units.size())) return;
+            ranking::Candidate c{o->value(), o->exact, app.text.units.starts_with(query.units), {}, 1, &app.name};
+            if (auto v = g_visits.find(app.id); v != g_visits.end()) {
                 c.frecency = ranking::frecency(v->second.anchor, t);
                 c.term = ranking::termHit(ranking::recentTerms(v->second, t), query.units);
             }
-            scored.push_back({c, i});
-        }
+            scored.push_back({c, row});
+        };
+        for (int i = 0; i < (int)g_apps.size(); ++i) consider(g_apps[i], i);
+        if (g_clipsOn) consider(kClipboardCommand, kClipboardRow);
         size_t length = query.units.size();
         std::stable_sort(scored.begin(), scored.end(),
                          [&](auto& a, auto& b) { return ranking::compare(a.first, b.first, length) < 0; });
@@ -174,7 +193,16 @@ static void refilter() {
 
 static void hide() { ShowWindow(g_wnd, SW_HIDE); }
 
-static void show() {
+static void enterMode(Mode mode) {
+    g_mode = mode;
+    SendMessageW(g_edit, EM_SETCUEBANNER, TRUE, (LPARAM)(mode == Mode::Apps ? L"Search apps..." : L"Search clipboard..."));
+    SetWindowTextW(g_edit, L"");  // EN_CHANGE refilters and sizes
+}
+
+static void show(Mode mode) {
+    HWND foreground = GetForegroundWindow();
+    if (foreground != g_wnd) g_previous = foreground;
+    g_direct = mode != Mode::Apps;
     POINT cursor;
     GetCursorPos(&cursor);
     HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
@@ -186,14 +214,16 @@ static void show() {
     const RECT& work = mi.rcWork;
     SetWindowPos(g_wnd, HWND_TOPMOST, work.left + (work.right - work.left - S(kWidth)) / 2,
                  work.top + (work.bottom - work.top) / 4, 0, 0, SWP_NOSIZE);
-    SetWindowTextW(g_edit, L"");  // EN_CHANGE refilters and sizes
+    enterMode(mode);
     ShowWindow(g_wnd, SW_SHOW);
     SetForegroundWindow(g_wnd);
     SetFocus(g_edit);
-    startIndexing();  // picks up apps installed since the last show
+    if (mode == Mode::Apps) startIndexing();  // picks up apps installed since the last show
 }
 
-static void copyText(const std::wstring& text) {
+// `internal` marks the write as Tinycast's own, so capture does not record it a second time.
+static void copyText(const std::wstring& text, bool internal = false) {
+    static UINT marker = RegisterClipboardFormatW(L"TinycastInternal");
     if (!OpenClipboard(g_wnd)) return;
     EmptyClipboard();
     size_t bytes = (text.size() + 1) * sizeof(wchar_t);
@@ -204,20 +234,99 @@ static void copyText(const std::wstring& text) {
         }
         if (!SetClipboardData(CF_UNICODETEXT, mem)) GlobalFree(mem);
     }
+    if (HGLOBAL mem = internal ? GlobalAlloc(GMEM_MOVEABLE, 1) : nullptr)
+        if (!SetClipboardData(marker, mem)) GlobalFree(mem);
     CloseClipboard();
 }
 
-static void launch(int row) {
+static void saveClipsSoon() {
+    g_clipsDirty = true;
+    SetTimer(g_wnd, kSaveTimer, 2000, nullptr);  // one write for a burst of copies
+}
+
+static void saveClips() {
+    KillTimer(g_wnd, kSaveTimer);
+    if (g_clipsDirty && !g_clipsPath.empty()) clip::save(g_clips, g_clipsPath);
+    g_clipsDirty = false;
+}
+
+// Records the clipboard's text, unless an app marked it as private or it is Tinycast's own write.
+static void captureClipboard() {
+    static UINT marker = RegisterClipboardFormatW(L"TinycastInternal"),
+                // Password managers and Windows' own clipboard history agree on these.
+                exclude = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing"),
+                ignore = RegisterClipboardFormatW(L"Clipboard Viewer Ignore"),
+                canInclude = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
+    static int retries;
+    if (!g_clipsOn || !IsClipboardFormatAvailable(CF_UNICODETEXT) || IsClipboardFormatAvailable(marker) ||
+        IsClipboardFormatAvailable(exclude) || IsClipboardFormatAvailable(ignore))
+        return;
+    if (!OpenClipboard(g_wnd)) {  // the copying app may still hold it
+        if (retries++ < 5) SetTimer(g_wnd, kRetryTimer, 100, nullptr);
+        return;
+    }
+    retries = 0;
+    bool allowed = true;
+    if (HANDLE h = GetClipboardData(canInclude)) {
+        if (auto p = (const DWORD*)GlobalLock(h)) {
+            allowed = GlobalSize(h) < sizeof(DWORD) || *p != 0;
+            GlobalUnlock(h);
+        }
+    }
+    std::wstring text;
+    if (HANDLE h = allowed ? GetClipboardData(CF_UNICODETEXT) : nullptr) {
+        if (auto p = (const wchar_t*)GlobalLock(h)) {
+            text.assign(p, wcsnlen(p, GlobalSize(h) / sizeof(wchar_t)));
+            GlobalUnlock(h);
+        }
+    }
+    CloseClipboard();
+    if (g_clips.add(text, now())) saveClipsSoon();
+}
+
+static void recordVisit(const std::wstring& id) {
+    ranking::visit(g_visits, id, g_query, now());
+    if (!g_rankingPath.empty()) ranking::save(g_visits, g_rankingPath);  // a few KB, written after the launch
+}
+
+// Enter pastes into the app that had focus; Ctrl+Enter only copies.
+static void useClip(int i, bool copyOnly) {
+    std::wstring text = g_clips.entries[i].text;
+    g_clips.promote(i, now());
+    saveClipsSoon();
+    copyText(text, true);
+    // Hand focus back while Tinycast still owns the foreground, since Windows refuses it once hidden. A paste
+    // only goes to the window it was meant for: otherwise the text stays copied and nothing is typed.
+    bool back = !copyOnly && IsWindow(g_previous) && SetForegroundWindow(g_previous);
+    hide();
+    if (!back || GetAncestor(GetForegroundWindow(), GA_ROOTOWNER) != GetAncestor(g_previous, GA_ROOTOWNER)) return;
+    INPUT keys[4] = {};
+    WORD vk[4] = {VK_CONTROL, 'V', 'V', VK_CONTROL};
+    for (int k = 0; k < 4; ++k) {
+        keys[k].type = INPUT_KEYBOARD;
+        keys[k].ki.wVk = vk[k];
+        keys[k].ki.dwFlags = k >= 2 ? KEYEVENTF_KEYUP : 0;
+    }
+    SendInput(4, keys, sizeof(INPUT));
+}
+
+static void launch(int row, bool alternate) {
     if (row < 0 || row >= (int)g_results.size()) return;
-    if (g_results[row] < 0) {  // the answer: copied ungrouped, so it pastes back as a number
+    int item = g_results[row];
+    if (g_mode == Mode::Clipboard) return useClip(item, alternate);
+    if (item == kAnswerRow) {  // the answer: copied ungrouped, so it pastes back as a number
         copyText(g_answer->copy);
         hide();
         return;
     }
-    const App& app = g_apps[g_results[row]];
+    if (item == kClipboardRow) {
+        recordVisit(kClipboardCommand.id);
+        g_direct = false;
+        return enterMode(Mode::Clipboard);
+    }
+    const App& app = g_apps[item];
     ShellExecuteW(nullptr, nullptr, (L"shell:AppsFolder\\" + app.id).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-    ranking::visit(g_visits, app.id, g_query, now());
-    if (!g_rankingPath.empty()) ranking::save(g_visits, g_rankingPath);  // a few KB, written after the launch
+    recordVisit(app.id);
     hide();
 }
 
@@ -233,8 +342,11 @@ static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
         switch (w) {
         case VK_DOWN: moveSelection(1); return 0;
         case VK_UP: moveSelection(-1); return 0;
-        case VK_RETURN: launch(g_sel); return 0;
-        case VK_ESCAPE: hide(); return 0;
+        case VK_RETURN: launch(g_sel, GetKeyState(VK_CONTROL) < 0); return 0;
+        case VK_ESCAPE:  // back out of the clipboard to the launcher, unless its own hotkey opened it
+            if (g_mode != Mode::Apps && !g_direct) enterMode(Mode::Apps);
+            else hide();
+            return 0;
         }
     }
     if (m == WM_CHAR && (w == VK_RETURN || w == VK_ESCAPE)) return 0;  // no beep
@@ -273,7 +385,22 @@ static void paint(HDC dc, const RECT& rc) {
             RoundRect(dc, S(kPad), top, rc.right - S(kPad), top + S(kRow), S(10), S(10));
         }
         RECT name{S(56), top, rc.right - S(120), top + S(kRow)}, kind{rc.right - S(120), top, rc.right - S(20), top + S(kRow)};
-        if (g_results[i] < 0) {
+        auto text = [&](const std::wstring& title, const wchar_t* detail) {
+            SetTextColor(dc, kText);
+            DrawTextW(dc, title.c_str(), -1, &name, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            SetTextColor(dc, kSub);
+            DrawTextW(dc, detail, -1, &kind, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+        };
+        if (g_mode == Mode::Clipboard) {
+            const clip::Entry& e = g_clips.entries[g_results[i]];
+            text(clip::preview(e.text), clip::age(e.copiedAt, now()).c_str());
+            continue;
+        }
+        if (g_results[i] == kClipboardRow) {
+            text(kClipboardCommand.name, L"Command");
+            continue;
+        }
+        if (g_results[i] == kAnswerRow) {
             SetTextColor(dc, kSub);
             RECT equals{S(20), top, S(56), top + S(kRow)};
             DrawTextW(dc, L"=", -1, &equals, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
@@ -342,28 +469,47 @@ static void trayIcon(DWORD action) {  // NIM_ADD, NIM_MODIFY or NIM_DELETE
     Shell_NotifyIconW(action, &nid);
 }
 
-static bool tryHotkey(const std::wstring& text) {
+constexpr int kLauncherHotkey = 1, kClipboardHotkey = 2;  // WM_HOTKEY ids
+
+static bool tryHotkey(const std::wstring& text, int id = kLauncherHotkey) {
     auto key = hotkey::parse(text);
-    if (!key || !RegisterHotKey(g_wnd, 1, key->mods | MOD_NOREPEAT, key->vk)) return false;
-    g_hotkey = text;
+    if (!key || !RegisterHotKey(g_wnd, id, key->mods | MOD_NOREPEAT, key->vk)) return false;
+    if (id == kLauncherHotkey) g_hotkey = text;
     return true;
 }
 
-// Reads settings.ini again and registers its hotkey; with none set, Alt+Space or else Ctrl+Alt+Space.
-static void applySettings() {
-    UnregisterHotKey(g_wnd, 1);
-    g_hotkey.clear();
+static std::wstring hotkeyProblem(const wchar_t* text) {
+    return std::wstring(L"The hotkey \"") + text +
+           (hotkey::parse(text) ? L"\" is taken by another app.\n" : L"\" in settings.ini is not one Tinycast can read.\n");
+}
+
+static std::wstring setting(const wchar_t* key) {
     wchar_t text[64] = L"";
-    if (!g_settingsPath.empty()) GetPrivateProfileStringW(L"General", L"hotkey", L"", text, 64, g_settingsPath.c_str());
-    std::wstring problem;
-    if (*text && !tryHotkey(text))
-        problem = std::wstring(L"The hotkey \"") + text +
-                  (hotkey::parse(text) ? L"\" is taken by another app.\n" : L"\" in settings.ini is not one Tinycast can read.\n");
+    if (!g_settingsPath.empty()) GetPrivateProfileStringW(L"General", key, L"", text, 64, g_settingsPath.c_str());
+    return text;
+}
+
+// Reads settings.ini again: the hotkeys, with Alt+Space or else Ctrl+Alt+Space when none is set, and the clipboard.
+static void applySettings() {
+    static bool listening;
+    g_clipsOn = _wcsicmp(setting(L"clipboardHistory").c_str(), L"off") != 0;  // on unless switched off
+    if (g_clipsOn != listening)
+        listening = g_clipsOn ? AddClipboardFormatListener(g_wnd) : !RemoveClipboardFormatListener(g_wnd);
+
+    UnregisterHotKey(g_wnd, kLauncherHotkey);
+    UnregisterHotKey(g_wnd, kClipboardHotkey);
+    g_hotkey.clear();
+    std::wstring problem, clipKey = setting(L"clipboardHotkey");
+    if (g_clipsOn && !clipKey.empty() && !tryHotkey(clipKey, kClipboardHotkey)) problem = hotkeyProblem(clipKey.c_str());
+    std::wstring saved = setting(L"hotkey");
+    const wchar_t* text = saved.c_str();
+    if (*text && !tryHotkey(text)) problem += hotkeyProblem(text);
     // Alt+Space is usually held by Raycast or PowerToys Run; fall back so both can run side by side.
-    if ((!*text || !problem.empty()) && !tryHotkey(L"Alt+Space") && !tryHotkey(L"Ctrl+Alt+Space"))
+    bool fellBack = *text && g_hotkey.empty();
+    if (g_hotkey.empty() && !tryHotkey(L"Alt+Space") && !tryHotkey(L"Ctrl+Alt+Space"))
         problem += L"Alt+Space and Ctrl+Alt+Space are taken by other apps, so there is no hotkey: click the tray icon to "
                    L"open Tinycast.";
-    else if (!problem.empty())
+    else if (fellBack)
         problem += L"Using " + g_hotkey + L" for now.";
     trayIcon(NIM_MODIFY);
     if (!problem.empty())
@@ -378,8 +524,20 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     switch (m) {
-    case WM_HOTKEY:
-        IsWindowVisible(h) ? hide() : show();
+    case WM_HOTKEY: {
+        Mode mode = w == kClipboardHotkey ? Mode::Clipboard : Mode::Apps;
+        IsWindowVisible(h) && g_mode == mode ? hide() : show(mode);
+        return 0;
+    }
+    case WM_CLIPBOARDUPDATE:
+        captureClipboard();
+        return 0;
+    case WM_TIMER:
+        if (w == kSaveTimer) saveClips();
+        if (w == kRetryTimer) {
+            KillTimer(h, kRetryTimer);
+            captureClipboard();
+        }
         return 0;
     case WM_ACTIVATE:
         if (LOWORD(w) == WA_INACTIVE) hide();
@@ -390,6 +548,11 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (LOWORD(w) == 3) setStartAtLogin(!startsAtLogin());
         if (LOWORD(w) == 4) ShellExecuteW(nullptr, L"open", g_settingsPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         if (LOWORD(w) == 5) applySettings();
+        if (LOWORD(w) == 6) {  // tray "Clear clipboard history": erased from disk at once, not on the save timer
+            g_clips.entries.clear();
+            g_clipsDirty = true;
+            saveClips();
+        }
         return 0;
     case WM_APPS_INDEXED: {
         auto apps = (std::vector<App>*)l;
@@ -400,10 +563,11 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_TRAY:
-        if (l == WM_LBUTTONUP) show();
+        if (l == WM_LBUTTONUP) show(Mode::Apps);
         if (l == WM_RBUTTONUP) {
             HMENU menu = CreatePopupMenu();
             AppendMenuW(menu, MF_STRING | (startsAtLogin() ? MF_CHECKED : 0), 3, L"Start at login");
+            AppendMenuW(menu, MF_STRING | (g_clips.entries.empty() ? MF_GRAYED : 0), 6, L"Clear clipboard history");
             AppendMenuW(menu, MF_STRING | (g_settingsPath.empty() ? MF_GRAYED : 0), 4, L"Edit settings");
             AppendMenuW(menu, MF_STRING, 5, L"Reload settings");
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -417,7 +581,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_LBUTTONDOWN: {
         int y = GET_Y_LPARAM(l) - S(kBar) - S(kPad);
-        if (y >= 0) launch(y / S(kRow));
+        if (y >= 0) launch(y / S(kRow), false);
         return 0;
     }
     case WM_DPICHANGED:
@@ -445,7 +609,11 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         EndPaint(h, &ps);
         return 0;
     }
+    case WM_ENDSESSION:  // sign-out and shutdown end the process without WM_DESTROY
+        if (w) saveClips();
+        return 0;
     case WM_DESTROY:
+        saveClips();  // a copy from the last two seconds is still only in memory
         trayIcon(NIM_DELETE);
         PostQuitMessage(0);
         return 0;
@@ -465,6 +633,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         CreateDirectoryW(dir.c_str(), nullptr);
         g_rankingPath = dir + L"\\launcher-ranking.tsv";
         g_visits = ranking::load(g_rankingPath, now());
+        g_clipsPath = dir + L"\\clipboard.bin";
+        g_clips = clip::load(g_clipsPath);
         g_settingsPath = dir + L"\\settings.ini";
         // A first-run template, so Edit settings opens something that explains itself. Never overwrites.
         if (FILE* f; !_wfopen_s(&f, g_settingsPath.c_str(), L"wx")) {
@@ -473,7 +643,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                   "; The key that opens Tinycast: modifiers Ctrl, Alt, Shift, Win, then one key such as a letter,\n"
                   "; digit, F1-F24, Space, Tab, Enter, Esc, Up, or a character like `. Unset: Alt+Space, or\n"
                   "; Ctrl+Alt+Space when another app holds Alt+Space.\n"
-                  "; hotkey=Ctrl+Shift+Space\n",
+                  "; hotkey=Ctrl+Shift+Space\n"
+                  "; A key that opens Clipboard History directly. Unset: open it from the launcher.\n"
+                  "; clipboardHotkey=Alt+Shift+V\n"
+                  "; off stops recording copies; what was kept stays until Clear clipboard history.\n"
+                  "; clipboardHistory=off\n",
                   f);
             fclose(f);
         }
