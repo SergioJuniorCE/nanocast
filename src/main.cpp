@@ -22,6 +22,7 @@
 #include "customcommands.h"
 #include "clipimage.h"
 #include "deeplink.h"
+#include "emoji.h"
 #include "hotkey.h"
 #include "listview.h"
 #include "match.h"
@@ -51,7 +52,7 @@ struct App {
 };
 
 struct Row {
-    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom } kind;
+    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji } kind;
     int index;
     std::wstring argument;  // quicklink argument typed after its name
 };
@@ -96,10 +97,14 @@ static void windowCompute(const std::wstring&, const match::SearchText&, std::ve
 static void windowDescribe(const Row&, RowView&);
 static void windowActivate(const Row&, bool);
 static void clearWindowSnapshot();
+static void emojiCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
+static void emojiDescribe(const Row&, RowView&);
+static void emojiActivate(const Row&, bool);
 
 static const Screen kAppsScreen{L"Search apps...", appsCompute, appsDescribe, appsActivate};
 static const Screen kClipboardScreen{L"Search clipboard...", clipboardCompute, clipboardDescribe, clipboardActivate};
 static const Screen kWindowScreen{L"Search windows...", windowCompute, windowDescribe, windowActivate};
+static const Screen kEmojiScreen{L"Search emoji...", emojiCompute, emojiDescribe, emojiActivate};
 
 static HWND g_wnd, g_edit;
 static std::vector<App> g_apps;
@@ -144,6 +149,7 @@ static const Command kCommands[] = {
     {L"Move to Previous Display", L"tinycast:window-previous-display", match::text(L"Move to Previous Display"), nullptr, [] { windowlayout::perform(windowlayout::Command::PreviousDisplay); }, always},
     {L"Restore Window", L"tinycast:window-restore", match::text(L"Restore Window"), nullptr, [] { windowlayout::perform(windowlayout::Command::Restore); }, always},
     {L"Switch Windows", L"tinycast:window", match::text(L"Switch Windows"), &kWindowScreen, nullptr, always},
+    {L"Search Emoji", L"tinycast:emoji", match::text(L"Search Emoji"), &kEmojiScreen, nullptr, always},
 };
 static std::optional<calc::Result> g_answer;
 struct WindowRow : windowlist::Item {
@@ -526,6 +532,8 @@ static void recordVisit(const std::wstring& id) {
 }
 
 // Enter pastes into the app that had focus; Ctrl+Enter only copies.
+static void pasteCopied(bool copyOnly);
+
 static void useClip(int i, bool copyOnly) {
     if (i < 0 || i >= (int)g_clips.entries.size()) return;
     clip::Entry entry = g_clips.entries[i];
@@ -537,7 +545,16 @@ static void useClip(int i, bool copyOnly) {
     case clip::Kind::Files: copied = copyFiles(entry.paths, true); break;
     case clip::Kind::Image: copied = copyImage(entry.hash); break;
     }
-    if (!copied) return;
+    if (copied) pasteCopied(copyOnly);
+}
+
+static void pasteText(const std::wstring& text, bool copyOnly) {
+    copyText(text, true);
+    pasteCopied(copyOnly);
+}
+
+// Pastes what is on the clipboard into the app that had focus; copyOnly just closes the palette.
+static void pasteCopied(bool copyOnly) {
     // Hand focus back while Tinycast still owns the foreground, since Windows refuses it once hidden. A paste
     // only goes to the window it was meant for: otherwise the text stays copied and nothing is typed.
     bool back = !copyOnly && IsWindow(g_previous) && SetForegroundWindow(g_previous);
@@ -667,6 +684,7 @@ static void appsDescribe(const Row& row, RowView& view) {
     }
     case Row::Kind::Clip:
     case Row::Kind::Window:
+    case Row::Kind::Emoji:
         break;
     }
 }
@@ -779,6 +797,7 @@ static void appsActivate(const Row& row, bool) {
     }
     case Row::Kind::Clip:
     case Row::Kind::Window:
+    case Row::Kind::Emoji:
         break;
     case Row::Kind::Quicklink: {
         const QuicklinkItem& q = g_quicklinks[row.index];
@@ -928,6 +947,36 @@ static HBITMAP bitmapFromIcon(HICON icon) {
     return bmp;
 }
 
+static void emojiCompute(const std::wstring& trimmed, const match::SearchText& query, std::vector<Row>& out) {
+    if (trimmed.empty()) {
+        auto recent = emoji::recent(g_visits, now());
+        for (uint32_t i : recent) out.push_back({Row::Kind::Emoji, (int)i});
+        for (uint32_t i = 0; i < emoji::count(); ++i)
+            if (std::find(recent.begin(), recent.end(), i) == recent.end()) out.push_back({Row::Kind::Emoji, (int)i});
+        return;
+    }
+    for (const auto& hit : emoji::search(trimmed, query, &g_visits, now()))
+        out.push_back({Row::Kind::Emoji, (int)hit.index});
+}
+
+static void emojiDescribe(const Row& row, RowView& view) {
+    view.title.clear();
+    view.detail.clear();
+    view.icon = nullptr;
+    view.lead = nullptr;
+    if (row.kind != Row::Kind::Emoji || row.index < 0 || row.index >= (int)emoji::count()) return;
+    view.title = emoji::displayName((uint32_t)row.index);
+    view.detail = L"Emoji";
+    view.lead = emoji::at((uint32_t)row.index).glyph;
+}
+
+static void emojiActivate(const Row& row, bool alternate) {
+    if (row.kind != Row::Kind::Emoji || row.index < 0 || row.index >= (int)emoji::count()) return;
+    uint32_t i = (uint32_t)row.index;
+    recordVisit(emoji::id(i));
+    pasteText(emoji::at(i).glyph, alternate);
+}
+
 static void windowCompute(const std::wstring& trimmed, const match::SearchText& query, std::vector<Row>& out) {
     if (trimmed.empty()) refreshWindows();  // one sweep per open; EnumWindows order is the recency order
     auto found = windowlist::search(g_windows, query);
@@ -1023,6 +1072,7 @@ static void actionsMenu() {
     case Row::Kind::Quicklink: target.kind = actions::Kind::ClipboardCommand; break;  // Open only
     case Row::Kind::Custom: target.kind = actions::Kind::ClipboardCommand; break;
     case Row::Kind::Window: target.kind = actions::Kind::Window; break;
+    case Row::Kind::Emoji: target.kind = actions::Kind::Emoji; break;
     case Row::Kind::Clip:
         target.kind = actions::Kind::Clip;
         target.pinned = g_clips.entries[row.index].isPinned();
