@@ -42,6 +42,7 @@
 #include "dictationui.h"
 #include "hotkey.h"
 #include "listview.h"
+#include "listeditorsui.h"
 #include "match.h"
 #include "mcp.h"
 #include "menuautomation.h"
@@ -267,6 +268,10 @@ static const Command kCommands[] = {
     {L"Open Notes", L"tinycast:notes", match::text(L"Open Notes"), nullptr, [] { notesui::openLast(); }, always},
     {L"New Note", L"tinycast:new-note", match::text(L"New Note"), nullptr, [] { notesui::newNote(); }, always},
     {L"Search Notes", L"tinycast:search-notes", match::text(L"Search Notes"), &kNotesScreen, nullptr, always},
+    {L"Edit Aliases", L"tinycast:edit-aliases", match::text(L"Edit Aliases"), nullptr,
+     [] { listeditors::open(g_wnd, listeditors::Tab::Aliases); }, always},
+    {L"Edit Quicklinks", L"tinycast:edit-quicklinks", match::text(L"Edit Quicklinks"), nullptr,
+     [] { listeditors::open(g_wnd, listeditors::Tab::Quicklinks); }, always},
     {L"Quick AI", L"tinycast:quick-ai", match::text(L"Quick AI"), &kQuickAIScreen, nullptr, aiEnabled},
     {L"AI Chat", L"tinycast:ai-chat", match::text(L"AI Chat"), nullptr, [] { aiui::open(); }, aiEnabled},
     {L"Set AI API Key", L"tinycast:set-ai-api-key", match::text(L"Set AI API Key"), nullptr, [] { aiui::promptApiKey(); }, aiEnabled},
@@ -4009,6 +4014,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         g_notesLastPath = dir + L"\\notes-last.txt";
         notesui::configure(g_notesDir, g_notesLastPath);
         notesui::setSearchHook([] { show(&kNotesScreen, true); });
+        listeditorsui::configure(
+            g_settingsPath, [] { applySettings(); },
+            [] {
+                std::vector<std::wstring> targets = commandIds();
+                for (const App& app : g_apps) {
+                    targets.push_back(app.name);
+                    targets.push_back(app.id);
+                }
+                return targets;
+            });
         g_aiKeysPath = dir + L"\\ai-keys.bin";
         g_aiChatsDir = dir + L"\\chats";
         aiui::configure(g_aiChatsDir, g_aiKeysPath);
