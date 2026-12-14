@@ -12,6 +12,7 @@
 #include <chrono>
 #include <thread>
 #include <unordered_map>
+#include "calc.h"
 #include "hotkey.h"
 #include "match.h"
 #include "ranking.h"
@@ -39,7 +40,8 @@ constexpr COLORREF kBg = RGB(30, 30, 32), kSel = RGB(56, 56, 62), kText = RGB(23
 
 static HWND g_wnd, g_edit;
 static std::vector<App> g_apps;
-static std::vector<int> g_results;  // indices into g_apps, best first
+static std::vector<int> g_results;  // indices into g_apps, best first; -1 is the calculator's answer
+static std::optional<calc::Result> g_answer;
 static int g_sel;
 static UINT g_dpi;
 static HFONT g_barFont, g_rowFont;
@@ -141,10 +143,13 @@ static void refilter() {
     GetWindowTextW(g_edit, buf, 256);
     std::wstring raw = buf;
     size_t start = raw.find_first_not_of(L" \t\r\n"), end = raw.find_last_not_of(L" \t\r\n");
-    auto query = match::text(start == std::wstring::npos ? L"" : raw.substr(start, end - start + 1));
+    std::wstring trimmed = start == std::wstring::npos ? L"" : raw.substr(start, end - start + 1);
+    auto query = match::text(trimmed);
     g_query = query.units;
     g_results.clear();
     g_sel = 0;
+    g_answer = calc::evaluate(trimmed);
+    if (g_answer) g_results.push_back(-1);  // an answer leads, as in Tinycast
     if (!query.units.empty()) {
         double t = now();
         std::vector<std::pair<ranking::Candidate, int>> scored;
@@ -162,7 +167,7 @@ static void refilter() {
         size_t length = query.units.size();
         std::stable_sort(scored.begin(), scored.end(),
                          [&](auto& a, auto& b) { return ranking::compare(a.first, b.first, length) < 0; });
-        for (int i = 0; i < (int)scored.size() && i < kMaxRows; ++i) g_results.push_back(scored[i].second);
+        for (int i = 0; i < (int)scored.size() && g_results.size() < kMaxRows; ++i) g_results.push_back(scored[i].second);
     }
     layout();
 }
@@ -188,8 +193,27 @@ static void show() {
     startIndexing();  // picks up apps installed since the last show
 }
 
+static void copyText(const std::wstring& text) {
+    if (!OpenClipboard(g_wnd)) return;
+    EmptyClipboard();
+    size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+        if (void* p = GlobalLock(mem)) {
+            memcpy(p, text.c_str(), bytes);
+            GlobalUnlock(mem);
+        }
+        if (!SetClipboardData(CF_UNICODETEXT, mem)) GlobalFree(mem);
+    }
+    CloseClipboard();
+}
+
 static void launch(int row) {
     if (row < 0 || row >= (int)g_results.size()) return;
+    if (g_results[row] < 0) {  // the answer: copied ungrouped, so it pastes back as a number
+        copyText(g_answer->copy);
+        hide();
+        return;
+    }
     const App& app = g_apps[g_results[row]];
     ShellExecuteW(nullptr, nullptr, (L"shell:AppsFolder\\" + app.id).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
     ranking::visit(g_visits, app.id, g_query, now());
@@ -242,13 +266,24 @@ static void paint(HDC dc, const RECT& rc) {
     SetBkMode(dc, TRANSPARENT);
     HDC iconDc = CreateCompatibleDC(dc);
     for (int i = 0; i < (int)g_results.size(); ++i) {
-        const App& app = g_apps[g_results[i]];
         int top = S(kBar) + S(kPad) + i * S(kRow);
         if (i == g_sel) {
             SelectObject(dc, sel);
             SelectObject(dc, selPen);
             RoundRect(dc, S(kPad), top, rc.right - S(kPad), top + S(kRow), S(10), S(10));
         }
+        RECT name{S(56), top, rc.right - S(120), top + S(kRow)}, kind{rc.right - S(120), top, rc.right - S(20), top + S(kRow)};
+        if (g_results[i] < 0) {
+            SetTextColor(dc, kSub);
+            RECT equals{S(20), top, S(56), top + S(kRow)};
+            DrawTextW(dc, L"=", -1, &equals, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            SetTextColor(dc, kText);
+            DrawTextW(dc, g_answer->display.c_str(), -1, &name, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            SetTextColor(dc, kSub);
+            DrawTextW(dc, L"Copy answer", -1, &kind, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+            continue;
+        }
+        const App& app = g_apps[g_results[i]];
         if (HBITMAP icon = iconFor(app.id)) {
             BITMAP bm;
             GetObjectW(icon, sizeof bm, &bm);
@@ -258,10 +293,8 @@ static void paint(HDC dc, const RECT& rc) {
                        bm.bmHeight, blend);
             SelectObject(iconDc, old);
         }
-        RECT name{S(56), top, rc.right - S(120), top + S(kRow)};
         SetTextColor(dc, kText);
         DrawTextW(dc, app.name.c_str(), -1, &name, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-        RECT kind{rc.right - S(120), top, rc.right - S(20), top + S(kRow)};
         SetTextColor(dc, kSub);
         DrawTextW(dc, L"Application", -1, &kind, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
     }

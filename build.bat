@@ -13,5 +13,7 @@ cl %FLAGS% /Fe:build\ranking_test.exe tests\ranking_test.cpp || exit /b 1
 build\ranking_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\hotkey_test.exe tests\hotkey_test.cpp || exit /b 1
 build\hotkey_test.exe || exit /b 1
+cl %FLAGS% /Fe:build\calc_test.exe tests\calc_test.cpp || exit /b 1
+build\calc_test.exe || exit /b 1
 cl %FLAGS% /O1 /Fe:build\tinycast.exe src\main.cpp /link /SUBSYSTEM:WINDOWS || exit /b 1
 echo Built build\tinycast.exe
