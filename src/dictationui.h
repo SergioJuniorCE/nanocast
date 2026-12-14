@@ -153,6 +153,9 @@ private:
             break;
         case WM_CHAR:
             return 0;  // keep Enter and Esc from beeping
+        case WM_CLOSE:
+            if (self && self->onCancel_) self->onCancel_();
+            return 0;
         case WM_NCDESTROY:
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             if (self) {
