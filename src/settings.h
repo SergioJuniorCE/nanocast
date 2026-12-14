@@ -136,7 +136,10 @@ inline std::wstring apply(const std::wstring& existing, const Values& original, 
         changed = true;
     }
     setText(L"AI", L"model", before.aiModel, after.aiModel);
-    setText(L"AI", L"baseUrl", before.aiBaseUrl, after.aiBaseUrl);
+    const wchar_t* baseKey = !lookup(existing, L"AI", L"baseUrl") && lookup(existing, L"AI", L"base_url")
+                                 ? L"base_url"
+                                 : L"baseUrl";
+    setText(L"AI", baseKey, before.aiBaseUrl, after.aiBaseUrl);
     return changed ? backup::joinIniLines(lines) : existing;
 }
 

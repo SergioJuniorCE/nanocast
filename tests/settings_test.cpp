@@ -87,6 +87,17 @@ int main() {
            reread.aiBaseUrl.empty());
     assert(reread.dictationLanguage == L"fr-FR" && !reread.syncEnabled);
 
+    // A legacy base_url key is updated in place instead of creating a second key with the same meaning.
+    settings::Values legacy = settings::load(L"[AI]\r\nbase_url=https://old.example/v1\r\n");
+    assert(legacy.aiBaseUrl == L"https://old.example/v1");
+    settings::Values legacyNext = legacy;
+    legacyNext.aiBaseUrl = L"https://new.example/v1";
+    changed = false;
+    std::wstring legacyText = settings::apply(L"[AI]\r\nbase_url=https://old.example/v1\r\n", legacy, legacyNext,
+                                              changed);
+    assert(changed && has(legacyText, L"base_url=https://new.example/v1\r\n"));
+    assert(!has(legacyText, L"baseUrl="));
+
     // Missing sections are appended without touching what was there.
     settings::Values empty = settings::load(L"; only comment\r\n");
     settings::Values setFromEmpty = empty;
