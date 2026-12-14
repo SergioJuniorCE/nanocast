@@ -39,6 +39,7 @@
 #include "hotkey.h"
 #include "listview.h"
 #include "match.h"
+#include "mcp.h"
 #include "menuautomation.h"
 #include "menusearch.h"
 #include "notes.h"
@@ -76,7 +77,7 @@ struct App {
 };
 
 struct Row {
-    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji, File, Snippet, Layout, Menu, Calendar, Note, Dictionary, ExtensionCommand, Extension, QuickAI } kind;
+    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji, File, Snippet, Layout, Menu, Calendar, Note, Dictionary, ExtensionCommand, Extension, QuickAI, Mcp } kind;
     int index;
     std::wstring argument;  // quicklink argument typed after its name
 };
@@ -108,7 +109,8 @@ struct Command {
 constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2, WM_FILES_DONE = WM_APP + 3,
                WM_UPDATE_CHECKED = WM_APP + 4, WM_UPDATE_INSTALLED = WM_APP + 5,
                WM_MENU_DONE = WM_APP + 6, WM_CALENDAR_DONE = WM_APP + 7, WM_EXT_EVENT = WM_APP + 8,
-               WM_QUICK_DONE = WM_APP + 9, WM_AI_DELTA = WM_APP + 10, WM_AI_DONE = WM_APP + 11;
+               WM_QUICK_DONE = WM_APP + 9, WM_AI_DELTA = WM_APP + 10, WM_AI_DONE = WM_APP + 11,
+               WM_MCP_DONE = WM_APP + 12;
 constexpr ULONG_PTR kLinkCopyData = 0x544C4E4B;  // "TLNK"
 constexpr int kWidth = 680, kBar = 56, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24, kMaxAppRows = 50;
 constexpr int kScrollRows = 3;
@@ -181,6 +183,11 @@ static void dictionaryActivate(const Row&, bool);
 static const Screen kDictionaryScreen{L"Define a word...", dictionaryCompute, dictionaryDescribe, dictionaryActivate};
 static const Screen kExtensionScreen{L"Search...", extensionCompute, extensionDescribe, extensionActivate};
 static void runQuickAction(quickactions::Id id);
+static void mcpCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
+static void mcpDescribe(const Row&, RowView&);
+static void mcpActivate(const Row&, bool);
+static void clearMcp();
+static const Screen kMcpScreen{L"Search MCP...", mcpCompute, mcpDescribe, mcpActivate};
 
 static HWND g_wnd, g_edit;
 static std::vector<App> g_apps;
@@ -194,6 +201,8 @@ static bool quickEnabled() { return g_quickActionsOn; }
 static bool cameraEnabled() { return g_cameraOn; }
 static bool g_aiOn;
 static bool aiEnabled() { return g_aiOn; }
+static bool g_mcpOn;
+static bool mcpEnabled() { return g_mcpOn; }
 static void checkForUpdates();
 static const Command kCommands[] = {
     {L"Clipboard History", L"tinycast:clipboard", match::text(L"Clipboard History"), &kClipboardScreen, nullptr, clipsEnabled},
@@ -247,6 +256,7 @@ static const Command kCommands[] = {
     {L"AI Chat", L"tinycast:ai-chat", match::text(L"AI Chat"), nullptr, [] { aiui::open(); }, aiEnabled},
     {L"Set AI API Key", L"tinycast:set-ai-api-key", match::text(L"Set AI API Key"), nullptr, [] { aiui::promptApiKey(); }, aiEnabled},
     {L"Define Word", L"tinycast:define-word", match::text(L"Define Word"), &kDictionaryScreen, nullptr, always},
+    {L"MCP Servers", L"tinycast:mcp", match::text(L"MCP Servers"), &kMcpScreen, nullptr, mcpEnabled},
     {L"Export Backup", L"tinycast:export-backup", match::text(L"Export Backup"), nullptr, exportBackup, always},
     {L"Restore Backup", L"tinycast:restore-backup", match::text(L"Restore Backup"), nullptr, restoreBackup, always},
     {L"Fix Grammar", L"tinycast:fix-grammar", match::text(L"Fix Grammar"), nullptr, [] { runQuickAction(quickactions::Id::FixGrammar); }, quickEnabled},
@@ -289,6 +299,19 @@ static snippets::KeywordMatcher g_snippetKeywords;
 static dictionary::MappedFile g_dictionary;
 static std::wstring g_dictionaryWord;
 static uint32_t g_dictionaryEntry = 0;
+struct McpConnectDone {
+    uint64_t generation = 0;
+    std::unique_ptr<mcp::Client> client;
+    std::vector<mcp::Tool> tools;
+    std::wstring error;
+};
+static std::vector<mcp::Server> g_mcpServers;
+static std::vector<mcp::Tool> g_mcpTools;
+static std::unique_ptr<mcp::Client> g_mcpClient;
+static int g_mcpSelected = -1;
+static bool g_mcpConnecting, g_mcpToolsView;
+static std::wstring g_mcpError;
+static std::atomic<uint64_t> g_mcpGeneration{0};
 static HHOOK g_snippetKeyHook, g_snippetMouseHook;
 static HWND g_snippetTarget, g_snippetLastForeground, g_snippetLastFocus;
 static int g_snippetPending = -1;
@@ -531,6 +554,7 @@ static void hide() {
     quickai::reset(g_quickAI);
     clearFileIcons();
     unloadDictionary();
+    clearMcp();
     ShowWindow(g_wnd, SW_HIDE);
     clearWindowSnapshot();  // the snapshot lives only while the palette shows
     std::vector<layouts::Entry>().swap(g_layoutDraft.entries);
@@ -555,6 +579,10 @@ static void enterScreen(const Screen* screen) {
     if (screen != &kNotesScreen) std::vector<notes::Summary>().swap(g_noteRows);
     if (screen == &kDictionaryScreen) loadDictionary();
     else unloadDictionary();
+    if (screen == &kMcpScreen) {
+        clearMcp();
+        g_mcpServers = mcp::loadServers();
+    } else clearMcp();
     g_switchingScreen = true;
     SendMessageW(g_edit, EM_SETCUEBANNER, TRUE, (LPARAM)screen->cue);
     SetWindowTextW(g_edit, L"");
@@ -1303,6 +1331,7 @@ static void appsDescribe(const Row& row, RowView& view) {
     case Row::Kind::Note:
     case Row::Kind::Dictionary:
     case Row::Kind::Extension:
+    case Row::Kind::Mcp:
         break;
     }
 }
@@ -1423,6 +1452,7 @@ static void appsActivate(const Row& row, bool) {
             std::wstring question = row.argument;
             startQuickAI(question);
         }
+    case Row::Kind::Mcp:
         break;
     case Row::Kind::Quicklink: {
         const QuicklinkItem& q = g_quicklinks[row.index];
@@ -2219,6 +2249,110 @@ static void extensionActivate(const Row& row, bool) {
     g_ext.host.send(extensions::requestAction(action->handler));
 }
 
+constexpr int kMcpHint = -1;
+
+static bool mcpContains(const std::wstring& haystack, const std::wstring& needle) {
+    if (needle.empty()) return true;
+    size_t n = needle.size();
+    if (haystack.size() < n) return false;
+    for (size_t i = 0; i + n <= haystack.size(); ++i) {
+        size_t k = 0;
+        while (k < n && towlower(haystack[i + k]) == towlower(needle[k])) ++k;
+        if (k == n) return true;
+    }
+    return false;
+}
+
+static void clearMcp() {
+    g_mcpGeneration.fetch_add(1);
+    g_mcpClient.reset();
+    std::vector<mcp::Tool>().swap(g_mcpTools);
+    std::vector<mcp::Server>().swap(g_mcpServers);
+    g_mcpSelected = -1;
+    g_mcpConnecting = false;
+    g_mcpToolsView = false;
+    std::wstring().swap(g_mcpError);
+}
+
+static void mcpCompute(const std::wstring& trimmed, const match::SearchText&, std::vector<Row>& out) {
+    if (g_mcpServers.empty()) {
+        out.push_back({Row::Kind::Mcp, kMcpHint, L"No MCP servers in %APPDATA%\\Tinycast\\mcp.json"});
+        return;
+    }
+    if (g_mcpToolsView) {
+        for (int i = 0; i < (int)g_mcpTools.size(); ++i) {
+            std::wstring name = mcp::toWide(g_mcpTools[i].name);
+            std::wstring description = mcp::toWide(g_mcpTools[i].description);
+            if (mcpContains(name, trimmed) || mcpContains(description, trimmed))
+                out.push_back({Row::Kind::Mcp, i});
+        }
+        if (out.empty()) out.push_back({Row::Kind::Mcp, kMcpHint, trimmed.empty() ? L"No tools" : L"No matching tools"});
+        return;
+    }
+    for (int i = 0; i < (int)g_mcpServers.size(); ++i) {
+        std::wstring name = mcp::toWide(g_mcpServers[i].name);
+        std::wstring summary = mcp::toWide(g_mcpServers[i].summary());
+        if (mcpContains(name, trimmed) || mcpContains(summary, trimmed)) out.push_back({Row::Kind::Mcp, i});
+    }
+    if (out.empty()) out.push_back({Row::Kind::Mcp, kMcpHint, L"No matching servers"});
+}
+
+static void mcpDescribe(const Row& row, RowView& view) {
+    view.title.clear();
+    view.detail.clear();
+    view.sub.clear();
+    view.icon = nullptr;
+    view.lead = nullptr;
+    if (row.kind != Row::Kind::Mcp) return;
+    if (row.index < 0) {
+        view.title = row.argument;
+        return;
+    }
+    if (g_mcpToolsView) {
+        if (row.index >= (int)g_mcpTools.size()) return;
+        const mcp::Tool& tool = g_mcpTools[row.index];
+        view.title = mcp::toWide(tool.name);
+        view.sub = mcp::toWide(tool.description);
+        return;
+    }
+    if (row.index >= (int)g_mcpServers.size()) return;
+    const mcp::Server& server = g_mcpServers[row.index];
+    view.title = mcp::toWide(server.name);
+    view.sub = mcp::toWide(server.summary());
+    if (!server.enabled) {
+        view.detail = L"Disabled";
+    } else if (row.index == g_mcpSelected) {
+        if (g_mcpConnecting) view.detail = L"Connecting...";
+        else if (g_mcpClient) view.detail = std::to_wstring(g_mcpTools.size()) + L" tools";
+        else if (!g_mcpError.empty()) view.detail = L"Failed: " + g_mcpError;
+        else view.detail = L"Stopped";
+    } else {
+        view.detail = L"Stopped";
+    }
+}
+
+static void mcpActivate(const Row& row, bool) {
+    if (row.kind != Row::Kind::Mcp || row.index < 0 || g_mcpToolsView || g_mcpConnecting) return;
+    if (row.index >= (int)g_mcpServers.size() || !g_mcpServers[row.index].enabled) return;
+    int index = row.index;
+    mcp::Server server = g_mcpServers[index];
+    g_mcpSelected = index;
+    g_mcpConnecting = true;
+    std::wstring().swap(g_mcpError);
+    uint64_t generation = g_mcpGeneration.fetch_add(1) + 1;
+    std::thread([server = std::move(server), generation] {
+        auto* done = new McpConnectDone;
+        done->generation = generation;
+        auto client = std::make_unique<mcp::Client>(server);
+        if (client->connect(done->error)) {
+            done->tools = client->listTools(done->error);
+            if (done->error.empty()) done->client = std::move(client);
+        }
+        if (g_mcpGeneration.load() != generation || !PostMessageW(g_wnd, WM_MCP_DONE, 0, (LPARAM)done)) delete done;
+    }).detach();
+    refilter();
+}
+
 static void selectRow(int row) {
     g_sel = row;
     g_scroll = listview::reveal(g_scroll, g_sel, (int)g_rows.size(), kMaxRows);
@@ -2271,6 +2405,7 @@ static void actionsMenu() {
     target.row = g_sel;
     std::wstring noteText;
     std::wstring dictionaryDefinition;
+    std::wstring toolName;
     switch (row.kind) {
     case Row::Kind::App:
         target.kind = actions::Kind::App;
@@ -2326,6 +2461,13 @@ static void actionsMenu() {
         target.kind = actions::Kind::Dictionary;
         target.word = &g_dictionaryWord;
         target.definition = &dictionaryDefinition;
+        break;
+    }
+    case Row::Kind::Mcp: {
+        if (!g_mcpToolsView || row.index < 0 || row.index >= (int)g_mcpTools.size()) return;
+        toolName = mcp::toWide(g_mcpTools[row.index].name);
+        target.kind = actions::Kind::McpTool;
+        target.toolName = &toolName;
         break;
     }
     case Row::Kind::Clip:
@@ -2961,6 +3103,11 @@ static void applySettings() {
     ai::loadStoredKey(g_aiKeysPath);
     g_aiOn = ai::currentConfig().enabled;
     g_quickTransform = g_aiOn ? &quickTransformAi : nullptr;
+    g_mcpOn = mcp::enabledFromSection(settingSection(L"MCP"));
+    if (!g_mcpOn) {
+        clearMcp();
+        if (IsWindowVisible(g_wnd) && !g_screens.empty() && g_screens.back() == &kMcpScreen) hide();
+    }
     KillTimer(g_wnd, kUpdateTimer);
     if (g_checkUpdates) {
         SetTimer(g_wnd, kUpdateTimer, 3600000, nullptr);
@@ -3413,6 +3560,26 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     }
+    case WM_MCP_DONE: {
+        auto* done = (McpConnectDone*)l;
+        if (done->generation == g_mcpGeneration.load() && !g_screens.empty() &&
+            g_screens.back() == &kMcpScreen) {
+            g_mcpConnecting = false;
+            if (done->client) {
+                g_mcpClient = std::move(done->client);
+                g_mcpTools = std::move(done->tools);
+                g_mcpToolsView = true;
+                std::wstring().swap(g_mcpError);
+            } else {
+                g_mcpToolsView = false;
+                g_mcpError = std::move(done->error);
+                if (g_mcpError.empty()) g_mcpError = L"The server could not connect.";
+            }
+            if (IsWindowVisible(h)) refilter();
+        }
+        delete done;  // closes a connection whose screen already closed
+        return 0;
+    }
     case WM_TRAY:
         if (l == WM_LBUTTONUP) show(&kAppsScreen, false);
         if (l == WM_RBUTTONUP) {
@@ -3483,6 +3650,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         finishClipboardRestore();
         saveClips();  // a copy from the last two seconds is still only in memory
         notesui::flush();
+        clearMcp();
         trayIcon(NIM_DELETE);
         PostQuitMessage(0);
         return 0;
@@ -3609,7 +3777,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                   "; enabled=0\n"
                   "; provider=openai-compatible\n"
                   "; model=gpt-4o-mini\n"
-                  "; baseUrl=https://api.openai.com/v1\n",
+                  "; baseUrl=https://api.openai.com/v1\n"
+                  "\n"
+                  "; MCP servers: %APPDATA%\\Tinycast\\mcp.json (Claude Desktop's mcpServers format).\n"
+                  "; 1 turns on the MCP Servers command (off by default). Servers run only when you connect one.\n"
+                  "[MCP]\n"
+                  "; enabled=1\n",
                   f);
             fclose(f);
         }

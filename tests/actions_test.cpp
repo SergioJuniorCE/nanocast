@@ -39,6 +39,7 @@ int main() {
     checkList(itemsFor(Kind::Layout), {Id::DeleteLayout}, 1);
     checkList(itemsFor(Kind::Note), {Id::Open, Id::CopyContents, Id::DeleteNote}, 3);
     checkList(itemsFor(Kind::Dictionary), {Id::CopyWord, Id::CopyDefinition}, 2);
+    checkList(itemsFor(Kind::McpTool), {Id::CopyToolName}, 1);
     checkList(itemsFor(Kind::Clip), {Id::Paste, Id::Copy, Id::TogglePin, Id::DeleteEntry}, 4);
     checkList(itemsFor(Kind::Clip, false, false, true), {Id::Paste, Id::Copy, Id::TogglePin, Id::DeleteEntry}, 4);
     checkList(itemsFor(Kind::Calendar, false, false, false, true), {Id::JoinMeeting, Id::CopyMeetingLink}, 2);

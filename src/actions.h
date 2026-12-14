@@ -15,12 +15,12 @@
 
 namespace actions {
 
-enum class Kind { App, Answer, ClipboardCommand, Clip, Window, Emoji, File, Layout, Calendar, Note, Dictionary };
+enum class Kind { App, Answer, ClipboardCommand, Clip, Window, Emoji, File, Layout, Calendar, Note, Dictionary, McpTool };
 enum class Id {
     Open, RunAsAdmin, OpenFileLocation, CopyName, CopyAppId, Uninstall,
     CopyAnswer, CopyAnswerGrouped, Paste, Copy, DeleteEntry, TogglePin, CopyPath,
     CloseWindow, MinimizeWindow, DeleteLayout, JoinMeeting, CopyMeetingLink, CopyContents, DeleteNote, CopyWord,
-    CopyDefinition,
+    CopyDefinition, CopyToolName,
 };
 
 struct Item {
@@ -41,6 +41,7 @@ struct Target {
     const std::wstring* noteText = nullptr;
     const std::wstring* word = nullptr;
     const std::wstring* definition = nullptr;
+    const std::wstring* toolName = nullptr;
 };
 
 struct Handlers {
@@ -110,6 +111,9 @@ inline std::vector<Item> itemsFor(Kind kind, bool runAsAdministrator = false, bo
     case Kind::Dictionary:
         out.push_back({Id::CopyWord, L"Copy &word"});
         out.push_back({Id::CopyDefinition, L"Copy &definition"});
+        break;
+    case Kind::McpTool:
+        out.push_back({Id::CopyToolName, L"Copy tool &name"});
         break;
     }
     return out;
@@ -391,6 +395,11 @@ inline void show(HWND owner, POINT at, const Target& target, const Handlers& han
         break;
     case Id::CopyDefinition:
         if (target.definition) handlers.copyText(handlers.ctx, *target.definition);
+        if (handlers.dismiss) handlers.dismiss(handlers.ctx);
+        else ShowWindow(owner, SW_HIDE);
+        break;
+    case Id::CopyToolName:
+        if (target.toolName) handlers.copyText(handlers.ctx, *target.toolName);
         if (handlers.dismiss) handlers.dismiss(handlers.ctx);
         else ShowWindow(owner, SW_HIDE);
         break;
