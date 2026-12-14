@@ -894,6 +894,19 @@ inline std::vector<Server> loadConfigFile(const std::wstring& path) {
     return parseConfig(text);
 }
 
+// The only place Tinycast reads server definitions: the user's own %APPDATA%\Tinycast\mcp.json.
+inline std::wstring configPath() {
+    wchar_t appData[MAX_PATH] = L"";
+    DWORD n = GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return {};
+    return std::wstring(appData) + L"\\Tinycast\\mcp.json";
+}
+
+inline std::vector<Server> loadServers() {
+    std::wstring path = configPath();
+    return path.empty() ? std::vector<Server>{} : loadConfigFile(path);
+}
+
 // ---- Win32 transports ----
 
 inline std::wstring quoteArg(const std::wstring& arg) {
@@ -1136,7 +1149,7 @@ inline bool Client::startStdio(std::wstring& error) {
                   UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit, sizeof inherit, nullptr,
                                             nullptr);
     STARTUPINFOEXW si{};
-    si.StartupInfo.cb = sizeof si;
+    si.StartupInfo.cb = attrOk ? (DWORD)sizeof si : (DWORD)sizeof(STARTUPINFOW);
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     si.StartupInfo.hStdInput = inRead;
     si.StartupInfo.hStdOutput = outWrite;
@@ -1146,7 +1159,7 @@ inline bool Client::startStdio(std::wstring& error) {
     std::wstring envBlock = detail::environmentBlock(server_.env);
     wchar_t profile[MAX_PATH] = L"";
     GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH);
-    DWORD flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+    DWORD flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | (attrOk ? EXTENDED_STARTUPINFO_PRESENT : 0);
     bool ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, flags, envBlock.empty() ? nullptr : envBlock.data(),
                              *profile ? profile : nullptr, &si.StartupInfo, &pi);
     DWORD launchError = GetLastError();
@@ -1267,10 +1280,6 @@ inline bool Client::requestStdio(const std::string& body, int timeoutSeconds, Js
         }
         if (GetTickCount64() >= deadline) {
             error = L"The server did not respond in time.";
-            return false;
-        }
-        if (process_ && WaitForSingleObject(process_, 0) == WAIT_OBJECT_0) {
-            error = exitedMessage();
             return false;
         }
         Sleep(5);
