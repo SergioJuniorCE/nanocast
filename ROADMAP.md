@@ -6,7 +6,7 @@ Goal: everything a Raycast user reaches for daily, at a fraction of Raycast's me
 
 ## Rules every feature follows
 
-1. **Memory budget.** Idle with every Phase 1 feature on: **at most 8 MB private** (today: about 5.5 MB).
+1. **Memory budget.** Idle with every Phase 1 feature on: **at most 8 MB private** (today, with all of Phase 1: about 5.2 MB).
    Measure before and after every feature and put the numbers in its commit.
 2. **Nothing heavy stays resident.** A feature that needs more than about 1 MB loads when it is used and
    frees that memory when its screen closes. Runtimes (JavaScript, AI clients, speech models) run in a
@@ -30,41 +30,27 @@ column is the size of the Swift feature folder, as a rough guide to the work.
 | Usage ranking | `LauncherRankingStore` + `LauncherOrder` port |
 | Start at login | HKCU Run key; respects the Startup page in Settings |
 | Settings file + hotkey | `settings.ini`, reloaded from the tray menu |
-| Calculator (arithmetic) | Upstream's arithmetic core; units, currency and dates not yet ported |
-| Clipboard history (text) | Encrypted store; honors privacy flags; pastes into the previous app |
-
-## Phase 0: groundwork (do first, since most features need it)
-
-| Item | Why | Effort |
-|---|---|---|
-| **Command registry** | Turns built-in commands into launcher rows with ranking, so a feature doesn't need its own `kXxxRow` constant like Clipboard History has today | M |
-| **Screens** | Generalizes today's Apps/Clipboard modes: a stack of screens, each with its own search, rows, Enter action and Esc to go back | M |
-| **Scrolling list** | Today the list stops at 8 rows. History, files and emoji need more | S |
-| **Actions menu (Ctrl+K)** | Upstream's second actions per row: copy path, run as admin, open the file location, pin, delete | M |
-| **Per-command hotkeys** | `[Hotkeys]` section in `settings.ini`, using `hotkey.h` as is | S |
-| **Aliases and favorites** | Upstream's launcher has both. `LauncherOrder` already has room for the alias rules | S |
-| **App icon resource** | Replace the stock tray icon; an `.rc` file | S |
-| **Release build** | Version resource, GitHub release with a zip, optional signing | S |
+| Calculator | Arithmetic, units, dates, durations and time zones (Windows time zone data); currency not yet ported |
+| Clipboard history | Text, images (encrypted PNG on disk), files and pins; honors privacy flags; pastes into the previous app |
+| Phase 0 | Screens, scrolling list, command registry, Ctrl+K actions, per-command hotkeys, aliases, favorites, icon, release workflow |
+| Window management | Halves, quarters, thirds, maximize, center, reasonable size, next/previous display, restore |
+| Snippets | `snippets.ini`, placeholders, `{cursor}`; keyword expansion off by default (password fields detected only in Win32 edit controls) |
+| System commands | Lock, sleep, hibernate, shut down, restart, sign out, empty Recycle Bin, show desktop, volume, mute, dark mode, display off |
+| Quicklinks and custom commands | `[Quicklinks]` and `[Commands]` with a typed argument; a scripts folder |
+| File search | Windows Search index, queried on a background thread |
+| Window switcher | Alt+Tab rules, close and minimize from Ctrl+K |
+| Emoji picker | Static table in the exe (monochrome under GDI) |
+| Deeplinks | `tinycast://commands/...`, `open?query=`, `apps/...`; links cannot run `[Commands]` |
+| Uninstall app | Ctrl+K: the app's uninstaller, or Settings for Store apps |
 
 ## Phase 1: daily-driver parity
 
-In the order a Raycast switcher misses them.
+Everything but currency is done (see Done above). Left over:
 
 | Feature | Upstream | Windows approach | Memory note | Effort |
 |---|---|---|---|---|
-| **Window management** | 9.3k | `SetWindowPos` on the foreground window with monitor work areas; port the 39 commands (halves, thirds, quarters, maximize, center, move to display) and custom sizes. DPI-aware, and handles the invisible resize borders `DwmGetWindowAttribute` reports | Stateless | L |
-| **Snippets** | 4.0k | Markdown files under `%APPDATA%\Tinycast\snippets`; insert via the clipboard and Ctrl+V (`useClip` already does this). Keyword expansion needs a low-level keyboard hook, which is off by default and stops recording in password fields (secure-input check) | Hook adds ~0; snippets loaded on demand | L |
-| **System commands** | 1.1k | Lock, sleep, restart, shut down, sign out, empty Recycle Bin, toggle dark mode, volume and mute, eject. All are one Win32 or Shell call each | None | S |
-| **Quicklinks** | 2.6k | URL templates with `{query}`, `{clipboard}` and date placeholders, opened with `ShellExecute`; stored in a `.ini` or `.tsv` file | Tiny | M |
-| **File search** | 3.8k | **Windows Search index** (`ISearchFolderItemFactory` / OLE DB `SystemIndex`), not upstream's own crawler: that would mean keeping a filename index in memory. Optional Everything SDK when installed | Queried per keystroke, nothing kept | M |
-| **Window switcher** | 0.6k | `EnumWindows` + `DwmGetWindowAttribute(CLOAKED)` filter, ranked by the matcher; activate with `SetForegroundWindow` | Snapshot per open | S |
-| **Custom commands** | 2.7k | A name and a command line, run through `CreateProcess`, with an optional "show output" screen | Tiny | M |
-| **Clipboard: images, files, pins** | rest of 4.5k | `CF_DIB` saved as PNG through WIC, `CF_HDROP` paths, pinned entries, Ctrl+1–0 for pins; thumbnails decoded only for visible rows | Images on disk, never in RAM | M |
-| **Calculator: units and dates** | rest of 10.3k | Port `CalcUnits`, `CalcUnitCatalog`, `CalcDateTime`, `CalcTimeZone` (Windows time zones through ICU in `icu.dll`) | Tables are static data | L |
 | **Calculator: currency** | 0.6k | Daily rates over WinHTTP, cached on disk; off until a currency is typed | One HTTP fetch a day | S |
-| **Emoji picker** | 3.5k | Port the catalog and keyword packs; grid screen; frequently used first | Catalog loaded on open, freed on close | M |
-| **Deeplinks** | 0.8k | Register a `tinycast://` URL protocol in HKCU; route to commands and screens | None | S |
-| **Uninstall app** | 1.4k | Ctrl+K action that runs the app's `UninstallString` (registry) or the `Remove-AppxPackage` equivalent for Store apps; leftover-file cleanup is optional and asks first | None | M |
+| **Follow-ups** | | Color emoji (DirectWrite), clipboard thumbnails, Ctrl+1–0 for pins, UI Automation password check for snippet keywords, custom window sizes, script output screen | | M |
 
 ## Phase 2: the rest of Tinycast's everyday set
 
@@ -103,10 +89,8 @@ measured against the budget before it ships.
   extra settings for their own sake, imports from other launchers besides Raycast v2.
 - **A UI framework or runtime in the main process.** That is the reason this port exists.
 
-## Suggested next five
+## Suggested next
 
-1. Phase 0: screens, scrolling list, command registry. Everything after builds on them.
-2. Window management.
-3. Snippets, including keyword expansion.
-4. System commands and the window switcher, which are small and used every day.
-5. File search through the Windows Search index.
+1. Calculator currency (Phase 1 leftover).
+2. Try Phase 1 on a real desktop: paste targets, keyword expansion, Ctrl+K menus, window layouts.
+3. Phase 2, starting with notes and Raycast import.

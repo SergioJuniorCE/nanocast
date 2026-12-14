@@ -21,6 +21,8 @@ cl %FLAGS% /Fe:build\units_test.exe tests\units_test.cpp || exit /b 1
 build\units_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\snippets_test.exe tests\snippets_test.cpp || exit /b 1
 build\snippets_test.exe || exit /b 1
+cl %FLAGS% /Fe:build\dates_test.exe tests\dates_test.cpp || exit /b 1
+build\dates_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\clipboard_test.exe tests\clipboard_test.cpp || exit /b 1
 build\clipboard_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\listview_test.exe tests\listview_test.cpp || exit /b 1

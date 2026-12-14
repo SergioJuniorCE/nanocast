@@ -25,6 +25,7 @@
 #include "clipimage.h"
 #include "deeplink.h"
 #include "emoji.h"
+#include "dates.h"
 #include "hotkey.h"
 #include "listview.h"
 #include "match.h"
@@ -694,7 +695,8 @@ static void pasteCopied(bool copyOnly) {
 }
 
 static void appsCompute(const std::wstring& trimmed, const match::SearchText& query, std::vector<Row>& out) {
-    g_answer = calc::evaluate(trimmed);
+    g_answer = dates::evaluate(trimmed);
+    if (!g_answer) g_answer = calc::evaluate(trimmed);
     if (g_answer) out.push_back({Row::Kind::Answer, 0});  // an answer leads, as in Tinycast
     // Aliases and favorites name an app or command; resolved every pass, since g_apps is replaced in the background.
     auto resolveRow = [](const std::wstring& target) -> std::optional<Row> {
