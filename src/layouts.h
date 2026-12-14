@@ -4,10 +4,14 @@
 // shortcut: at most 64 windows per layout and 128 layouts; raise if anyone needs more.
 #pragma once
 #include <windows.h>
+#include <dwmapi.h>
+#include <propsys.h>
+#include <propkey.h>
 #include <algorithm>
 #include <climits>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <cwctype>
 #include <map>
 #include <set>
@@ -16,6 +20,10 @@
 #include <vector>
 #include "match.h"
 #include "windowlayout.h"
+#include "windowlist.h"
+#pragma comment(lib, "shell32")
+#pragma comment(lib, "propsys")
+#pragma comment(lib, "ole32")
 
 namespace layouts {
 
@@ -481,6 +489,183 @@ inline std::vector<int> search(const std::vector<Layout>& all, const std::wstrin
     std::stable_sort(hits.begin(), hits.end(), [](auto& a, auto& b) { return a.first > b.first; });
     for (auto& hit : hits) out.push_back(hit.second);
     return out;
+}
+
+// ---- Win32 glue -------------------------------------------------------------
+
+// shortcut: layouts.ini is capped at 1 MB; move to a streaming format if layouts ever get huge.
+inline std::vector<Layout> load(const std::wstring& path) {
+    if (path.empty()) return {};
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return {};
+    LARGE_INTEGER size{};
+    std::string bytes;
+    DWORD read = 0;
+    if (GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart <= 1 << 20) {
+        bytes.resize((size_t)size.QuadPart);
+        if (!ReadFile(f, bytes.data(), (DWORD)bytes.size(), &read, nullptr)) read = 0;
+    }
+    CloseHandle(f);
+    if (!read) return {};
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), (int)read, nullptr, 0);
+    UINT flags = MB_ERR_INVALID_CHARS;
+    if (n <= 0) {
+        flags = 0;
+        n = MultiByteToWideChar(CP_UTF8, flags, bytes.data(), (int)read, nullptr, 0);
+    }
+    if (n <= 0) return {};
+    std::wstring text((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, flags, bytes.data(), (int)read, text.data(), n);
+    if (!text.empty() && text[0] == 0xFEFF) text.erase(text.begin());
+    return parse(text);
+}
+
+inline bool save(const std::vector<Layout>& all, const std::wstring& path) {
+    if (path.empty()) return false;
+    std::wstring text = write(all);
+    int bytes = WideCharToMultiByte(CP_UTF8, 0, text.data(), (int)text.size(), nullptr, 0, nullptr, nullptr);
+    if (bytes < 0) return false;
+    std::string utf8((size_t)bytes, '\0');
+    if (bytes > 0)
+        WideCharToMultiByte(CP_UTF8, 0, text.data(), (int)text.size(), utf8.data(), bytes, nullptr, nullptr);
+    std::wstring tmp = path + L".tmp";
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, tmp.c_str(), L"wb") != 0 || !f) return false;
+    static const unsigned char bom[] = {0xEF, 0xBB, 0xBF};
+    bool ok = fwrite(bom, 1, sizeof bom, f) == sizeof bom;
+    if (ok && bytes > 0) ok = fwrite(utf8.data(), 1, utf8.size(), f) == utf8.size();
+    ok = fclose(f) == 0 && ok;
+    if (ok) ok = MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+    if (!ok) DeleteFileW(tmp.c_str());
+    return ok;
+}
+
+inline BOOL CALLBACK collectDisplay(HMONITOR monitor, HDC, LPRECT, LPARAM data) {
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof info;
+    if (!GetMonitorInfoW(monitor, reinterpret_cast<MONITORINFO*>(&info))) return TRUE;
+    reinterpret_cast<std::vector<Display>*>(data)->push_back(
+        {info.szDevice, windowlayout::fromRECT(info.rcWork)});
+    return TRUE;
+}
+
+inline std::vector<Display> connectedDisplays() {
+    std::vector<Display> out;
+    EnumDisplayMonitors(nullptr, nullptr, collectDisplay, (LPARAM)&out);
+    return out;
+}
+
+inline std::wstring processPath(DWORD pid) {
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) return L"";
+    wchar_t path[2048];  // shortcut: longer exe paths fall back to an empty path, as windowlist does
+    DWORD size = (DWORD)std::size(path);
+    bool ok = QueryFullProcessImageNameW(proc, 0, path, &size) != 0;
+    CloseHandle(proc);
+    return ok ? std::wstring(path, size) : L"";
+}
+
+inline std::wstring appUserModelId(HWND hwnd) {
+    IPropertyStore* store = nullptr;
+    std::wstring result;
+    if (SUCCEEDED(SHGetPropertyStoreForWindow(hwnd, IID_PPV_ARGS(&store))) && store) {
+        PROPVARIANT value;
+        PropVariantInit(&value);
+        if (SUCCEEDED(store->GetValue(PKEY_AppUserModel_ID, &value)) && value.vt == VT_LPWSTR && value.pwszVal)
+            result = value.pwszVal;
+        PropVariantClear(&value);
+        store->Release();
+    }
+    return result;
+}
+
+inline bool ownedByAnother(HWND hwnd) {
+    HWND walk = GetAncestor(hwnd, GA_ROOTOWNER);
+    if (!walk) return true;
+    for (HWND popup; (popup = GetLastActivePopup(walk)) != walk;) {
+        if (IsWindowVisible(popup)) break;
+        walk = popup;
+    }
+    return walk != hwnd;
+}
+
+struct WinWindow {
+    HWND hwnd = nullptr;
+    LiveWindow live;
+    Rect frame;  // normal frame in virtual-screen coordinates
+    WindowState state = WindowState::Normal;
+};
+
+inline BOOL CALLBACK collectLayoutWindow(HWND hwnd, LPARAM data) {
+    windowlist::Facts facts;
+    facts.visible = IsWindowVisible(hwnd) != 0;
+    if (!facts.visible) return TRUE;
+    BOOL cloaked = FALSE;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof cloaked))) facts.cloaked = cloaked != 0;
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    facts.toolWindow = (ex & WS_EX_TOOLWINDOW) != 0;
+    facts.appWindow = (ex & WS_EX_APPWINDOW) != 0;
+    facts.owned = ownedByAnother(hwnd);
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    facts.self = pid == GetCurrentProcessId();
+    int len = GetWindowTextLengthW(hwnd);
+    facts.hasTitle = len > 0;
+    if (!windowlist::eligible(facts)) return TRUE;
+    std::wstring title(len + 1, L'\0');
+    int n = GetWindowTextW(hwnd, title.data(), len + 1);
+    if (n <= 0) return TRUE;
+    title.resize(n);
+    if (title.find_first_not_of(L" \t\r\n") == std::wstring::npos) return TRUE;
+    auto* out = reinterpret_cast<std::vector<WinWindow>*>(data);
+    WinWindow window;
+    window.hwnd = hwnd;
+    window.live.handle = (int)out->size();
+    window.live.app = processPath(pid);
+    window.live.appId = appUserModelId(hwnd);
+    window.live.title = title;
+    bool iconic = IsIconic(hwnd) != 0, zoomed = IsZoomed(hwnd) != 0;
+    window.state = iconic ? WindowState::Minimized : zoomed ? WindowState::Maximized : WindowState::Normal;
+    window.frame = windowlayout::visibleBounds(hwnd);
+    if ((iconic || zoomed)) {
+        WINDOWPLACEMENT wp{sizeof wp};
+        if (GetWindowPlacement(hwnd, &wp)) {
+            Rect normal = windowlayout::fromRECT(wp.rcNormalPosition);
+            if (windowlayout::width(normal) > 0 && windowlayout::height(normal) > 0) window.frame = normal;
+        }
+    }
+    out->push_back(std::move(window));
+    return TRUE;
+}
+
+inline std::vector<WinWindow> snapshotWindows() {
+    std::vector<WinWindow> out;
+    EnumWindows(collectLayoutWindow, (LPARAM)&out);
+    return out;
+}
+
+inline Layout captureLayout(const std::wstring& name) {
+    Layout layout;
+    layout.name = name;
+    std::vector<Display> displays = connectedDisplays();
+    if (displays.empty()) return layout;
+    for (WinWindow& window : snapshotWindows()) {
+        if ((int)layout.entries.size() >= kMaxEntries) break;
+        if (window.live.app.empty() && window.live.appId.empty()) continue;
+        int d = displayForRect(window.frame, displays);
+        if (d < 0) continue;
+        Entry entry;
+        entry.app = oneLine(window.live.app);
+        entry.appId = oneLine(window.live.appId);
+        entry.title = oneLine(window.live.title);
+        entry.display = displays[d].device;
+        entry.work = displays[d].work;
+        entry.setRect(normalize(window.frame, displays[d].work));
+        entry.state = window.state;
+        layout.entries.push_back(std::move(entry));
+    }
+    return layout;
 }
 
 }  // namespace layouts

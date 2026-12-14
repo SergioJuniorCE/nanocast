@@ -36,6 +36,7 @@
 #include "userlists.h"
 #include "windowlayout.h"
 #include "windowlist.h"
+#include "layouts.h"
 
 #pragma comment(lib, "user32")
 #pragma comment(lib, "gdi32")
@@ -56,7 +57,7 @@ struct App {
 };
 
 struct Row {
-    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji, File, Snippet } kind;
+    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji, File, Snippet, Layout } kind;
     int index;
     std::wstring argument;  // quicklink argument typed after its name
 };
@@ -107,11 +108,16 @@ static void emojiActivate(const Row&, bool);
 static void filesCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
 static void filesDescribe(const Row&, RowView&);
 static void filesActivate(const Row&, bool);
+static void saveLayoutCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
+static void saveLayoutDescribe(const Row&, RowView&);
+static void saveLayoutActivate(const Row&, bool);
+static void saveWindowLayout();
 
 static const Screen kAppsScreen{L"Search apps...", appsCompute, appsDescribe, appsActivate};
 static const Screen kClipboardScreen{L"Search clipboard...", clipboardCompute, clipboardDescribe, clipboardActivate};
 static const Screen kFilesScreen{L"Search files...", filesCompute, filesDescribe, filesActivate};
 static const Screen kWindowScreen{L"Search windows...", windowCompute, windowDescribe, windowActivate};
+static const Screen kSaveLayoutScreen{L"Name this layout...", saveLayoutCompute, saveLayoutDescribe, saveLayoutActivate};
 static void snippetsCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
 static void snippetsDescribe(const Row&, RowView&);
 static void snippetsActivate(const Row&, bool);
@@ -160,6 +166,7 @@ static const Command kCommands[] = {
     {L"Move to Next Display", L"tinycast:window-next-display", match::text(L"Move to Next Display"), nullptr, [] { windowlayout::perform(windowlayout::Command::NextDisplay); }, always},
     {L"Move to Previous Display", L"tinycast:window-previous-display", match::text(L"Move to Previous Display"), nullptr, [] { windowlayout::perform(windowlayout::Command::PreviousDisplay); }, always},
     {L"Restore Window", L"tinycast:window-restore", match::text(L"Restore Window"), nullptr, [] { windowlayout::perform(windowlayout::Command::Restore); }, always},
+    {L"Save Window Layout", L"tinycast:save-window-layout", match::text(L"Save Window Layout"), nullptr, saveWindowLayout, always},
     {L"Switch Windows", L"tinycast:window", match::text(L"Switch Windows"), &kWindowScreen, nullptr, always},
     {L"Search Emoji", L"tinycast:emoji", match::text(L"Search Emoji"), &kEmojiScreen, nullptr, always},
     {L"Search Files", L"tinycast:files", match::text(L"Search Files"), &kFilesScreen, nullptr, always},
@@ -172,6 +179,8 @@ struct WindowRow : windowlist::Item {
     bool iconTried = false;
 };
 static std::vector<WindowRow> g_windows;  // snapshot per open
+static std::vector<layouts::Layout> g_layouts;
+static layouts::Layout g_layoutDraft;
 static clip::History g_clips;
 static std::wstring g_clipsPath, g_clipsDir;
 static std::vector<snippets::Snippet> g_snippets;
@@ -210,7 +219,7 @@ struct QuicklinkItem {
 };
 static std::vector<QuicklinkItem> g_quicklinks;  // [Quicklinks]
 static std::vector<customcommands::Entry> g_custom;  // [Commands] and %APPDATA%\Tinycast\scripts
-static std::wstring g_rankingPath, g_settingsPath, g_query, g_scriptsDir;  // g_query: the current query, folded
+static std::wstring g_rankingPath, g_settingsPath, g_query, g_scriptsDir, g_layoutsPath;  // g_query: the current query, folded
 static std::wstring g_pendingLink;  // an app deeplink waiting for the first app index
 
 static int S(int v) { return MulDiv(v, g_dpi, 96); }
@@ -812,6 +821,7 @@ static void appsDescribe(const Row& row, RowView& view) {
     case Row::Kind::Emoji:
     case Row::Kind::File:
     case Row::Kind::Snippet:
+    case Row::Kind::Layout:
         break;
     }
 }
@@ -915,6 +925,7 @@ static void appsActivate(const Row& row, bool) {
     case Row::Kind::Emoji:
     case Row::Kind::File:
     case Row::Kind::Snippet:
+    case Row::Kind::Layout:
         break;
     case Row::Kind::Quicklink: {
         const QuicklinkItem& q = g_quicklinks[row.index];
@@ -1231,6 +1242,62 @@ static void snippetsActivate(const Row& row, bool alternate) {
     pasteInto(g_previous, arrows);
 }
 
+static void saveWindowLayout() {
+    g_layoutDraft = layouts::captureLayout(L"");
+    if (g_layoutDraft.entries.empty()) {
+        MessageBoxW(nullptr, L"Tinycast could not find any open windows to save.", L"Tinycast", MB_ICONINFORMATION);
+        return;
+    }
+    show(&kSaveLayoutScreen, true);
+}
+
+static void saveLayoutCompute(const std::wstring& trimmed, const match::SearchText&, std::vector<Row>& out) {
+    if (!trimmed.empty()) out.push_back({Row::Kind::Layout, -1, trimmed});
+}
+
+static void saveLayoutDescribe(const Row& row, RowView& view) {
+    view.title.clear();
+    view.detail.clear();
+    view.icon = nullptr;
+    view.lead = nullptr;
+    if (row.kind != Row::Kind::Layout) return;
+    view.title = row.argument;
+    view.detail = L"Save layout";
+}
+
+static void saveLayoutNamed(const std::wstring& rawName) {
+    std::wstring name = layouts::trim(rawName);
+    if (name.empty()) return;
+    if (layouts::findByName(g_layouts, name) >= 0) {
+        MessageBoxW(g_wnd, L"A window layout with this name already exists.", L"Tinycast", MB_ICONWARNING);
+        SetFocus(g_edit);
+        return;
+    }
+    if (g_layouts.size() >= layouts::kMaxLayouts) {
+        MessageBoxW(g_wnd, L"Too many saved window layouts.", L"Tinycast", MB_ICONWARNING);
+        SetFocus(g_edit);
+        return;
+    }
+    g_layoutDraft.name = name;
+    g_layouts.push_back(g_layoutDraft);
+    std::stable_sort(g_layouts.begin(), g_layouts.end(), [](const layouts::Layout& a, const layouts::Layout& b) {
+        return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
+    });
+    if (!layouts::save(g_layouts, g_layoutsPath)) {
+        g_layouts.pop_back();
+        MessageBoxW(g_wnd, L"Could not write layouts.ini.", L"Tinycast", MB_ICONERROR);
+        SetFocus(g_edit);
+        return;
+    }
+    std::vector<layouts::Entry>().swap(g_layoutDraft.entries);
+    hide();
+}
+
+static void saveLayoutActivate(const Row& row, bool) {
+    if (row.kind != Row::Kind::Layout) return;
+    if (row.index < 0) saveLayoutNamed(row.argument);
+}
+
 
 static void selectRow(int row) {
     g_sel = row;
@@ -1290,6 +1357,7 @@ static void actionsMenu() {
     case Row::Kind::Custom: target.kind = actions::Kind::ClipboardCommand; break;
     case Row::Kind::Window: target.kind = actions::Kind::Window; break;
     case Row::Kind::Emoji: target.kind = actions::Kind::Emoji; break;
+    case Row::Kind::Layout: return;
     case Row::Kind::Snippet: return;
     case Row::Kind::Clip:
         target.kind = actions::Kind::Clip;
@@ -2020,6 +2088,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         g_clips = clip::load(g_clipsPath);
         g_clips.dir = g_clipsDir;
         g_snippetsPath = dir + L"\\snippets.ini";
+        g_layoutsPath = dir + L"\\layouts.ini";
+        g_layouts = layouts::load(g_layoutsPath);
         g_settingsPath = dir + L"\\settings.ini";
         g_scriptsDir = dir + L"\\scripts";
         CreateDirectoryW(g_scriptsDir.c_str(), nullptr);
