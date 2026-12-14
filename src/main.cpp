@@ -12,6 +12,7 @@
 #include <chrono>
 #include <thread>
 #include <unordered_map>
+#include "hotkey.h"
 #include "match.h"
 #include "ranking.h"
 
@@ -45,9 +46,9 @@ static HFONT g_barFont, g_rowFont;
 static HBRUSH g_bgBrush;
 static std::unordered_map<std::wstring, HBITMAP> g_icons;
 static std::atomic_bool g_indexing;
-static const wchar_t* g_hotkeyName = L"Tinycast (Alt+Space)";
+static std::wstring g_hotkey;  // as the user wrote it; empty when none could be registered
 static ranking::Table g_visits;
-static std::wstring g_rankingPath, g_query;  // g_query: the current query, folded
+static std::wstring g_rankingPath, g_settingsPath, g_query;  // g_query: the current query, folded
 
 static int S(int v) { return MulDiv(v, g_dpi, 96); }
 
@@ -296,21 +297,51 @@ static void setStartAtLogin(bool on) {
     RegSetKeyValueW(HKEY_CURRENT_USER, kRunKey, L"Tinycast", REG_SZ, cmd.c_str(), DWORD((cmd.size() + 1) * sizeof(wchar_t)));
 }
 
-static void addTrayIcon(bool add) {
+static void trayIcon(DWORD action) {  // NIM_ADD, NIM_MODIFY or NIM_DELETE
     NOTIFYICONDATAW nid{sizeof nid};
     nid.hWnd = g_wnd;
     nid.uID = 1;
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
     nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
-    wcscpy_s(nid.szTip, g_hotkeyName);
-    Shell_NotifyIconW(add ? NIM_ADD : NIM_DELETE, &nid);
+    std::wstring tip = g_hotkey.empty() ? L"Tinycast (no hotkey: click to open)" : L"Tinycast (" + g_hotkey + L")";
+    wcsncpy_s(nid.szTip, tip.c_str(), _TRUNCATE);
+    Shell_NotifyIconW(action, &nid);
+}
+
+static bool tryHotkey(const std::wstring& text) {
+    auto key = hotkey::parse(text);
+    if (!key || !RegisterHotKey(g_wnd, 1, key->mods | MOD_NOREPEAT, key->vk)) return false;
+    g_hotkey = text;
+    return true;
+}
+
+// Reads settings.ini again and registers its hotkey; with none set, Alt+Space or else Ctrl+Alt+Space.
+static void applySettings() {
+    UnregisterHotKey(g_wnd, 1);
+    g_hotkey.clear();
+    wchar_t text[64] = L"";
+    if (!g_settingsPath.empty()) GetPrivateProfileStringW(L"General", L"hotkey", L"", text, 64, g_settingsPath.c_str());
+    std::wstring problem;
+    if (*text && !tryHotkey(text))
+        problem = std::wstring(L"The hotkey \"") + text +
+                  (hotkey::parse(text) ? L"\" is taken by another app.\n" : L"\" in settings.ini is not one Tinycast can read.\n");
+    // Alt+Space is usually held by Raycast or PowerToys Run; fall back so both can run side by side.
+    if ((!*text || !problem.empty()) && !tryHotkey(L"Alt+Space") && !tryHotkey(L"Ctrl+Alt+Space"))
+        problem += L"Alt+Space and Ctrl+Alt+Space are taken by other apps, so there is no hotkey: click the tray icon to "
+                   L"open Tinycast.";
+    else if (!problem.empty())
+        problem += L"Using " + g_hotkey + L" for now.";
+    trayIcon(NIM_MODIFY);
+    if (!problem.empty())
+        MessageBoxW(nullptr, (problem + L"\n\nChange it with Edit settings in the tray menu.").c_str(), L"Tinycast",
+                    MB_ICONWARNING);
 }
 
 static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     static UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     if (m == taskbarCreated) {  // Explorer restarted and dropped our tray icon
-        addTrayIcon(true);
+        trayIcon(NIM_ADD);
         return 0;
     }
     switch (m) {
@@ -324,6 +355,8 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (HIWORD(w) == EN_CHANGE) refilter();
         if (LOWORD(w) == 2) DestroyWindow(h);  // tray "Quit"
         if (LOWORD(w) == 3) setStartAtLogin(!startsAtLogin());
+        if (LOWORD(w) == 4) ShellExecuteW(nullptr, L"open", g_settingsPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        if (LOWORD(w) == 5) applySettings();
         return 0;
     case WM_APPS_INDEXED: {
         auto apps = (std::vector<App>*)l;
@@ -338,6 +371,8 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (l == WM_RBUTTONUP) {
             HMENU menu = CreatePopupMenu();
             AppendMenuW(menu, MF_STRING | (startsAtLogin() ? MF_CHECKED : 0), 3, L"Start at login");
+            AppendMenuW(menu, MF_STRING | (g_settingsPath.empty() ? MF_GRAYED : 0), 4, L"Edit settings");
+            AppendMenuW(menu, MF_STRING, 5, L"Reload settings");
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(menu, MF_STRING, 2, L"Quit Tinycast");
             POINT p;
@@ -378,7 +413,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_DESTROY:
-        addTrayIcon(false);
+        trayIcon(NIM_DELETE);
         PostQuitMessage(0);
         return 0;
     }
@@ -397,6 +432,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         CreateDirectoryW(dir.c_str(), nullptr);
         g_rankingPath = dir + L"\\launcher-ranking.tsv";
         g_visits = ranking::load(g_rankingPath, now());
+        g_settingsPath = dir + L"\\settings.ini";
+        // A first-run template, so Edit settings opens something that explains itself. Never overwrites.
+        if (FILE* f; !_wfopen_s(&f, g_settingsPath.c_str(), L"wx")) {
+            fputs("; Tinycast settings. After editing, choose Reload settings in the tray menu.\n"
+                  "[General]\n"
+                  "; The key that opens Tinycast: modifiers Ctrl, Alt, Shift, Win, then one key such as a letter,\n"
+                  "; digit, F1-F24, Space, Tab, Enter, Esc, Up, or a character like `. Unset: Alt+Space, or\n"
+                  "; Ctrl+Alt+Space when another app holds Alt+Space.\n"
+                  "; hotkey=Ctrl+Shift+Space\n",
+                  f);
+            fclose(f);
+        }
     }
 
     g_bgBrush = CreateSolidBrush(kBg);
@@ -421,15 +468,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     DwmSetWindowAttribute(g_wnd, DWMWA_TRANSITIONS_FORCEDISABLED, &dark, sizeof dark);  // appear instantly, no fade
     applyDpi(GetDpiForWindow(g_wnd));
 
-    // Alt+Space is usually held by Raycast or PowerToys Run; fall back so both can run side by side.
-    if (!RegisterHotKey(g_wnd, 1, MOD_ALT | MOD_NOREPEAT, VK_SPACE)) {
-        g_hotkeyName = L"Tinycast (Ctrl+Alt+Space)";
-        if (!RegisterHotKey(g_wnd, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE)) {
-            MessageBoxW(nullptr, L"Alt+Space and Ctrl+Alt+Space are both taken by other apps.", L"Tinycast", MB_ICONERROR);
-            return 1;
-        }
-    }
-    addTrayIcon(true);
+    trayIcon(NIM_ADD);
+    applySettings();
     if (startsAtLogin()) setStartAtLogin(true);  // follow the exe if it moved
     startIndexing();
 
