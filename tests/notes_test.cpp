@@ -279,6 +279,12 @@ static void testSearch() {
     assert(!missing);
     auto noSource = scoreNote(makeQuery(L"alpha"), other, nullptr);
     assert(!noSource);
+    Summary plain;
+    plain.id = L"Plain.md";
+    plain.title = L"Plain";
+    std::wstring bodyText = L"alphaproj body";
+    auto fuzzyBody = scoreNote(makeQuery(L"alpa"), plain, &bodyText);
+    assert(fuzzyBody && *fuzzyBody < 1000000);
     auto empty = scoreNote(makeQuery(L"  "), alpha, source);
     assert(!empty);
 

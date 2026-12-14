@@ -36,6 +36,7 @@ int main() {
     checkList(itemsFor(Kind::ClipboardCommand), {Id::Open}, 1);
     checkList(itemsFor(Kind::Window), {Id::CloseWindow, Id::MinimizeWindow}, 2);
     checkList(itemsFor(Kind::Emoji), {Id::Paste, Id::Copy}, 2);
+    checkList(itemsFor(Kind::Note), {Id::Open, Id::CopyContents, Id::DeleteNote}, 3);
     checkList(itemsFor(Kind::Clip), {Id::Paste, Id::Copy, Id::TogglePin, Id::DeleteEntry}, 4);
     checkList(itemsFor(Kind::Clip, false, false, true), {Id::Paste, Id::Copy, Id::TogglePin, Id::DeleteEntry}, 4);
     auto plain = [](const wchar_t* label) {

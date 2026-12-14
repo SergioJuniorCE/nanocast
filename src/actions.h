@@ -15,11 +15,11 @@
 
 namespace actions {
 
-enum class Kind { App, Answer, ClipboardCommand, Clip, Window, Emoji, File };
+enum class Kind { App, Answer, ClipboardCommand, Clip, Window, Emoji, File, Note };
 enum class Id {
     Open, RunAsAdmin, OpenFileLocation, CopyName, CopyAppId, Uninstall,
     CopyAnswer, CopyAnswerGrouped, Paste, Copy, DeleteEntry, TogglePin, CopyPath,
-    CloseWindow, MinimizeWindow,
+    CloseWindow, MinimizeWindow, CopyContents, DeleteNote,
 };
 
 struct Item {
@@ -36,6 +36,7 @@ struct Target {
     const std::wstring* answerCopy = nullptr;
     const std::wstring* answerGrouped = nullptr;
     const std::wstring* filePath = nullptr;
+    const std::wstring* noteText = nullptr;
 };
 
 struct Handlers {
@@ -45,6 +46,7 @@ struct Handlers {
     void (*deleteClip)(void* ctx, int row) = nullptr;
     void (*windowAction)(void* ctx, int row, Id id) = nullptr;
     void (*togglePin)(void* ctx, int row) = nullptr;
+    void (*deleteNote)(void* ctx, int row) = nullptr;
 };
 
 inline std::vector<Item> itemsFor(Kind kind, bool runAsAdministrator = false, bool openFileLocation = false,
@@ -84,6 +86,11 @@ inline std::vector<Item> itemsFor(Kind kind, bool runAsAdministrator = false, bo
         out.push_back({Id::Open, L"&Open"});
         out.push_back({Id::OpenFileLocation, L"Open &file location"});
         out.push_back({Id::CopyPath, L"Copy &path"});
+        break;
+    case Kind::Note:
+        out.push_back({Id::Open, L"&Open"});
+        out.push_back({Id::CopyContents, L"Copy &contents"});
+        out.push_back({Id::DeleteNote, L"&Delete note"});
         break;
     }
     return out;
@@ -341,6 +348,13 @@ inline void show(HWND owner, POINT at, const Target& target, const Handlers& han
     case Id::CloseWindow:
     case Id::MinimizeWindow:
         if (handlers.windowAction) handlers.windowAction(handlers.ctx, target.row, items[cmd - 1].id);
+        break;
+    case Id::CopyContents:
+        if (target.noteText) handlers.copyText(handlers.ctx, *target.noteText);
+        ShowWindow(owner, SW_HIDE);
+        break;
+    case Id::DeleteNote:
+        if (handlers.deleteNote) handlers.deleteNote(handlers.ctx, target.row);
         break;
     }
 }

@@ -1154,7 +1154,11 @@ inline std::optional<long long> scoreNote(const Query& query, const Summary& sum
             sourceReady = true;
         }
         std::wstring foldedTerm = match::normalized(term);
-        if (foldedTerm.empty() || foldedSource.find(foldedTerm) == std::wstring::npos) return std::nullopt;
+        if (foldedTerm.empty() || foldedSource.find(foldedTerm) == std::wstring::npos) {
+            // Upstream scans the body for a substring; a fuzzy hit on the body still counts as a body match.
+            auto bodyMatch = match::match(termText, match::text(*source));
+            if (!bodyMatch || !match::accepts(*bodyMatch, (int)termText.units.size())) return std::nullopt;
+        }
     }
     long long band = titleMatches == (int)query.terms.size() ? 2000000 : titleMatches > 0 ? 1000000 : 0;
     return band + titleScore;

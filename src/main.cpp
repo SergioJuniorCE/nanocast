@@ -29,6 +29,8 @@
 #include "hotkey.h"
 #include "listview.h"
 #include "match.h"
+#include "notes.h"
+#include "notesui.h"
 #include "quicklinks.h"
 #include "ranking.h"
 #include "snippets.h"
@@ -56,7 +58,7 @@ struct App {
 };
 
 struct Row {
-    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji, File, Snippet } kind;
+    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji, File, Snippet, Note } kind;
     int index;
     std::wstring argument;  // quicklink argument typed after its name
 };
@@ -107,6 +109,9 @@ static void emojiActivate(const Row&, bool);
 static void filesCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
 static void filesDescribe(const Row&, RowView&);
 static void filesActivate(const Row&, bool);
+static void notesCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
+static void notesDescribe(const Row&, RowView&);
+static void notesActivate(const Row&, bool);
 
 static const Screen kAppsScreen{L"Search apps...", appsCompute, appsDescribe, appsActivate};
 static const Screen kClipboardScreen{L"Search clipboard...", clipboardCompute, clipboardDescribe, clipboardActivate};
@@ -117,6 +122,7 @@ static void snippetsDescribe(const Row&, RowView&);
 static void snippetsActivate(const Row&, bool);
 static const Screen kEmojiScreen{L"Search emoji...", emojiCompute, emojiDescribe, emojiActivate};
 static const Screen kSnippetsScreen{L"Search snippets...", snippetsCompute, snippetsDescribe, snippetsActivate};
+static const Screen kNotesScreen{L"Search notes...", notesCompute, notesDescribe, notesActivate};
 
 static HWND g_wnd, g_edit;
 static std::vector<App> g_apps;
@@ -164,6 +170,9 @@ static const Command kCommands[] = {
     {L"Search Emoji", L"tinycast:emoji", match::text(L"Search Emoji"), &kEmojiScreen, nullptr, always},
     {L"Search Files", L"tinycast:files", match::text(L"Search Files"), &kFilesScreen, nullptr, always},
     {L"Search Snippets", L"tinycast:snippets", match::text(L"Search Snippets"), &kSnippetsScreen, nullptr, always},
+    {L"Open Notes", L"tinycast:notes", match::text(L"Open Notes"), nullptr, [] { notesui::openLast(); }, always},
+    {L"New Note", L"tinycast:new-note", match::text(L"New Note"), nullptr, [] { notesui::newNote(); }, always},
+    {L"Search Notes", L"tinycast:search-notes", match::text(L"Search Notes"), &kNotesScreen, nullptr, always},
 };
 static std::optional<calc::Result> g_answer;
 struct WindowRow : windowlist::Item {
@@ -176,6 +185,8 @@ static clip::History g_clips;
 static std::wstring g_clipsPath, g_clipsDir;
 static std::vector<snippets::Snippet> g_snippets;
 static std::wstring g_snippetsPath;
+static std::vector<notes::Summary> g_noteRows;
+static std::wstring g_notesDir, g_notesLastPath;
 static bool g_snippetsDirty = true;
 static snippets::KeywordMatcher g_snippetKeywords;
 static HHOOK g_snippetKeyHook, g_snippetMouseHook;
@@ -346,6 +357,7 @@ static void hide() {
     clearFileIcons();
     ShowWindow(g_wnd, SW_HIDE);
     clearWindowSnapshot();  // the snapshot lives only while the palette shows
+    std::vector<notes::Summary>().swap(g_noteRows);
     if (!g_snippetKeyHook) {  // without keyword expansion, snippets are only needed while the screen is open
         std::vector<snippets::Snippet>().swap(g_snippets);
         std::vector<snippets::KeywordMatcher::Keyword>().swap(g_snippetKeywords.keywords);
@@ -358,6 +370,7 @@ static void enterScreen(const Screen* screen) {
         cancelFiles();
         clearFileIcons();
     }
+    if (screen != &kNotesScreen) std::vector<notes::Summary>().swap(g_noteRows);
     g_switchingScreen = true;
     SendMessageW(g_edit, EM_SETCUEBANNER, TRUE, (LPARAM)screen->cue);
     SetWindowTextW(g_edit, L"");
@@ -812,6 +825,7 @@ static void appsDescribe(const Row& row, RowView& view) {
     case Row::Kind::Emoji:
     case Row::Kind::File:
     case Row::Kind::Snippet:
+    case Row::Kind::Note:
         break;
     }
 }
@@ -915,6 +929,7 @@ static void appsActivate(const Row& row, bool) {
     case Row::Kind::Emoji:
     case Row::Kind::File:
     case Row::Kind::Snippet:
+    case Row::Kind::Note:
         break;
     case Row::Kind::Quicklink: {
         const QuicklinkItem& q = g_quicklinks[row.index];
@@ -1232,6 +1247,30 @@ static void snippetsActivate(const Row& row, bool alternate) {
 }
 
 
+static void notesCompute(const std::wstring& trimmed, const match::SearchText&, std::vector<Row>& out) {
+    g_noteRows.clear();
+    if (trimmed.empty()) g_noteRows = notes::list(g_notesDir);
+    else for (auto& hit : notes::search(g_notesDir, trimmed)) g_noteRows.push_back(std::move(hit.summary));
+    for (int i = 0; i < (int)g_noteRows.size(); ++i) out.push_back({Row::Kind::Note, i});
+}
+
+static void notesDescribe(const Row& row, RowView& view) {
+    view.title.clear();
+    view.detail.clear();
+    view.icon = nullptr;
+    view.lead = nullptr;
+    if (row.kind != Row::Kind::Note || row.index < 0 || row.index >= (int)g_noteRows.size()) return;
+    view.title = g_noteRows[row.index].displayTitle();
+    view.detail = L"Note";
+}
+
+static void notesActivate(const Row& row, bool) {
+    if (row.kind != Row::Kind::Note || row.index < 0 || row.index >= (int)g_noteRows.size()) return;
+    std::wstring id = g_noteRows[row.index].id;
+    hide();
+    notesui::openNote(id);
+}
+
 static void selectRow(int row) {
     g_sel = row;
     g_scroll = listview::reveal(g_scroll, g_sel, (int)g_rows.size(), kMaxRows);
@@ -1270,6 +1309,7 @@ static void actionsMenu() {
     const Row& row = g_rows[g_sel];
     actions::Target target;
     target.row = g_sel;
+    std::wstring noteText;
     switch (row.kind) {
     case Row::Kind::App:
         target.kind = actions::Kind::App;
@@ -1291,6 +1331,13 @@ static void actionsMenu() {
     case Row::Kind::Window: target.kind = actions::Kind::Window; break;
     case Row::Kind::Emoji: target.kind = actions::Kind::Emoji; break;
     case Row::Kind::Snippet: return;
+    case Row::Kind::Note:
+        target.kind = actions::Kind::Note;
+        if (row.index >= 0 && row.index < (int)g_noteRows.size()) {
+            if (auto text = notes::readNote(g_notesDir, g_noteRows[row.index].id)) noteText = std::move(*text);
+        }
+        target.noteText = &noteText;
+        break;
     case Row::Kind::Clip:
         target.kind = actions::Kind::Clip;
         target.pinned = g_clips.entries[row.index].isPinned();
@@ -1321,6 +1368,15 @@ static void actionsMenu() {
             g_clipsDirty = true;
             saveClips();
             refilter();
+        },
+        [](void*, int i) {
+            if (i < 0 || i >= (int)g_rows.size() || g_rows[i].kind != Row::Kind::Note) return;
+            if (g_rows[i].index < 0 || g_rows[i].index >= (int)g_noteRows.size()) return;
+            std::wstring id = g_noteRows[g_rows[i].index].id;
+            std::wstring title = g_noteRows[g_rows[i].index].displayTitle();
+            std::wstring question = L"Move \"" + title + L"\" to the Recycle Bin?";
+            if (MessageBoxW(g_wnd, question.c_str(), L"Tinycast", MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
+            if (notes::trashNote(g_notesDir, id)) refilter();
         },
     });
     if (IsWindowVisible(g_wnd)) SetFocus(g_edit);
@@ -1981,6 +2037,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w) {
             finishClipboardRestore();
             saveClips();
+            notesui::flush();
         }
         return 0;
     case WM_DESTROY:
@@ -1988,6 +2045,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (g_snippetMouseHook) UnhookWindowsHookEx(g_snippetMouseHook);
         finishClipboardRestore();
         saveClips();  // a copy from the last two seconds is still only in memory
+        notesui::flush();
         trayIcon(NIM_DELETE);
         PostQuitMessage(0);
         return 0;
@@ -2023,6 +2081,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         g_settingsPath = dir + L"\\settings.ini";
         g_scriptsDir = dir + L"\\scripts";
         CreateDirectoryW(g_scriptsDir.c_str(), nullptr);
+        g_notesDir = dir + L"\\notes";
+        g_notesLastPath = dir + L"\\notes-last.txt";
+        notesui::configure(g_notesDir, g_notesLastPath);
+        notesui::setSearchHook([] { show(&kNotesScreen, true); });
         // A first-run template, so Edit settings opens something that explains itself. Never overwrites.
         if (FILE* f; !_wfopen_s(&f, g_settingsPath.c_str(), L"wx")) {
             fputs("; Tinycast settings. After editing, choose Reload settings in the tray menu.\n"
