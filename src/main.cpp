@@ -21,6 +21,7 @@
 #include "clipboard.h"
 #include "customcommands.h"
 #include "clipimage.h"
+#include "deeplink.h"
 #include "hotkey.h"
 #include "listview.h"
 #include "match.h"
@@ -80,6 +81,7 @@ struct Command {
 [[maybe_unused]] static bool always() { return true; }  // for commands with no switch
 
 constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2;
+constexpr ULONG_PTR kLinkCopyData = 0x544C4E4B;  // "TLNK"
 constexpr int kWidth = 680, kBar = 56, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24, kMaxAppRows = 50;
 constexpr int kScrollRows = 3;
 constexpr COLORREF kBg = RGB(30, 30, 32), kSel = RGB(56, 56, 62), kText = RGB(238, 238, 240), kSub = RGB(140, 140, 148);
@@ -171,6 +173,7 @@ struct QuicklinkItem {
 static std::vector<QuicklinkItem> g_quicklinks;  // [Quicklinks]
 static std::vector<customcommands::Entry> g_custom;  // [Commands] and %APPDATA%\Tinycast\scripts
 static std::wstring g_rankingPath, g_settingsPath, g_query, g_scriptsDir;  // g_query: the current query, folded
+static std::wstring g_pendingLink;  // an app deeplink waiting for the first app index
 
 static int S(int v) { return MulDiv(v, g_dpi, 96); }
 
@@ -1243,9 +1246,7 @@ static void applyBindings(std::wstring& problem) {
 }
 
 // Resolved when pressed, not when read, because the app index refreshes in the background.
-static void fireBinding(int index) {
-    if (index < 0 || index >= (int)g_bindingTargets.size()) return;
-    auto target = bindings::resolve(g_bindingTargets[index], g_apps, commandIds());
+static void fireTarget(const bindings::Resolved& target) {
     if (target.kind == bindings::Resolved::Kind::App) {
         const App& app = g_apps[target.app];
         ShellExecuteW(nullptr, nullptr, (L"shell:AppsFolder\\" + app.id).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -1268,6 +1269,94 @@ static void fireBinding(int index) {
         for (int i = 0; i < (int)g_custom.size(); ++i)
             if (g_custom[i].id == target.command) launchCustom(i, L"");
     }
+}
+
+static void fireBinding(int index) {
+    if (index < 0 || index >= (int)g_bindingTargets.size()) return;
+    fireTarget(bindings::resolve(g_bindingTargets[index], g_apps, commandIds()));
+}
+
+static void openLink(const std::wstring& url) {
+    auto link = deeplink::parse(url);
+    if (!link) return;
+    if (link->kind == deeplink::Link::Kind::Open) {
+        show(&kAppsScreen, false);
+        if (!link->query.empty()) {
+            SetWindowTextW(g_edit, link->query.c_str());
+            refilter();
+            int n = (int)link->query.size();
+            SendMessageW(g_edit, EM_SETSEL, n, n);
+        }
+        return;
+    }
+    if (link->kind == deeplink::Link::Kind::App) {
+        static const std::vector<std::wstring> noCommands;
+        auto target = bindings::resolve(link->target, g_apps, noCommands);
+        if (target.kind != bindings::Resolved::Kind::App) {
+            if (g_indexing) g_pendingLink = url;  // the app index arrives on its own
+            return;
+        }
+        fireTarget(target);
+        return;
+    }
+    static const std::vector<App> noApps;
+    // Any web page can open a link, so links never reach [Commands], which run arbitrary command lines.
+    std::vector<std::wstring> ids = commandIds();
+    std::erase_if(ids, [](const std::wstring& id) { return id.starts_with(L"command:"); });
+    auto target = bindings::resolve(link->target, noApps, ids);
+    if (target.kind == bindings::Resolved::Kind::Command) fireTarget(target);
+}
+
+static std::wstring linkArgument() {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    std::wstring result;
+    for (int i = 1; argv && i < argc; ++i)
+        if (_wcsnicmp(argv[i], L"tinycast:", 9) == 0) {
+            result = argv[i];
+            break;
+        }
+    if (argv) LocalFree(argv);
+    return result;
+}
+
+// Hands a deeplink to the running instance. The first instance may still be creating its window.
+static void forwardLink(const std::wstring& url) {
+    for (int attempt = 0; attempt < 40; ++attempt) {
+        HWND target = FindWindowW(L"TinycastPalette", nullptr);
+        if (target) {
+            std::wstring copy = url;
+            COPYDATASTRUCT data{kLinkCopyData, static_cast<DWORD>((copy.size() + 1) * sizeof(wchar_t)), copy.data()};
+            DWORD_PTR result = 0;
+            SendMessageTimeoutW(target, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&data), SMTO_ABORTIFHUNG, 3000, &result);
+            return;
+        }
+        Sleep(50);
+    }
+}
+
+// Per-user protocol handler, like the HKCU Run key: no admin needed and Settings shows it under Tinycast.
+static void registerProtocol() {
+    wchar_t exe[MAX_PATH];
+    if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return;
+    std::wstring command = deeplink::openCommand(exe);
+    const wchar_t* key = L"Software\\Classes\\tinycast";
+    wchar_t current[2048] = L"";
+    DWORD currentSize = sizeof current;
+    bool hasCommand = RegGetValueW(HKEY_CURRENT_USER, L"Software\\Classes\\tinycast\\shell\\open\\command", L"",
+                                   RRF_RT_REG_SZ, nullptr, current, &currentSize) == ERROR_SUCCESS;
+    wchar_t marker[8] = L"";
+    DWORD markerSize = sizeof marker;
+    bool hasProtocol =
+        RegGetValueW(HKEY_CURRENT_USER, key, L"URL Protocol", RRF_RT_REG_SZ, nullptr, marker, &markerSize) == ERROR_SUCCESS;
+    if (hasCommand && hasProtocol && _wcsicmp(current, command.c_str()) == 0) return;
+    RegSetKeyValueW(HKEY_CURRENT_USER, key, L"", REG_SZ, L"Tinycast Protocol", sizeof(L"Tinycast Protocol"));
+    RegSetKeyValueW(HKEY_CURRENT_USER, key, L"URL Protocol", REG_SZ, L"", sizeof(L""));
+    std::wstring icon = L"\"" + std::wstring(exe) + L"\",0";
+    RegSetKeyValueW(HKEY_CURRENT_USER, key, L"DefaultIcon", REG_SZ, icon.c_str(),
+                    static_cast<DWORD>((icon.size() + 1) * sizeof(wchar_t)));
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Classes\\tinycast\\shell\\open\\command", L"", REG_SZ,
+                    command.c_str(), static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t)));
 }
 
 // Reads settings.ini again: the hotkeys, with Alt+Space or else Ctrl+Alt+Space when none is set, and the clipboard.
@@ -1324,6 +1413,17 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_CLIPBOARDUPDATE:
         captureClipboard();
         return 0;
+    case WM_COPYDATA: {
+        const auto* data = reinterpret_cast<const COPYDATASTRUCT*>(l);
+        if (data && data->dwData == kLinkCopyData && data->lpData && data->cbData >= sizeof(wchar_t) &&
+            static_cast<size_t>(data->cbData) <= deeplink::kMaxLength * sizeof(wchar_t)) {
+            std::wstring url(static_cast<const wchar_t*>(data->lpData), data->cbData / sizeof(wchar_t));
+            url.resize(wcsnlen(url.c_str(), url.size()));
+            openLink(url);
+            return TRUE;
+        }
+        return FALSE;
+    }
     case WM_TIMER:
         if (w == kSaveTimer) saveClips();
         if (w == kRetryTimer) {
@@ -1352,6 +1452,11 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         delete apps;
         g_indexing = false;
         if (IsWindowVisible(h)) refilter();
+        if (!g_pendingLink.empty()) {
+            std::wstring link = std::move(g_pendingLink);
+            g_pendingLink.clear();
+            openLink(link);
+        }
         return 0;
     }
     case WM_TRAY:
@@ -1421,7 +1526,12 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     CreateMutexW(nullptr, TRUE, L"TinycastWin.SingleInstance");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+    bool alreadyRunning = GetLastError() == ERROR_ALREADY_EXISTS;
+    std::wstring link = linkArgument();
+    if (alreadyRunning) {
+        if (!link.empty()) forwardLink(link);
+        return 0;
+    }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
 
@@ -1509,7 +1619,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     trayIcon(NIM_ADD);
     applySettings();
     if (startsAtLogin()) setStartAtLogin(true);  // follow the exe if it moved
+    registerProtocol();
     startIndexing();
+    if (!link.empty()) openLink(link);
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
