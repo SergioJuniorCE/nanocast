@@ -19,5 +19,6 @@ cl %FLAGS% /Fe:build\clipboard_test.exe tests\clipboard_test.cpp || exit /b 1
 build\clipboard_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\listview_test.exe tests\listview_test.cpp || exit /b 1
 build\listview_test.exe || exit /b 1
-cl %FLAGS% /O1 /Fe:build\tinycast.exe src\main.cpp /link /SUBSYSTEM:WINDOWS || exit /b 1
+rc /nologo /fo build\tinycast.res res\tinycast.rc || exit /b 1
+cl %FLAGS% /O1 /Fe:build\tinycast.exe src\main.cpp build\tinycast.res /link /SUBSYSTEM:WINDOWS || exit /b 1
 echo Built build\tinycast.exe

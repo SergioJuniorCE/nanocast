@@ -1,0 +1,32 @@
+#include <windows.h>
+#include "version.h"
+
+1 ICON "tinycast.ico"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION TINYCAST_VERSION
+ PRODUCTVERSION TINYCAST_VERSION
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "FileDescription", "Tinycast launcher"
+            VALUE "FileVersion", TINYCAST_VERSION_STR
+            VALUE "InternalName", "tinycast"
+            VALUE "LegalCopyright", "Copyright (C) Tinycast contributors. Licensed under AGPL-3.0."
+            VALUE "OriginalFilename", "tinycast.exe"
+            VALUE "ProductName", "Tinycast"
+            VALUE "ProductVersion", TINYCAST_VERSION_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
