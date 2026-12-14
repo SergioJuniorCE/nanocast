@@ -78,6 +78,10 @@ cl %FLAGS% /Fe:build\quickactions_test.exe tests\quickactions_test.cpp || exit /
 build\quickactions_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\camera_test.exe tests\camera_test.cpp || exit /b 1
 build\camera_test.exe || exit /b 1
+cl %FLAGS% /Fe:build\ai_test.exe tests\ai_test.cpp || exit /b 1
+build\ai_test.exe || exit /b 1
+cl %FLAGS% /Fe:build\aichat_test.exe tests\aichat_test.cpp || exit /b 1
+build\aichat_test.exe || exit /b 1
 rc /nologo /fo build\tinycast.res res\tinycast.rc || exit /b 1
 cl %FLAGS% /O1 /Fe:build\tinycast.exe src\main.cpp build\tinycast.res /link /SUBSYSTEM:WINDOWS || exit /b 1
 powershell -NoProfile -ExecutionPolicy Bypass -File res\make-dictionary.ps1 || exit /b 1

@@ -18,6 +18,8 @@
 #include <thread>
 #include <unordered_map>
 #include "actions.h"
+#include "ai.h"
+#include "aiui.h"
 #include "backup.h"
 #include "bindings.h"
 #include "calc.h"
@@ -42,6 +44,7 @@
 #include "notes.h"
 #include "notesui.h"
 #include "quickactions.h"
+#include "quickai.h"
 #include "quicklinks.h"
 #include "ranking.h"
 #include "raycastui.h"
@@ -73,7 +76,7 @@ struct App {
 };
 
 struct Row {
-    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji, File, Snippet, Layout, Menu, Calendar, Note, Dictionary, ExtensionCommand, Extension } kind;
+    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji, File, Snippet, Layout, Menu, Calendar, Note, Dictionary, ExtensionCommand, Extension, QuickAI } kind;
     int index;
     std::wstring argument;  // quicklink argument typed after its name
 };
@@ -105,7 +108,7 @@ struct Command {
 constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2, WM_FILES_DONE = WM_APP + 3,
                WM_UPDATE_CHECKED = WM_APP + 4, WM_UPDATE_INSTALLED = WM_APP + 5,
                WM_MENU_DONE = WM_APP + 6, WM_CALENDAR_DONE = WM_APP + 7, WM_EXT_EVENT = WM_APP + 8,
-               WM_QUICK_DONE = WM_APP + 9;
+               WM_QUICK_DONE = WM_APP + 9, WM_AI_DELTA = WM_APP + 10, WM_AI_DONE = WM_APP + 11;
 constexpr ULONG_PTR kLinkCopyData = 0x544C4E4B;  // "TLNK"
 constexpr int kWidth = 680, kBar = 56, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24, kMaxAppRows = 50;
 constexpr int kScrollRows = 3;
@@ -150,6 +153,10 @@ static void extensionCompute(const std::wstring&, const match::SearchText&, std:
 static void extensionDescribe(const Row&, RowView&);
 static void extensionActivate(const Row&, bool);
 static void launchExtension(int index);
+static void quickAICompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
+static void quickAIDescribe(const Row&, RowView&);
+static void quickAIActivate(const Row&, bool);
+static void startQuickAI(const std::wstring& question);
 
 static const Screen kAppsScreen{L"Search apps...", appsCompute, appsDescribe, appsActivate};
 static const Screen kClipboardScreen{L"Search clipboard...", clipboardCompute, clipboardDescribe, clipboardActivate};
@@ -167,6 +174,7 @@ static void restoreBackup();
 static const Screen kEmojiScreen{L"Search emoji...", emojiCompute, emojiDescribe, emojiActivate};
 static const Screen kSnippetsScreen{L"Search snippets...", snippetsCompute, snippetsDescribe, snippetsActivate};
 static const Screen kNotesScreen{L"Search notes...", notesCompute, notesDescribe, notesActivate};
+static const Screen kQuickAIScreen{L"Ask AI...", quickAICompute, quickAIDescribe, quickAIActivate};
 static void dictionaryCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
 static void dictionaryDescribe(const Row&, RowView&);
 static void dictionaryActivate(const Row&, bool);
@@ -184,6 +192,8 @@ static bool g_clipsOn, g_clipsDirty, g_quickActionsOn, g_cameraOn;
 static bool clipsEnabled() { return g_clipsOn; }
 static bool quickEnabled() { return g_quickActionsOn; }
 static bool cameraEnabled() { return g_cameraOn; }
+static bool g_aiOn;
+static bool aiEnabled() { return g_aiOn; }
 static void checkForUpdates();
 static const Command kCommands[] = {
     {L"Clipboard History", L"tinycast:clipboard", match::text(L"Clipboard History"), &kClipboardScreen, nullptr, clipsEnabled},
@@ -233,6 +243,9 @@ static const Command kCommands[] = {
     {L"Open Notes", L"tinycast:notes", match::text(L"Open Notes"), nullptr, [] { notesui::openLast(); }, always},
     {L"New Note", L"tinycast:new-note", match::text(L"New Note"), nullptr, [] { notesui::newNote(); }, always},
     {L"Search Notes", L"tinycast:search-notes", match::text(L"Search Notes"), &kNotesScreen, nullptr, always},
+    {L"Quick AI", L"tinycast:quick-ai", match::text(L"Quick AI"), &kQuickAIScreen, nullptr, aiEnabled},
+    {L"AI Chat", L"tinycast:ai-chat", match::text(L"AI Chat"), nullptr, [] { aiui::open(); }, aiEnabled},
+    {L"Set AI API Key", L"tinycast:set-ai-api-key", match::text(L"Set AI API Key"), nullptr, [] { aiui::promptApiKey(); }, aiEnabled},
     {L"Define Word", L"tinycast:define-word", match::text(L"Define Word"), &kDictionaryScreen, nullptr, always},
     {L"Export Backup", L"tinycast:export-backup", match::text(L"Export Backup"), nullptr, exportBackup, always},
     {L"Restore Backup", L"tinycast:restore-backup", match::text(L"Restore Backup"), nullptr, restoreBackup, always},
@@ -269,6 +282,8 @@ static std::vector<snippets::Snippet> g_snippets;
 static std::wstring g_snippetsPath;
 static std::vector<notes::Summary> g_noteRows;
 static std::wstring g_notesDir, g_notesLastPath;
+static std::wstring g_aiKeysPath, g_aiChatsDir;
+static quickai::State g_quickAI;
 static bool g_snippetsDirty = true;
 static snippets::KeywordMatcher g_snippetKeywords;
 static dictionary::MappedFile g_dictionary;
@@ -284,6 +299,17 @@ static bool g_clipRestorePending;
 static HWND g_previous;  // what had focus before the palette opened, where a paste lands
 static bool g_quickCapturing, g_quickBusy;
 static quickactions::Transform g_quickTransform = nullptr;
+// Runs a quick action prompt through the AI layer; the reply is gathered on the worker thread and handed over whole.
+static void quickTransformAi(const std::wstring& system, const std::wstring& text,
+                             void (*done)(void* ctx, bool ok, const std::wstring& result), void* ctx) {
+    auto reply = std::make_shared<std::wstring>();
+    ai::Request request;
+    request.system = system;
+    request.messages.push_back({L"user", text});
+    ai::stream(
+        request, [reply](const std::wstring& delta) { *reply += delta; },
+        [reply, done, ctx](const std::wstring& error) { done(ctx, error.empty(), error.empty() ? *reply : error); });
+}
 constexpr UINT_PTR kSaveTimer = 1, kRetryTimer = 2, kFilesTimer = 3, kClipRestoreTimer = 4, kSnippetTimer = 5,
                    kUpdateTimer = 6, kLayoutTimer = 7, kQuickTimer = 8;
 static int g_sel, g_scroll;
@@ -502,6 +528,7 @@ static void hide() {
     g_ext.close();
     cancelFiles();
     cancelCalendar();
+    quickai::reset(g_quickAI);
     clearFileIcons();
     unloadDictionary();
     ShowWindow(g_wnd, SW_HIDE);
@@ -517,6 +544,7 @@ static void hide() {
 }
 
 static void enterScreen(const Screen* screen) {
+    quickai::reset(g_quickAI);
     if (screen != &kFilesScreen) {
         cancelFiles();
         clearFileIcons();
@@ -1052,6 +1080,83 @@ static void cancelQuickAction() {
     g_quickAction = nullptr;
 }
 
+static std::wstring singleLine(const std::wstring& text) {
+    std::wstring out;
+    bool space = false;
+    for (wchar_t c : text) {
+        if (c == L'\r' || c == L'\n' || c == L'\t') {
+            space = !out.empty();
+            continue;
+        }
+        if (space) out += L' ';
+        space = false;
+        out += c;
+    }
+    return out;
+}
+
+// Quick AI: Enter asks the typed question, streams the answer into the row, then Enter copies it.
+static void quickAICompute(const std::wstring& trimmed, const match::SearchText&, std::vector<Row>& out) {
+    if (g_quickAI.streaming) out.push_back({Row::Kind::QuickAI, 0});
+    else if (g_quickAI.hasResult && (trimmed.empty() || trimmed == g_quickAI.question))
+        out.push_back({Row::Kind::QuickAI, 2});
+    else if (!trimmed.empty()) out.push_back({Row::Kind::QuickAI, 1, trimmed});
+    else out.push_back({Row::Kind::QuickAI, 3});
+}
+
+static void quickAIDescribe(const Row& row, RowView& view) {
+    view.title.clear();
+    view.detail.clear();
+    view.icon = nullptr;
+    view.lead = L">";
+    if (row.kind != Row::Kind::QuickAI) return;
+    switch (row.index) {
+    case 0:
+        view.title = g_quickAI.answer.empty() ? L"Thinking..." : singleLine(g_quickAI.answer);
+        view.sub = singleLine(g_quickAI.question);
+        view.detail = L"Streaming";
+        break;
+    case 1:
+        view.title = L"Ask AI";
+        view.sub = singleLine(row.argument);
+        view.detail = L"Ask";
+        break;
+    case 2:
+        view.title = singleLine(g_quickAI.error.empty() ? g_quickAI.answer : g_quickAI.error);
+        view.sub = singleLine(g_quickAI.question);
+        view.detail = g_quickAI.error.empty() ? L"Enter to copy" : L"Error";
+        break;
+    default:
+        view.title = L"Quick AI";
+        view.sub = L"Type a question and press Enter";
+        view.detail = L"AI";
+        break;
+    }
+}
+
+static void quickAIActivate(const Row& row, bool) {
+    if (row.kind != Row::Kind::QuickAI) return;
+    if (row.index == 1) {
+        std::wstring question = row.argument;
+        quickai::start(g_quickAI, question, g_wnd, WM_AI_DELTA, WM_AI_DONE);
+        refilter();
+    } else if (row.index == 0) {
+        quickai::cancel(g_quickAI);
+        g_quickAI.hasResult = true;
+        if (g_quickAI.answer.empty()) g_quickAI.error = L"Stopped.";
+        refilter();
+    } else if (row.index == 2) {
+        if (!g_quickAI.answer.empty()) copyText(g_quickAI.answer);
+        hide();
+    }
+}
+
+static void startQuickAI(const std::wstring& question) {
+    pushScreen(&kQuickAIScreen);  // enterScreen clears any previous Quick AI state
+    quickai::start(g_quickAI, question, g_wnd, WM_AI_DELTA, WM_AI_DONE);
+    refilter();
+}
+
 static void appsCompute(const std::wstring& trimmed, const match::SearchText& query, std::vector<Row>& out) {
     g_answer = dates::evaluate(trimmed);
     if (!g_answer) g_answer = calc::evaluate(trimmed);
@@ -1140,6 +1245,7 @@ static void appsCompute(const std::wstring& trimmed, const match::SearchText& qu
     std::stable_sort(scored.begin(), scored.end(),
                      [&](auto& a, auto& b) { return ranking::compare(a.first, b.first, length) < 0; });
     for (int i = 0; i < (int)scored.size() && i < kMaxAppRows; ++i) out.push_back(scored[i].second);
+    if (g_aiOn && !trimmed.empty()) out.push_back({Row::Kind::QuickAI, -1, trimmed});
 }
 
 static void appsDescribe(const Row& row, RowView& view) {
@@ -1170,6 +1276,14 @@ static void appsDescribe(const Row& row, RowView& view) {
     case Row::Kind::Custom:
         view.title = g_custom[row.index].name;
         view.detail = L"Command";
+        break;
+    case Row::Kind::QuickAI:
+        if (row.index == -1 && !row.argument.empty()) {
+            view.title = L"Ask Quick AI";
+            view.sub = singleLine(row.argument);
+            view.detail = L"Quick AI";
+            view.lead = L">";
+        }
         break;
     case Row::Kind::App: {
         const App& app = g_apps[row.index];
@@ -1303,6 +1417,12 @@ static void appsActivate(const Row& row, bool) {
     case Row::Kind::Note:
     case Row::Kind::Dictionary:
     case Row::Kind::Extension:
+        break;
+    case Row::Kind::QuickAI:
+        if (row.index == -1) {
+            std::wstring question = row.argument;
+            startQuickAI(question);
+        }
         break;
     case Row::Kind::Quicklink: {
         const QuicklinkItem& q = g_quicklinks[row.index];
@@ -2179,6 +2299,7 @@ static void actionsMenu() {
     case Row::Kind::Snippet: return;
     case Row::Kind::Menu: return;
     case Row::Kind::Extension: return;
+    case Row::Kind::QuickAI: return;
     case Row::Kind::Calendar: {
         if (row.index < 0 || row.index >= (int)g_calendarRows.size()) return;
         const CalendarDisplayRow& display = g_calendarRows[row.index];
@@ -2834,6 +2955,12 @@ static void applySettings() {
     g_favorites = userlists::parseFavorites(settingSection(L"Favorites"));
     sys::setConfirm(sys::confirmEnabled(setting(L"confirmSystemCommands")));
     g_checkUpdates = updates::settingEnabled(setting(L"checkUpdates"));
+    ai::Config aiConfig;
+    ai::parseSettings(settingSection(L"AI"), aiConfig);
+    ai::configure(aiConfig);
+    ai::loadStoredKey(g_aiKeysPath);
+    g_aiOn = ai::currentConfig().enabled;
+    g_quickTransform = g_aiOn ? &quickTransformAi : nullptr;
     KillTimer(g_wnd, kUpdateTimer);
     if (g_checkUpdates) {
         SetTimer(g_wnd, kUpdateTimer, 3600000, nullptr);
@@ -3266,6 +3393,26 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         delete done;
         return 0;
     }
+    case WM_AI_DELTA: {
+        auto* msg = (quickai::DeltaMsg*)l;
+        if (msg) {
+            if (quickai::onDelta(g_quickAI, msg->generation, msg->text) && IsWindowVisible(h) && !g_screens.empty() &&
+                g_screens.back() == &kQuickAIScreen)
+                refilter();
+            delete msg;
+        }
+        return 0;
+    }
+    case WM_AI_DONE: {
+        auto* msg = (quickai::DoneMsg*)l;
+        if (msg) {
+            if (quickai::onDone(g_quickAI, msg->generation, msg->error) && IsWindowVisible(h) && !g_screens.empty() &&
+                g_screens.back() == &kQuickAIScreen)
+                refilter();
+            delete msg;
+        }
+        return 0;
+    }
     case WM_TRAY:
         if (l == WM_LBUTTONUP) show(&kAppsScreen, false);
         if (l == WM_RBUTTONUP) {
@@ -3387,6 +3534,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         g_notesLastPath = dir + L"\\notes-last.txt";
         notesui::configure(g_notesDir, g_notesLastPath);
         notesui::setSearchHook([] { show(&kNotesScreen, true); });
+        g_aiKeysPath = dir + L"\\ai-keys.bin";
+        g_aiChatsDir = dir + L"\\chats";
+        aiui::configure(g_aiChatsDir, g_aiKeysPath);
         // A first-run template, so Edit settings opens something that explains itself. Never overwrites.
         if (FILE* f; !_wfopen_s(&f, g_settingsPath.c_str(), L"wx")) {
             fputs("; Tinycast settings. After editing, choose Reload settings in the tray menu.\n"
@@ -3449,7 +3599,17 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                   "; {query} takes the text typed after the name; {clipboard} pastes the clipboard, {date} today's date.\n"
                   "[Quicklinks]\n"
                   "; Search Google=https://www.google.com/search?q={query}\n"
-                  "; Notes=C:\\Users\\me\\Notes\n",
+                  "; Notes=C:\\Users\\me\\Notes\n"
+                  "\n"
+                  "; AI is off by default. API keys are never stored here: run Set AI API Key from the\n"
+                  "; launcher, which saves them encrypted with Windows DPAPI in ai-keys.bin beside this file.\n"
+                  "; provider is openai-compatible (OpenAI, OpenRouter, Ollama, LM Studio) or anthropic.\n"
+                  "; baseUrl defaults to OpenAI; for a local server use e.g. http://localhost:11434/v1\n"
+                  "[AI]\n"
+                  "; enabled=0\n"
+                  "; provider=openai-compatible\n"
+                  "; model=gpt-4o-mini\n"
+                  "; baseUrl=https://api.openai.com/v1\n",
                   f);
             fclose(f);
         }
