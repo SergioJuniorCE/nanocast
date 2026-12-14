@@ -1,0 +1,384 @@
+// Tinycast for Windows: a launcher palette in plain Win32 + GDI, for the smallest footprint.
+// AGPL-3.0, as a port of Tinycast.
+#include <windows.h>
+#include <windowsx.h>
+#include <commctrl.h>
+#include <dwmapi.h>
+#include <shellapi.h>
+#include <shellscalingapi.h>
+#include <shlguid.h>
+#include <shobjidl.h>
+#include <atomic>
+#include <thread>
+#include <unordered_map>
+#include "match.h"
+
+#pragma comment(lib, "user32")
+#pragma comment(lib, "gdi32")
+#pragma comment(lib, "shell32")
+#pragma comment(lib, "ole32")
+#pragma comment(lib, "comctl32")
+#pragma comment(lib, "dwmapi")
+#pragma comment(lib, "msimg32")
+#pragma comment(lib, "shcore")
+#pragma comment(lib, "uuid")
+#pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
+
+struct App {
+    std::wstring name, id;
+    match::SearchText text;
+};
+
+constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2;
+constexpr int kWidth = 680, kBar = 56, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24;
+constexpr COLORREF kBg = RGB(30, 30, 32), kSel = RGB(56, 56, 62), kText = RGB(238, 238, 240), kSub = RGB(140, 140, 148);
+
+static HWND g_wnd, g_edit;
+static std::vector<App> g_apps;
+static std::vector<int> g_results;  // indices into g_apps, best first
+static int g_sel;
+static UINT g_dpi;
+static HFONT g_barFont, g_rowFont;
+static HBRUSH g_bgBrush;
+static std::unordered_map<std::wstring, HBITMAP> g_icons;
+static std::atomic_bool g_indexing;
+static const wchar_t* g_hotkeyName = L"Tinycast (Alt+Space)";
+
+static int S(int v) { return MulDiv(v, g_dpi, 96); }
+
+// Every installed app, Win32 and Store alike, the way Start lists them.
+static std::vector<App>* indexApps() {
+    auto apps = new std::vector<App>;
+    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return apps;
+    IShellItem* folder;
+    if (SUCCEEDED(SHCreateItemFromParsingName(L"shell:AppsFolder", nullptr, IID_PPV_ARGS(&folder)))) {
+        IEnumShellItems* items;
+        if (SUCCEEDED(folder->BindToHandler(nullptr, BHID_EnumItems, IID_PPV_ARGS(&items)))) {
+            IShellItem* item;
+            while (items->Next(1, &item, nullptr) == S_OK) {
+                PWSTR name = nullptr, id = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_NORMALDISPLAY, &name)) &&
+                    SUCCEEDED(item->GetDisplayName(SIGDN_PARENTRELATIVEPARSING, &id)))
+                    apps->push_back({name, id, match::text(name)});
+                CoTaskMemFree(name);
+                CoTaskMemFree(id);
+                item->Release();
+            }
+            items->Release();
+        }
+        folder->Release();
+    }
+    CoUninitialize();
+    return apps;
+}
+
+static void startIndexing() {
+    if (g_indexing.exchange(true)) return;
+    std::thread([] {
+        auto apps = indexApps();
+        if (!PostMessageW(g_wnd, WM_APPS_INDEXED, 0, (LPARAM)apps)) delete apps;
+    }).detach();
+}
+
+// shortcut: icons load on the UI thread, at most kMaxRows per keystroke and cached; move off-thread if a slow icon stalls typing.
+static HBITMAP iconFor(const std::wstring& id) {
+    if (auto it = g_icons.find(id); it != g_icons.end()) return it->second;
+    HBITMAP bmp = nullptr;
+    IShellItemImageFactory* factory;
+    if (SUCCEEDED(SHCreateItemFromParsingName((L"shell:AppsFolder\\" + id).c_str(), nullptr, IID_PPV_ARGS(&factory)))) {
+        factory->GetImage({S(kIcon), S(kIcon)}, SIIGBF_ICONONLY, &bmp);
+        factory->Release();
+    }
+    return g_icons[id] = bmp;
+}
+
+static void clearIcons() {
+    for (auto& [id, bmp] : g_icons) if (bmp) DeleteObject(bmp);
+    g_icons.clear();
+}
+
+static void layout() {
+    int rows = (int)g_results.size();
+    int height = S(kBar) + (rows ? S(kPad) * 2 + rows * S(kRow) : 0);
+    SetWindowPos(g_wnd, nullptr, 0, 0, S(kWidth), height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    HDC dc = GetDC(g_edit);
+    HGDIOBJ old = SelectObject(dc, g_barFont);
+    TEXTMETRICW tm;
+    GetTextMetricsW(dc, &tm);
+    SelectObject(dc, old);
+    ReleaseDC(g_edit, dc);
+    MoveWindow(g_edit, S(20), (S(kBar) - tm.tmHeight) / 2, S(kWidth) - S(40), tm.tmHeight, TRUE);
+    InvalidateRect(g_wnd, nullptr, FALSE);
+}
+
+static void applyDpi(UINT dpi) {
+    if (dpi == g_dpi) return;
+    g_dpi = dpi;
+    if (g_barFont) DeleteObject(g_barFont);
+    if (g_rowFont) DeleteObject(g_rowFont);
+    auto font = [](int px) {
+        return CreateFontW(-S(px), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    };
+    g_barFont = font(20);
+    g_rowFont = font(15);
+    SendMessageW(g_edit, WM_SETFONT, (WPARAM)g_barFont, FALSE);
+    clearIcons();
+    layout();
+}
+
+static void refilter() {
+    wchar_t buf[256];
+    GetWindowTextW(g_edit, buf, 256);
+    auto query = match::text(buf);
+    g_results.clear();
+    g_sel = 0;
+    if (!query.units.empty()) {
+        std::vector<std::pair<long long, int>> scored;
+        for (int i = 0; i < (int)g_apps.size(); ++i)
+            if (auto o = match::match(query, g_apps[i].text); o && match::accepts(*o, (int)query.units.size()))
+                scored.push_back({o->value(), i});
+        std::stable_sort(scored.begin(), scored.end(), [](auto& a, auto& b) {
+            if (a.first != b.first) return a.first > b.first;
+            return g_apps[a.second].name.size() < g_apps[b.second].name.size();
+        });
+        for (int i = 0; i < (int)scored.size() && i < kMaxRows; ++i) g_results.push_back(scored[i].second);
+    }
+    layout();
+}
+
+static void hide() { ShowWindow(g_wnd, SW_HIDE); }
+
+static void show() {
+    POINT cursor;
+    GetCursorPos(&cursor);
+    HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+    UINT dpiX, dpiY;
+    GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &dpiX, &dpiY);
+    applyDpi(dpiX);
+    MONITORINFO mi{sizeof mi};
+    GetMonitorInfoW(monitor, &mi);
+    const RECT& work = mi.rcWork;
+    SetWindowPos(g_wnd, HWND_TOPMOST, work.left + (work.right - work.left - S(kWidth)) / 2,
+                 work.top + (work.bottom - work.top) / 4, 0, 0, SWP_NOSIZE);
+    SetWindowTextW(g_edit, L"");  // EN_CHANGE refilters and sizes
+    ShowWindow(g_wnd, SW_SHOW);
+    SetForegroundWindow(g_wnd);
+    SetFocus(g_edit);
+    startIndexing();  // picks up apps installed since the last show
+}
+
+static void launch(int row) {
+    if (row < 0 || row >= (int)g_results.size()) return;
+    const App& app = g_apps[g_results[row]];
+    ShellExecuteW(nullptr, nullptr, (L"shell:AppsFolder\\" + app.id).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    hide();
+}
+
+static void moveSelection(int delta) {
+    int n = (int)g_results.size();
+    if (!n) return;
+    g_sel = (g_sel + delta + n) % n;
+    InvalidateRect(g_wnd, nullptr, FALSE);
+}
+
+static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
+    if (m == WM_KEYDOWN) {
+        switch (w) {
+        case VK_DOWN: moveSelection(1); return 0;
+        case VK_UP: moveSelection(-1); return 0;
+        case VK_RETURN: launch(g_sel); return 0;
+        case VK_ESCAPE: hide(); return 0;
+        }
+    }
+    if (m == WM_CHAR && (w == VK_RETURN || w == VK_ESCAPE)) return 0;  // no beep
+    if (m == WM_CHAR && w == 0x7F) {  // Ctrl+Backspace: the plain EDIT control inserts a box instead
+        DWORD caret;
+        SendMessageW(h, EM_GETSEL, 0, (LPARAM)&caret);
+        wchar_t buf[256];
+        GetWindowTextW(h, buf, 256);
+        DWORD start = caret;
+        while (start && buf[start - 1] == L' ') --start;
+        while (start && buf[start - 1] != L' ') --start;
+        SendMessageW(h, EM_SETSEL, start, caret);
+        SendMessageW(h, EM_REPLACESEL, TRUE, (LPARAM)L"");
+        return 0;
+    }
+    return DefSubclassProc(h, m, w, l);
+}
+
+static void paint(HDC dc, const RECT& rc) {
+    FillRect(dc, &rc, g_bgBrush);
+    if (g_results.empty()) return;
+    HPEN line = CreatePen(PS_SOLID, 1, kSel);
+    HGDIOBJ oldPen = SelectObject(dc, line);
+    MoveToEx(dc, 0, S(kBar), nullptr);
+    LineTo(dc, rc.right, S(kBar));
+    HBRUSH sel = CreateSolidBrush(kSel);
+    HPEN selPen = CreatePen(PS_SOLID, 1, kSel);
+    SelectObject(dc, g_rowFont);
+    SetBkMode(dc, TRANSPARENT);
+    HDC iconDc = CreateCompatibleDC(dc);
+    for (int i = 0; i < (int)g_results.size(); ++i) {
+        const App& app = g_apps[g_results[i]];
+        int top = S(kBar) + S(kPad) + i * S(kRow);
+        if (i == g_sel) {
+            SelectObject(dc, sel);
+            SelectObject(dc, selPen);
+            RoundRect(dc, S(kPad), top, rc.right - S(kPad), top + S(kRow), S(10), S(10));
+        }
+        if (HBITMAP icon = iconFor(app.id)) {
+            BITMAP bm;
+            GetObjectW(icon, sizeof bm, &bm);
+            HGDIOBJ old = SelectObject(iconDc, icon);
+            BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+            AlphaBlend(dc, S(20), top + (S(kRow) - S(kIcon)) / 2, S(kIcon), S(kIcon), iconDc, 0, 0, bm.bmWidth,
+                       bm.bmHeight, blend);
+            SelectObject(iconDc, old);
+        }
+        RECT name{S(56), top, rc.right - S(120), top + S(kRow)};
+        SetTextColor(dc, kText);
+        DrawTextW(dc, app.name.c_str(), -1, &name, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+        RECT kind{rc.right - S(120), top, rc.right - S(20), top + S(kRow)};
+        SetTextColor(dc, kSub);
+        DrawTextW(dc, L"Application", -1, &kind, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+    }
+    DeleteDC(iconDc);
+    SelectObject(dc, oldPen);
+    DeleteObject(line);
+    DeleteObject(selPen);
+    DeleteObject(sel);
+}
+
+static void addTrayIcon(bool add) {
+    NOTIFYICONDATAW nid{sizeof nid};
+    nid.hWnd = g_wnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY;
+    nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wcscpy_s(nid.szTip, g_hotkeyName);
+    Shell_NotifyIconW(add ? NIM_ADD : NIM_DELETE, &nid);
+}
+
+static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    static UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+    if (m == taskbarCreated) {  // Explorer restarted and dropped our tray icon
+        addTrayIcon(true);
+        return 0;
+    }
+    switch (m) {
+    case WM_HOTKEY:
+        IsWindowVisible(h) ? hide() : show();
+        return 0;
+    case WM_ACTIVATE:
+        if (LOWORD(w) == WA_INACTIVE) hide();
+        return 0;
+    case WM_COMMAND:
+        if (HIWORD(w) == EN_CHANGE) refilter();
+        if (LOWORD(w) == 2) DestroyWindow(h);  // tray "Quit"
+        return 0;
+    case WM_APPS_INDEXED: {
+        auto apps = (std::vector<App>*)l;
+        g_apps = std::move(*apps);
+        delete apps;
+        g_indexing = false;
+        if (IsWindowVisible(h)) refilter();
+        return 0;
+    }
+    case WM_TRAY:
+        if (l == WM_LBUTTONUP) show();
+        if (l == WM_RBUTTONUP) {
+            HMENU menu = CreatePopupMenu();
+            AppendMenuW(menu, MF_STRING, 2, L"Quit Tinycast");
+            POINT p;
+            GetCursorPos(&p);
+            SetForegroundWindow(h);
+            TrackPopupMenu(menu, TPM_RIGHTBUTTON, p.x, p.y, 0, h, nullptr);
+            DestroyMenu(menu);
+        }
+        return 0;
+    case WM_LBUTTONDOWN: {
+        int y = GET_Y_LPARAM(l) - S(kBar) - S(kPad);
+        if (y >= 0) launch(y / S(kRow));
+        return 0;
+    }
+    case WM_DPICHANGED:
+        applyDpi(HIWORD(w));
+        return 0;
+    case WM_CTLCOLOREDIT:
+        SetTextColor((HDC)w, kText);
+        SetBkColor((HDC)w, kBg);
+        return (LRESULT)g_bgBrush;
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+        HDC dc = BeginPaint(h, &ps);
+        RECT rc;
+        GetClientRect(h, &rc);
+        HDC mem = CreateCompatibleDC(dc);
+        HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+        HGDIOBJ old = SelectObject(mem, bmp);
+        paint(mem, rc);
+        BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, old);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+        EndPaint(h, &ps);
+        return 0;
+    }
+    case WM_DESTROY:
+        addTrayIcon(false);
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
+    CreateMutexW(nullptr, TRUE, L"TinycastWin.SingleInstance");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
+
+    g_bgBrush = CreateSolidBrush(kBg);
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = wndProc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = L"TinycastPalette";
+    RegisterClassW(&wc);
+    g_wnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, wc.lpszClassName, L"Tinycast", WS_POPUP | WS_CLIPCHILDREN,
+                            0, 0, kWidth, kBar, nullptr, nullptr, inst, nullptr);
+    g_edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, g_wnd,
+                             (HMENU)1, inst, nullptr);
+    SetWindowSubclass(g_edit, editProc, 0, 0);
+    SendMessageW(g_edit, EM_SETCUEBANNER, TRUE, (LPARAM)L"Search apps...");
+    SendMessageW(g_edit, EM_LIMITTEXT, 255, 0);
+
+    BOOL dark = TRUE;
+    DwmSetWindowAttribute(g_wnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof dark);
+    DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_ROUND;
+    DwmSetWindowAttribute(g_wnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof corners);
+    DwmSetWindowAttribute(g_wnd, DWMWA_TRANSITIONS_FORCEDISABLED, &dark, sizeof dark);  // appear instantly, no fade
+    applyDpi(GetDpiForWindow(g_wnd));
+
+    // Alt+Space is usually held by Raycast or PowerToys Run; fall back so both can run side by side.
+    if (!RegisterHotKey(g_wnd, 1, MOD_ALT | MOD_NOREPEAT, VK_SPACE)) {
+        g_hotkeyName = L"Tinycast (Ctrl+Alt+Space)";
+        if (!RegisterHotKey(g_wnd, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_SPACE)) {
+            MessageBoxW(nullptr, L"Alt+Space and Ctrl+Alt+Space are both taken by other apps.", L"Tinycast", MB_ICONERROR);
+            return 1;
+        }
+    }
+    addTrayIcon(true);
+    startIndexing();
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    CoUninitialize();
+    return 0;
+}
