@@ -1,0 +1,251 @@
+#undef NDEBUG
+#include <cassert>
+#include <cstdio>
+#include <string>
+#include "../src/extensions.h"
+
+using namespace extensions;
+
+static const char* kManifest = R"JSON({
+  "name": "demo-ext",
+  "title": "Demo Extension",
+  "platforms": ["macOS"],
+  "commands": [
+    {
+      "name": "pick",
+      "title": "Demo Pick",
+      "mode": "view",
+      "description": "Pick something",
+      "keywords": ["demo", "pick"]
+    },
+    {
+      "name": "run",
+      "title": "Demo Run",
+      "mode": "no-view",
+      "disabledByDefault": true
+    }
+  ],
+  "preferences": [
+    { "name": "greeting", "type": "textfield", "default": "Hello" },
+    { "name": "loud", "type": "checkbox", "default": true },
+    { "name": "platformName", "type": "textfield", "default": { "windows": "Windows", "macOS": "Mac" } },
+    { "name": "empty" }
+  ]
+})JSON";
+
+static const char* kTree = R"JSON({
+  "children": [
+    {
+      "id": 0,
+      "type": "__screen",
+      "props": { "active": true },
+      "children": [
+        {
+          "id": 1,
+          "type": "List",
+          "props": {
+            "filtering": false,
+            "onSearchTextChange": { "$fn": "1:onSearchTextChange" },
+            "actions": {
+              "id": 2,
+              "type": "ActionPanel",
+              "props": {},
+              "children": [
+                { "id": 3, "type": "Action", "props": { "title": "List Copy", "onAction": { "$fn": "3:onAction" } }, "children": [] }
+              ]
+            }
+          },
+          "children": [
+            {
+              "id": 4,
+              "type": "List.Section",
+              "props": { "title": "First" },
+              "children": [
+                {
+                  "id": 5,
+                  "type": "List.Item",
+                  "props": {
+                    "title": "Alpha",
+                    "subtitle": "One",
+                    "icon": "A",
+                    "accessories": [{ "text": "1" }, { "text": "tag" }],
+                    "actions": {
+                      "id": 6,
+                      "type": "ActionPanel",
+                      "props": {},
+                      "children": [
+                        { "id": 7, "type": "Action", "props": { "title": "Copy", "onAction": { "$fn": "7:onAction" } }, "children": [] },
+                        { "id": 8, "type": "Action", "props": { "title": "Auto", "autoFocus": true, "onAction": { "$fn": "8:onAction" } }, "children": [] }
+                      ]
+                    }
+                  },
+                  "children": []
+                },
+                { "id": 9, "type": "List.Item", "props": { "title": "Beta", "subtitle": "Two" }, "children": [] }
+              ]
+            },
+            {
+              "id": 10,
+              "type": "List.Section",
+              "props": { "title": "Second" },
+              "children": [
+                { "id": 11, "type": "List.Item", "props": { "title": "Gamma", "keywords": ["hidden"] }, "children": [] }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+})JSON";
+
+static const char* kFilterTree = R"JSON({
+  "children": [
+    {
+      "id": 0,
+      "type": "__screen",
+      "props": { "active": true },
+      "children": [
+        {
+          "id": 1,
+          "type": "List",
+          "props": {
+            "actions": {
+              "id": 2,
+              "type": "ActionPanel",
+              "props": {},
+              "children": [
+                { "id": 3, "type": "Action", "props": { "title": "Fallback", "onAction": { "$fn": "3:onAction" } }, "children": [] }
+              ]
+            }
+          },
+          "children": [
+            {
+              "id": 4,
+              "type": "List.Section",
+              "props": { "title": "First" },
+              "children": [
+                { "id": 5, "type": "List.Item", "props": { "title": "Alpha", "subtitle": "One" }, "children": [] },
+                { "id": 6, "type": "List.Item", "props": { "title": "Beta", "subtitle": "Two" }, "children": [] }
+              ]
+            },
+            {
+              "id": 7,
+              "type": "List.Section",
+              "props": { "title": "Second" },
+              "children": [
+                { "id": 8, "type": "List.Item", "props": { "title": "Gamma", "keywords": ["hidden"] }, "children": [] }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+})JSON";
+
+static raycastimport::Json parseTree(const char* text) {
+    raycastimport::Json tree;
+    assert(raycastimport::parseJson((const BYTE*)text, strlen(text), tree));
+    return tree;
+}
+
+static std::vector<std::wstring> titles(const RenderView& view, const std::vector<int>& indices) {
+    std::vector<std::wstring> out;
+    for (int i : indices) out.push_back(view.rows[(size_t)i].header ? L"#" + view.rows[(size_t)i].title
+                                                                 : view.rows[(size_t)i].title);
+    return out;
+}
+
+int main() {
+    // Manifest parsing: ids, defaults, keywords and palette names.
+    auto manifest = parseManifest(kManifest, L"C:\\ext\\demo");
+    assert(manifest);
+    assert(manifest->name == L"demo-ext");
+    assert(manifest->title == L"Demo Extension");
+    assert(manifest->commands.size() == 2);
+    const Command& pick = manifest->commands[0];
+    assert(pick.name == L"Demo Pick");
+    assert(pick.id == L"tinycast:ext/demo-ext/pick");
+    assert(pick.mode == L"view");
+    assert(pick.entryFile == L"C:\\ext\\demo\\dist\\pick.js");
+    assert(pick.keywords.size() == 2 && pick.keywords[0] == L"demo" && pick.keywords[1] == L"pick");
+    const Command& run = manifest->commands[1];
+    assert(run.mode == L"no-view" && run.disabledByDefault && run.id == L"tinycast:ext/demo-ext/run");
+    assert(manifest->preferences.size() == 4);
+    assert(jsonStringify(*effectivePreferenceDefault(manifest->preferences[0])) == "\"Hello\"");
+    assert(jsonStringify(*effectivePreferenceDefault(manifest->preferences[1])) == "true");
+    assert(jsonStringify(*effectivePreferenceDefault(manifest->preferences[2])) == "\"Windows\"");
+    assert(jsonStringify(*effectivePreferenceDefault(manifest->preferences[3])) == "\"\"");
+
+    // A malformed or command-less manifest is ignored.
+    assert(!parseManifest("{}", L"C:\\ext"));
+    assert(!parseManifest(R"({"name":"x","commands":[]})", L"C:\\ext"));
+    assert(!parseManifest(R"({"name":"x","commands":[{"name":"only"}]})", L"C:\\ext"));
+
+    // JSON quoting and protocol lines.
+    assert(jsonQuote("a\"b\\c\n") == "\"a\\\"b\\\\c\\n\"");
+    assert(jsonQuote(std::string("a\x01", 2)) == "\"a\\u0001\"");
+    assert(requestSearch("h\xc3\xa9") == "{\"type\":\"search\",\"text\":\"h\xc3\xa9\"}");
+    assert(requestAction("3:onAction") == "{\"type\":\"action\",\"handler\":\"3:onAction\",\"args\":[]}");
+    assert(requestStop() == "{\"type\":\"stop\"}");
+
+    Event event;
+    assert(parseEvent(R"({"type":"toast","style":"FAILURE","title":"Bad","message":"Nope"})", event));
+    assert(event.type == Event::Type::Toast && event.style == L"FAILURE" && event.title == L"Bad" && event.message == L"Nope");
+    assert(parseEvent(R"({"type":"clipboard","action":"copy","text":"hi"})", event));
+    assert(event.type == Event::Type::ClipboardCopy && event.text == L"hi");
+    assert(parseEvent(R"({"type":"clipboard","action":"paste","text":"bye"})", event));
+    assert(event.type == Event::Type::ClipboardPaste && event.text == L"bye");
+    assert(parseEvent(R"({"type":"open","url":"https://example.test/"})", event));
+    assert(event.type == Event::Type::Open && event.url == L"https://example.test/");
+    assert(parseEvent(R"({"type":"close"})", event) && event.type == Event::Type::Close);
+    assert(parseEvent(R"({"type":"done"})", event) && event.type == Event::Type::Done);
+    assert(parseEvent(R"({"type":"error","message":"boom"})", event));
+    assert(event.type == Event::Type::Error && event.message == L"boom");
+    assert(parseEvent(R"({"type":"log","level":"warn","message":"careful"})", event));
+    assert(event.type == Event::Type::Log && event.message == L"careful");
+    assert(!parseEvent("not json", event));
+    assert(!parseEvent(R"({"type":"render"})", event));
+
+    // Tree to rows: searchable List, sections, item fields, accessories, actions and list fallback.
+    auto tree = parseTree(kTree);
+    RenderView view = mapTree(tree);
+    assert(view.valid && view.searchable);
+    assert(view.searchHandler == "1:onSearchTextChange");
+    assert(view.listActions.size() == 1 && view.listActions[0].title == L"List Copy");
+    assert(view.rows.size() == 5);
+    assert(view.rows[0].header && view.rows[0].title == L"First");
+    assert(!view.rows[1].header && view.rows[1].title == L"Alpha");
+    assert(view.rows[1].subtitle == L"One");
+    assert(view.rows[1].iconText == L"A");
+    assert(view.rows[1].detail == L"1  tag");
+    assert(view.rows[1].actions.size() == 2);
+    assert(view.rows[1].actions[0].title == L"Copy" && view.rows[1].actions[0].handler == "7:onAction");
+    assert(view.rows[1].actions[1].title == L"Auto" && view.rows[1].actions[1].handler == "8:onAction");
+    assert(primaryAction(view.rows[1].actions) == &view.rows[1].actions[1]);
+    assert(view.rows[2].title == L"Beta");
+    assert(view.rows[2].actions.size() == 1 && view.rows[2].actions[0].handler == "3:onAction");
+    assert(view.rows[3].header && view.rows[3].title == L"Second");
+    assert(view.rows[4].title == L"Gamma");
+    assert(filteredRows(view, L"zzz").size() == 5);  // extension filters its own search
+
+    // Default palette-side filtering keeps headers only above matching items.
+    RenderView filterView = mapTree(parseTree(kFilterTree));
+    assert(filterView.valid && !filterView.searchable);
+    assert(filteredRows(filterView, L"").size() == 5);
+    assert((titles(filterView, filteredRows(filterView, L"alpha")) == std::vector<std::wstring>{L"#First", L"Alpha"}));
+    assert((titles(filterView, filteredRows(filterView, L"TWO")) == std::vector<std::wstring>{L"#First", L"Beta"}));
+    assert((titles(filterView, filteredRows(filterView, L"hidden")) == std::vector<std::wstring>{L"#Second", L"Gamma"}));
+    assert(filteredRows(filterView, L"missing").empty());
+    assert(filterView.rows[1].actions.size() == 1 && filterView.rows[1].actions[0].title == L"Fallback");
+    assert(primaryAction(filterView.rows[1].actions) == &filterView.rows[1].actions[0]);
+    assert(primaryAction({}) == nullptr);
+
+    // Support folder names cannot escape the data directory.
+    assert(supportDirFor(L"C:\\data", L"a/b:c") == L"C:\\data\\a_b_c");
+    assert(sanitizeName(L"..") == L"extension");
+
+    std::puts("extensions tests passed");
+    return 0;
+}

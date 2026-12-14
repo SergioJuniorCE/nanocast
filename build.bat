@@ -5,8 +5,15 @@ for /f "usebackq delims=" %%i in (`call "%VSWHERE%" -latest -products * -propert
 call "%VS%\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1 || exit /b 1
 cd /d "%~dp0"
 if not exist build mkdir build
+if not exist build\qjs mkdir build\qjs
 
 set FLAGS=/nologo /std:c++20 /EHsc /W4 /MT /utf-8 /DUNICODE /D_UNICODE /Fobuild\
+set QJSFLAGS=/nologo /std:c11 /O1 /MT /W0 /DWIN32_LEAN_AND_MEAN /D_WIN32_WINNT=0x0601 /D_GNU_SOURCE /DQUICKJS_NG_BUILD /experimental:c11atomics /Ithird_party\quickjs /Fobuild\qjs\
+cl %QJSFLAGS% /c third_party\quickjs\quickjs.c || exit /b 1
+cl %QJSFLAGS% /c third_party\quickjs\libregexp.c || exit /b 1
+cl %QJSFLAGS% /c third_party\quickjs\libunicode.c || exit /b 1
+cl %QJSFLAGS% /c third_party\quickjs\dtoa.c || exit /b 1
+cl %FLAGS% /O1 /Ithird_party\quickjs /Fe:build\tinycast-ext.exe src\extmain.cpp build\qjs\quickjs.obj build\qjs\libregexp.obj build\qjs\libunicode.obj build\qjs\dtoa.obj /link /SUBSYSTEM:CONSOLE /STACK:8388608 || exit /b 1
 cl %FLAGS% /Fe:build\match_test.exe tests\match_test.cpp || exit /b 1
 build\match_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\ranking_test.exe tests\ranking_test.cpp || exit /b 1
@@ -63,6 +70,10 @@ cl %FLAGS% /Fe:build\dictionary_test.exe tests\dictionary_test.cpp || exit /b 1
 build\dictionary_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\backup_test.exe tests\backup_test.cpp || exit /b 1
 build\backup_test.exe || exit /b 1
+cl %FLAGS% /Fe:build\extensions_test.exe tests\extensions_test.cpp || exit /b 1
+build\extensions_test.exe || exit /b 1
+cl %FLAGS% /Fe:build\extensions_host_test.exe tests\extensions_host_test.cpp || exit /b 1
+build\extensions_host_test.exe || exit /b 1
 rc /nologo /fo build\tinycast.res res\tinycast.rc || exit /b 1
 cl %FLAGS% /O1 /Fe:build\tinycast.exe src\main.cpp build\tinycast.res /link /SUBSYSTEM:WINDOWS || exit /b 1
 powershell -NoProfile -ExecutionPolicy Bypass -File res\make-dictionary.ps1 || exit /b 1

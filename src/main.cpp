@@ -29,6 +29,7 @@
 #include "clipimage.h"
 #include "deeplink.h"
 #include "emoji.h"
+#include "extensions.h"
 #include "dates.h"
 #include "dictionary.h"
 #include "hotkey.h"
@@ -69,7 +70,7 @@ struct App {
 };
 
 struct Row {
-    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji, File, Snippet, Layout, Menu, Calendar, Note, Dictionary } kind;
+    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji, File, Snippet, Layout, Menu, Calendar, Note, Dictionary, ExtensionCommand, Extension } kind;
     int index;
     std::wstring argument;  // quicklink argument typed after its name
 };
@@ -100,7 +101,7 @@ struct Command {
 
 constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2, WM_FILES_DONE = WM_APP + 3,
                WM_UPDATE_CHECKED = WM_APP + 4, WM_UPDATE_INSTALLED = WM_APP + 5,
-               WM_MENU_DONE = WM_APP + 6, WM_CALENDAR_DONE = WM_APP + 7;
+               WM_MENU_DONE = WM_APP + 6, WM_CALENDAR_DONE = WM_APP + 7, WM_EXT_EVENT = WM_APP + 8;
 constexpr ULONG_PTR kLinkCopyData = 0x544C4E4B;  // "TLNK"
 constexpr int kWidth = 680, kBar = 56, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24, kMaxAppRows = 50;
 constexpr int kScrollRows = 3;
@@ -141,6 +142,10 @@ static void joinNextMeeting();
 static void notesCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
 static void notesDescribe(const Row&, RowView&);
 static void notesActivate(const Row&, bool);
+static void extensionCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
+static void extensionDescribe(const Row&, RowView&);
+static void extensionActivate(const Row&, bool);
+static void launchExtension(int index);
 
 static const Screen kAppsScreen{L"Search apps...", appsCompute, appsDescribe, appsActivate};
 static const Screen kClipboardScreen{L"Search clipboard...", clipboardCompute, clipboardDescribe, clipboardActivate};
@@ -162,6 +167,7 @@ static void dictionaryCompute(const std::wstring&, const match::SearchText&, std
 static void dictionaryDescribe(const Row&, RowView&);
 static void dictionaryActivate(const Row&, bool);
 static const Screen kDictionaryScreen{L"Define a word...", dictionaryCompute, dictionaryDescribe, dictionaryActivate};
+static const Screen kExtensionScreen{L"Search...", extensionCompute, extensionDescribe, extensionActivate};
 
 static HWND g_wnd, g_edit;
 static std::vector<App> g_apps;
@@ -311,6 +317,9 @@ static std::vector<QuicklinkItem> g_quicklinks;  // [Quicklinks]
 static std::vector<customcommands::Entry> g_custom;  // [Commands] and %APPDATA%\Tinycast\scripts
 static std::wstring g_rankingPath, g_settingsPath, g_query, g_scriptsDir, g_layoutsPath, g_dataDir;  // g_query: the current query, folded
 static std::wstring g_pendingLink;  // an app deeplink waiting for the first app index
+static std::vector<extensions::Command> g_extCommands;
+static extensions::Session g_ext;
+static std::wstring g_extensionsDir, g_extensionDataDir;
 static std::wstring g_updateCheckPath, g_updateDir, g_updateNotified;
 static std::atomic_bool g_updateBusy{false};
 static bool g_checkUpdates, g_restartAfterExit;
@@ -472,6 +481,7 @@ static bool loadDictionary() {
 }
 
 static void hide() {
+    g_ext.close();
     cancelFiles();
     cancelCalendar();
     clearFileIcons();
@@ -495,6 +505,7 @@ static void enterScreen(const Screen* screen) {
     }
     clearMenuSnapshot();
     if (screen != &kCalendarScreen) cancelCalendar();
+    if (screen != &kExtensionScreen) g_ext.close();
     if (screen != &kNotesScreen) std::vector<notes::Summary>().swap(g_noteRows);
     if (screen == &kDictionaryScreen) loadDictionary();
     else unloadDictionary();
@@ -843,6 +854,8 @@ static void appsCompute(const std::wstring& trimmed, const match::SearchText& qu
         if (int i = userlists::resolve(g_apps, target); i >= 0) return Row{Row::Kind::App, i};
         for (int i = 0; i < (int)std::size(kCommands); ++i)
             if (kCommands[i].enabled() && userlists::matches(kCommands[i], target)) return Row{Row::Kind::Command, i};
+        for (int i = 0; i < (int)g_extCommands.size(); ++i)
+            if (userlists::matches(g_extCommands[(size_t)i], target)) return Row{Row::Kind::ExtensionCommand, i};
         for (int i = 0; i < (int)g_quicklinks.size(); ++i)
             if (userlists::matches(g_quicklinks[i], target)) return Row{Row::Kind::Quicklink, i};
         for (int i = 0; i < (int)g_custom.size(); ++i)
@@ -857,10 +870,11 @@ static void appsCompute(const std::wstring& trimmed, const match::SearchText& qu
     std::unordered_map<const std::wstring*, match::SearchText> aliases;  // keyed by the address of the entry's id string; the first listed wins
     for (auto& a : g_aliases)
         if (auto row = resolveRow(a.target)) {
-            const std::wstring& id = row->kind == Row::Kind::App         ? g_apps[row->index].id
-                                     : row->kind == Row::Kind::Quicklink ? g_quicklinks[row->index].id
-                                     : row->kind == Row::Kind::Custom    ? g_custom[row->index].id
-                                                                         : kCommands[row->index].id;
+            const std::wstring& id = row->kind == Row::Kind::App              ? g_apps[row->index].id
+                                     : row->kind == Row::Kind::ExtensionCommand ? g_extCommands[row->index].id
+                                     : row->kind == Row::Kind::Quicklink      ? g_quicklinks[row->index].id
+                                     : row->kind == Row::Kind::Custom         ? g_custom[row->index].id
+                                                                              : kCommands[row->index].id;
             aliases.try_emplace(&id, match::text(a.name));
         }
     for (int i = 0; i < (int)g_quicklinks.size(); ++i) {
@@ -907,6 +921,10 @@ static void appsCompute(const std::wstring& trimmed, const match::SearchText& qu
         if (command.enabled()) consider(command.name, command.id, command.text, {Row::Kind::Command, commandIndex});
         ++commandIndex;
     }
+    for (int i = 0; i < (int)g_extCommands.size(); ++i) {
+        const auto& command = g_extCommands[(size_t)i];
+        consider(command.name, command.id, match::text(command.name), {Row::Kind::ExtensionCommand, i});
+    }
     for (int i = 0; i < (int)g_quicklinks.size(); ++i)
         consider(g_quicklinks[i].name, g_quicklinks[i].id, g_quicklinks[i].text, {Row::Kind::Quicklink, i});
     for (int i = 0; i < (int)g_custom.size(); ++i)
@@ -931,6 +949,10 @@ static void appsDescribe(const Row& row, RowView& view) {
     case Row::Kind::Command:
         view.title = kCommands[row.index].name;
         view.detail = L"Command";
+        break;
+    case Row::Kind::ExtensionCommand:
+        view.title = g_extCommands[row.index].name;
+        view.detail = g_extCommands[row.index].extensionTitle;
         break;
     case Row::Kind::Quicklink:
         view.title = g_quicklinks[row.index].name;
@@ -957,6 +979,7 @@ static void appsDescribe(const Row& row, RowView& view) {
     case Row::Kind::Calendar:
     case Row::Kind::Note:
     case Row::Kind::Dictionary:
+    case Row::Kind::Extension:
         break;
     }
 }
@@ -1040,6 +1063,10 @@ static void appsActivate(const Row& row, bool) {
         if (kCommands[row.index].screen) pushScreen(kCommands[row.index].screen);
         else runCommand(kCommands[row.index]);
         break;
+    case Row::Kind::ExtensionCommand:
+        recordVisit(g_extCommands[row.index].id);
+        launchExtension(row.index);
+        break;
     case Row::Kind::Custom:
         if (customcommands::hasPlaceholder(g_custom[row.index].line) && row.argument.empty()) {
             promptArgument(g_custom[row.index].name);
@@ -1065,6 +1092,7 @@ static void appsActivate(const Row& row, bool) {
     case Row::Kind::Calendar:
     case Row::Kind::Note:
     case Row::Kind::Dictionary:
+    case Row::Kind::Extension:
         break;
     case Row::Kind::Quicklink: {
         const QuicklinkItem& q = g_quicklinks[row.index];
@@ -1823,6 +1851,44 @@ static void dictionaryActivate(const Row& row, bool) {
     hide();
 }
 
+static void extensionCompute(const std::wstring& trimmed, const match::SearchText&, std::vector<Row>& out) {
+    g_ext.update(trimmed);
+    std::wstring status = g_ext.status();
+    if (!status.empty()) {
+        out.push_back({Row::Kind::Extension, -1, status});
+        return;
+    }
+    for (int i : g_ext.display) out.push_back({Row::Kind::Extension, i});
+}
+
+static void extensionDescribe(const Row& row, RowView& view) {
+    view.title.clear();
+    view.detail.clear();
+    view.sub.clear();
+    view.icon = nullptr;
+    view.lead = nullptr;
+    if (row.kind != Row::Kind::Extension) return;
+    if (row.index < 0) {
+        view.title = row.argument;
+        return;
+    }
+    if (row.index >= (int)g_ext.view.rows.size()) return;
+    const extensions::RowItem& item = g_ext.view.rows[(size_t)row.index];
+    view.title = item.title;
+    view.sub = item.subtitle;
+    view.detail = item.detail;
+    if (!item.iconText.empty()) view.lead = item.iconText.c_str();
+}
+
+static void extensionActivate(const Row& row, bool) {
+    if (row.kind != Row::Kind::Extension || row.index < 0 || row.index >= (int)g_ext.view.rows.size()) return;
+    const extensions::RowItem& item = g_ext.view.rows[(size_t)row.index];
+    if (item.header) return;
+    const extensions::Action* action = extensions::primaryAction(item.actions);
+    if (!action || action->handler.empty()) return;
+    g_ext.host.send(extensions::requestAction(action->handler));
+}
+
 static void selectRow(int row) {
     g_sel = row;
     g_scroll = listview::reveal(g_scroll, g_sel, (int)g_rows.size(), kMaxRows);
@@ -1859,6 +1925,18 @@ static void goBack() {  // back out of a pushed screen, unless its own hotkey op
 static void actionsMenu() {
     if (g_sel < 0 || g_sel >= (int)g_rows.size()) return;
     const Row& row = g_rows[g_sel];
+    if (row.kind == Row::Kind::Extension) {
+        if (row.index < 0 || row.index >= (int)g_ext.view.rows.size()) return;
+        const extensions::RowItem& item = g_ext.view.rows[(size_t)row.index];
+        if (item.header || item.actions.empty()) return;
+        POINT at{S(kWidth) - S(kPad), S(kBar) + S(kPad) + (g_sel - g_scroll) * S(kRow)};
+        ClientToScreen(g_wnd, &at);
+        int chosen = extensions::showActionMenu(g_wnd, at, item.actions);
+        if (chosen >= 0 && chosen < (int)item.actions.size() && !item.actions[(size_t)chosen].handler.empty())
+            g_ext.host.send(extensions::requestAction(item.actions[(size_t)chosen].handler));
+        if (IsWindowVisible(g_wnd)) SetFocus(g_edit);
+        return;
+    }
     actions::Target target;
     target.row = g_sel;
     std::wstring noteText;
@@ -1875,6 +1953,7 @@ static void actionsMenu() {
         target.answerGrouped = &g_answer->display;
         break;
     case Row::Kind::Command: target.kind = actions::Kind::ClipboardCommand; break;
+    case Row::Kind::ExtensionCommand: target.kind = actions::Kind::ClipboardCommand; break;
     case Row::Kind::Quicklink: target.kind = actions::Kind::ClipboardCommand; break;  // Open only
     case Row::Kind::File:
         target.kind = actions::Kind::File;
@@ -1889,6 +1968,7 @@ static void actionsMenu() {
         break;
     case Row::Kind::Snippet: return;
     case Row::Kind::Menu: return;
+    case Row::Kind::Extension: return;
     case Row::Kind::Calendar: {
         if (row.index < 0 || row.index >= (int)g_calendarRows.size()) return;
         const CalendarDisplayRow& display = g_calendarRows[row.index];
@@ -2148,6 +2228,7 @@ static std::vector<std::wstring> commandIds() {
     std::vector<std::wstring> ids;
     for (const Command& c : kCommands)
         if (c.enabled()) ids.push_back(c.id);
+    for (const auto& c : g_extCommands) ids.push_back(c.id);
     for (const QuicklinkItem& q : g_quicklinks) ids.push_back(q.id);
     for (const auto& c : g_custom) ids.push_back(c.id);
     for (const auto& l : g_layouts) ids.push_back(layouts::id(l.name));
@@ -2188,6 +2269,8 @@ static void fireTarget(const bindings::Resolved& target) {
             if (c.id == target.command && !c.screen) runCommand(c);
             else if (c.id == target.command)
                 IsWindowVisible(g_wnd) && !g_screens.empty() && g_screens.back() == c.screen ? hide() : show(c.screen, true);
+        for (int i = 0; i < (int)g_extCommands.size(); ++i)
+            if (g_extCommands[(size_t)i].id == target.command) launchExtension(i);
         for (const QuicklinkItem& q : g_quicklinks)
             if (q.id == target.command) {
                 if (!quicklinks::hasQuery(q.target)) openQuicklink(q, L"");
@@ -2453,6 +2536,24 @@ static void trayBalloon(const std::wstring& title, const std::wstring& text) {
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
+static void launchExtension(int index) {
+    if (index < 0 || index >= (int)g_extCommands.size()) return;
+    const extensions::Command& command = g_extCommands[(size_t)index];
+    std::wstring helper = extensions::helperExePath();
+    std::wstring support = extensions::supportDirFor(g_extensionDataDir, command.extensionName);
+    if (command.mode == L"no-view") {
+        if (IsWindowVisible(g_wnd)) {
+            if (IsWindow(g_previous)) SetForegroundWindow(g_previous);
+            hide();
+        }
+        if (!g_ext.start(helper, command.extensionDir, command.commandName, support, g_wnd, WM_EXT_EVENT))
+            trayBalloon(L"Extension error", g_ext.error);
+        return;
+    }
+    g_ext.start(helper, command.extensionDir, command.commandName, support, g_wnd, WM_EXT_EVENT);
+    pushScreen(&kExtensionScreen);
+}
+
 // Network calls always run off the UI thread; the result comes back as a posted message.
 static void startUpdateCheck(bool automatic) {
     if (g_updateBusy.exchange(true)) return;
@@ -2542,6 +2643,15 @@ static void applySettings() {
     } else {
         std::vector<snippets::Snippet>().swap(g_snippets);
         std::vector<snippets::KeywordMatcher::Keyword>().swap(g_snippetKeywords.keywords);
+    }
+
+    g_extCommands.clear();
+    if (!g_extensionsDir.empty()) {
+        wchar_t extensionsSwitch[32] = L"";
+        GetPrivateProfileStringW(L"Extensions", L"enabled", L"", extensionsSwitch, 32, g_settingsPath.c_str());
+        bool extensionsOn = _wcsicmp(extensionsSwitch, L"1") == 0 || _wcsicmp(extensionsSwitch, L"on") == 0 ||
+                            _wcsicmp(extensionsSwitch, L"true") == 0;
+        if (extensionsOn) g_extCommands = extensions::scanExtensions(g_extensionsDir);
     }
 
     UnregisterHotKey(g_wnd, kLauncherHotkey);
@@ -2875,6 +2985,51 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         delete done;
         return 0;
     }
+    case WM_EXT_EVENT: {
+        auto* raw = (std::string*)l;
+        extensions::Event event;
+        bool parsed = extensions::parseEvent(*raw, event);
+        delete raw;
+        if (!parsed) return 0;
+        switch (event.type) {
+        case extensions::Event::Type::Render:
+            g_ext.onRender(event.tree);
+            if (IsWindowVisible(h) && !g_screens.empty() && g_screens.back() == &kExtensionScreen) refilter();
+            break;
+        case extensions::Event::Type::Toast:
+            if (!event.title.empty() || !event.message.empty())
+                trayBalloon(event.title.empty() ? L"Extension" : event.title, event.message);
+            break;
+        case extensions::Event::Type::ClipboardCopy:
+            copyText(event.text);
+            break;
+        case extensions::Event::Type::ClipboardPaste:
+            pasteText(event.text, false);
+            break;
+        case extensions::Event::Type::Open:
+            if (!event.url.empty()) ShellExecuteW(nullptr, L"open", event.url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            hide();
+            break;
+        case extensions::Event::Type::Close:
+            hide();
+            break;
+        case extensions::Event::Type::Error:
+            g_ext.onError(event.message);
+            if (!g_screens.empty() && g_screens.back() == &kExtensionScreen) {
+                if (IsWindowVisible(h)) refilter();
+            } else {
+                trayBalloon(L"Extension error", event.message);
+            }
+            break;
+        case extensions::Event::Type::Done:
+            g_ext.close();
+            break;
+        case extensions::Event::Type::Log:
+        case extensions::Event::Type::Unknown:
+            break;
+        }
+        return 0;
+    }
     case WM_TRAY:
         if (l == WM_LBUTTONUP) show(&kAppsScreen, false);
         if (l == WM_RBUTTONUP) {
@@ -2937,6 +3092,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_DESTROY:
+        g_ext.close();
         if (g_snippetKeyHook) UnhookWindowsHookEx(g_snippetKeyHook);
         if (g_snippetMouseHook) UnhookWindowsHookEx(g_snippetMouseHook);
         finishClipboardRestore();
@@ -2986,6 +3142,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
             g_updateDir = std::wstring(local) + L"\\Tinycast\\update";
         g_scriptsDir = dir + L"\\scripts";
         CreateDirectoryW(g_scriptsDir.c_str(), nullptr);
+        g_extensionsDir = dir + L"\\extensions";
+        CreateDirectoryW(g_extensionsDir.c_str(), nullptr);
+        g_extensionDataDir = dir + L"\\extension-data";
         g_notesDir = dir + L"\\notes";
         g_notesLastPath = dir + L"\\notes-last.txt";
         notesui::configure(g_notesDir, g_notesLastPath);
@@ -3012,6 +3171,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                   "; 1 turns on checking GitHub Releases for a newer Tinycast, at most twice a day (off by default).\n"
                   "; Check for Updates in the tray menu or launcher always works.\n"
                   "; checkUpdates=1\n"
+                  "\n"
+                  "; 1 turns on installed Raycast extensions in %APPDATA%\\Tinycast\\extensions (off by default).\n"
+                  "[Extensions]\n"
+                  "; enabled=1\n"
                   "\n"
                   "; Custom commands: Name=command line. {query} becomes the text typed after the name, as one\n"
                   "; quoted argument. A leading ! opens a console window to show output; otherwise it runs hidden.\n"

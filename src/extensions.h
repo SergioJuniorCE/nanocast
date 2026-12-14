@@ -1,0 +1,772 @@
+// Raycast extensions: manifest scanning, render-tree mapping, line-delimited JSON protocol and the
+// helper-process pipe. AGPL-3.0, as Tinycast. The JavaScript runtime lives in tinycast-ext.exe.
+#pragma once
+#include <windows.h>
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+#include "raycastimport.h"
+
+namespace extensions {
+
+// ---- tiny JSON helpers over raycastimport::Json ----
+
+inline std::string jsonQuote(std::string_view text) {
+    std::string out = "\"";
+    for (unsigned char c : text) {
+        switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20) {
+                char buf[8];
+                sprintf_s(buf, "\\u%04x", (unsigned)c);
+                out += buf;
+            } else {
+                out += (char)c;
+            }
+        }
+    }
+    out += '"';
+    return out;
+}
+
+inline void appendJson(std::string& out, const raycastimport::Json& value) {
+    using raycastimport::Json;
+    switch (value.type) {
+    case Json::Type::Null: out += "null"; break;
+    case Json::Type::Bool: out += value.boolean ? "true" : "false"; break;
+    case Json::Type::Number: out += value.number; break;
+    case Json::Type::String: out += jsonQuote(value.string); break;
+    case Json::Type::Array:
+        out += '[';
+        for (size_t i = 0; i < value.array.size(); ++i) {
+            if (i) out += ',';
+            appendJson(out, value.array[i]);
+        }
+        out += ']';
+        break;
+    case Json::Type::Object:
+        out += '{';
+        for (size_t i = 0; i < value.object.size(); ++i) {
+            if (i) out += ',';
+            out += jsonQuote(value.object[i].first);
+            out += ':';
+            appendJson(out, value.object[i].second);
+        }
+        out += '}';
+        break;
+    }
+}
+
+inline std::string jsonStringify(const raycastimport::Json& value) {
+    std::string out;
+    appendJson(out, value);
+    return out;
+}
+
+inline std::string stringField(const raycastimport::Json& object, const char* key) {
+    const auto* v = object.get(key);
+    return v && v->type == raycastimport::Json::Type::String ? v->string : std::string();
+}
+
+inline bool boolField(const raycastimport::Json& object, const char* key, bool fallback) {
+    const auto* v = object.get(key);
+    return v && v->type == raycastimport::Json::Type::Bool ? v->boolean : fallback;
+}
+
+// ---- package.json manifest ----
+
+struct Preference {
+    std::string name;
+    std::string type = "textfield";
+    bool hasDefault = false;
+    raycastimport::Json defaultValue;
+};
+
+struct Command {
+    std::wstring name;  // palette label, from commands[].title
+    std::wstring id;    // tinycast:ext/<extension>/<command>
+    std::wstring extensionName, extensionTitle, commandName, mode;
+    std::wstring description, subtitle, icon, extensionDir, entryFile;
+    bool disabledByDefault = false;
+    std::vector<std::wstring> keywords;
+    std::vector<Preference> preferences;
+};
+
+struct Manifest {
+    std::wstring name, title, dir;
+    std::vector<Command> commands;
+    std::vector<Preference> preferences;
+};
+
+inline std::vector<std::wstring> stringArrayField(const raycastimport::Json& object, const char* key) {
+    std::vector<std::wstring> out;
+    const auto* v = object.get(key);
+    if (!v || v->type != raycastimport::Json::Type::Array) return out;
+    for (const auto& entry : v->array)
+        if (entry.type == raycastimport::Json::Type::String) out.push_back(raycastimport::toWide(entry.string));
+    return out;
+}
+
+inline std::vector<Preference> parsePreferences(const raycastimport::Json& object) {
+    std::vector<Preference> out;
+    const auto* list = object.get("preferences");
+    if (!list || list->type != raycastimport::Json::Type::Array) return out;
+    for (const auto& entry : list->array) {
+        if (entry.type != raycastimport::Json::Type::Object) continue;
+        Preference p;
+        p.name = stringField(entry, "name");
+        if (p.name.empty()) continue;
+        p.type = stringField(entry, "type");
+        if (p.type.empty()) p.type = "textfield";
+        if (const auto* def = entry.get("default")) {
+            p.hasDefault = true;
+            p.defaultValue = *def;
+        }
+        out.push_back(std::move(p));
+    }
+    return out;
+}
+
+inline std::optional<Manifest> parseManifest(const std::string& json, const std::wstring& dir) {
+    raycastimport::Json root;
+    if (!raycastimport::parseJson((const BYTE*)json.data(), json.size(), root) ||
+        root.type != raycastimport::Json::Type::Object)
+        return std::nullopt;
+    std::string name = stringField(root, "name");
+    if (name.empty()) return std::nullopt;
+    const auto* commands = root.get("commands");
+    if (!commands || commands->type != raycastimport::Json::Type::Array) return std::nullopt;
+    Manifest m;
+    m.name = raycastimport::toWide(name);
+    m.title = raycastimport::toWide(stringField(root, "title"));
+    if (m.title.empty()) m.title = m.name;
+    m.dir = dir;
+    m.preferences = parsePreferences(root);
+    for (const auto& c : commands->array) {
+        if (c.type != raycastimport::Json::Type::Object) continue;
+        std::string commandName = stringField(c, "name"), title = stringField(c, "title");
+        if (commandName.empty() || title.empty()) continue;
+        Command cmd;
+        cmd.extensionName = m.name;
+        cmd.extensionTitle = m.title;
+        cmd.commandName = raycastimport::toWide(commandName);
+        cmd.name = raycastimport::toWide(title);
+        cmd.mode = raycastimport::toWide(stringField(c, "mode"));
+        if (cmd.mode.empty()) cmd.mode = L"view";
+        cmd.description = raycastimport::toWide(stringField(c, "description"));
+        cmd.subtitle = raycastimport::toWide(stringField(c, "subtitle"));
+        cmd.icon = raycastimport::toWide(stringField(c, "icon"));
+        cmd.extensionDir = dir;
+        cmd.entryFile = dir + L"\\dist\\" + cmd.commandName + L".js";
+        cmd.id = L"tinycast:ext/" + m.name + L"/" + cmd.commandName;
+        cmd.disabledByDefault = boolField(c, "disabledByDefault", false);
+        cmd.keywords = stringArrayField(c, "keywords");
+        cmd.preferences = parsePreferences(c);
+        m.commands.push_back(std::move(cmd));
+    }
+    if (m.commands.empty()) return std::nullopt;
+    return m;
+}
+
+inline bool readTextFileUtf8(const std::wstring& path, std::string& out, size_t limit = 1u << 20) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(file, &size) || size.QuadPart < 0 || (uint64_t)size.QuadPart > limit) {
+        CloseHandle(file);
+        return false;
+    }
+    out.resize((size_t)size.QuadPart);
+    DWORD read = 0;
+    bool ok = out.empty() || (ReadFile(file, out.data(), (DWORD)out.size(), &read, nullptr) && read == out.size());
+    CloseHandle(file);
+    if (!ok) out.clear();
+    return ok;
+}
+
+inline std::optional<Manifest> loadManifest(const std::wstring& extensionDir) {
+    std::string text;
+    if (!readTextFileUtf8(extensionDir + L"\\package.json", text)) return std::nullopt;
+    return parseManifest(text, extensionDir);
+}
+
+// Builds the palette command list from %APPDATA%\Tinycast\extensions\<name> folders.
+inline std::vector<Command> scanExtensions(const std::wstring& root) {
+    std::vector<Command> out;
+    WIN32_FIND_DATAW data;
+    HANDLE find = FindFirstFileW((root + L"\\*").c_str(), &data);
+    if (find == INVALID_HANDLE_VALUE) return out;
+    do {
+        if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        if (wcscmp(data.cFileName, L".") == 0 || wcscmp(data.cFileName, L"..") == 0) continue;
+        auto manifest = loadManifest(root + L"\\" + data.cFileName);
+        if (!manifest) continue;
+        for (auto& command : manifest->commands) out.push_back(std::move(command));
+    } while (FindNextFileW(find, &data));
+    FindClose(find);
+    std::sort(out.begin(), out.end(), [](const Command& a, const Command& b) {
+        int byName = _wcsicmp(a.name.c_str(), b.name.c_str());
+        return byName != 0 ? byName < 0 : a.id < b.id;
+    });
+    return out;
+}
+
+inline std::wstring sanitizeName(const std::wstring& name) {
+    std::wstring out;
+    for (wchar_t c : name) {
+        bool bad = c < 0x20 || c == L'\\' || c == L'/' || c == L':' || c == L'*' || c == L'?' || c == L'"' ||
+                   c == L'<' || c == L'>' || c == L'|';
+        out += bad ? L'_' : c;
+    }
+    if (out.empty() || out == L"." || out == L"..") out = L"extension";
+    return out;
+}
+
+inline std::wstring supportDirFor(const std::wstring& dataDir, const std::wstring& extensionName) {
+    if (dataDir.empty()) return L"";
+    return dataDir + L"\\" + sanitizeName(extensionName);
+}
+
+inline std::wstring helperExePath() {
+    wchar_t path[MAX_PATH];
+    DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return L"";
+    std::wstring file(path, n);
+    size_t slash = file.find_last_of(L"\\/");
+    file.resize(slash == std::wstring::npos ? 0 : slash + 1);
+    return file + L"tinycast-ext.exe";
+}
+
+// Picks the preference default for Windows: platform-keyed objects use windows, then macOS.
+inline const raycastimport::Json* effectivePreferenceDefault(const Preference& p) {
+    static const raycastimport::Json kFalse = [] {
+        raycastimport::Json j;
+        j.type = raycastimport::Json::Type::Bool;
+        j.boolean = false;
+        return j;
+    }();
+    static const raycastimport::Json kEmptyString = [] {
+        raycastimport::Json j;
+        j.type = raycastimport::Json::Type::String;
+        return j;
+    }();
+    if (p.hasDefault) {
+        const raycastimport::Json* value = &p.defaultValue;
+        if (value->type == raycastimport::Json::Type::Object) {
+            if (const auto* windows = value->get("windows")) return windows;
+            if (const auto* macos = value->get("macOS")) return macos;
+            return p.type == "checkbox" ? &kFalse : &kEmptyString;
+        }
+        return value;
+    }
+    return p.type == "checkbox" ? &kFalse : &kEmptyString;
+}
+
+// ---- @raycast/api render tree mapping ----
+
+struct Action {
+    std::wstring title;
+    std::string handler;
+    bool autoFocus = false;
+};
+
+struct RowItem {
+    bool header = false;
+    std::wstring title, subtitle, iconText, detail;  // detail is the joined accessory text
+    std::vector<std::wstring> keywords;
+    std::vector<Action> actions;
+};
+
+struct RenderView {
+    bool valid = false;
+    bool searchable = false;  // List has onSearchTextChange, or filtering is false
+    std::string searchHandler;
+    std::vector<Action> listActions;
+    std::vector<RowItem> rows;
+};
+
+inline std::wstring nodeText(const raycastimport::Json* value) {
+    if (!value) return L"";
+    switch (value->type) {
+    case raycastimport::Json::Type::String: return raycastimport::toWide(value->string);
+    case raycastimport::Json::Type::Number: return raycastimport::toWide(value->number);
+    case raycastimport::Json::Type::Bool: return value->boolean ? L"true" : L"false";
+    default: return L"";
+    }
+}
+
+inline const raycastimport::Json* nodeProp(const raycastimport::Json& node, const char* key) {
+    const auto* props = node.get("props");
+    return props && props->type == raycastimport::Json::Type::Object ? props->get(key) : nullptr;
+}
+
+inline std::string handlerId(const raycastimport::Json* value) {
+    if (!value || value->type != raycastimport::Json::Type::Object) return {};
+    const auto* fn = value->get("$fn");
+    return fn && fn->type == raycastimport::Json::Type::String ? fn->string : std::string();
+}
+
+inline void collectActions(const raycastimport::Json& node, std::vector<Action>& out) {
+    if (node.type == raycastimport::Json::Type::Array) {
+        for (const auto& entry : node.array) collectActions(entry, out);
+        return;
+    }
+    if (node.type != raycastimport::Json::Type::Object) return;
+    const auto* type = node.get("type");
+    if (!type || type->type != raycastimport::Json::Type::String) return;
+    if (type->string == "Action") {
+        Action action;
+        action.title = nodeText(nodeProp(node, "title"));
+        if (action.title.empty()) action.title = L"Action";
+        action.handler = handlerId(nodeProp(node, "onAction"));
+        const auto* focus = nodeProp(node, "autoFocus");
+        action.autoFocus = focus && focus->type == raycastimport::Json::Type::Bool && focus->boolean;
+        out.push_back(std::move(action));
+        return;
+    }
+    if (type->string == "ActionPanel" || type->string == "ActionPanel.Section" || type->string == "__slot") {
+        if (const auto* children = node.get("children"); children && children->type == raycastimport::Json::Type::Array)
+            for (const auto& child : children->array) collectActions(child, out);
+        return;
+    }
+}
+
+inline std::wstring accessoryText(const raycastimport::Json& accessories) {
+    std::wstring out;
+    if (accessories.type != raycastimport::Json::Type::Array) return out;
+    for (const auto& entry : accessories.array) {
+        std::wstring text;
+        if (entry.type == raycastimport::Json::Type::String) {
+            text = raycastimport::toWide(entry.string);
+        } else if (entry.type == raycastimport::Json::Type::Object) {
+            if (const auto* value = entry.get("text")) text = nodeText(value);
+            if (text.empty()) if (const auto* value = entry.get("value")) text = nodeText(value);
+            if (text.empty()) {
+                if (const auto* tag = entry.get("tag")) {
+                    if (tag->type == raycastimport::Json::Type::Object) text = nodeText(tag->get("value"));
+                    else text = nodeText(tag);
+                }
+            }
+        }
+        if (text.empty()) continue;
+        if (!out.empty()) out += L"  ";
+        out += text;
+    }
+    return out;
+}
+
+inline void mapListItem(const raycastimport::Json& node, const std::vector<Action>& listActions,
+                        std::vector<RowItem>& out) {
+    RowItem item;
+    item.title = nodeText(nodeProp(node, "title"));
+    item.subtitle = nodeText(nodeProp(node, "subtitle"));
+    const auto* icon = nodeProp(node, "icon");
+    if (icon && icon->type == raycastimport::Json::Type::String) item.iconText = raycastimport::toWide(icon->string);
+    if (const auto* accessories = nodeProp(node, "accessories")) item.detail = accessoryText(*accessories);
+    if (const auto* keywords = nodeProp(node, "keywords"); keywords && keywords->type == raycastimport::Json::Type::Array)
+        for (const auto& entry : keywords->array)
+            if (entry.type == raycastimport::Json::Type::String) item.keywords.push_back(raycastimport::toWide(entry.string));
+    if (const auto* actions = nodeProp(node, "actions")) collectActions(*actions, item.actions);
+    if (item.actions.empty()) item.actions = listActions;
+    out.push_back(std::move(item));
+}
+
+inline void mapListChild(const raycastimport::Json& node, const std::vector<Action>& listActions,
+                         std::vector<RowItem>& out) {
+    if (node.type != raycastimport::Json::Type::Object) return;
+    const auto* type = node.get("type");
+    if (!type || type->type != raycastimport::Json::Type::String) return;
+    if (type->string == "List.Section") {
+        std::wstring title = nodeText(nodeProp(node, "title"));
+        if (!title.empty()) out.push_back({true, title, {}, {}, {}, {}, {}});
+        if (const auto* children = node.get("children"); children && children->type == raycastimport::Json::Type::Array)
+            for (const auto& child : children->array) mapListChild(child, listActions, out);
+        return;
+    }
+    if (type->string == "List.Item") {
+        mapListItem(node, listActions, out);
+        return;
+    }
+    if (type->string == "__fragment") {
+        if (const auto* children = node.get("children"); children && children->type == raycastimport::Json::Type::Array)
+            for (const auto& child : children->array) mapListChild(child, listActions, out);
+    }
+}
+
+inline RenderView mapTree(const raycastimport::Json& tree) {
+    RenderView view;
+    const auto* children = tree.get("children");
+    if (!children || children->type != raycastimport::Json::Type::Array) return view;
+    const raycastimport::Json* active = nullptr;
+    for (const auto& screen : children->array) {
+        const auto* type = screen.get("type");
+        if (!type || type->type != raycastimport::Json::Type::String || type->string != "__screen") continue;
+        active = &screen;
+        const auto* activeProp = screen.get("props") ? screen.get("props")->get("active") : nullptr;
+        if (activeProp && activeProp->type == raycastimport::Json::Type::Bool && activeProp->boolean) break;
+    }
+    if (!active) return view;
+    const auto* screenChildren = active->get("children");
+    if (!screenChildren || screenChildren->type != raycastimport::Json::Type::Array) return view;
+    const raycastimport::Json* root = nullptr;
+    for (const auto& node : screenChildren->array) {
+        const auto* type = node.get("type");
+        if (type && type->type == raycastimport::Json::Type::String && type->string != "#text") {
+            root = &node;
+            break;
+        }
+    }
+    if (!root) return view;
+    const auto* rootType = root->get("type");
+    if (!rootType || rootType->type != raycastimport::Json::Type::String) return view;
+    view.valid = true;
+    if (rootType->string != "List") return view;
+    const auto* props = root->get("props");
+    if (props && props->type == raycastimport::Json::Type::Object) {
+        const auto* filter = props->get("filtering");
+        if (filter && filter->type == raycastimport::Json::Type::Bool && !filter->boolean) view.searchable = true;
+        const auto* search = props->get("onSearchTextChange");
+        view.searchHandler = handlerId(search);
+        if (!view.searchHandler.empty() || (search && search->type == raycastimport::Json::Type::String))
+            view.searchable = true;
+        if (const auto* actions = props->get("actions")) collectActions(*actions, view.listActions);
+    }
+    if (const auto* listChildren = root->get("children");
+        listChildren && listChildren->type == raycastimport::Json::Type::Array)
+        for (const auto& child : listChildren->array) mapListChild(child, view.listActions, view.rows);
+    return view;
+}
+
+inline std::wstring lowerWide(std::wstring text) {
+    for (auto& c : text) c = (wchar_t)towlower(c);
+    return text;
+}
+
+inline bool itemMatches(const RowItem& item, const std::wstring& queryLower) {
+    if (queryLower.empty()) return true;
+    std::wstring haystack = lowerWide(item.title + L" " + item.subtitle + L" " + item.detail);
+    for (const auto& keyword : item.keywords) {
+        haystack += L' ';
+        haystack += lowerWide(keyword);
+    }
+    return haystack.find(queryLower) != std::wstring::npos;
+}
+
+// Palette-side filtering: keeps section headers only when one of their items matched.
+inline std::vector<int> filteredRows(const RenderView& view, const std::wstring& query) {
+    std::vector<int> out;
+    if (view.searchable) {
+        for (int i = 0; i < (int)view.rows.size(); ++i) out.push_back(i);
+        return out;
+    }
+    if (query.empty()) {
+        for (int i = 0; i < (int)view.rows.size(); ++i) out.push_back(i);
+        return out;
+    }
+    std::wstring lower = lowerWide(query);
+    int pendingHeader = -1;
+    for (int i = 0; i < (int)view.rows.size(); ++i) {
+        const RowItem& item = view.rows[(size_t)i];
+        if (item.header) {
+            pendingHeader = i;
+            continue;
+        }
+        if (!itemMatches(item, lower)) continue;
+        if (pendingHeader >= 0) {
+            out.push_back(pendingHeader);
+            pendingHeader = -1;
+        }
+        out.push_back(i);
+    }
+    return out;
+}
+
+inline const Action* primaryAction(const std::vector<Action>& actions) {
+    for (const auto& action : actions)
+        if (action.autoFocus) return &action;
+    return actions.empty() ? nullptr : &actions[0];
+}
+
+// ---- line-delimited JSON protocol ----
+
+inline std::string requestSearch(const std::string& text) {
+    return "{\"type\":\"search\",\"text\":" + jsonQuote(text) + "}";
+}
+
+inline std::string requestAction(const std::string& handler) {
+    return "{\"type\":\"action\",\"handler\":" + jsonQuote(handler) + ",\"args\":[]}";
+}
+
+inline std::string requestStop() { return "{\"type\":\"stop\"}"; }
+
+struct Event {
+    enum class Type { Render, Toast, ClipboardCopy, ClipboardPaste, Open, Close, Error, Done, Log, Unknown };
+    Type type = Type::Unknown;
+    raycastimport::Json tree;
+    std::wstring title, message, url, style, text;
+};
+
+inline bool parseEvent(const std::string& line, Event& out) {
+    out = Event{};
+    raycastimport::Json root;
+    if (!raycastimport::parseJson((const BYTE*)line.data(), line.size(), root) ||
+        root.type != raycastimport::Json::Type::Object)
+        return false;
+    std::string type = stringField(root, "type");
+    if (type == "render") {
+        out.type = Event::Type::Render;
+        const auto* tree = root.get("tree");
+        if (!tree || tree->type != raycastimport::Json::Type::Object) return false;
+        out.tree = *tree;
+    } else if (type == "toast") {
+        out.type = Event::Type::Toast;
+        out.style = raycastimport::toWide(stringField(root, "style"));
+        out.title = raycastimport::toWide(stringField(root, "title"));
+        out.message = raycastimport::toWide(stringField(root, "message"));
+    } else if (type == "clipboard") {
+        std::string action = stringField(root, "action");
+        out.type = action == "paste" ? Event::Type::ClipboardPaste : Event::Type::ClipboardCopy;
+        out.text = raycastimport::toWide(stringField(root, "text"));
+    } else if (type == "open") {
+        out.type = Event::Type::Open;
+        out.url = raycastimport::toWide(stringField(root, "url"));
+    } else if (type == "close") {
+        out.type = Event::Type::Close;
+    } else if (type == "error") {
+        out.type = Event::Type::Error;
+        out.message = raycastimport::toWide(stringField(root, "message"));
+    } else if (type == "done") {
+        out.type = Event::Type::Done;
+    } else if (type == "log") {
+        out.type = Event::Type::Log;
+        out.message = raycastimport::toWide(stringField(root, "message"));
+    }
+    return true;
+}
+
+// ---- helper process pipe ----
+
+class Host {
+public:
+    Host() = default;
+    ~Host() { stop(); }
+    Host(const Host&) = delete;
+    Host& operator=(const Host&) = delete;
+
+    bool start(const std::wstring& helperExe, const std::wstring& extensionDir, const std::wstring& commandName,
+               const std::wstring& supportDir, HWND notifyWnd, UINT notifyMsg) {
+        stop();
+        if (helperExe.empty() || extensionDir.empty() || commandName.empty()) return false;
+        SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+        HANDLE inRead = nullptr, inWrite = nullptr, outRead = nullptr, outWrite = nullptr, nul = nullptr;
+        if (!CreatePipe(&inRead, &inWrite, &sa, 0)) return false;
+        if (!CreatePipe(&outRead, &outWrite, &sa, 0)) {
+            CloseHandle(inRead);
+            CloseHandle(inWrite);
+            return false;
+        }
+        SetHandleInformation(inWrite, HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
+        nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+        if (nul == INVALID_HANDLE_VALUE) {
+            CloseHandle(inRead);
+            CloseHandle(inWrite);
+            CloseHandle(outRead);
+            CloseHandle(outWrite);
+            return false;
+        }
+        STARTUPINFOW si{sizeof si};
+        si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        si.hStdInput = inRead;
+        si.hStdOutput = outWrite;
+        si.hStdError = nul;
+        PROCESS_INFORMATION pi{};
+        std::wstring line = L"\"" + helperExe + L"\" \"" + extensionDir + L"\" \"" + commandName + L"\" \"" +
+                            supportDir + L"\"";
+        BOOL ok = CreateProcessW(nullptr, line.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si,
+                                 &pi);
+        CloseHandle(inRead);
+        CloseHandle(outWrite);
+        CloseHandle(nul);
+        if (!ok) {
+            CloseHandle(inWrite);
+            CloseHandle(outRead);
+            return false;
+        }
+        CloseHandle(pi.hThread);
+        process_ = pi.hProcess;
+        pid_ = pi.dwProcessId;
+        inWrite_ = inWrite;
+        outRead_ = outRead;
+        notifyWnd_ = notifyWnd;
+        notifyMsg_ = notifyMsg;
+        reader_ = std::thread([this, read = outRead, wnd = notifyWnd, msg = notifyMsg] { readLoop(read, wnd, msg); });
+        return true;
+    }
+
+    bool send(const std::string& line) {
+        HANDLE in = inWrite_;
+        if (!in || line.empty() || line.size() > (1u << 20)) return false;
+        std::string data = line;
+        data += '\n';
+        size_t offset = 0;
+        while (offset < data.size()) {
+            DWORD written = 0;
+            if (!WriteFile(in, data.data() + offset, (DWORD)(data.size() - offset), &written, nullptr) || !written)
+                return false;
+            offset += written;
+        }
+        return true;
+    }
+
+    void stop() {
+        if (inWrite_) {
+            send(requestStop());
+            CloseHandle(inWrite_);
+            inWrite_ = nullptr;
+        }
+        if (process_) {
+            TerminateProcess(process_, 0);
+            WaitForSingleObject(process_, 1000);
+            CloseHandle(process_);
+            process_ = nullptr;
+            pid_ = 0;
+        }
+        if (reader_.joinable()) {
+            CancelSynchronousIo(reader_.native_handle());
+            reader_.join();
+        }
+        if (outRead_) {
+            CloseHandle(outRead_);
+            outRead_ = nullptr;
+        }
+    }
+
+    bool running() const { return process_ != nullptr; }
+    DWORD pid() const { return pid_; }
+
+private:
+    void readLoop(HANDLE read, HWND wnd, UINT msg) {
+        std::string pending;
+        char buffer[4096];
+        for (;;) {
+            DWORD n = 0;
+            if (!ReadFile(read, buffer, sizeof buffer, &n, nullptr) || n == 0) break;
+            pending.append(buffer, n);
+            for (;;) {
+                size_t newline = pending.find('\n');
+                if (newline == std::string::npos) break;
+                std::string line = pending.substr(0, newline);
+                pending.erase(0, newline + 1);
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.empty()) continue;
+                auto* posted = new std::string(std::move(line));
+                if (!wnd || !PostMessageW(wnd, msg, 0, (LPARAM)posted)) delete posted;
+            }
+        }
+    }
+
+    HANDLE process_ = nullptr, inWrite_ = nullptr, outRead_ = nullptr;
+    DWORD pid_ = 0;
+    HWND notifyWnd_ = nullptr;
+    UINT notifyMsg_ = 0;
+    std::thread reader_;
+};
+
+class Session {
+public:
+    Host host;
+    bool started = false, loading = false, failed = false;
+    std::wstring error;
+    RenderView view;
+    std::vector<int> display;
+    std::wstring lastSearch;
+    bool sentSearch = false;
+
+    void close() {
+        host.stop();
+        started = loading = failed = false;
+        error.clear();
+        view = RenderView{};
+        display.clear();
+        lastSearch.clear();
+        sentSearch = false;
+    }
+
+    bool start(const std::wstring& helperExe, const std::wstring& extensionDir, const std::wstring& commandName,
+               const std::wstring& supportDir, HWND notifyWnd, UINT notifyMsg) {
+        close();
+        if (!host.start(helperExe, extensionDir, commandName, supportDir, notifyWnd, notifyMsg)) {
+            failed = true;
+            error = L"Could not start the extension host.";
+            return false;
+        }
+        started = true;
+        loading = true;
+        return true;
+    }
+
+    void onRender(const raycastimport::Json& tree) {
+        view = mapTree(tree);
+        loading = false;
+        failed = false;
+        error.clear();
+    }
+
+    void onError(const std::wstring& message) {
+        failed = true;
+        loading = false;
+        error = message.empty() ? L"The extension failed." : message;
+    }
+
+    std::wstring status() const {
+        if (failed) return error;
+        if (loading) return L"Loading...";
+        return L"";
+    }
+
+    void update(const std::wstring& trimmed) {
+        if (!started) return;
+        if (view.searchable) {
+            if (!sentSearch || lastSearch != trimmed) {
+                sentSearch = true;
+                lastSearch = trimmed;
+                host.send(requestSearch(raycastimport::toUtf8(trimmed)));
+            }
+        }
+        display = filteredRows(view, trimmed);
+    }
+};
+
+// Native popup for Ctrl+K over a row's actions. Returns the chosen index or -1.
+inline int showActionMenu(HWND owner, POINT at, const std::vector<Action>& actions) {
+    if (actions.empty()) return -1;
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return -1;
+    for (size_t i = 0; i < actions.size(); ++i) {
+        if (actions[i].title.empty()) continue;
+        AppendMenuW(menu, MF_STRING, (UINT_PTR)(i + 1), actions[i].title.c_str());
+    }
+    int cmd = (int)TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, at.x, at.y, owner, nullptr);
+    DestroyMenu(menu);
+    if (cmd < 1 || cmd > (int)actions.size()) return -1;
+    return cmd - 1;
+}
+
+}  // namespace extensions

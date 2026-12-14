@@ -1,0 +1,234 @@
+#undef NDEBUG
+#include <cassert>
+#include <cstdio>
+#include <string>
+#include <windows.h>
+#include "../src/extensions.h"
+
+using namespace extensions;
+
+class Child {
+public:
+    ~Child() { close(); }
+
+    bool start(const std::wstring& commandLine) {
+        SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+        HANDLE inRead = nullptr, outWrite = nullptr;
+        if (!CreatePipe(&inRead, &inWrite, &sa, 0)) return false;
+        if (!CreatePipe(&outRead, &outWrite, &sa, 0)) {
+            CloseHandle(inRead);
+            CloseHandle(inWrite);
+            return false;
+        }
+        SetHandleInformation(inWrite, HANDLE_FLAG_INHERIT, 0);
+        SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0);
+        STARTUPINFOW si{sizeof si};
+        si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        si.hStdInput = inRead;
+        si.hStdOutput = outWrite;
+        si.hStdError = outWrite;
+        PROCESS_INFORMATION pi{};
+        std::wstring mutableLine = commandLine;
+        BOOL ok = CreateProcessW(nullptr, mutableLine.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr,
+                                 &si, &pi);
+        CloseHandle(inRead);
+        CloseHandle(outWrite);
+        if (!ok) {
+            CloseHandle(inWrite);
+            CloseHandle(outRead);
+            return false;
+        }
+        CloseHandle(pi.hThread);
+        process = pi.hProcess;
+        return true;
+    }
+
+    bool send(const std::string& line) {
+        std::string data = line + "\n";
+        DWORD written = 0;
+        return WriteFile(inWrite, data.data(), (DWORD)data.size(), &written, nullptr) && written == data.size();
+    }
+
+    bool readLine(std::string& out, DWORD timeoutMs = 5000) {
+        ULONGLONG deadline = GetTickCount64() + timeoutMs;
+        for (;;) {
+            size_t newline = pending.find('\n');
+            if (newline != std::string::npos) {
+                out = pending.substr(0, newline);
+                pending.erase(0, newline + 1);
+                if (!out.empty() && out.back() == '\r') out.pop_back();
+                return true;
+            }
+            DWORD available = 0;
+            if (PeekNamedPipe(outRead, nullptr, 0, nullptr, &available, nullptr) && available > 0) {
+                char buffer[4096];
+                DWORD got = 0;
+                DWORD want = available < sizeof buffer ? available : (DWORD)sizeof buffer;
+                if (!ReadFile(outRead, buffer, want, &got, nullptr) || got == 0) return false;
+                pending.append(buffer, got);
+                continue;
+            }
+            if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0) {
+                DWORD left = 0;
+                if (!PeekNamedPipe(outRead, nullptr, 0, nullptr, &left, nullptr) || left == 0) return false;
+            }
+            if (GetTickCount64() >= deadline) return false;
+            Sleep(5);
+        }
+    }
+
+    bool readEvent(Event& event, DWORD timeoutMs = 5000) {
+        std::string line;
+        assert(readLine(line, timeoutMs));
+        assert(parseEvent(line, event));
+        while (event.type == Event::Type::Log) {
+            assert(readLine(line, timeoutMs));
+            assert(parseEvent(line, event));
+        }
+        return true;
+    }
+
+    void close() {
+        if (inWrite) {
+            send(requestStop());
+            CloseHandle(inWrite);
+            inWrite = nullptr;
+        }
+        if (process) {
+            if (WaitForSingleObject(process, 1000) != WAIT_OBJECT_0) TerminateProcess(process, 0);
+            WaitForSingleObject(process, 1000);
+            CloseHandle(process);
+            process = nullptr;
+        }
+        if (outRead) {
+            CloseHandle(outRead);
+            outRead = nullptr;
+        }
+    }
+
+    HANDLE process = nullptr, inWrite = nullptr, outRead = nullptr;
+    std::string pending;
+};
+
+static std::wstring testSupportDir() {
+    wchar_t temp[MAX_PATH];
+    DWORD n = GetTempPathW(MAX_PATH, temp);
+    assert(n > 0 && n < MAX_PATH);
+    std::wstring dir = std::wstring(temp, n) + L"tinycast-ext-test-" + std::to_wstring(GetCurrentProcessId());
+    DeleteFileW((dir + L"\\storage.json").c_str());
+    RemoveDirectoryW(dir.c_str());
+    return dir;
+}
+
+static std::wstring quote(const std::wstring& value) { return L"\"" + value + L"\""; }
+
+static std::wstring commandFor(const std::wstring& command, const std::wstring& supportDir) {
+    return quote(L"build\\tinycast-ext.exe") + L" " + quote(L"tests\\fixtures\\raycast-hello") + L" " + quote(command) +
+           L" " + quote(supportDir);
+}
+
+int main() {
+    assert(GetFileAttributesW(L"build\\tinycast-ext.exe") != INVALID_FILE_ATTRIBUTES);
+    assert(GetFileAttributesW(L"tests\\fixtures\\raycast-hello\\package.json") != INVALID_FILE_ATTRIBUTES);
+
+    // View command: props, preferences, environment, LocalStorage effect, state update and actions.
+    {
+        std::wstring support = testSupportDir();
+        Child child;
+        assert(child.start(commandFor(L"hello", support)));
+        Event event;
+        child.readEvent(event);
+        assert(event.type == Event::Type::Render);
+        RenderView view = mapTree(event.tree);
+        assert(view.valid && !view.searchable);
+        assert(view.rows.size() == 3);
+        assert(view.rows[0].header && view.rows[0].title == L"Greetings");
+        assert(view.rows[1].title == L"Hello! 0");
+        assert(view.rows[1].subtitle == L"hello@fixture-ext");
+        assert(view.rows[1].iconText == L"H");
+        assert(view.rows[1].detail == L"0");
+        assert(view.rows[1].actions.size() == 2);
+        assert(view.rows[1].actions[0].title == L"Copy Greeting");
+        assert(view.rows[1].actions[1].title == L"Increment");
+        assert(!view.rows[1].actions[0].handler.empty());
+        assert(!view.rows[1].actions[1].handler.empty());
+        assert(view.rows[2].title == L"Second item" && view.rows[2].subtitle == L"Subtitle" && view.rows[2].detail == L"two");
+
+        std::string storage;
+        assert(readTextFileUtf8(support + L"\\storage.json", storage));
+        assert(storage.find("\"firstRun\"") != std::string::npos);
+        assert(storage.find("\"yes\"") != std::string::npos);
+
+        assert(child.send(requestAction(view.rows[1].actions[1].handler)));
+        child.readEvent(event);
+        assert(event.type == Event::Type::Render);
+        RenderView incremented = mapTree(event.tree);
+        assert(incremented.rows[1].title == L"Hello! 1");
+        assert(incremented.rows[1].detail == L"1");
+
+        assert(child.send(requestAction(incremented.rows[1].actions[0].handler)));
+        bool sawCopy = false, sawClose = false;
+        for (int i = 0; i < 2; ++i) {
+            child.readEvent(event);
+            if (event.type == Event::Type::ClipboardCopy) {
+                assert(event.text == L"Hello!");
+                sawCopy = true;
+            } else if (event.type == Event::Type::Close) {
+                sawClose = true;
+            }
+        }
+        assert(sawCopy && sawClose);
+        child.close();
+        DeleteFileW((support + L"\\storage.json").c_str());
+        RemoveDirectoryW(support.c_str());
+    }
+
+    // Searchable List: onSearchTextChange receives search and re-renders.
+    {
+        std::wstring support = testSupportDir();
+        Child child;
+        assert(child.start(commandFor(L"search", support)));
+        Event event;
+        child.readEvent(event);
+        assert(event.type == Event::Type::Render);
+        RenderView view = mapTree(event.tree);
+        assert(view.valid && view.searchable && !view.searchHandler.empty());
+        assert(view.rows.size() == 3);
+        assert(view.rows[0].title == L"alpha" && view.rows[1].title == L"beta" && view.rows[2].title == L"gamma");
+        assert(child.send(requestSearch("be")));
+        child.readEvent(event);
+        assert(event.type == Event::Type::Render);
+        RenderView filtered = mapTree(event.tree);
+        assert(filtered.rows.size() == 1 && filtered.rows[0].title == L"beta");
+        child.close();
+        RemoveDirectoryW(support.c_str());
+    }
+
+    // No-view command runs and reports toast, clipboard and done.
+    {
+        std::wstring support = testSupportDir();
+        Child child;
+        assert(child.start(commandFor(L"run", support)));
+        bool sawToast = false, sawClipboard = false, sawDone = false;
+        for (int i = 0; i < 3; ++i) {
+            Event event;
+            child.readEvent(event);
+            if (event.type == Event::Type::Toast) {
+                assert(event.title == L"Fixture" && event.message == L"running");
+                sawToast = true;
+            } else if (event.type == Event::Type::ClipboardCopy) {
+                assert(event.text == L"fixture-run");
+                sawClipboard = true;
+            } else if (event.type == Event::Type::Done) {
+                sawDone = true;
+            }
+        }
+        assert(sawToast && sawClipboard && sawDone);
+        child.close();
+        RemoveDirectoryW(support.c_str());
+    }
+
+    std::puts("extensions host tests passed");
+    return 0;
+}
