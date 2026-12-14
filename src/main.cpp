@@ -26,6 +26,7 @@
 #include "deeplink.h"
 #include "emoji.h"
 #include "dates.h"
+#include "dictionary.h"
 #include "hotkey.h"
 #include "listview.h"
 #include "match.h"
@@ -56,13 +57,13 @@ struct App {
 };
 
 struct Row {
-    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji, File, Snippet } kind;
+    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji, File, Snippet, Dictionary } kind;
     int index;
     std::wstring argument;  // quicklink argument typed after its name
 };
 
 struct RowView {
-    std::wstring title, detail;
+    std::wstring title, detail, sub;
     HBITMAP icon = nullptr;
     const wchar_t* lead = nullptr;  // glyph in the icon gutter, such as "=" for an answer
 };
@@ -117,6 +118,10 @@ static void snippetsDescribe(const Row&, RowView&);
 static void snippetsActivate(const Row&, bool);
 static const Screen kEmojiScreen{L"Search emoji...", emojiCompute, emojiDescribe, emojiActivate};
 static const Screen kSnippetsScreen{L"Search snippets...", snippetsCompute, snippetsDescribe, snippetsActivate};
+static void dictionaryCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
+static void dictionaryDescribe(const Row&, RowView&);
+static void dictionaryActivate(const Row&, bool);
+static const Screen kDictionaryScreen{L"Define a word...", dictionaryCompute, dictionaryDescribe, dictionaryActivate};
 
 static HWND g_wnd, g_edit;
 static std::vector<App> g_apps;
@@ -164,6 +169,7 @@ static const Command kCommands[] = {
     {L"Search Emoji", L"tinycast:emoji", match::text(L"Search Emoji"), &kEmojiScreen, nullptr, always},
     {L"Search Files", L"tinycast:files", match::text(L"Search Files"), &kFilesScreen, nullptr, always},
     {L"Search Snippets", L"tinycast:snippets", match::text(L"Search Snippets"), &kSnippetsScreen, nullptr, always},
+    {L"Define Word", L"tinycast:define-word", match::text(L"Define Word"), &kDictionaryScreen, nullptr, always},
 };
 static std::optional<calc::Result> g_answer;
 struct WindowRow : windowlist::Item {
@@ -178,6 +184,9 @@ static std::vector<snippets::Snippet> g_snippets;
 static std::wstring g_snippetsPath;
 static bool g_snippetsDirty = true;
 static snippets::KeywordMatcher g_snippetKeywords;
+static dictionary::MappedFile g_dictionary;
+static std::wstring g_dictionaryWord;
+static uint32_t g_dictionaryEntry = 0;
 static HHOOK g_snippetKeyHook, g_snippetMouseHook;
 static HWND g_snippetTarget, g_snippetLastForeground, g_snippetLastFocus;
 static int g_snippetPending = -1;
@@ -341,9 +350,30 @@ static void cancelFiles() {
     g_files.clear();
 }
 
+static void unloadDictionary() {
+    g_dictionary.close();
+    g_dictionaryWord.clear();
+    g_dictionaryEntry = 0;
+}
+
+static bool loadDictionary() {
+    if (g_dictionary.isOpen()) return true;
+    wchar_t path[MAX_PATH];
+    DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    if (n == 0 || n >= (DWORD)MAX_PATH) return false;
+    std::wstring file(path, n);
+    size_t slash = file.find_last_of(L"\\/");
+    file.resize(slash == std::wstring::npos ? 0 : slash + 1);
+    file += L"dictionary.bin";
+    g_dictionaryWord.clear();
+    g_dictionaryEntry = 0;
+    return g_dictionary.open(file);
+}
+
 static void hide() {
     cancelFiles();
     clearFileIcons();
+    unloadDictionary();
     ShowWindow(g_wnd, SW_HIDE);
     clearWindowSnapshot();  // the snapshot lives only while the palette shows
     if (!g_snippetKeyHook) {  // without keyword expansion, snippets are only needed while the screen is open
@@ -358,6 +388,8 @@ static void enterScreen(const Screen* screen) {
         cancelFiles();
         clearFileIcons();
     }
+    if (screen == &kDictionaryScreen) loadDictionary();
+    else unloadDictionary();
     g_switchingScreen = true;
     SendMessageW(g_edit, EM_SETCUEBANNER, TRUE, (LPARAM)screen->cue);
     SetWindowTextW(g_edit, L"");
@@ -812,6 +844,7 @@ static void appsDescribe(const Row& row, RowView& view) {
     case Row::Kind::Emoji:
     case Row::Kind::File:
     case Row::Kind::Snippet:
+    case Row::Kind::Dictionary:
         break;
     }
 }
@@ -915,6 +948,7 @@ static void appsActivate(const Row& row, bool) {
     case Row::Kind::Emoji:
     case Row::Kind::File:
     case Row::Kind::Snippet:
+    case Row::Kind::Dictionary:
         break;
     case Row::Kind::Quicklink: {
         const QuicklinkItem& q = g_quicklinks[row.index];
@@ -1232,6 +1266,82 @@ static void snippetsActivate(const Row& row, bool alternate) {
 }
 
 
+constexpr int kDictionarySuggestion = -1, kDictionaryHint = -2;
+
+static void dictionaryCompute(const std::wstring& trimmed, const match::SearchText&, std::vector<Row>& out) {
+    if (!g_dictionary.isOpen()) {
+        g_dictionaryWord.clear();
+        out.push_back({Row::Kind::Dictionary, kDictionaryHint, L"Dictionary data missing: dictionary.bin is not next to tinycast.exe"});
+        return;
+    }
+    const auto& dict = g_dictionary.dict();
+    if (trimmed.empty()) {
+        g_dictionaryWord.clear();
+        out.push_back({Row::Kind::Dictionary, kDictionaryHint, L"Type a word to define"});
+        return;
+    }
+    uint32_t entry = 0;
+    if (dict.find(trimmed, entry)) {
+        std::string_view key;
+        if (dict.key(entry, key)) g_dictionaryWord = dictionary::utf8ToWide(key);
+        g_dictionaryEntry = entry;
+        for (uint32_t i = 0; i < dict.senseCount(entry); ++i) out.push_back({Row::Kind::Dictionary, (int)i});
+        return;
+    }
+    g_dictionaryWord.clear();
+    auto suggestions = dict.suggest(trimmed, 50);
+    for (uint32_t e : suggestions) {
+        std::string_view key;
+        if (dict.key(e, key)) out.push_back({Row::Kind::Dictionary, kDictionarySuggestion, dictionary::utf8ToWide(key)});
+    }
+    if (!suggestions.empty()) return;
+    out.push_back({Row::Kind::Dictionary, kDictionaryHint, L"No definition found for \"" + trimmed + L"\""});
+}
+
+static void dictionaryDescribe(const Row& row, RowView& view) {
+    view.title.clear();
+    view.detail.clear();
+    view.sub.clear();
+    view.icon = nullptr;
+    view.lead = nullptr;
+    if (row.kind != Row::Kind::Dictionary) return;
+    if (row.index == kDictionaryHint) {
+        view.title = row.argument;
+        return;
+    }
+    if (row.index == kDictionarySuggestion) {
+        view.title = row.argument;
+        view.detail = L"Word";
+        return;
+    }
+    dictionary::Sense sense;
+    if (row.index < 0 || g_dictionaryWord.empty() || !g_dictionary.isOpen() ||
+        !g_dictionary.dict().senseAt(g_dictionaryEntry, (uint32_t)row.index, sense))
+        return;
+    view.title = dictionary::utf8ToWide(sense.definition);
+    view.detail = dictionary::posName(sense.pos);
+    view.sub = dictionary::formatExtras(sense);
+}
+
+static void dictionaryActivate(const Row& row, bool) {
+    if (row.kind != Row::Kind::Dictionary) return;
+    if (row.index == kDictionarySuggestion) {
+        g_switchingScreen = true;
+        SetWindowTextW(g_edit, row.argument.c_str());
+        SendMessageW(g_edit, EM_SETSEL, (WPARAM)row.argument.size(), (LPARAM)row.argument.size());
+        g_switchingScreen = false;
+        refilter();
+        SetFocus(g_edit);
+        return;
+    }
+    dictionary::Sense sense;
+    if (row.index < 0 || g_dictionaryWord.empty() || !g_dictionary.isOpen() ||
+        !g_dictionary.dict().senseAt(g_dictionaryEntry, (uint32_t)row.index, sense))
+        return;
+    copyText(dictionary::utf8ToWide(sense.definition));
+    hide();
+}
+
 static void selectRow(int row) {
     g_sel = row;
     g_scroll = listview::reveal(g_scroll, g_sel, (int)g_rows.size(), kMaxRows);
@@ -1270,6 +1380,7 @@ static void actionsMenu() {
     const Row& row = g_rows[g_sel];
     actions::Target target;
     target.row = g_sel;
+    std::wstring dictionaryDefinition;
     switch (row.kind) {
     case Row::Kind::App:
         target.kind = actions::Kind::App;
@@ -1291,6 +1402,17 @@ static void actionsMenu() {
     case Row::Kind::Window: target.kind = actions::Kind::Window; break;
     case Row::Kind::Emoji: target.kind = actions::Kind::Emoji; break;
     case Row::Kind::Snippet: return;
+    case Row::Kind::Dictionary: {
+        dictionary::Sense sense;
+        if (row.index < 0 || g_dictionaryWord.empty() || !g_dictionary.isOpen() ||
+            !g_dictionary.dict().senseAt(g_dictionaryEntry, (uint32_t)row.index, sense))
+            return;
+        dictionaryDefinition = dictionary::utf8ToWide(sense.definition);
+        target.kind = actions::Kind::Dictionary;
+        target.word = &g_dictionaryWord;
+        target.definition = &dictionaryDefinition;
+        break;
+    }
     case Row::Kind::Clip:
         target.kind = actions::Kind::Clip;
         target.pinned = g_clips.entries[row.index].isPinned();
@@ -1322,6 +1444,7 @@ static void actionsMenu() {
             saveClips();
             refilter();
         },
+        [](void*) { hide(); },
     });
     if (IsWindowVisible(g_wnd)) SetFocus(g_edit);
 }
@@ -1387,6 +1510,7 @@ static void paint(HDC dc, const RECT& rc) {
             RoundRect(dc, S(kPad), top, rc.right - S(kPad), top + S(kRow), S(10), S(10));
         }
         RECT name{S(56), top, rc.right - S(120), top + S(kRow)}, kind{rc.right - S(120), top, rc.right - S(20), top + S(kRow)};
+        view.sub.clear();
         g_screens.back()->describe(g_rows[row], view);
         if (view.lead) {
             SetTextColor(dc, kSub);
@@ -1402,7 +1526,16 @@ static void paint(HDC dc, const RECT& rc) {
             SelectObject(iconDc, old);
         }
         SetTextColor(dc, kText);
-        DrawTextW(dc, view.title.c_str(), -1, &name, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+        if (view.sub.empty()) {
+            DrawTextW(dc, view.title.c_str(), -1, &name, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+        } else {
+            RECT titleRect{name.left, top + S(2), name.right, top + S(kRow) / 2 + S(2)};
+            RECT subRect{name.left, top + S(kRow) / 2 - S(2), name.right, top + S(kRow)};
+            DrawTextW(dc, view.title.c_str(), -1, &titleRect, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            SetTextColor(dc, kSub);
+            DrawTextW(dc, view.sub.c_str(), -1, &subRect, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            SetTextColor(dc, kText);
+        }
         SetTextColor(dc, kSub);
         DrawTextW(dc, view.detail.c_str(), -1, &kind, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_PATH_ELLIPSIS | DT_NOPREFIX);
     }
