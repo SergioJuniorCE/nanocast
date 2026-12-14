@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 #include "../src/menusearch.h"
+#include "../src/menuautomation.h"
 
 using namespace menusearch;
 
@@ -257,5 +258,12 @@ int main() {
     assert(g_commands == 1);
 
     DestroyWindow(hwnd);
+
+    // UIA entry points refuse an invalid window without touching COM.
+    std::vector<Item> uiaItems;
+    bool uiaBar = true;
+    assert(!menuautomation::walkUia(nullptr, uiaItems, &uiaBar) && !uiaBar && uiaItems.empty());
+    assert(!menuautomation::invokeUia(nullptr, {}, L"Close"));
+
     std::puts("menusearch_test: all passed");
 }
