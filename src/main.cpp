@@ -20,6 +20,7 @@
 #include "hotkey.h"
 #include "listview.h"
 #include "match.h"
+#include "quicklinks.h"
 #include "ranking.h"
 #include "userlists.h"
 
@@ -41,8 +42,9 @@ struct App {
 };
 
 struct Row {
-    enum class Kind { App, Command, Answer, Clip } kind;
+    enum class Kind { App, Command, Answer, Clip, Quicklink } kind;
     int index;
+    std::wstring argument;  // quicklink argument typed after its name
 };
 
 struct RowView {
@@ -110,6 +112,11 @@ static std::wstring g_hotkey;  // as the user wrote it; empty when none could be
 static ranking::Table g_visits;
 static std::vector<userlists::Alias> g_aliases;  // [Aliases]
 static std::vector<std::wstring> g_favorites;     // [Favorites], listed in order when the query is empty
+struct QuicklinkItem {
+    std::wstring name, target, id;  // id: quicklink:<name>, for ranking, aliases and hotkeys
+    match::SearchText text;
+};
+static std::vector<QuicklinkItem> g_quicklinks;  // [Quicklinks]
 static std::wstring g_rankingPath, g_settingsPath, g_query;  // g_query: the current query, folded
 
 static int S(int v) { return MulDiv(v, g_dpi, 96); }
@@ -351,6 +358,8 @@ static void appsCompute(const std::wstring& trimmed, const match::SearchText& qu
         if (int i = userlists::resolve(g_apps, target); i >= 0) return Row{Row::Kind::App, i};
         for (int i = 0; i < (int)std::size(kCommands); ++i)
             if (kCommands[i].enabled() && userlists::matches(kCommands[i], target)) return Row{Row::Kind::Command, i};
+        for (int i = 0; i < (int)g_quicklinks.size(); ++i)
+            if (userlists::matches(g_quicklinks[i], target)) return Row{Row::Kind::Quicklink, i};
         return std::nullopt;
     };
     if (query.units.empty()) {
@@ -361,9 +370,18 @@ static void appsCompute(const std::wstring& trimmed, const match::SearchText& qu
     std::unordered_map<const std::wstring*, match::SearchText> aliases;  // keyed by the address of the entry's id string; the first listed wins
     for (auto& a : g_aliases)
         if (auto row = resolveRow(a.target)) {
-            const std::wstring& id = row->kind == Row::Kind::App ? g_apps[row->index].id : kCommands[row->index].id;
+            const std::wstring& id = row->kind == Row::Kind::App ? g_apps[row->index].id
+                                    : row->kind == Row::Kind::Quicklink ? g_quicklinks[row->index].id
+                                                                        : kCommands[row->index].id;
             aliases.try_emplace(&id, match::text(a.name));
         }
+    for (int i = 0; i < (int)g_quicklinks.size(); ++i) {
+        if (!quicklinks::hasQuery(g_quicklinks[i].target)) continue;
+        if (auto arg = quicklinks::argumentFor(trimmed, g_quicklinks[i].name); arg && !arg->empty()) {
+            out.push_back({Row::Kind::Quicklink, i, *arg});
+            break;
+        }
+    }
     double t = now();
     std::vector<std::pair<ranking::Candidate, Row>> scored;
     auto consider = [&](const std::wstring& name, const std::wstring& id, const match::SearchText& text, Row row) {
@@ -394,6 +412,8 @@ static void appsCompute(const std::wstring& trimmed, const match::SearchText& qu
         if (command.enabled()) consider(command.name, command.id, command.text, {Row::Kind::Command, commandIndex});
         ++commandIndex;
     }
+    for (int i = 0; i < (int)g_quicklinks.size(); ++i)
+        consider(g_quicklinks[i].name, g_quicklinks[i].id, g_quicklinks[i].text, {Row::Kind::Quicklink, i});
     size_t length = query.units.size();
     std::stable_sort(scored.begin(), scored.end(),
                      [&](auto& a, auto& b) { return ranking::compare(a.first, b.first, length) < 0; });
@@ -414,6 +434,10 @@ static void appsDescribe(const Row& row, RowView& view) {
     case Row::Kind::Command:
         view.title = kCommands[row.index].name;
         view.detail = L"Command";
+        break;
+    case Row::Kind::Quicklink:
+        view.title = g_quicklinks[row.index].name;
+        view.detail = L"Quicklink";
         break;
     case Row::Kind::App: {
         const App& app = g_apps[row.index];
@@ -437,6 +461,40 @@ static void runCommand(const Command& c) {
     c.run();
 }
 
+static std::wstring clipboardText() {
+    std::wstring text;
+    if (!IsClipboardFormatAvailable(CF_UNICODETEXT) || !OpenClipboard(g_wnd)) return text;
+    if (HANDLE h = GetClipboardData(CF_UNICODETEXT))
+        if (auto p = (const wchar_t*)GlobalLock(h)) {
+            text.assign(p, wcsnlen(p, GlobalSize(h) / sizeof(wchar_t)));
+            GlobalUnlock(h);
+        }
+    CloseClipboard();
+    return text;
+}
+
+// Argument mode: leave the quicklink's name plus a space in the edit box so typing continues as its argument.
+static void promptQuicklinkArgument(const QuicklinkItem& q) {
+    std::wstring text = q.name + L" ";
+    g_switchingScreen = true;
+    SetWindowTextW(g_edit, text.c_str());
+    SendMessageW(g_edit, EM_SETSEL, (WPARAM)text.size(), (LPARAM)text.size());
+    g_switchingScreen = false;
+    refilter();
+}
+
+static void openQuicklink(const QuicklinkItem& q, const std::wstring& argument) {
+    quicklinks::Context ctx;
+    ctx.argument = argument;
+    if (quicklinks::hasClipboard(q.target)) ctx.clipboard = clipboardText();
+    GetLocalTime(&ctx.now);
+    std::wstring target = quicklinks::expand(q.target, ctx);
+    if (target.empty()) return;
+    recordVisit(q.id);
+    ShellExecuteW(nullptr, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    hide();
+}
+
 static void appsActivate(const Row& row, bool) {
     switch (row.kind) {
     case Row::Kind::Answer:  // the answer: copied ungrouped, so it pastes back as a number
@@ -457,6 +515,12 @@ static void appsActivate(const Row& row, bool) {
     }
     case Row::Kind::Clip:
         break;
+    case Row::Kind::Quicklink: {
+        const QuicklinkItem& q = g_quicklinks[row.index];
+        if (quicklinks::hasQuery(q.target) && row.argument.empty()) promptQuicklinkArgument(q);
+        else openQuicklink(q, row.argument);
+        break;
+    }
     }
 }
 
@@ -531,6 +595,7 @@ static void actionsMenu() {
         target.answerGrouped = &g_answer->display;
         break;
     case Row::Kind::Command: target.kind = actions::Kind::ClipboardCommand; break;
+    case Row::Kind::Quicklink: target.kind = actions::Kind::ClipboardCommand; break;  // Open only
     case Row::Kind::Clip: target.kind = actions::Kind::Clip; break;
     }
     POINT at{S(kWidth) - S(kPad), S(kBar) + S(kPad) + (g_sel - g_scroll) * S(kRow)};
@@ -710,6 +775,7 @@ static std::vector<std::wstring> commandIds() {
     std::vector<std::wstring> ids;
     for (const Command& c : kCommands)
         if (c.enabled()) ids.push_back(c.id);
+    for (const QuicklinkItem& q : g_quicklinks) ids.push_back(q.id);
     return ids;
 }
 
@@ -749,6 +815,14 @@ static void fireBinding(int index) {
             if (c.id == target.command && !c.screen) runCommand(c);
             else if (c.id == target.command)
                 IsWindowVisible(g_wnd) && !g_screens.empty() && g_screens.back() == c.screen ? hide() : show(c.screen, true);
+        for (const QuicklinkItem& q : g_quicklinks)
+            if (q.id == target.command) {
+                if (!quicklinks::hasQuery(q.target)) openQuicklink(q, L"");
+                else {
+                    show(&kAppsScreen, false);
+                    promptQuicklinkArgument(q);
+                }
+            }
     }
 }
 
@@ -757,6 +831,9 @@ static void applySettings() {
     static bool listening;
     g_aliases = userlists::parseAliases(settingSection(L"Aliases"));
     g_favorites = userlists::parseFavorites(settingSection(L"Favorites"));
+    g_quicklinks.clear();
+    for (auto& [name, target] : quicklinks::parse(settingSection(L"Quicklinks")))
+        g_quicklinks.push_back({name, target, L"quicklink:" + name, match::text(name)});
     g_clipsOn = _wcsicmp(setting(L"clipboardHistory").c_str(), L"off") != 0;  // on unless switched off
     if (g_clipsOn != listening)
         listening = g_clipsOn ? AddClipboardFormatListener(g_wnd) : !RemoveClipboardFormatListener(g_wnd);
@@ -935,7 +1012,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                   "; Apps listed when the search is empty, in this order.\n"
                   "[Favorites]\n"
                   "; 1=Visual Studio Code\n"
-                  "; 2=Calculator\n",
+                  "; 2=Calculator\n"
+                  "\n"
+                  "; Links and paths that open from the launcher, as name=URL or path.\n"
+                  "; {query} takes the text typed after the name; {clipboard} pastes the clipboard, {date} today's date.\n"
+                  "[Quicklinks]\n"
+                  "; Search Google=https://www.google.com/search?q={query}\n"
+                  "; Notes=C:\\Users\\me\\Notes\n",
                   f);
             fclose(f);
         }
