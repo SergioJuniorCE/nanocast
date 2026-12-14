@@ -1,10 +1,11 @@
-// Pure logic tests for dictation: upstream formatter, partial/final assembly, settings and error mapping.
+﻿// Pure logic tests for dictation: upstream formatter, partial/final assembly, settings and error mapping.
 #undef NDEBUG
 #include <cassert>
 #include <cstdio>
 #include <string>
 #include "../src/dictation.h"
 #include "../src/dictationsource.h"  // compile check: the raw WinRT header must stay warning-free
+#include "../src/dictationui.h"      // compile check: the GDI indicator header must stay warning-free
 
 using namespace dictation;
 
@@ -23,59 +24,59 @@ static std::wstring section(const std::wstring& a, const std::wstring& b = L"") 
 }
 
 static void formatting() {
-    assert(format(L"  hello world  ", nullptr) == L"hello world");
+    assert(formatText(L"  hello world  ", nullptr) == L"hello world");
 
     Context empty = ctx(L"");
-    assert(format(L"  hello  ", &empty) == L"Hello");
-    assert(format(L"hello", &empty) == L"Hello");
-    assert(format(L"hello", &empty, false) == L"hello");
-    assert(format(L"", &empty).empty());
-    assert(format(L"   ", &empty).empty());
-    assert(format(L"Héllo", &empty) == L"Héllo");  // non-ASCII stays as is in the C locale
+    assert(formatText(L"  hello  ", &empty) == L"Hello");
+    assert(formatText(L"hello", &empty) == L"Hello");
+    assert(formatText(L"hello", &empty, false) == L"hello");
+    assert(formatText(L"", &empty).empty());
+    assert(formatText(L"   ", &empty).empty());
+    assert(formatText(L"H\u00E9llo", &empty) == L"H\u00E9llo");  // non-ASCII stays as is in the C locale
 
     Context mid = ctx(L"hello ");
-    assert(format(L"World", &mid) == L"world");
-    assert(format(L"WORLD", &mid) == L"wORLD");  // upstream replaces only the first character
-    assert(format(L"WORLD", &mid, false) == L"WORLD");
+    assert(formatText(L"World", &mid) == L"world");
+    assert(formatText(L"WORLD", &mid) == L"wORLD");  // upstream replaces only the first character
+    assert(formatText(L"WORLD", &mid, false) == L"WORLD");
 
     Context touching = ctx(L"hello");
-    assert(format(L"world", &touching) == L" world");
+    assert(formatText(L"world", &touching) == L" world");
 
     Context sentence = ctx(L"Hi!");
-    assert(format(L"there", &sentence) == L" There");
+    assert(formatText(L"there", &sentence) == L" There");
     Context question = ctx(L"Really?");
-    assert(format(L"yes", &question) == L" Yes");
+    assert(formatText(L"yes", &question) == L" Yes");
     Context periodic = ctx(L"Done.");
-    assert(format(L"next", &periodic) == L" Next");
+    assert(formatText(L"next", &periodic) == L" Next");
 
     Context paragraph = ctx(L"line\n");
-    assert(format(L"next", &paragraph) == L"Next");
+    assert(formatText(L"next", &paragraph) == L"Next");
     Context paragraphMid = ctx(L"line\n  ");
-    assert(format(L"next", &paragraphMid) == L"Next");
+    assert(formatText(L"next", &paragraphMid) == L"Next");
     Context laterParagraph = ctx(L"old line\nnew ");
-    assert(format(L"next", &laterParagraph) == L"next");
+    assert(formatText(L"next", &laterParagraph) == L"next");
 
     Context open = ctx(L"(");
-    assert(format(L"word", &open) == L"word");  // no space after an opener; '(' is not sentence punctuation
+    assert(formatText(L"word", &open) == L"word");  // no space after an opener; '(' is not sentence punctuation
     Context openQuote = ctx(L"\"");
-    assert(format(L"word", &openQuote) == L"word");
+    assert(formatText(L"word", &openQuote) == L"word");
     Context openDash = ctx(L"-");
-    assert(format(L"word", &openDash) == L"word");
+    assert(formatText(L"word", &openDash) == L"word");
 
     Context beforePunct = ctx(L"hello");
-    assert(format(L", there", &beforePunct) == L", there");
-    assert(format(L". there", &beforePunct) == L". there");
-    assert(format(L"; there", &beforePunct) == L"; there");
+    assert(formatText(L", there", &beforePunct) == L", there");
+    assert(formatText(L". there", &beforePunct) == L". there");
+    assert(formatText(L"; there", &beforePunct) == L"; there");
 
     Context followingWord = ctx(L"", L"next");
-    assert(format(L"hello", &followingWord) == L"Hello ");
+    assert(formatText(L"hello", &followingWord) == L"Hello ");
     Context followingPunct = ctx(L"", L",");
-    assert(format(L"hello", &followingPunct) == L"Hello");
+    assert(formatText(L"hello", &followingPunct) == L"Hello");
     Context followingSpace = ctx(L"", L" next");
-    assert(format(L"hello", &followingSpace) == L"Hello");
+    assert(formatText(L"hello", &followingSpace) == L"Hello");
 
     Context both = ctx(L"say", L"please");
-    assert(format(L"hello", &both) == L" hello ");
+    assert(formatText(L"hello", &both) == L" hello ");
 }
 
 static void echo() {
@@ -104,7 +105,7 @@ static void settingsParsing() {
     assert(parseSettings(section(L"Enabled = YES")).enabled);
     assert(parseSettings(section(L"enabled=on")).enabled);
     assert(parseSettings(section(L"enabled=true")).enabled);
-    assert(parseSettings(section(L"enabled=0")).enabled == false);
+    assert(!parseSettings(section(L"enabled=0")).enabled);
     assert(parseSettings(section(L"language= de-DE ")).language == L"de-DE");
     assert(parseSettings(section(L"other=1", L"language=")).language.empty());
 }

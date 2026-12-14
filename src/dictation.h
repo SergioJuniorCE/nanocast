@@ -164,7 +164,7 @@ inline std::wstring stripEcho(const std::wstring& text, const std::wstring& prev
 }
 
 // Port of DictationTextFormatter.format: capitalization adaptation and spacing around the caret.
-inline std::wstring format(const std::wstring& transcription, const Context* context, bool adaptCapitalization = true) {
+inline std::wstring formatText(const std::wstring& transcription, const Context* context, bool adaptCapitalization = true) {
     std::wstring text = trim(transcription);
     if (text.empty() || !context) return text;
     if (adaptCapitalization && isLetter(text.front())) {
@@ -282,10 +282,10 @@ struct Session {
         partialText.clear();
         std::wstring formatted;
         if (finalText.empty()) {
-            formatted = format(text, nullptr, adaptCapitalization);
+            formatted = formatText(text, nullptr, adaptCapitalization);
         } else {
             Context context = Context::from(finalText, L"");
-            formatted = format(text, &context, adaptCapitalization);
+            formatted = formatText(text, &context, adaptCapitalization);
         }
         if (formatted.empty()) return false;
         finalText += formatted;
@@ -338,7 +338,7 @@ struct Session {
         if (partialText.empty()) return finalText;
         if (finalText.empty()) return partialText;
         Context context = Context::from(finalText, L"");
-        return finalText + format(partialText, &context, false);
+        return finalText + formatText(partialText, &context, false);
     }
 };
 

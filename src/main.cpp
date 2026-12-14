@@ -31,6 +31,9 @@
 #include "emoji.h"
 #include "dates.h"
 #include "dictionary.h"
+#include "dictation.h"
+#include "dictationsource.h"
+#include "dictationui.h"
 #include "hotkey.h"
 #include "listview.h"
 #include "match.h"
@@ -100,7 +103,8 @@ struct Command {
 
 constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2, WM_FILES_DONE = WM_APP + 3,
                WM_UPDATE_CHECKED = WM_APP + 4, WM_UPDATE_INSTALLED = WM_APP + 5,
-               WM_MENU_DONE = WM_APP + 6, WM_CALENDAR_DONE = WM_APP + 7;
+               WM_MENU_DONE = WM_APP + 6, WM_CALENDAR_DONE = WM_APP + 7,
+               WM_DICTATION_UPDATE = WM_APP + 8, WM_DICTATION_DONE = WM_APP + 9;
 constexpr ULONG_PTR kLinkCopyData = 0x544C4E4B;  // "TLNK"
 constexpr int kWidth = 680, kBar = 56, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24, kMaxAppRows = 50;
 constexpr int kScrollRows = 3;
@@ -138,6 +142,7 @@ static void calendarCompute(const std::wstring&, const match::SearchText&, std::
 static void calendarDescribe(const Row&, RowView&);
 static void calendarActivate(const Row&, bool);
 static void joinNextMeeting();
+static void toggleDictation();
 static void notesCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
 static void notesDescribe(const Row&, RowView&);
 static void notesActivate(const Row&, bool);
@@ -171,6 +176,8 @@ static bool g_direct;  // opened straight into this screen by its hotkey, so Esc
 static bool g_switchingScreen;
 static bool g_clipsOn, g_clipsDirty;
 static bool clipsEnabled() { return g_clipsOn; }
+static bool g_dictationOn;
+static bool dictationEnabled() { return g_dictationOn; }
 static void checkForUpdates();
 static const Command kCommands[] = {
     {L"Clipboard History", L"tinycast:clipboard", match::text(L"Clipboard History"), &kClipboardScreen, nullptr, clipsEnabled},
@@ -221,6 +228,7 @@ static const Command kCommands[] = {
     {L"New Note", L"tinycast:new-note", match::text(L"New Note"), nullptr, [] { notesui::newNote(); }, always},
     {L"Search Notes", L"tinycast:search-notes", match::text(L"Search Notes"), &kNotesScreen, nullptr, always},
     {L"Define Word", L"tinycast:define-word", match::text(L"Define Word"), &kDictionaryScreen, nullptr, always},
+    {L"Start Dictation", L"tinycast:dictation", match::text(L"Start Dictation"), nullptr, toggleDictation, dictationEnabled},
     {L"Export Backup", L"tinycast:export-backup", match::text(L"Export Backup"), nullptr, exportBackup, always},
     {L"Restore Backup", L"tinycast:restore-backup", match::text(L"Restore Backup"), nullptr, restoreBackup, always},
 };
@@ -314,6 +322,10 @@ static std::wstring g_pendingLink;  // an app deeplink waiting for the first app
 static std::wstring g_updateCheckPath, g_updateDir, g_updateNotified;
 static std::atomic_bool g_updateBusy{false};
 static bool g_checkUpdates, g_restartAfterExit;
+static std::wstring g_dictationLanguage;
+static std::shared_ptr<dictationsource::Session> g_dictationSession;
+static HWND g_dictationTarget;
+static dictationui::Panel g_dictationPanel;
 
 static int S(int v) { return MulDiv(v, g_dpi, 96); }
 
@@ -832,6 +844,41 @@ static void pasteText(const std::wstring& text, bool copyOnly) {
 static void pasteCopied(bool copyOnly) {
     if (copyOnly) hide();
     else pasteInto(g_previous, 0);
+}
+
+static void dictationPanelFinish() {
+    if (!g_dictationSession) return;
+    g_dictationSession->finish();
+    if (g_dictationPanel.visible()) g_dictationPanel.update(L"Finishing...", g_dictationSession->snapshot().display);
+}
+
+static void dictationPanelCancel() {
+    if (g_dictationSession) g_dictationSession->cancel();
+}
+
+static void updateDictationPanel() {
+    if (!g_dictationSession) return;
+    auto snap = g_dictationSession->snapshot();
+    if (snap.phase != dictation::Phase::Listening && snap.phase != dictation::Phase::Stopping) return;
+    std::wstring status = snap.phase == dictation::Phase::Stopping
+                              ? L"Finishing..."
+                              : L"Listening \u2014 Enter to finish, Esc to cancel";
+    if (!g_dictationPanel.visible())
+        g_dictationPanel.show(GetModuleHandleW(nullptr), status, snap.display, dictationPanelFinish, dictationPanelCancel);
+    else
+        g_dictationPanel.update(status, snap.display);
+}
+
+static void toggleDictation() {
+    if (g_dictationSession) {
+        dictationPanelFinish();
+        return;
+    }
+    if (!g_dictationOn) return;
+    HWND target = GetForegroundWindow();
+    if (target == g_wnd || !IsWindow(target)) target = g_previous;
+    g_dictationTarget = target;
+    g_dictationSession = dictationsource::start(g_wnd, WM_DICTATION_UPDATE, WM_DICTATION_DONE, g_dictationLanguage);
 }
 
 static void appsCompute(const std::wstring& trimmed, const match::SearchText& query, std::vector<Row>& out) {
@@ -2517,6 +2564,10 @@ static void applySettings() {
     g_favorites = userlists::parseFavorites(settingSection(L"Favorites"));
     sys::setConfirm(sys::confirmEnabled(setting(L"confirmSystemCommands")));
     g_checkUpdates = updates::settingEnabled(setting(L"checkUpdates"));
+    auto dictationSettings = dictation::parseSettings(settingSection(L"Dictation"));
+    g_dictationOn = dictationSettings.enabled;
+    g_dictationLanguage = dictationSettings.language;
+    if (!g_dictationOn && g_dictationSession) g_dictationSession->cancel();
     KillTimer(g_wnd, kUpdateTimer);
     if (g_checkUpdates) {
         SetTimer(g_wnd, kUpdateTimer, 3600000, nullptr);
@@ -2875,6 +2926,35 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         delete done;
         return 0;
     }
+    case WM_DICTATION_UPDATE:
+        updateDictationPanel();
+        return 0;
+    case WM_DICTATION_DONE: {
+        auto* done = reinterpret_cast<dictationsource::Done*>(l);
+        g_dictationSession.reset();
+        g_dictationPanel.close();
+        HWND target = g_dictationTarget;
+        g_dictationTarget = nullptr;
+        if (done) {
+            if (done->error == dictation::Error::None) {
+                if (!done->text.empty()) {
+                    if (IsWindow(target)) SetForegroundWindow(target);
+                    copyForPaste(done->text, true);
+                    pasteInto(target, 0);
+                } else {
+                    if (IsWindow(target)) SetForegroundWindow(target);
+                    MessageBoxW(nullptr, L"No speech was recorded.", L"Tinycast", MB_ICONINFORMATION);
+                }
+            } else if (done->error != dictation::Error::Cancelled) {
+                if (IsWindow(target)) SetForegroundWindow(target);
+                MessageBoxW(nullptr, dictation::message(done->error).c_str(), L"Tinycast", MB_ICONWARNING);
+            } else if (IsWindow(target)) {
+                SetForegroundWindow(target);
+            }
+            delete done;
+        }
+        return 0;
+    }
     case WM_TRAY:
         if (l == WM_LBUTTONUP) show(&kAppsScreen, false);
         if (l == WM_RBUTTONUP) {
@@ -2937,6 +3017,8 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_DESTROY:
+        if (g_dictationSession) g_dictationSession->cancel();
+        g_dictationPanel.close();
         if (g_snippetKeyHook) UnhookWindowsHookEx(g_snippetKeyHook);
         if (g_snippetMouseHook) UnhookWindowsHookEx(g_snippetMouseHook);
         finishClipboardRestore();
@@ -3038,7 +3120,13 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                   "; {query} takes the text typed after the name; {clipboard} pastes the clipboard, {date} today's date.\n"
                   "[Quicklinks]\n"
                   "; Search Google=https://www.google.com/search?q={query}\n"
-                  "; Notes=C:\\Users\\me\\Notes\n",
+                  "; Notes=C:\\Users\\me\\Notes\n"
+                  "\n"
+                  "; Dictation uses Windows speech recognition (online). Off by default; 1 turns it on.\n"
+                  "[Dictation]\n"
+                  "; enabled=1\n"
+                  "; Optional BCP-47 speech language such as en-US; unset uses the Windows speech language.\n"
+                  "; language=en-US\n",
                   f);
             fclose(f);
         }
