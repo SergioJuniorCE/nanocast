@@ -322,8 +322,9 @@ inline std::wstring joinList(const std::vector<std::wstring>& items) {
 }
 
 // Upstream syncs per-item last-writer-wins for settings, quicklinks, snippets and notes, and the whole
-// favorites list as one record; only synced slices are merged here. Absent peer items never delete local
-// ones: the .tinycast transport has no tombstones.
+// favorites list as one record; only synced slices are merged here.
+// shortcut: .tinycast snapshot files carry no tombstones, so deletions/clears on a peer are not propagated;
+// move to per-item sync records if deletion sync matters.
 inline void planMerge(const backup::Model& local, const backup::PreparedRestore& peer, const std::wstring& dataDir,
                       double peerTime, MergePlan& plan) {
     const backup::ModelPatch& incoming = peer.patch;

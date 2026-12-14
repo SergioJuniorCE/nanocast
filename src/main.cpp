@@ -19,6 +19,7 @@
 #include <unordered_map>
 #include "actions.h"
 #include "backup.h"
+#include "sync.h"
 #include "bindings.h"
 #include "calc.h"
 #include "calendar.h"
@@ -69,7 +70,7 @@ struct App {
 };
 
 struct Row {
-    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji, File, Snippet, Layout, Menu, Calendar, Note, Dictionary } kind;
+    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji, File, Snippet, Layout, Menu, Calendar, Note, Dictionary, Sync } kind;
     int index;
     std::wstring argument;  // quicklink argument typed after its name
 };
@@ -100,7 +101,7 @@ struct Command {
 
 constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2, WM_FILES_DONE = WM_APP + 3,
                WM_UPDATE_CHECKED = WM_APP + 4, WM_UPDATE_INSTALLED = WM_APP + 5,
-               WM_MENU_DONE = WM_APP + 6, WM_CALENDAR_DONE = WM_APP + 7;
+               WM_MENU_DONE = WM_APP + 6, WM_CALENDAR_DONE = WM_APP + 7, WM_SYNC_DONE = WM_APP + 8;
 constexpr ULONG_PTR kLinkCopyData = 0x544C4E4B;  // "TLNK"
 constexpr int kWidth = 680, kBar = 56, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24, kMaxAppRows = 50;
 constexpr int kScrollRows = 3;
@@ -155,6 +156,12 @@ static void snippetsDescribe(const Row&, RowView&);
 static void snippetsActivate(const Row&, bool);
 static void exportBackup();
 static void restoreBackup();
+static void setSyncFolder();
+static void syncNow();
+static void syncCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
+static void syncDescribe(const Row&, RowView&);
+static void syncActivate(const Row&, bool);
+static void startSyncPass(bool push, bool manual);
 static const Screen kEmojiScreen{L"Search emoji...", emojiCompute, emojiDescribe, emojiActivate};
 static const Screen kSnippetsScreen{L"Search snippets...", snippetsCompute, snippetsDescribe, snippetsActivate};
 static const Screen kNotesScreen{L"Search notes...", notesCompute, notesDescribe, notesActivate};
@@ -162,6 +169,7 @@ static void dictionaryCompute(const std::wstring&, const match::SearchText&, std
 static void dictionaryDescribe(const Row&, RowView&);
 static void dictionaryActivate(const Row&, bool);
 static const Screen kDictionaryScreen{L"Define a word...", dictionaryCompute, dictionaryDescribe, dictionaryActivate};
+static const Screen kSyncScreen{L"Sync", syncCompute, syncDescribe, syncActivate};
 
 static HWND g_wnd, g_edit;
 static std::vector<App> g_apps;
@@ -223,6 +231,9 @@ static const Command kCommands[] = {
     {L"Define Word", L"tinycast:define-word", match::text(L"Define Word"), &kDictionaryScreen, nullptr, always},
     {L"Export Backup", L"tinycast:export-backup", match::text(L"Export Backup"), nullptr, exportBackup, always},
     {L"Restore Backup", L"tinycast:restore-backup", match::text(L"Restore Backup"), nullptr, restoreBackup, always},
+    {L"Set Sync Folder", L"tinycast:set-sync-folder", match::text(L"Set Sync Folder"), nullptr, setSyncFolder, always},
+    {L"Sync Now", L"tinycast:sync-now", match::text(L"Sync Now"), nullptr, syncNow, always},
+    {L"Sync Status", L"tinycast:sync-status", match::text(L"Sync Status"), &kSyncScreen, nullptr, always},
 };
 static std::optional<calc::Result> g_answer;
 struct WindowRow : windowlist::Item {
@@ -261,7 +272,7 @@ static DWORD g_clipRestoreSeq;
 static bool g_clipRestorePending;
 static HWND g_previous;  // what had focus before the palette opened, where a paste lands
 constexpr UINT_PTR kSaveTimer = 1, kRetryTimer = 2, kFilesTimer = 3, kClipRestoreTimer = 4, kSnippetTimer = 5,
-                   kUpdateTimer = 6, kLayoutTimer = 7;
+                   kUpdateTimer = 6, kLayoutTimer = 7, kSyncTimer = 8;
 static int g_sel, g_scroll;
 static UINT g_dpi;
 static HFONT g_barFont, g_rowFont;
@@ -314,6 +325,20 @@ static std::wstring g_pendingLink;  // an app deeplink waiting for the first app
 static std::wstring g_updateCheckPath, g_updateDir, g_updateNotified;
 static std::atomic_bool g_updateBusy{false};
 static bool g_checkUpdates, g_restartAfterExit;
+static bool g_syncOn, g_syncLocalPrimed;
+static std::wstring g_syncFolder;
+static sync::Identity g_syncId;
+static sync::State g_syncState;
+static sync::Debouncer g_syncDebounce;
+static sync::LocalState g_syncLocal;
+static std::atomic_bool g_syncBusy{false};
+static std::vector<sync::StatusRow> g_syncRows;
+struct SyncDone {
+    bool pushRequested = false, manual = false;
+    sync::State state;
+    sync::PullResult pull;
+    sync::PushResult push;
+};
 
 static int S(int v) { return MulDiv(v, g_dpi, 96); }
 
@@ -957,6 +982,7 @@ static void appsDescribe(const Row& row, RowView& view) {
     case Row::Kind::Calendar:
     case Row::Kind::Note:
     case Row::Kind::Dictionary:
+    case Row::Kind::Sync:
         break;
     }
 }
@@ -1065,6 +1091,7 @@ static void appsActivate(const Row& row, bool) {
     case Row::Kind::Calendar:
     case Row::Kind::Note:
     case Row::Kind::Dictionary:
+    case Row::Kind::Sync:
         break;
     case Row::Kind::Quicklink: {
         const QuicklinkItem& q = g_quicklinks[row.index];
@@ -1889,6 +1916,7 @@ static void actionsMenu() {
         break;
     case Row::Kind::Snippet: return;
     case Row::Kind::Menu: return;
+    case Row::Kind::Sync: return;
     case Row::Kind::Calendar: {
         if (row.index < 0 || row.index >= (int)g_calendarRows.size()) return;
         const CalendarDisplayRow& display = g_calendarRows[row.index];
@@ -2560,6 +2588,29 @@ static void applySettings() {
     else if (fellBack)
         problem += L"Using " + g_hotkey + L" for now.";
     applyBindings(problem);
+    bool wasSyncOn = g_syncOn;
+    std::wstring wasSyncFolder = g_syncFolder;
+    std::wstring syncValue = setting(L"syncEnabled");
+    g_syncOn = _wcsicmp(syncValue.c_str(), L"1") == 0 || _wcsicmp(syncValue.c_str(), L"on") == 0 ||
+               _wcsicmp(syncValue.c_str(), L"true") == 0;
+    g_syncFolder = setting(L"syncFolder");
+    while (g_syncFolder.size() > 3 && (g_syncFolder.back() == L'\\' || g_syncFolder.back() == L'/'))
+        g_syncFolder.pop_back();
+    KillTimer(g_wnd, kSyncTimer);
+    if (g_syncOn && !g_syncFolder.empty() && !g_dataDir.empty()) {
+        if (g_syncId.id.empty()) g_syncId = sync::loadOrCreateIdentity(g_dataDir);
+        sync::loadState(g_dataDir, g_syncState);
+        SetTimer(g_wnd, kSyncTimer, 30000, nullptr);
+        if (!wasSyncOn || wasSyncFolder != g_syncFolder) {
+            g_syncLocal = sync::scanLocal(g_dataDir);
+            g_syncLocalPrimed = true;
+            g_syncDebounce.note(now());
+            startSyncPass(false, false);
+        }
+    } else {
+        g_syncLocalPrimed = false;
+        g_syncDebounce.clear();
+    }
     trayIcon(NIM_MODIFY);
     if (!problem.empty())
         MessageBoxW(nullptr, (problem + L"\n\nChange it with Edit settings in the tray menu.").c_str(), L"Tinycast",
@@ -2682,6 +2733,112 @@ static void restoreBackup() {
     MessageBoxW(nullptr, text.c_str(), L"Backup Restored", MB_ICONINFORMATION);
 }
 
+static void setSyncFolder() {
+    if (g_settingsPath.empty()) return;
+    IFileDialog* dialog = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) {
+        MessageBoxW(nullptr, L"Couldn't open the folder dialog.", L"Tinycast", MB_ICONERROR);
+        return;
+    }
+    DWORD options = 0;
+    if (SUCCEEDED(dialog->GetOptions(&options)))
+        dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+    dialog->SetTitle(L"Choose a synced folder (OneDrive or Dropbox)");
+    if (wchar_t oneDrive[MAX_PATH];
+        GetEnvironmentVariableW(L"OneDrive", oneDrive, MAX_PATH) > 0 && oneDrive[0] &&
+        GetFileAttributesW(oneDrive) != INVALID_FILE_ATTRIBUTES) {
+        IShellItem* item = nullptr;
+        if (SUCCEEDED(SHCreateItemFromParsingName(oneDrive, nullptr, IID_PPV_ARGS(&item)))) {
+            dialog->SetDefaultFolder(item);
+            item->Release();
+        }
+    }
+    std::optional<std::wstring> chosen;
+    if (SUCCEEDED(dialog->Show(g_wnd))) {
+        IShellItem* item = nullptr;
+        if (SUCCEEDED(dialog->GetResult(&item))) {
+            PWSTR path = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) chosen = path;
+            CoTaskMemFree(path);
+            item->Release();
+        }
+    }
+    dialog->Release();
+    if (!chosen) return;
+    std::vector<BYTE> bytes;
+    std::wstring existing;
+    if (backup::readFileAll(g_settingsPath, bytes, 16u << 20)) existing = backup::decodeText(bytes);
+    auto lines = backup::splitIniLines(existing);
+    backup::iniSetGeneralKey(lines, L"syncFolder", *chosen);
+    backup::iniSetGeneralKey(lines, L"syncEnabled", L"1");
+    if (!backup::writeFileTextAtomic(g_settingsPath, backup::joinIniLines(lines), true)) {
+        MessageBoxW(nullptr, L"Couldn't write settings.ini.", L"Tinycast", MB_ICONERROR);
+        return;
+    }
+    applySettings();
+}
+
+static void startSyncPass(bool push, bool manual) {
+    if (!g_syncOn || g_syncFolder.empty() || !g_wnd) return;
+    if (g_syncBusy.exchange(true)) return;
+    std::wstring folder = g_syncFolder, dataDir = g_dataDir;
+    sync::Identity identity = g_syncId;
+    sync::State state = g_syncState;
+    std::thread([folder, dataDir, identity, state, push, manual]() mutable {
+        auto* done = new SyncDone;
+        done->pushRequested = push;
+        done->manual = manual;
+        double t = now();
+        sync::pull(dataDir, folder, t, identity, state, done->pull);
+        if (push && !sync::push(dataDir, folder, TINYCAST_VERSION_STR, t, identity, state, done->push)) {
+            state.lastError = done->push.error;
+            sync::saveState(dataDir, state);
+        }
+        done->state = std::move(state);
+        if (!PostMessageW(g_wnd, WM_SYNC_DONE, 0, (LPARAM)done)) {
+            delete done;
+            g_syncBusy.store(false);
+        }
+    }).detach();
+}
+
+static void syncNow() {
+    if (!g_syncOn || g_syncFolder.empty()) {
+        MessageBoxW(nullptr, L"Sync is off. Choose Set Sync Folder from the launcher first.", L"Sync",
+                    MB_ICONINFORMATION);
+        return;
+    }
+    if (g_syncBusy.load()) {
+        MessageBoxW(nullptr, L"Sync is already running.", L"Sync", MB_ICONINFORMATION);
+        return;
+    }
+    g_syncLocal = sync::scanLocal(g_dataDir);
+    g_syncLocalPrimed = true;
+    g_syncDebounce.clear();
+    startSyncPass(true, true);
+}
+
+static void syncCompute(const std::wstring&, const match::SearchText&, std::vector<Row>& out) {
+    if (g_syncId.id.empty() && !g_dataDir.empty()) {
+        g_syncId = sync::loadOrCreateIdentity(g_dataDir);
+        sync::loadState(g_dataDir, g_syncState);
+    }
+    g_syncRows = sync::statusRows(g_syncState, g_syncId, g_syncFolder, g_syncOn);
+    for (int i = 0; i < (int)g_syncRows.size(); ++i) out.push_back({Row::Kind::Sync, i});
+}
+
+static void syncDescribe(const Row& row, RowView& view) {
+    view.title.clear();
+    view.detail.clear();
+    view.icon = nullptr;
+    view.lead = nullptr;
+    if (row.kind != Row::Kind::Sync || row.index < 0 || row.index >= (int)g_syncRows.size()) return;
+    view.title = g_syncRows[row.index].title;
+    view.detail = g_syncRows[row.index].detail;
+}
+
+static void syncActivate(const Row&, bool) {}
+
 static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     static UINT taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     if (m == taskbarCreated) {  // Explorer restarted and dropped our tray icon
@@ -2752,6 +2909,22 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
         }
         if (w == kUpdateTimer) startUpdateCheck(true);
+        if (w == kSyncTimer) {
+            if (!g_syncOn || g_syncFolder.empty() || g_syncBusy.load()) return 0;
+            sync::LocalState local = sync::scanLocal(g_dataDir);
+            if (!g_syncLocalPrimed) {
+                g_syncLocal = std::move(local);
+                g_syncLocalPrimed = true;
+                g_syncDebounce.note(now());
+            } else if (!(local == g_syncLocal)) {
+                g_syncLocal = std::move(local);
+                g_syncDebounce.note(now());
+            }
+            bool push = g_syncDebounce.due(now());
+            if (push) g_syncDebounce.clear();
+            startSyncPass(push, false);
+            return 0;
+        }
         return 0;
     case WM_ACTIVATE:
         if (LOWORD(w) == WA_INACTIVE) hide();
@@ -2871,6 +3044,29 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             g_calendarEvents = std::move(done->result.events);
             g_calendarNotice = std::move(done->result.notice);
             if (IsWindowVisible(h)) refilter();
+        }
+        delete done;
+        return 0;
+    }
+    case WM_SYNC_DONE: {
+        auto* done = (SyncDone*)l;
+        g_syncBusy.store(false);
+        g_syncState = std::move(done->state);
+        if (done->pull.changed) {
+            applySettings();
+            g_snippetsDirty = true;
+        }
+        if (done->manual) {
+            std::wstring report = sync::statusText(g_syncState, g_syncId, g_syncFolder, g_syncOn);
+            if (!done->pull.error.empty()) report += L"\n\nPull: " + done->pull.error;
+            else
+                report += L"\n\nApplied " + std::to_wstring(done->pull.mergedItems) + L" change(s) from " +
+                          std::to_wstring(done->pull.peersApplied) + L" peer file(s).";
+            if (done->pushRequested) {
+                if (!done->push.ok && !done->push.error.empty()) report += L"\nPush: " + done->push.error;
+                else report += std::wstring(L"\n") + (done->push.written ? L"Pushed a new sync file." : L"Sync file unchanged.");
+            }
+            MessageBoxW(nullptr, report.c_str(), L"Sync", MB_ICONINFORMATION);
         }
         delete done;
         return 0;
@@ -3012,6 +3208,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                   "; 1 turns on checking GitHub Releases for a newer Tinycast, at most twice a day (off by default).\n"
                   "; Check for Updates in the tray menu or launcher always works.\n"
                   "; checkUpdates=1\n"
+                  "; 1 turns on Sync through a synced folder such as OneDrive (off by default). Set Sync Folder in\n"
+                  "; the launcher picks and enables it; Sync Now and Sync Status are in the launcher too.\n"
+                  "; syncEnabled=1\n"
+                  "; The synced folder. Each PC writes Tinycast\\<machine-id>.tinycast inside it.\n"
+                  "; syncFolder=C:\\Users\\me\\OneDrive\n"
                   "\n"
                   "; Custom commands: Name=command line. {query} becomes the text typed after the name, as one\n"
                   "; quoted argument. A leading ! opens a console window to show output; otherwise it runs hidden.\n"
