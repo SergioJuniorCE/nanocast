@@ -18,6 +18,7 @@
 #include <cstring>
 #include <ctime>
 #include <cwctype>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -1316,6 +1317,1400 @@ inline bool unpackArchive(const std::vector<uint8_t>& in, Bundle& out, std::stri
         return false;
     }
     return true;
+}
+
+// ---- Windows data model and upstream bundle mapping ----
+
+struct NoteFile {
+    std::wstring name;  // filename including .md
+    std::string data;
+    int64_t mtime = 0;
+};
+
+struct Model {
+    std::wstring hotkey, clipboardHotkey;  // [General]
+    bool clipboardHistory = true;
+    std::vector<userlists::Alias> aliases;
+    std::vector<std::wstring> favorites;
+    std::vector<std::pair<std::wstring, std::wstring>> quicklinks;
+    std::vector<customcommands::Entry> commands;
+    std::vector<std::pair<std::wstring, std::wstring>> hotkeys;  // [Hotkeys] raw key=value lines
+    std::vector<snippets::Snippet> snippets;
+    ranking::Table ranking;
+    clip::History clips;
+    std::map<std::wstring, std::vector<BYTE>> images;  // image hash -> PNG bytes
+    std::vector<NoteFile> notes;
+};
+
+struct Manifest {
+    int format = 0;
+    std::string appVersion;
+    double createdAt = 0;
+    std::map<std::string, long long> counts;
+    bool has(const char* category) const { return counts.find(category) != counts.end(); }
+    long long count(const char* category) const {
+        auto it = counts.find(category);
+        return it == counts.end() ? 0 : it->second;
+    }
+};
+
+inline bool readManifest(const Bundle& bundle, Manifest& manifest, std::string& error) {
+    manifest = Manifest{};
+    auto it = bundle.find("manifest.json");
+    if (it == bundle.end()) {
+        error = "This file isn't a Tinycast backup, or it's damaged.";
+        return false;
+    }
+    auto json = parseJson(it->second.data);
+    if (!json || json->kind != Json::Kind::Object) {
+        error = "This file isn't a Tinycast backup, or it's damaged.";
+        return false;
+    }
+    const Json* fmt = json->get("format");
+    if (!fmt || fmt->kind != Json::Kind::Number) {
+        error = "This file isn't a Tinycast backup, or it's damaged.";
+        return false;
+    }
+    manifest.format = (int)fmt->i();
+    if (manifest.format != kFormat) {
+        error = "This backup was made by a different version of Tinycast (format " +
+                std::to_string(manifest.format) + ", expected " + std::to_string(kFormat) +
+                "). Export again from the Mac that has your setup.";
+        return false;
+    }
+    if (const Json* v = json->get("appVersion"); v && v->kind == Json::Kind::String) manifest.appVersion = v->string;
+    if (const Json* d = json->get("createdAt"); d && d->kind == Json::Kind::String)
+        manifest.createdAt = parseIsoTime(d->string).value_or(0);
+    if (const Json* counts = json->get("counts"); counts && counts->kind == Json::Kind::Object)
+        for (auto& [key, value] : counts->object)
+            if (value.kind == Json::Kind::Number) manifest.counts[key] = value.i();
+    return true;
+}
+
+inline std::optional<std::wstring> jsonWide(const Json* obj, const char* key) {
+    if (!obj || obj->kind != Json::Kind::Object) return std::nullopt;
+    const Json* v = obj->get(key);
+    if (!v || v->kind != Json::Kind::String) return std::nullopt;
+    return wide(v->string);
+}
+
+inline std::optional<bool> jsonBool(const Json* obj, const char* key) {
+    if (!obj || obj->kind != Json::Kind::Object) return std::nullopt;
+    const Json* v = obj->get(key);
+    if (!v || v->kind != Json::Kind::Bool) return std::nullopt;
+    return v->boolean;
+}
+
+inline std::string uuidFor(const char* prefix, const std::wstring& name) {
+    std::string material = prefix + utf8(name);
+    std::wstring hex = clip::hashBytes(material.data(), material.size());
+    std::string h = utf8(hex);
+    if (h.size() < 32) return "";
+    std::string out = h.substr(0, 8) + "-" + h.substr(8, 4) + "-4" + h.substr(13, 3) + "-a" + h.substr(17, 3) +
+                      "-" + h.substr(20, 12);
+    return out;
+}
+
+// Carbon key codes used by upstream's on-disk HotKeyBinding: a small, fixed ANSI layout table.
+struct CarbonKey {
+    int carbon;
+    UINT vk;
+    const wchar_t* name;  // nullptr for a character key
+};
+inline const CarbonKey* carbonTable(size_t& count) {
+    static const CarbonKey table[] = {
+        {0x00, 'A', nullptr}, {0x01, 'S', nullptr}, {0x02, 'D', nullptr}, {0x03, 'F', nullptr},
+        {0x04, 'H', nullptr}, {0x05, 'G', nullptr}, {0x06, 'Z', nullptr}, {0x07, 'X', nullptr},
+        {0x08, 'C', nullptr}, {0x09, 'V', nullptr}, {0x0B, 'B', nullptr}, {0x0C, 'Q', nullptr},
+        {0x0D, 'W', nullptr}, {0x0E, 'E', nullptr}, {0x0F, 'R', nullptr}, {0x10, 'Y', nullptr},
+        {0x11, 'T', nullptr}, {0x12, '1', nullptr}, {0x13, '2', nullptr}, {0x14, '3', nullptr},
+        {0x15, '4', nullptr}, {0x16, '6', nullptr}, {0x17, '5', nullptr}, {0x19, '9', nullptr},
+        {0x1A, '7', nullptr}, {0x1C, '8', nullptr}, {0x1D, '0', nullptr}, {0x1F, 'O', nullptr},
+        {0x20, 'U', nullptr}, {0x22, 'I', nullptr}, {0x23, 'P', nullptr}, {0x25, 'L', nullptr},
+        {0x26, 'J', nullptr}, {0x28, 'K', nullptr}, {0x2D, 'N', nullptr}, {0x2E, 'M', nullptr},
+        {0x24, VK_RETURN, L"Enter"}, {0x30, VK_TAB, L"Tab"}, {0x31, VK_SPACE, L"Space"},
+        {0x33, VK_BACK, L"Backspace"}, {0x35, VK_ESCAPE, L"Esc"}, {0x72, VK_INSERT, L"Insert"},
+        {0x73, VK_HOME, L"Home"}, {0x74, VK_PRIOR, L"PageUp"}, {0x75, VK_DELETE, L"Delete"},
+        {0x77, VK_END, L"End"}, {0x79, VK_NEXT, L"PageDown"}, {0x7B, VK_LEFT, L"Left"},
+        {0x7C, VK_RIGHT, L"Right"}, {0x7D, VK_DOWN, L"Down"}, {0x7E, VK_UP, L"Up"},
+        {0x18, VK_OEM_PLUS, L"="}, {0x1B, VK_OEM_MINUS, L"-"}, {0x1E, VK_OEM_6, L"]"},
+        {0x21, VK_OEM_4, L"["}, {0x27, VK_OEM_7, L"'"}, {0x29, VK_OEM_1, L";"},
+        {0x2A, VK_OEM_5, L"\\"}, {0x2B, VK_OEM_COMMA, L","}, {0x2C, VK_OEM_2, L"/"},
+        {0x2F, VK_OEM_PERIOD, L"."}, {0x32, VK_OEM_3, L"`"},
+        {0x7A, VK_F1, L"F1"}, {0x78, VK_F2, L"F2"}, {0x63, VK_F3, L"F3"}, {0x76, VK_F4, L"F4"},
+        {0x60, VK_F5, L"F5"}, {0x61, VK_F6, L"F6"}, {0x62, VK_F7, L"F7"}, {0x64, VK_F8, L"F8"},
+        {0x65, VK_F9, L"F9"}, {0x6D, VK_F10, L"F10"}, {0x67, VK_F11, L"F11"}, {0x6F, VK_F12, L"F12"},
+        {0x69, VK_F13, L"F13"}, {0x6B, VK_F14, L"F14"}, {0x71, VK_F15, L"F15"}, {0x6A, VK_F16, L"F16"},
+        {0x40, VK_F17, L"F17"}, {0x4F, VK_F18, L"F18"}, {0x50, VK_F19, L"F19"}, {0x5A, VK_F20, L"F20"},
+    };
+    count = std::size(table);
+    return table;
+}
+
+inline bool carbonFromWindowsKey(UINT vk, int& carbon) {
+    size_t n = 0;
+    const CarbonKey* table = carbonTable(n);
+    for (size_t i = 0; i < n; ++i)
+        if (table[i].vk == vk) {
+            carbon = table[i].carbon;
+            return true;
+        }
+    return false;
+}
+
+inline bool windowsKeyFromCarbon(int carbon, UINT& vk, std::wstring& keyText) {
+    size_t n = 0;
+    const CarbonKey* table = carbonTable(n);
+    for (size_t i = 0; i < n; ++i)
+        if (table[i].carbon == carbon) {
+            vk = table[i].vk;
+            keyText = table[i].name ? table[i].name : std::wstring(1, (wchar_t)table[i].vk);
+            return true;
+        }
+    return false;
+}
+
+constexpr int kCarbonShift = 0x0200, kCarbonOption = 0x0800, kCarbonControl = 0x1000, kCarbonCommand = 0x0100;
+
+inline bool bindingFromWindowsText(const std::wstring& text, int& carbonKey, int& carbonMods) {
+    auto key = hotkey::parse(text);
+    if (!key) return false;
+    if (!carbonFromWindowsKey(key->vk, carbonKey)) return false;
+    carbonMods = 0;
+    if (key->mods & MOD_CONTROL) carbonMods |= kCarbonControl;
+    if (key->mods & MOD_ALT) carbonMods |= kCarbonOption;
+    if (key->mods & MOD_SHIFT) carbonMods |= kCarbonShift;
+    if (key->mods & MOD_WIN) carbonMods |= kCarbonCommand;
+    return true;
+}
+
+inline std::wstring windowsTextFromBinding(int carbonKey, int carbonMods) {
+    if (carbonMods & ~(kCarbonShift | kCarbonOption | kCarbonControl | kCarbonCommand)) return L"";
+    if (carbonMods & kCarbonCommand) {
+        // Windows has no Command key; only accept upstream cmd shortcuts when there is no Ctrl/Alt
+        // conflict. They still round-trip as Win+ key on Windows.
+    }
+    UINT vk = 0;
+    std::wstring keyText;
+    if (!windowsKeyFromCarbon(carbonKey, vk, keyText)) return L"";
+    std::wstring out;
+    auto add = [&](bool on, const wchar_t* name) {
+        if (!on) return;
+        if (!out.empty()) out += L'+';
+        out += name;
+    };
+    add((carbonMods & kCarbonControl) != 0, L"Ctrl");
+    add((carbonMods & kCarbonOption) != 0, L"Alt");
+    add((carbonMods & kCarbonShift) != 0, L"Shift");
+    add((carbonMods & kCarbonCommand) != 0, L"Win");
+    if (!out.empty()) out += L'+';
+    out += keyText;
+    if (!hotkey::parse(out)) return L"";
+    return out;
+}
+
+inline Json composerHotkeyJson(int carbonKey, int carbonMods) {
+    Json inner = Json::objectValue();
+    inner.object["carbonKeyCode"] = Json::intValue(carbonKey);
+    inner.object["carbonModifiers"] = Json::intValue(carbonMods);
+    Json one = Json::objectValue();
+    one.object["_0"] = std::move(inner);
+    Json combo = Json::objectValue();
+    combo.object["combo"] = std::move(one);
+    return combo;
+}
+
+// Only .combo bindings can be represented as Windows RegisterHotKey chords; other upstream bindings
+// (double-tap, lone modifier, Globe) are reported and skipped.
+inline bool bindingFromJson(const Json* binding, int& carbonKey, int& carbonMods) {
+    if (!binding || binding->kind != Json::Kind::Object) return false;
+    const Json* combo = binding->get("combo");
+    if (!combo || combo->kind != Json::Kind::Object) return false;
+    const Json* zero = combo->get("_0");
+    if (!zero || zero->kind != Json::Kind::Object) return false;
+    const Json* k = zero->get("carbonKeyCode");
+    const Json* m = zero->get("carbonModifiers");
+    if (!k || !m || k->kind != Json::Kind::Number || m->kind != Json::Kind::Number) return false;
+    carbonKey = (int)k->i();
+    carbonMods = (int)m->i();
+    return true;
+}
+
+inline Json wideJson(const std::wstring& s) { return Json::stringValue(utf8(s)); }
+
+// Upstream command ids for the commands Windows shares, and the reverse Windows targets.
+inline std::optional<std::wstring> upstreamCommandForWindows(const std::wstring& id) {
+    static const std::pair<const wchar_t*, const wchar_t*> map[] = {
+        {L"tinycast:clipboard", L"command:clipboard-history"},
+        {L"tinycast:snippets", L"command:search-snippets"},
+        {L"tinycast:emoji", L"command:search-emoji"},
+        {L"tinycast:files", L"command:search-files"},
+        {L"tinycast:window", L"command:switch-windows"},
+    };
+    for (auto& [win, up] : map)
+        if (id == win) return up;
+    return std::nullopt;
+}
+
+inline std::optional<std::wstring> windowsTargetForUpstreamCommand(const std::wstring& id) {
+    if (id.starts_with(L"tinycast:")) return id;
+    static const std::pair<const wchar_t*, const wchar_t*> map[] = {
+        {L"command:clipboard-history", L"tinycast:clipboard"},
+        {L"command:search-snippets", L"tinycast:snippets"},
+        {L"command:search-emoji", L"tinycast:emoji"},
+        {L"command:search-files", L"tinycast:files"},
+        {L"command:switch-windows", L"tinycast:window"},
+    };
+    for (auto& [up, win] : map)
+        if (id == up) return win;
+    return std::nullopt;
+}
+
+inline std::optional<std::wstring> upstreamSystemForWindows(const std::wstring& id) {
+    static const std::pair<const wchar_t*, const wchar_t*> map[] = {
+        {L"tinycast:lock-screen", L"lock-screen"},
+        {L"tinycast:sleep", L"sleep"},
+        {L"tinycast:shut-down", L"shut-down"},
+        {L"tinycast:restart", L"restart"},
+        {L"tinycast:sign-out", L"log-out"},
+        {L"tinycast:empty-recycle-bin", L"empty-trash"},
+        {L"tinycast:show-desktop", L"show-desktop"},
+        {L"tinycast:toggle-mute", L"toggle-mute"},
+        {L"tinycast:volume-up", L"volume-up"},
+        {L"tinycast:volume-down", L"volume-down"},
+        {L"tinycast:toggle-dark-mode", L"toggle-system-appearance"},
+        {L"tinycast:turn-off-display", L"sleep-displays"},
+    };
+    for (auto& [win, up] : map)
+        if (id == win) return up;
+    return std::nullopt;
+}
+
+inline std::optional<std::wstring> windowsSystemForUpstream(const std::wstring& id) {
+    static const std::pair<const wchar_t*, const wchar_t*> map[] = {
+        {L"lock-screen", L"tinycast:lock-screen"},
+        {L"sleep", L"tinycast:sleep"},
+        {L"shut-down", L"tinycast:shut-down"},
+        {L"restart", L"tinycast:restart"},
+        {L"log-out", L"tinycast:sign-out"},
+        {L"empty-trash", L"tinycast:empty-recycle-bin"},
+        {L"show-desktop", L"tinycast:show-desktop"},
+        {L"toggle-mute", L"tinycast:toggle-mute"},
+        {L"volume-up", L"tinycast:volume-up"},
+        {L"volume-down", L"tinycast:volume-down"},
+        {L"toggle-system-appearance", L"tinycast:toggle-dark-mode"},
+        {L"sleep-displays", L"tinycast:turn-off-display"},
+    };
+    for (auto& [up, win] : map)
+        if (id == up) return win;
+    return std::nullopt;
+}
+
+inline std::optional<std::wstring> upstreamWindowForWindows(const std::wstring& id) {
+    static const wchar_t* ids[] = {L"left-half", L"right-half", L"top-half", L"bottom-half", L"top-left-quarter",
+                                   L"top-right-quarter", L"bottom-left-quarter", L"bottom-right-quarter",
+                                   L"first-third", L"center-third", L"last-third", L"maximize", L"almost-maximize",
+                                   L"center", L"reasonable-size", L"next-display", L"previous-display", L"restore"};
+    for (auto* up : ids) {
+        std::wstring win = std::wstring(L"tinycast:window-") + up;
+        if (id == win) return std::wstring(up);
+    }
+    return std::nullopt;
+}
+
+inline std::optional<std::wstring> windowsWindowForUpstream(const std::wstring& id) {
+    static const wchar_t* ids[] = {L"left-half", L"right-half", L"top-half", L"bottom-half", L"top-left-quarter",
+                                   L"top-right-quarter", L"bottom-left-quarter", L"bottom-right-quarter",
+                                   L"first-third", L"center-third", L"last-third", L"maximize", L"almost-maximize",
+                                   L"center", L"reasonable-size", L"next-display", L"previous-display", L"restore"};
+    for (auto* win : ids)
+        if (id == win) return std::wstring(L"tinycast:window-") + win;
+    return std::nullopt;
+}
+
+// ---- Snippet Markdown files (upstream snippet serializer) ----
+
+inline std::wstring defaultSnippetName(const std::string& filename) {
+    std::string stem = filename;
+    size_t slash = stem.find_last_of('/');
+    if (slash != std::string::npos) stem = stem.substr(slash + 1);
+    if (stem.size() >= 3 && _stricmp(stem.c_str() + stem.size() - 3, ".md") == 0) stem.resize(stem.size() - 3);
+    for (auto& c : stem)
+        if (c == '-') c = ' ';
+    std::wstring out = wide(stem);
+    bool start = true;
+    for (auto& c : out) {
+        if (c == L' ') start = true;
+        else if (start && c >= L'a' && c <= L'z') {
+            c = (wchar_t)(c - 32);
+            start = false;
+        } else {
+            start = false;
+        }
+    }
+    return out;
+}
+
+inline bool decodeSnippetScalar(const std::string& raw, std::string& out) {
+    size_t a = 0, b = raw.size();
+    while (a < b && (raw[a] == ' ' || raw[a] == '\t')) ++a;
+    while (b > a && (raw[b - 1] == ' ' || raw[b - 1] == '\t')) --b;
+    std::string value = raw.substr(a, b - a);
+    if (value.empty() || value[0] != '"') return false;
+    out.clear();
+    size_t i = 1;
+    while (i < value.size()) {
+        char c = value[i++];
+        if (c == '"') {
+            for (size_t k = i; k < value.size(); ++k)
+                if (value[k] != ' ' && value[k] != '\t') return false;
+            return true;
+        }
+        if (c == '\\') {
+            if (i >= value.size()) return false;
+            char e = value[i++];
+            if (e == '\\') out += '\\';
+            else if (e == '"') out += '"';
+            else if (e == 'n') out += '\n';
+            else if (e == 'r') out += '\r';
+            else if (e == 't') out += '\t';
+            else return false;
+        } else {
+            if (c == '\n' || c == '\r' || c == '\t') return false;
+            out += c;
+        }
+    }
+    return false;
+}
+
+inline std::string encodeSnippetScalar(const std::wstring& text) {
+    std::string s = utf8(text), out = "\"";
+    for (char c : s) {
+        if (c == '\\') out += "\\\\";
+        else if (c == '"') out += "\\\"";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else out += c;
+    }
+    out += '"';
+    return out;
+}
+
+struct ParsedSnippet {
+    snippets::Snippet snippet;
+    bool enabled = true, showsConfirmation = false, pinned = false;
+    bool hasKeyword = false;
+};
+
+inline bool parseSnippetMarkdown(const std::string& content, const std::string& filename, ParsedSnippet& out) {
+    out = ParsedSnippet{};
+    struct Line {
+        std::string text;
+        size_t end = 0;  // index after terminator
+    };
+    std::vector<Line> lines;
+    size_t start = 0, i = 0;
+    while (i < content.size()) {
+        char c = content[i];
+        if (c != '\n' && c != '\r') {
+            ++i;
+            continue;
+        }
+        size_t end = i + 1;
+        if (c == '\r' && end < content.size() && content[end] == '\n') ++end;
+        lines.push_back({content.substr(start, i - start), end});
+        start = end;
+        i = end;
+    }
+    if (start < content.size() || lines.empty()) lines.push_back({content.substr(start), content.size()});
+    if (lines.empty() || lines[0].text != "---") {
+        out.snippet.name = defaultSnippetName(filename);
+        out.snippet.text = wide(content);
+        return true;
+    }
+    size_t closing = (size_t)-1;
+    for (size_t k = 1; k < lines.size(); ++k)
+        if (lines[k].text == "---") {
+            closing = k;
+            break;
+        }
+    if (closing == (size_t)-1) return false;
+    std::optional<std::wstring> name, keyword;
+    bool seen[5] = {};
+    for (size_t k = 1; k < closing; ++k) {
+        std::string t = lines[k].text;
+        size_t a = t.find_first_not_of(" \t"), b = t.find_last_not_of(" \t");
+        if (a == std::string::npos) continue;
+        t = t.substr(a, b - a + 1);
+        size_t colon = t.find(':');
+        if (colon == std::string::npos) return false;
+        std::string rawKey = t.substr(0, colon), rawValue = t.substr(colon + 1);
+        size_t ka = rawKey.find_first_not_of(" \t"), kb = rawKey.find_last_not_of(" \t");
+        if (ka == std::string::npos) return false;
+        rawKey = rawKey.substr(ka, kb - ka + 1);
+        std::string key;
+        for (char c : rawKey) key += (char)tolower((unsigned char)c);
+        int idx = -1;
+        if (key == "name") idx = 0;
+        else if (key == "keyword") idx = 1;
+        else if (key == "enabled") idx = 2;
+        else if (key == "show_confirmation") idx = 3;
+        else if (key == "pinned") idx = 4;
+        if (idx < 0 || seen[idx]) return false;
+        seen[idx] = true;
+        size_t va = rawValue.find_first_not_of(" \t"), vb = rawValue.find_last_not_of(" \t");
+        std::string value = va == std::string::npos ? "" : rawValue.substr(va, vb - va + 1);
+        if (idx == 0 || idx == 1) {
+            std::string decoded;
+            if (!decodeSnippetScalar(value, decoded)) return false;
+            if (idx == 0) {
+                std::wstring w = wide(decoded);
+                std::wstring trimmed = snippets::trim(w);
+                if (!trimmed.empty()) name = w;
+            } else {
+                keyword = wide(decoded);
+                out.hasKeyword = true;
+            }
+        } else {
+            if (value != "true" && value != "false") return false;
+            bool flag = value == "true";
+            if (idx == 2) out.enabled = flag;
+            else if (idx == 3) out.showsConfirmation = flag;
+            else out.pinned = flag;
+        }
+    }
+    out.snippet.name = name ? *name : defaultSnippetName(filename);
+    out.snippet.keyword = keyword ? *keyword : L"";
+    out.snippet.text = wide(content.substr(lines[closing].end));
+    return true;
+}
+
+inline std::string serializeSnippetMarkdown(const snippets::Snippet& snippet) {
+    std::string out = "---\nname: " + encodeSnippetScalar(snippet.name) + "\n";
+    if (!snippet.keyword.empty()) out += "keyword: " + encodeSnippetScalar(snippet.keyword) + "\n";
+    out += "enabled: true\nshow_confirmation: false\n---\n";
+    out += utf8(snippet.text);
+    return out;
+}
+
+inline std::wstring snippetSlug(const std::wstring& name) {
+    std::wstring slug;
+    bool sep = false;
+    for (wchar_t c : name) {
+        wchar_t low = c;
+        CharLowerBuffW(&low, 1);
+        if (IsCharAlphaNumericW(low)) {
+            if (sep && !slug.empty()) slug += L'-';
+            sep = false;
+            slug += low;
+        } else {
+            sep = true;
+        }
+    }
+    if (slug.empty()) slug = L"snippet";
+    return slug;
+}
+
+// ---- Bundle composition ----
+
+inline Json emptyObject() { return Json::objectValue(); }
+inline Json emptyArray() { return Json::arrayValue(); }
+
+inline Json settingsDataJson(const Model& model) {
+    Json s = Json::objectValue();
+    s.object["clipboardEnabled"] = Json::booleanValue(model.clipboardHistory);
+    return s;
+}
+
+inline void putObjectField(Json& obj, const char* key, Json value) { obj.object[key] = std::move(value); }
+
+struct ExportSummary {
+    Manifest manifest;
+    int missingImages = 0;
+    int skippedHotkeys = 0;
+};
+
+inline bool buildBundle(const Model& model, const std::string& appVersion, double now, Bundle& bundle,
+                        ExportSummary& summary) {
+    bundle.clear();
+    summary = ExportSummary{};
+    std::map<std::string, int> counts;
+
+    // quicklinks + their hotkeys
+    std::map<std::wstring, std::string> quicklinkIds;
+    Json quicklinks = emptyArray();
+    for (auto& [name, target] : model.quicklinks) {
+        std::string id = uuidFor("quicklink:", name);
+        quicklinkIds[name] = id;
+        Json q = emptyObject();
+        q.object["createdAt"] = Json::stringValue(isoTime(now));
+        q.object["id"] = Json::stringValue(id);
+        q.object["isEnabled"] = Json::booleanValue(true);
+        q.object["link"] = wideJson(target);
+        q.object["name"] = wideJson(name);
+        q.object["showsInRootSearch"] = Json::booleanValue(true);
+        quicklinks.array.push_back(std::move(q));
+    }
+    std::map<std::string, Json> quicklinkHotkeys, commandHotkeys;
+    std::map<std::string, Json> commandHotkeyMap, appHotkeyMap, systemHotkeyMap, windowHotkeyMap;
+    Json togglePalette;
+    bool hasToggle = false, hasClipboardHotkey = false;
+    std::map<std::wstring, std::string> commandIds;
+    for (auto& c : model.commands) commandIds[c.name] = uuidFor("command:", c.name);
+
+    auto addBinding = [&](const std::wstring& hotkeyText, const std::wstring& target, bool& ok) {
+        int ck = 0, cm = 0;
+        if (!bindingFromWindowsText(hotkeyText, ck, cm)) {
+            ++summary.skippedHotkeys;
+            ok = false;
+            return false;
+        }
+        Json binding = composerHotkeyJson(ck, cm);
+        if (target.starts_with(L"quicklink:")) {
+            std::wstring name = target.substr(10);
+            auto it = quicklinkIds.find(name);
+            if (it == quicklinkIds.end()) {
+                ++summary.skippedHotkeys;
+                return false;
+            }
+            quicklinkHotkeys[it->second] = std::move(binding);
+            ok = true;
+            return true;
+        }
+        if (target.starts_with(L"command:")) {
+            std::wstring name = target.substr(8);
+            auto it = commandIds.find(name);
+            if (it == commandIds.end()) {
+                ++summary.skippedHotkeys;
+                return false;
+            }
+            commandHotkeys[it->second] = std::move(binding);
+            ok = true;
+            return true;
+        }
+        if (target.starts_with(L"tinycast:")) {
+            if (auto sys = upstreamSystemForWindows(target)) {
+                systemHotkeyMap[utf8(*sys)] = std::move(binding);
+            } else if (auto win = upstreamWindowForWindows(target)) {
+                windowHotkeyMap[utf8(*win)] = std::move(binding);
+            } else if (auto cmd = upstreamCommandForWindows(target)) {
+                commandHotkeyMap[utf8(*cmd)] = std::move(binding);
+            } else {
+                commandHotkeyMap[utf8(target)] = std::move(binding);  // Windows-only command kept by id
+            }
+            ok = true;
+            return true;
+        }
+        appHotkeyMap[utf8(target)] = std::move(binding);
+        ok = true;
+        return true;
+    };
+
+    if (!model.hotkey.empty()) {
+        int ck = 0, cm = 0;
+        if (bindingFromWindowsText(model.hotkey, ck, cm)) {
+            togglePalette = composerHotkeyJson(ck, cm);
+            hasToggle = true;
+        } else {
+            ++summary.skippedHotkeys;
+        }
+    }
+    if (!model.clipboardHotkey.empty()) {
+        int ck = 0, cm = 0;
+        if (bindingFromWindowsText(model.clipboardHotkey, ck, cm)) {
+            commandHotkeyMap["command:clipboard-history"] = composerHotkeyJson(ck, cm);
+            hasClipboardHotkey = true;
+        } else {
+            ++summary.skippedHotkeys;
+        }
+    }
+    for (auto& [keyText, target] : model.hotkeys) {
+        bool ok = false;
+        addBinding(keyText, target, ok);
+    }
+    (void)hasClipboardHotkey;
+
+    // settings.json (configuration slice)
+    {
+        Json j = emptyObject();
+        Json hotkeys = emptyObject();
+        if (hasToggle) putObjectField(hotkeys, "togglePalette", togglePalette);
+        if (!commandHotkeyMap.empty()) putObjectField(hotkeys, "commands", [&] {
+            Json o = emptyObject();
+            for (auto& [k, v] : commandHotkeyMap) o.object[k] = v;
+            return o;
+        }());
+        if (!appHotkeyMap.empty()) putObjectField(hotkeys, "apps", [&] {
+            Json o = emptyObject();
+            for (auto& [k, v] : appHotkeyMap) o.object[k] = v;
+            return o;
+        }());
+        if (!systemHotkeyMap.empty()) putObjectField(hotkeys, "systemActions", [&] {
+            Json o = emptyObject();
+            for (auto& [k, v] : systemHotkeyMap) o.object[k] = v;
+            return o;
+        }());
+        if (!windowHotkeyMap.empty()) putObjectField(hotkeys, "windowCommands", [&] {
+            Json o = emptyObject();
+            for (auto& [k, v] : windowHotkeyMap) o.object[k] = v;
+            return o;
+        }());
+        putObjectField(j, "favoriteApps", [&] {
+            Json a = emptyArray();
+            for (auto& fav : model.favorites) a.array.push_back(wideJson(fav));
+            return a;
+        }());
+        putObjectField(j, "hiddenLauncherItems", emptyArray());
+        putObjectField(j, "hiddenLauncherKinds", emptyArray());
+        putObjectField(j, "hotkeys", std::move(hotkeys));
+        Json aliases = emptyObject();
+        for (auto& a : model.aliases) aliases.object.try_emplace(utf8(a.name), wideJson(a.target));
+        putObjectField(j, "launcherAliases", std::move(aliases));
+        putObjectField(j, "pinnedEmoji", emptyArray());
+        putObjectField(j, "settings", settingsDataJson(model));
+        bundle["settings.json"] = BundleFile{dumpJson(j, true) + "\n", 0};
+        counts["configuration"] = 1;
+    }
+
+    // quicklinks.json
+    {
+        Json j = emptyObject();
+        Json qh = emptyObject();
+        Json qmap = emptyObject();
+        for (auto& [k, v] : quicklinkHotkeys) qmap.object[k] = v;
+        putObjectField(qh, "quicklinks", std::move(qmap));
+        putObjectField(j, "hotkeys", std::move(qh));
+        putObjectField(j, "quicklinks", quicklinks);
+        bundle["quicklinks.json"] = BundleFile{dumpJson(j, true) + "\n", 0};
+        counts["quicklinks"] = (int)model.quicklinks.size();
+    }
+
+    // custom-commands.json
+    {
+        Json j = emptyObject();
+        Json commands = emptyArray();
+        for (auto& c : model.commands) {
+            Json o = emptyObject();
+            Json args = emptyArray();
+            putObjectField(o, "arguments", std::move(args));
+            putObjectField(o, "command", wideJson(customcommands::commandText(c.line)));
+            putObjectField(o, "id", Json::stringValue(commandIds[c.name]));
+            putObjectField(o, "isEnabled", Json::booleanValue(true));
+            putObjectField(o, "loadsShellEnvironment", Json::booleanValue(false));
+            putObjectField(o, "name", wideJson(c.name));
+            putObjectField(o, "requiresConfirmation", Json::booleanValue(false));
+            putObjectField(o, "showsConfirmation", Json::booleanValue(false));
+            putObjectField(o, "showsInRootSearch", Json::booleanValue(true));
+            putObjectField(o, "showsOutput", Json::booleanValue(customcommands::showsOutput(c.line)));
+            commands.array.push_back(std::move(o));
+        }
+        putObjectField(j, "customCommands", std::move(commands));
+        Json ch = emptyObject();
+        Json cmap = emptyObject();
+        for (auto& [k, v] : commandHotkeys) cmap.object[k] = v;
+        putObjectField(ch, "customCommands", std::move(cmap));
+        putObjectField(j, "hotkeys", std::move(ch));
+        bundle["custom-commands.json"] = BundleFile{dumpJson(j, true) + "\n", 0};
+        counts["customCommands"] = (int)model.commands.size();
+    }
+
+    // window-management.json (Windows has no layouts, rooms or saved sizes)
+    {
+        Json j = emptyObject();
+        putObjectField(j, "customWindowSizes", emptyArray());
+        putObjectField(j, "hotkeys", emptyObject());
+        putObjectField(j, "windowLayouts", emptyArray());
+        putObjectField(j, "windowRooms", emptyArray());
+        bundle["window-management.json"] = BundleFile{dumpJson(j, true) + "\n", 0};
+        counts["windowManagement"] = 0;
+    }
+
+    // snippets/<slug>.md
+    {
+        std::set<std::string> used;
+        int written = 0;
+        for (auto& snippet : model.snippets) {
+            std::string base = utf8(snippetSlug(snippet.name));
+            std::string name = base + ".md";
+            for (int suffix = 2; used.count(name); ++suffix) name = base + "-" + std::to_string(suffix) + ".md";
+            used.insert(name);
+            bundle["snippets/" + name] = BundleFile{serializeSnippetMarkdown(snippet), 0};
+            ++written;
+        }
+        counts["snippets"] = written;
+    }
+
+    // notes/<name>.md
+    {
+        int written = 0;
+        for (auto& note : model.notes) {
+            std::string name = utf8(note.name);
+            if (!safeArchivePath(name, false) || name.size() < 4 || name.find('/') != std::string::npos ||
+                _stricmp(name.c_str() + name.size() - 3, ".md") != 0)
+                continue;
+            bundle["notes/" + name] = BundleFile{note.data, note.mtime};
+            ++written;
+        }
+        counts["notes"] = written;
+    }
+
+    // clipboard/items.jsonl + clipboard/images/*.png
+    {
+        std::string lines;
+        int written = 0;
+        int missing = 0;
+        auto writeItem = [&](const Json& item) {
+            lines += dumpJson(item, false);
+            lines += '\n';
+            ++written;
+        };
+        for (auto it = model.clips.entries.rbegin(); it != model.clips.entries.rend(); ++it) {
+            const clip::Entry& e = *it;
+            auto base = [&]() {
+                Json o = emptyObject();
+                o.object["createdAt"] = Json::stringValue(isoTime(e.copiedAt));
+                if (e.isPinned()) o.object["pinnedAt"] = Json::stringValue(isoTime(e.pinnedAt));
+                return o;
+            };
+            if (e.kind == clip::Kind::Text) {
+                Json o = base();
+                o.object["kind"] = Json::stringValue("text");
+                o.object["text"] = wideJson(e.text);
+                writeItem(o);
+            } else if (e.kind == clip::Kind::Files) {
+                for (auto& path : e.paths) {
+                    Json o = base();
+                    o.object["kind"] = Json::stringValue("file");
+                    o.object["text"] = wideJson(path);
+                    writeItem(o);
+                }
+            } else if (e.kind == clip::Kind::Image) {
+                auto img = model.images.find(e.hash);
+                if (img == model.images.end() || img->second.empty()) {
+                    ++missing;
+                    continue;
+                }
+                std::string name = utf8(e.hash) + ".png";
+                bundle["clipboard/images/" + name] = BundleFile{std::string(img->second.begin(), img->second.end()), 0};
+                Json o = base();
+                o.object["imageName"] = Json::stringValue(name);
+                o.object["kind"] = Json::stringValue("image");
+                writeItem(o);
+            }
+        }
+        // Upstream always creates items.jsonl when the clipboard category is exported, even when empty.
+        bundle["clipboard/items.jsonl"] = BundleFile{std::move(lines), 0};
+        counts["clipboard"] = written;
+        summary.missingImages = missing;
+    }
+
+    // learning/{ranking,emoji,calculator}.json
+    {
+        Json rankingJson = emptyObject();
+        for (auto& [key, visit] : model.ranking) {
+            Json v = emptyObject();
+            v.object["anchor"] = Json::stringValue(isoTime(visit.anchor));
+            v.object["openedAt"] = Json::stringValue(isoTime(visit.openedAt));
+            Json terms = emptyArray();
+            for (auto& t : visit.terms) terms.array.push_back(wideJson(t));
+            v.object["searchTerms"] = std::move(terms);
+            rankingJson.object[utf8(key)] = std::move(v);
+        }
+        bundle["learning/ranking.json"] = BundleFile{dumpJson(rankingJson, true) + "\n", 0};
+        bundle["learning/emoji.json"] = BundleFile{"[]\n", 0};
+        bundle["learning/calculator.json"] = BundleFile{"[]\n", 0};
+        counts["learning"] = (int)model.ranking.size();
+    }
+
+    Json manifest = emptyObject();
+    manifest.object["appVersion"] = Json::stringValue(appVersion);
+    Json c = emptyObject();
+    for (auto& [k, v] : counts) c.object[k] = Json::intValue(v);
+    manifest.object["counts"] = std::move(c);
+    manifest.object["createdAt"] = Json::stringValue(isoTime(now));
+    manifest.object["format"] = Json::intValue(kFormat);
+    bundle["manifest.json"] = BundleFile{dumpJson(manifest, true) + "\n", 0};
+
+    summary.manifest.format = kFormat;
+    summary.manifest.appVersion = appVersion;
+    summary.manifest.createdAt = now;
+    for (auto& [k, v] : counts) summary.manifest.counts[k] = v;
+    return true;
+}
+
+// ---- Parsing a backup bundle back into a patch ----
+
+struct ClipImport {
+    clip::Entry entry;
+    std::vector<BYTE> png;
+};
+
+struct ModelPatch {
+    std::optional<std::wstring> hotkey, clipboardHotkey;
+    std::optional<bool> clipboardHistory;
+    std::optional<std::vector<userlists::Alias>> aliases;
+    std::optional<std::vector<std::wstring>> favorites;
+    std::optional<std::vector<std::pair<std::wstring, std::wstring>>> quicklinks;
+    std::optional<std::vector<customcommands::Entry>> commands;
+    std::optional<std::vector<std::pair<std::wstring, std::wstring>>> hotkeyLines;
+    std::vector<snippets::Snippet> snippets;
+    std::vector<ClipImport> clips;
+    std::vector<NoteFile> notes;
+    std::optional<ranking::Table> ranking;
+};
+
+struct ImportSummary {
+    int settingsFields = 0, hotkeys = 0, favorites = 0, aliases = 0, pinnedEmoji = 0, hiddenItems = 0;
+    int quicklinks = 0, customCommands = 0;
+    int clipboard = 0, snippets = 0, notes = 0, learning = 0;
+    int ignoredSettings = 0, ignoredHotkeys = 0, ignoredCommands = 0, ignoredSnippets = 0, ignoredNotes = 0;
+    int ignoredWindowItems = 0, ignoredLearning = 0, missingImages = 0, skippedClips = 0;
+    int duplicateHotkeys = 0;
+    std::vector<std::wstring> problems;
+};
+
+inline const BundleFile* bundleFile(const Bundle& bundle, const std::string& path) {
+    auto it = bundle.find(path);
+    return it == bundle.end() ? nullptr : &it->second;
+}
+
+inline bool safeFileName(const std::string& name) {
+    return !name.empty() && name != "." && name != ".." && name.find('/') == std::string::npos &&
+           name.find('\\') == std::string::npos && name.find(':') == std::string::npos &&
+           name.find('\0') == std::string::npos;
+}
+
+inline bool safeWindowsFileName(const std::wstring& name) {
+    if (name.empty() || name == L"." || name == L".." || name.size() > 200) return false;
+    if (name.back() == L' ' || name.back() == L'.') return false;
+    for (wchar_t c : name)
+        if (c < 32 || c == L'<' || c == L'>' || c == L':' || c == L'"' || c == L'/' || c == L'\\' || c == L'|' ||
+            c == L'?' || c == L'*')
+            return false;
+    std::wstring stem = name.substr(0, name.find(L'.'));
+    for (auto& c : stem) c = (wchar_t)towupper(c);
+    static const wchar_t* reserved[] = {L"CON", L"PRN", L"AUX", L"NUL", L"COM1", L"COM2", L"COM3", L"COM4",
+                                        L"COM5", L"COM6", L"COM7", L"COM8", L"COM9", L"LPT1", L"LPT2",
+                                        L"LPT3", L"LPT4", L"LPT5", L"LPT6", L"LPT7", L"LPT8", L"LPT9"};
+    for (auto* r : reserved)
+        if (stem == r) return false;
+    return true;
+}
+
+// mode: 0 configuration slice (no item-keyed maps), 1 quicklinks, 2 custom commands, 3 window management.
+inline void parseHotkeyMaps(const Json* hotkeys, int mode, std::optional<std::wstring>& winToggle,
+                            std::optional<std::wstring>& winClipboard,
+                            std::vector<std::pair<std::wstring, std::wstring>>& extraLines,
+                            std::map<std::string, std::string>& quicklinkHotkeyKeys,
+                            std::map<std::string, std::string>& commandHotkeyKeys, ImportSummary& summary) {
+    if (!hotkeys || hotkeys->kind != Json::Kind::Object) return;
+    auto& obj = hotkeys->object;
+    auto decode = [&](const Json* binding, std::wstring& text) {
+        int ck = 0, cm = 0;
+        if (!bindingFromJson(binding, ck, cm)) {
+            ++summary.ignoredHotkeys;
+            return false;
+        }
+        text = windowsTextFromBinding(ck, cm);
+        if (text.empty()) {
+            ++summary.ignoredHotkeys;
+            return false;
+        }
+        return true;
+    };
+    auto parseMap = [&](const char* key, const std::function<void(const std::string&, const Json*)>& fn) {
+        auto it = obj.find(key);
+        if (it == obj.end() || it->second.kind != Json::Kind::Object) return;
+        for (auto& [id, binding] : it->second.object) fn(id, &binding);
+    };
+    if (mode == 0) {
+        if (auto it = obj.find("togglePalette"); it != obj.end()) {
+            std::wstring text;
+            if (decode(&it->second, text)) {
+                if (winToggle) ++summary.duplicateHotkeys;
+                else winToggle = text;
+            }
+        }
+        parseMap("commands", [&](const std::string& id, const Json* binding) {
+            std::wstring w = wide(id);
+            std::wstring text;
+            if (w == L"command:clipboard-history") {
+                if (!decode(binding, text)) return;
+                if (winClipboard) ++summary.duplicateHotkeys;
+                else winClipboard = text;
+                return;
+            }
+            auto target = windowsTargetForUpstreamCommand(w);
+            if (!target) {
+                ++summary.ignoredHotkeys;
+                return;
+            }
+            if (decode(binding, text)) extraLines.push_back({text, *target});
+        });
+        parseMap("apps", [&](const std::string& id, const Json* binding) {
+            std::wstring text;
+            if (decode(binding, text)) extraLines.push_back({text, wide(id)});
+        });
+        parseMap("systemActions", [&](const std::string& id, const Json* binding) {
+            auto target = windowsSystemForUpstream(wide(id));
+            if (!target) {
+                ++summary.ignoredHotkeys;
+                return;
+            }
+            std::wstring text;
+            if (decode(binding, text)) extraLines.push_back({text, *target});
+        });
+        parseMap("windowCommands", [&](const std::string& id, const Json* binding) {
+            auto target = windowsWindowForUpstream(wide(id));
+            if (!target) {
+                ++summary.ignoredHotkeys;
+                return;
+            }
+            std::wstring text;
+            if (decode(binding, text)) extraLines.push_back({text, *target});
+        });
+        parseMap("panes", [&](const std::string&, const Json*) { ++summary.ignoredHotkeys; });
+    } else if (mode == 1) {
+        parseMap("quicklinks", [&](const std::string& id, const Json* binding) {
+            std::wstring text;
+            if (decode(binding, text)) quicklinkHotkeyKeys[id] = utf8(text);
+        });
+    } else if (mode == 2) {
+        parseMap("customCommands", [&](const std::string& id, const Json* binding) {
+            std::wstring text;
+            if (decode(binding, text)) commandHotkeyKeys[id] = utf8(text);
+        });
+    } else {
+        parseMap("windowLayouts", [&](const std::string&, const Json*) { ++summary.ignoredHotkeys; });
+        parseMap("windowRooms", [&](const std::string&, const Json*) { ++summary.ignoredHotkeys; });
+        parseMap("customWindowSizes", [&](const std::string&, const Json*) { ++summary.ignoredHotkeys; });
+    }
+}
+
+inline void parseConfiguration(const Bundle& bundle, ModelPatch& patch, ImportSummary& summary) {
+    const BundleFile* file = bundleFile(bundle, "settings.json");
+    if (!file) return;
+    auto json = parseJson(file->data);
+    if (!json || json->kind != Json::Kind::Object) return;
+    if (const Json* settings = json->get("settings"); settings && settings->kind == Json::Kind::Object) {
+        for (auto& [key, value] : settings->object) {
+            if (key == "clipboardEnabled" && value.kind == Json::Kind::Bool) {
+                patch.clipboardHistory = value.boolean;
+            } else if (value.kind != Json::Kind::Null) {
+                ++summary.ignoredSettings;
+            }
+        }
+    }
+    if (const Json* favorites = json->get("favoriteApps"); favorites && favorites->kind == Json::Kind::Array) {
+        std::vector<std::wstring> list;
+        for (auto& item : favorites->array)
+            if (item.kind == Json::Kind::String) list.push_back(wide(item.string));
+        patch.favorites = std::move(list);
+    }
+    if (const Json* aliases = json->get("launcherAliases"); aliases && aliases->kind == Json::Kind::Object) {
+        std::vector<userlists::Alias> list;
+        for (auto& [name, target] : aliases->object)
+            if (target.kind == Json::Kind::String && !name.empty() && !target.string.empty())
+                list.push_back({wide(name), wide(target.string)});
+        patch.aliases = std::move(list);
+    }
+    if (const Json* hidden = json->get("hiddenLauncherItems"); hidden && hidden->kind == Json::Kind::Array)
+        if (!hidden->array.empty()) summary.ignoredSettings += (int)hidden->array.size();
+    if (const Json* hidden = json->get("hiddenLauncherKinds"); hidden && hidden->kind == Json::Kind::Array)
+        if (!hidden->array.empty()) summary.ignoredSettings += (int)hidden->array.size();
+    if (const Json* pinned = json->get("pinnedEmoji"); pinned && pinned->kind == Json::Kind::Array)
+        if (!pinned->array.empty()) summary.ignoredSettings += (int)pinned->array.size();
+    std::optional<std::wstring> toggle, clipboard;
+    std::vector<std::pair<std::wstring, std::wstring>> lines;
+    std::map<std::string, std::string> qk, ck;
+    parseHotkeyMaps(json->get("hotkeys"), 0, toggle, clipboard, lines, qk, ck, summary);
+    if (toggle) patch.hotkey = *toggle;
+    if (clipboard) patch.clipboardHotkey = *clipboard;
+    if (!lines.empty()) patch.hotkeyLines = std::move(lines);
+}
+
+inline void parseQuicklinks(const Bundle& bundle, ModelPatch& patch, ImportSummary& summary) {
+    const BundleFile* file = bundleFile(bundle, "quicklinks.json");
+    if (!file) return;
+    auto json = parseJson(file->data);
+    if (!json || json->kind != Json::Kind::Object) return;
+    std::map<std::string, std::wstring> idToName;
+    if (const Json* list = json->get("quicklinks"); list && list->kind == Json::Kind::Array) {
+        std::vector<std::pair<std::wstring, std::wstring>> links;
+        for (auto& item : list->array) {
+            if (item.kind != Json::Kind::Object) continue;
+            auto name = jsonWide(&item, "name");
+            auto link = jsonWide(&item, "link");
+            if (!name || !link || name->empty() || link->empty()) continue;
+            std::string id;
+            if (auto idStr = jsonWide(&item, "id"); idStr && !idStr->empty()) id = utf8(*idStr);
+            else id = uuidFor("quicklink:", *name);
+            idToName[id] = *name;
+            bool enabled = jsonBool(&item, "isEnabled").value_or(true);
+            if (!enabled) ++summary.ignoredSettings;
+            links.push_back({*name, *link});
+        }
+        patch.quicklinks = std::move(links);
+    }
+    if (const Json* hotkeys = json->get("hotkeys")) {
+        std::optional<std::wstring> dummyToggle, dummyClip;
+        std::vector<std::pair<std::wstring, std::wstring>> lines;
+        std::map<std::string, std::string> qk, ck;
+        parseHotkeyMaps(hotkeys, 1, dummyToggle, dummyClip, lines, qk, ck, summary);
+        for (auto& [id, textUtf8] : qk) {
+            auto it = idToName.find(id);
+            if (it == idToName.end()) {
+                ++summary.ignoredHotkeys;
+                continue;
+            }
+            lines.push_back({wide(textUtf8), L"quicklink:" + it->second});
+        }
+        if (!lines.empty()) {
+            if (patch.hotkeyLines) patch.hotkeyLines->insert(patch.hotkeyLines->end(), lines.begin(), lines.end());
+            else patch.hotkeyLines = std::move(lines);
+        }
+    }
+}
+
+inline void parseCustomCommands(const Bundle& bundle, ModelPatch& patch, ImportSummary& summary) {
+    const BundleFile* file = bundleFile(bundle, "custom-commands.json");
+    if (!file) return;
+    auto json = parseJson(file->data);
+    if (!json || json->kind != Json::Kind::Object) return;
+    std::map<std::string, std::wstring> idToName;
+    if (const Json* list = json->get("customCommands"); list && list->kind == Json::Kind::Array) {
+        std::vector<customcommands::Entry> entries;
+        for (auto& item : list->array) {
+            if (item.kind != Json::Kind::Object) continue;
+            auto name = jsonWide(&item, "name");
+            auto command = jsonWide(&item, "command");
+            if (!name || !command) continue;
+            std::wstring n = customcommands::trim(*name), cmd = customcommands::trim(*command);
+            if (n.empty() || cmd.empty()) continue;
+            bool duplicate = false;
+            for (auto& e : entries)
+                if (_wcsicmp(e.name.c_str(), n.c_str()) == 0) duplicate = true;
+            if (duplicate) continue;
+            auto id = jsonWide(&item, "id");
+            std::string idStr = id && !id->empty() ? utf8(*id) : uuidFor("command:", n);
+            idToName[idStr] = n;
+            bool showsOutput = jsonBool(&item, "showsOutput").value_or(false);
+            std::wstring line = showsOutput ? L"!" + cmd : cmd;
+            if (const Json* args = item.get("arguments"); args && args->kind == Json::Kind::Array && !args->array.empty())
+                ++summary.ignoredCommands;
+            if (jsonBool(&item, "requiresConfirmation").value_or(false) ||
+                jsonBool(&item, "showsConfirmation").value_or(false) ||
+                jsonBool(&item, "loadsShellEnvironment").value_or(false))
+                ++summary.ignoredCommands;
+            if (const Json* wd = item.get("workingDirectory"); wd && wd->kind == Json::Kind::String) ++summary.ignoredCommands;
+            entries.push_back({n, line, customcommands::idOf(n)});
+        }
+        patch.commands = std::move(entries);
+    }
+    if (const Json* hotkeys = json->get("hotkeys")) {
+        std::optional<std::wstring> dummyToggle, dummyClip;
+        std::vector<std::pair<std::wstring, std::wstring>> lines;
+        std::map<std::string, std::string> qk, ck;
+        parseHotkeyMaps(hotkeys, 2, dummyToggle, dummyClip, lines, qk, ck, summary);
+        for (auto& [id, textUtf8] : ck) {
+            auto it = idToName.find(id);
+            if (it == idToName.end()) {
+                ++summary.ignoredHotkeys;
+                continue;
+            }
+            lines.push_back({wide(textUtf8), L"command:" + it->second});
+        }
+        if (!lines.empty()) {
+            if (patch.hotkeyLines) patch.hotkeyLines->insert(patch.hotkeyLines->end(), lines.begin(), lines.end());
+            else patch.hotkeyLines = std::move(lines);
+        }
+    }
+}
+
+inline void parseWindowManagement(const Bundle& bundle, ModelPatch&, ImportSummary& summary) {
+    const BundleFile* file = bundleFile(bundle, "window-management.json");
+    if (!file) return;
+    auto json = parseJson(file->data);
+    if (!json || json->kind != Json::Kind::Object) return;
+    for (auto* key : {"windowLayouts", "windowRooms", "customWindowSizes"}) {
+        if (const Json* list = json->get(key); list && list->kind == Json::Kind::Array)
+            summary.ignoredWindowItems += (int)list->array.size();
+    }
+    if (const Json* hotkeys = json->get("hotkeys")) {
+        std::optional<std::wstring> a, b;
+        std::vector<std::pair<std::wstring, std::wstring>> lines;
+        std::map<std::string, std::string> qk, ck;
+        parseHotkeyMaps(hotkeys, 3, a, b, lines, qk, ck, summary);
+    }
+}
+
+inline void parseClipboard(const Bundle& bundle, ModelPatch& patch, ImportSummary& summary) {
+    const BundleFile* file = bundleFile(bundle, "clipboard/items.jsonl");
+    if (!file) return;
+    size_t at = 0;
+    while (at < file->data.size()) {
+        size_t end = file->data.find('\n', at);
+        if (end == std::string::npos) end = file->data.size();
+        std::string line = file->data.substr(at, end - at);
+        at = end + 1;
+        if (line.empty()) continue;
+        auto json = parseJson(line);
+        if (!json || json->kind != Json::Kind::Object) {
+            ++summary.skippedClips;
+            continue;
+        }
+        auto kind = jsonWide(&*json, "kind");
+        if (!kind) {
+            ++summary.skippedClips;
+            continue;
+        }
+        auto created = jsonWide(&*json, "createdAt");
+        double copiedAt = created ? parseIsoTime(utf8(*created)).value_or(0) : 0;
+        double pinnedAt = 0;
+        if (auto pinned = jsonWide(&*json, "pinnedAt")) pinnedAt = parseIsoTime(utf8(*pinned)).value_or(0);
+        ClipImport imp;
+        bool ok = false;
+        if (*kind == L"text") {
+            if (auto text = jsonWide(&*json, "text"); text && !text->empty()) {
+                imp.entry.kind = clip::Kind::Text;
+                imp.entry.text = *text;
+                imp.entry.copiedAt = copiedAt;
+                imp.entry.pinnedAt = pinnedAt;
+                ok = true;
+            }
+        } else if (*kind == L"image") {
+            auto imageName = jsonWide(&*json, "imageName");
+            if (!imageName) continue;
+            std::string name = utf8(*imageName);
+            if (!safeFileName(name)) continue;
+            const BundleFile* img = bundleFile(bundle, "clipboard/images/" + name);
+            if (!img) {
+                ++summary.missingImages;
+                continue;
+            }
+            if (img->data.empty() || img->data.size() > clip::kMaxImageBytes) continue;
+            int w = 0, h = 0;
+            if (!clipimage::pngSize((const BYTE*)img->data.data(), img->data.size(), w, h)) continue;
+            std::wstring hash = clip::hashBytes(img->data.data(), img->data.size());
+            if (hash.empty()) continue;
+            imp.entry.kind = clip::Kind::Image;
+            imp.entry.hash = hash;
+            imp.entry.width = w;
+            imp.entry.height = h;
+            imp.entry.bytes = (UINT32)img->data.size();
+            imp.entry.copiedAt = copiedAt;
+            imp.entry.pinnedAt = pinnedAt;
+            imp.png.assign(img->data.begin(), img->data.end());
+            ok = true;
+        } else if (*kind == L"file") {
+            if (auto text = jsonWide(&*json, "text"); text && !text->empty()) {
+                imp.entry.kind = clip::Kind::Files;
+                imp.entry.paths.push_back(*text);
+                imp.entry.copiedAt = copiedAt;
+                imp.entry.pinnedAt = pinnedAt;
+                ok = true;
+            }
+        }
+        if (!ok) {
+            ++summary.skippedClips;
+            continue;
+        }
+        patch.clips.push_back(std::move(imp));
+    }
+}
+
+inline void parseSnippets(const Bundle& bundle, ModelPatch& patch, ImportSummary& summary) {
+    for (auto& [path, file] : bundle) {
+        if (!path.starts_with("snippets/")) continue;
+        std::string name = path.substr(10);
+        if (name.find('/') != std::string::npos || !safeFileName(name) || name.size() < 3 ||
+            _stricmp(name.c_str() + name.size() - 3, ".md") != 0)
+            continue;
+        ParsedSnippet parsed;
+        if (!parseSnippetMarkdown(file.data, name, parsed)) {
+            ++summary.ignoredSnippets;
+            continue;
+        }
+        if (!parsed.enabled || parsed.showsConfirmation || parsed.pinned) ++summary.ignoredSnippets;
+        patch.snippets.push_back(std::move(parsed.snippet));
+    }
+}
+
+inline void parseNotes(const Bundle& bundle, ModelPatch& patch, ImportSummary& summary) {
+    for (auto& [path, file] : bundle) {
+        if (!path.starts_with("notes/")) continue;
+        std::string name = path.substr(6);
+        if (name.find('/') != std::string::npos || !safeFileName(name) || name.size() < 3 ||
+            _stricmp(name.c_str() + name.size() - 3, ".md") != 0)
+            continue;
+        NoteFile note{wide(name), file.data, file.mtime};
+        if (!safeWindowsFileName(note.name)) {
+            ++summary.ignoredNotes;
+            continue;
+        }
+        patch.notes.push_back(std::move(note));
+    }
+}
+
+inline void parseLearning(const Bundle& bundle, ModelPatch& patch, ImportSummary& summary) {
+    if (const BundleFile* file = bundleFile(bundle, "learning/ranking.json")) {
+        auto json = parseJson(file->data);
+        if (json && json->kind == Json::Kind::Object) {
+            ranking::Table table;
+            for (auto& [key, value] : json->object) {
+                if (value.kind != Json::Kind::Object) continue;
+                auto anchor = jsonWide(&value, "anchor");
+                auto opened = jsonWide(&value, "openedAt");
+                if (!anchor || !opened) continue;
+                auto a = parseIsoTime(utf8(*anchor));
+                auto o = parseIsoTime(utf8(*opened));
+                if (!a || !o) continue;
+                ranking::Visit v;
+                v.anchor = *a;
+                v.openedAt = *o;
+                if (const Json* terms = value.get("searchTerms"); terms && terms->kind == Json::Kind::Array)
+                    for (auto& term : terms->array)
+                        if (term.kind == Json::Kind::String) v.terms.push_back(wide(term.string));
+                table[wide(key)] = std::move(v);
+            }
+            patch.ranking = std::move(table);
+        }
+    }
+    for (auto* part : {"learning/emoji.json", "learning/calculator.json"}) {
+        if (const BundleFile* file = bundleFile(bundle, part)) {
+            auto json = parseJson(file->data);
+            if (json && json->kind == Json::Kind::Array)
+                summary.ignoredLearning += (int)json->array.size();
+        }
+    }
+}
+
+inline bool parseBundle(const Bundle& bundle, ModelPatch& patch, ImportSummary& summary, std::string& error) {
+    Manifest manifest;
+    if (!readManifest(bundle, manifest, error)) return false;
+    patch = ModelPatch{};
+    summary = ImportSummary{};
+    if (manifest.has("configuration")) parseConfiguration(bundle, patch, summary);
+    if (manifest.has("quicklinks")) parseQuicklinks(bundle, patch, summary);
+    if (manifest.has("customCommands")) parseCustomCommands(bundle, patch, summary);
+    if (manifest.has("windowManagement")) parseWindowManagement(bundle, patch, summary);
+    if (manifest.has("clipboard")) parseClipboard(bundle, patch, summary);
+    if (manifest.has("snippets")) parseSnippets(bundle, patch, summary);
+    if (manifest.has("notes")) parseNotes(bundle, patch, summary);
+    if (manifest.has("learning")) parseLearning(bundle, patch, summary);
+    return true;
+}
+
+// ---- Applying a patch to a model (merge semantics matching upstream) ----
+
+inline bool clipDuplicate(const clip::History& history, const clip::Entry& incoming) {
+    for (auto& e : history.entries) {
+        if (e.kind != incoming.kind) continue;
+        if (incoming.kind == clip::Kind::Text && e.text == incoming.text) return true;
+        if (incoming.kind == clip::Kind::Image && e.hash == incoming.hash) return true;
+        if (incoming.kind == clip::Kind::Files && clip::samePaths(e.paths, incoming.paths)) return true;
+    }
+    return false;
+}
+
+inline std::wstring uniqueNoteName(const Model& model, const std::wstring& wanted) {
+    auto exists = [&](const std::wstring& n) {
+        for (auto& note : model.notes)
+            if (_wcsicmp(note.name.c_str(), n.c_str()) == 0) return true;
+        return false;
+    };
+    if (!exists(wanted)) return wanted;
+    std::wstring stem = wanted.substr(0, wanted.size() - 3), ext = wanted.substr(wanted.size() - 3);
+    for (int n = 2;; ++n) {
+        std::wstring candidate = stem + L" " + std::to_wstring(n) + ext;
+        if (safeWindowsFileName(candidate) && !exists(candidate)) return candidate;
+    }
+}
+
+inline void applyPatch(Model& model, const ModelPatch& patch, ImportSummary& summary, double now) {
+    if (patch.clipboardHistory) {
+        model.clipboardHistory = *patch.clipboardHistory;
+        ++summary.settingsFields;
+    }
+    if (patch.hotkey) {
+        model.hotkey = *patch.hotkey;
+        ++summary.hotkeys;
+    }
+    if (patch.clipboardHotkey) {
+        model.clipboardHotkey = *patch.clipboardHotkey;
+        ++summary.hotkeys;
+    }
+    if (patch.aliases) {
+        model.aliases = *patch.aliases;
+        summary.aliases = (int)patch.aliases->size();
+    }
+    if (patch.favorites) {
+        model.favorites = *patch.favorites;
+        summary.favorites = (int)patch.favorites->size();
+    }
+    if (patch.quicklinks) {
+        model.quicklinks.clear();
+        for (auto& [name, link] : *patch.quicklinks) model.quicklinks.push_back({name, link});
+        summary.quicklinks = (int)model.quicklinks.size();
+    }
+    if (patch.commands) {
+        model.commands = *patch.commands;
+        summary.customCommands = (int)model.commands.size();
+    }
+    if (patch.hotkeyLines) {
+        for (auto& [key, target] : *patch.hotkeyLines) {
+            // A binding for the same target replaces the old one; others are kept.
+            std::erase_if(model.hotkeys, [&](auto& existing) {
+                return _wcsicmp(existing.second.c_str(), target.c_str()) == 0;
+            });
+            model.hotkeys.push_back({key, target});
+            ++summary.hotkeys;
+        }
+    }
+    // Snippets merge: deduped on name and body.
+    for (auto& snippet : patch.snippets) {
+        bool exists = false;
+        for (auto& existing : model.snippets)
+            if (existing.name == snippet.name && existing.text == snippet.text) {
+                exists = true;
+                break;
+            }
+        if (exists) continue;
+        model.snippets.push_back(snippet);
+        ++summary.snippets;
+    }
+    // Clipboard history merges, deduped on text, paths or image hash; imported rows sit at the front.
+    for (auto it = patch.clips.begin(); it != patch.clips.end(); ++it) {
+        const ClipImport& incoming = *it;
+        if (incoming.entry.kind == clip::Kind::Image) {
+            if (!incoming.png.empty()) model.images[incoming.entry.hash] = incoming.png;
+            if (incoming.entry.hash.empty()) {
+                ++summary.skippedClips;
+                continue;
+            }
+        }
+        if (clipDuplicate(model.clips, incoming.entry)) continue;
+        model.clips.entries.insert(model.clips.entries.begin(), incoming.entry);
+        ++summary.clipboard;
+    }
+    if (!patch.clips.empty()) model.clips.trim();
+    // Notes merge as new files; a taken title gets a numeric suffix.
+    for (auto& note : patch.notes) {
+        if (!safeWindowsFileName(note.name)) {
+            ++summary.ignoredNotes;
+            continue;
+        }
+        NoteFile added = note;
+        added.name = uniqueNoteName(model, added.name);
+        model.notes.push_back(std::move(added));
+        ++summary.notes;
+    }
+    if (patch.ranking) {
+        model.ranking = *patch.ranking;
+        summary.learning = (int)patch.ranking->size();
+    }
+    (void)now;
 }
 
 }  // namespace backup
