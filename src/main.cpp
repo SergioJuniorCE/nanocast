@@ -15,6 +15,7 @@
 #include "calc.h"
 #include "clipboard.h"
 #include "hotkey.h"
+#include "listview.h"
 #include "match.h"
 #include "ranking.h"
 
@@ -35,27 +36,64 @@ struct App {
     match::SearchText text;
 };
 
+struct Row {
+    enum class Kind { App, Command, Answer, Clip } kind;
+    int index;
+};
+
+struct RowView {
+    std::wstring title, detail;
+    HBITMAP icon = nullptr;
+    const wchar_t* lead = nullptr;  // glyph in the icon gutter, such as "=" for an answer
+};
+
+struct Screen {
+    const wchar_t* cue;
+    void (*compute)(const std::wstring& trimmed, const match::SearchText& query, std::vector<Row>& out);
+    void (*describe)(const Row& row, RowView& view);
+    void (*activate)(const Row& row, bool alternate);
+};
+
+struct Command {
+    std::wstring name, id;
+    match::SearchText text;
+    void (*run)();
+    bool (*enabled)();
+};
+
 constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2;
-constexpr int kWidth = 680, kBar = 56, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24;
+constexpr int kWidth = 680, kBar = 56, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24, kMaxAppRows = 50;
+constexpr int kScrollRows = 3;
 constexpr COLORREF kBg = RGB(30, 30, 32), kSel = RGB(56, 56, 62), kText = RGB(238, 238, 240), kSub = RGB(140, 140, 148);
+
+static void appsCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
+static void appsDescribe(const Row&, RowView&);
+static void appsActivate(const Row&, bool);
+static void clipboardCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
+static void clipboardDescribe(const Row&, RowView&);
+static void clipboardActivate(const Row&, bool);
+static void openClipboardScreen();
+
+static const Screen kAppsScreen{L"Search apps...", appsCompute, appsDescribe, appsActivate};
+static const Screen kClipboardScreen{L"Search clipboard...", clipboardCompute, clipboardDescribe, clipboardActivate};
 
 static HWND g_wnd, g_edit;
 static std::vector<App> g_apps;
-// The palette lists apps, or, after the Clipboard History command, the clipboard history.
-enum class Mode { Apps, Clipboard };
-static Mode g_mode = Mode::Apps;
-static bool g_direct;  // opened straight into this mode by its hotkey, so Esc closes rather than goes back
-constexpr int kAnswerRow = -1, kClipboardRow = -2;
-// Apps mode: indices into g_apps, best first, or kAnswerRow or kClipboardRow. Clipboard mode: into g_clips.
-static std::vector<int> g_results;
-static std::optional<calc::Result> g_answer;
-static const App kClipboardCommand{L"Clipboard History", L"tinycast:clipboard", match::text(L"Clipboard History")};
-static clip::History g_clips;
+static std::vector<Row> g_rows;
+static std::vector<const Screen*> g_screens;
+static bool g_direct;  // opened straight into this screen by its hotkey, so Esc closes rather than goes back
+static bool g_switchingScreen;
 static bool g_clipsOn, g_clipsDirty;
+static bool clipsEnabled() { return g_clipsOn; }
+static const Command kCommands[] = {
+    {L"Clipboard History", L"tinycast:clipboard", match::text(L"Clipboard History"), openClipboardScreen, clipsEnabled},
+};
+static std::optional<calc::Result> g_answer;
+static clip::History g_clips;
 static std::wstring g_clipsPath;
 static HWND g_previous;  // what had focus before the palette opened, where a paste lands
 constexpr UINT_PTR kSaveTimer = 1, kRetryTimer = 2;
-static int g_sel;
+static int g_sel, g_scroll;
 static UINT g_dpi;
 static HFONT g_barFont, g_rowFont;
 static HBRUSH g_bgBrush;
@@ -123,7 +161,7 @@ static void clearIcons() {
 }
 
 static void layout() {
-    int rows = (int)g_results.size();
+    int rows = listview::visibleCount((int)g_rows.size(), kMaxRows);
     int height = S(kBar) + (rows ? S(kPad) * 2 + rows * S(kRow) : 0);
     SetWindowPos(g_wnd, nullptr, 0, 0, S(kWidth), height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     HDC dc = GetDC(g_edit);
@@ -152,6 +190,7 @@ static void applyDpi(UINT dpi) {
 }
 
 static void refilter() {
+    if (g_screens.empty()) return;
     wchar_t buf[256];
     GetWindowTextW(g_edit, buf, 256);
     std::wstring raw = buf;
@@ -159,50 +198,35 @@ static void refilter() {
     std::wstring trimmed = start == std::wstring::npos ? L"" : raw.substr(start, end - start + 1);
     auto query = match::text(trimmed);
     g_query = query.units;
-    g_results.clear();
+    g_rows.clear();
     g_sel = 0;
-    if (g_mode == Mode::Clipboard) {
-        g_results = clip::search(g_clips, trimmed, kMaxRows);
-        layout();
-        return;
-    }
-    g_answer = calc::evaluate(trimmed);
-    if (g_answer) g_results.push_back(kAnswerRow);  // an answer leads, as in Tinycast
-    if (!query.units.empty()) {
-        double t = now();
-        std::vector<std::pair<ranking::Candidate, int>> scored;
-        auto consider = [&](const App& app, int row) {
-            auto o = match::match(query, app.text);
-            if (!o || !match::accepts(*o, (int)query.units.size())) return;
-            ranking::Candidate c{o->value(), o->exact, app.text.units.starts_with(query.units), {}, 1, &app.name};
-            if (auto v = g_visits.find(app.id); v != g_visits.end()) {
-                c.frecency = ranking::frecency(v->second.anchor, t);
-                c.term = ranking::termHit(ranking::recentTerms(v->second, t), query.units);
-            }
-            scored.push_back({c, row});
-        };
-        for (int i = 0; i < (int)g_apps.size(); ++i) consider(g_apps[i], i);
-        if (g_clipsOn) consider(kClipboardCommand, kClipboardRow);
-        size_t length = query.units.size();
-        std::stable_sort(scored.begin(), scored.end(),
-                         [&](auto& a, auto& b) { return ranking::compare(a.first, b.first, length) < 0; });
-        for (int i = 0; i < (int)scored.size() && g_results.size() < kMaxRows; ++i) g_results.push_back(scored[i].second);
-    }
+    g_scroll = 0;
+    g_screens.back()->compute(trimmed, query, g_rows);
     layout();
 }
 
 static void hide() { ShowWindow(g_wnd, SW_HIDE); }
 
-static void enterMode(Mode mode) {
-    g_mode = mode;
-    SendMessageW(g_edit, EM_SETCUEBANNER, TRUE, (LPARAM)(mode == Mode::Apps ? L"Search apps..." : L"Search clipboard..."));
-    SetWindowTextW(g_edit, L"");  // EN_CHANGE refilters and sizes
+static void enterScreen(const Screen* screen) {
+    g_switchingScreen = true;
+    SendMessageW(g_edit, EM_SETCUEBANNER, TRUE, (LPARAM)screen->cue);
+    SetWindowTextW(g_edit, L"");
+    g_switchingScreen = false;
+    refilter();
 }
 
-static void show(Mode mode) {
+static void openClipboardScreen() {
+    g_direct = false;
+    g_screens.push_back(&kClipboardScreen);
+    enterScreen(&kClipboardScreen);
+}
+
+static void show(const Screen* screen, bool direct) {
     HWND foreground = GetForegroundWindow();
     if (foreground != g_wnd) g_previous = foreground;
-    g_direct = mode != Mode::Apps;
+    g_direct = direct;
+    g_screens.resize(1);
+    g_screens[0] = screen;
     POINT cursor;
     GetCursorPos(&cursor);
     HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
@@ -214,11 +238,11 @@ static void show(Mode mode) {
     const RECT& work = mi.rcWork;
     SetWindowPos(g_wnd, HWND_TOPMOST, work.left + (work.right - work.left - S(kWidth)) / 2,
                  work.top + (work.bottom - work.top) / 4, 0, 0, SWP_NOSIZE);
-    enterMode(mode);
+    enterScreen(screen);
     ShowWindow(g_wnd, SW_SHOW);
     SetForegroundWindow(g_wnd);
     SetFocus(g_edit);
-    if (mode == Mode::Apps) startIndexing();  // picks up apps installed since the last show
+    if (screen == &kAppsScreen) startIndexing();  // picks up apps installed since the last show
 }
 
 // `internal` marks the write as Tinycast's own, so capture does not record it a second time.
@@ -310,31 +334,135 @@ static void useClip(int i, bool copyOnly) {
     SendInput(4, keys, sizeof(INPUT));
 }
 
-static void launch(int row, bool alternate) {
-    if (row < 0 || row >= (int)g_results.size()) return;
-    int item = g_results[row];
-    if (g_mode == Mode::Clipboard) return useClip(item, alternate);
-    if (item == kAnswerRow) {  // the answer: copied ungrouped, so it pastes back as a number
+static void appsCompute(const std::wstring& trimmed, const match::SearchText& query, std::vector<Row>& out) {
+    g_answer = calc::evaluate(trimmed);
+    if (g_answer) out.push_back({Row::Kind::Answer, 0});  // an answer leads, as in Tinycast
+    if (query.units.empty()) return;
+    double t = now();
+    std::vector<std::pair<ranking::Candidate, Row>> scored;
+    auto consider = [&](const std::wstring& name, const std::wstring& id, const match::SearchText& text, Row row) {
+        auto o = match::match(query, text);
+        if (!o || !match::accepts(*o, (int)query.units.size())) return;
+        ranking::Candidate c{o->value(), o->exact, text.units.starts_with(query.units), {}, 1, &name};
+        if (auto v = g_visits.find(id); v != g_visits.end()) {
+            c.frecency = ranking::frecency(v->second.anchor, t);
+            c.term = ranking::termHit(ranking::recentTerms(v->second, t), query.units);
+        }
+        scored.push_back({c, row});
+    };
+    for (int i = 0; i < (int)g_apps.size(); ++i)
+        consider(g_apps[i].name, g_apps[i].id, g_apps[i].text, {Row::Kind::App, i});
+    int commandIndex = 0;
+    for (const Command& command : kCommands) {
+        if (command.enabled()) consider(command.name, command.id, command.text, {Row::Kind::Command, commandIndex});
+        ++commandIndex;
+    }
+    size_t length = query.units.size();
+    std::stable_sort(scored.begin(), scored.end(),
+                     [&](auto& a, auto& b) { return ranking::compare(a.first, b.first, length) < 0; });
+    for (int i = 0; i < (int)scored.size() && i < kMaxAppRows; ++i) out.push_back(scored[i].second);
+}
+
+static void appsDescribe(const Row& row, RowView& view) {
+    view.title.clear();
+    view.detail.clear();
+    view.icon = nullptr;
+    view.lead = nullptr;
+    switch (row.kind) {
+    case Row::Kind::Answer:
+        view.title = g_answer->display;
+        view.detail = L"Copy answer";
+        view.lead = L"=";
+        break;
+    case Row::Kind::Command:
+        view.title = kCommands[row.index].name;
+        view.detail = L"Command";
+        break;
+    case Row::Kind::App: {
+        const App& app = g_apps[row.index];
+        view.title = app.name;
+        view.detail = L"Application";
+        view.icon = iconFor(app.id);
+        break;
+    }
+    case Row::Kind::Clip:
+        break;
+    }
+}
+
+static void appsActivate(const Row& row, bool) {
+    switch (row.kind) {
+    case Row::Kind::Answer:  // the answer: copied ungrouped, so it pastes back as a number
         copyText(g_answer->copy);
         hide();
-        return;
+        break;
+    case Row::Kind::Command:
+        recordVisit(kCommands[row.index].id);
+        kCommands[row.index].run();
+        break;
+    case Row::Kind::App: {
+        const App& app = g_apps[row.index];
+        ShellExecuteW(nullptr, nullptr, (L"shell:AppsFolder\\" + app.id).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        recordVisit(app.id);
+        hide();
+        break;
     }
-    if (item == kClipboardRow) {
-        recordVisit(kClipboardCommand.id);
-        g_direct = false;
-        return enterMode(Mode::Clipboard);
+    case Row::Kind::Clip:
+        break;
     }
-    const App& app = g_apps[item];
-    ShellExecuteW(nullptr, nullptr, (L"shell:AppsFolder\\" + app.id).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-    recordVisit(app.id);
-    hide();
+}
+
+static void clipboardCompute(const std::wstring& trimmed, const match::SearchText&, std::vector<Row>& out) {
+    auto found = clip::search(g_clips, trimmed, clip::kMaxEntries);
+    out.reserve(out.size() + found.size());
+    for (int i : found) out.push_back({Row::Kind::Clip, i});
+}
+
+static void clipboardDescribe(const Row& row, RowView& view) {
+    view.title.clear();
+    view.detail.clear();
+    view.icon = nullptr;
+    view.lead = nullptr;
+    if (row.kind != Row::Kind::Clip) return;
+    const clip::Entry& entry = g_clips.entries[row.index];
+    view.title = clip::preview(entry.text);
+    view.detail = clip::age(entry.copiedAt, now());
+}
+
+static void clipboardActivate(const Row& row, bool alternate) {
+    if (row.kind == Row::Kind::Clip) useClip(row.index, alternate);
+}
+
+static void selectRow(int row) {
+    g_sel = row;
+    g_scroll = listview::reveal(g_scroll, g_sel, (int)g_rows.size(), kMaxRows);
+    InvalidateRect(g_wnd, nullptr, FALSE);
 }
 
 static void moveSelection(int delta) {
-    int n = (int)g_results.size();
+    int n = (int)g_rows.size();
     if (!n) return;
-    g_sel = (g_sel + delta + n) % n;
+    selectRow(listview::wrap(g_sel, delta, n));
+}
+
+static void movePage(int delta) {
+    int n = (int)g_rows.size();
+    if (!n) return;
+    selectRow(listview::pageMove(g_sel, delta, n));
+}
+
+static void scrollList(int delta) {
+    g_scroll = listview::scrollBy(g_scroll, delta, (int)g_rows.size(), kMaxRows);
     InvalidateRect(g_wnd, nullptr, FALSE);
+}
+
+static void goBack() {  // back out of a pushed screen, unless its own hotkey opened it or it is the root
+    if (g_direct || g_screens.size() <= 1) {
+        hide();
+        return;
+    }
+    g_screens.pop_back();
+    enterScreen(g_screens.back());
 }
 
 static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
@@ -342,12 +470,19 @@ static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
         switch (w) {
         case VK_DOWN: moveSelection(1); return 0;
         case VK_UP: moveSelection(-1); return 0;
-        case VK_RETURN: launch(g_sel, GetKeyState(VK_CONTROL) < 0); return 0;
-        case VK_ESCAPE:  // back out of the clipboard to the launcher, unless its own hotkey opened it
-            if (g_mode != Mode::Apps && !g_direct) enterMode(Mode::Apps);
-            else hide();
+        case VK_NEXT: movePage(kMaxRows); return 0;
+        case VK_PRIOR: movePage(-kMaxRows); return 0;
+        case VK_RETURN:
+            if (g_sel >= 0 && g_sel < (int)g_rows.size())
+                g_screens.back()->activate(g_rows[g_sel], GetKeyState(VK_CONTROL) < 0);
             return 0;
+        case VK_ESCAPE: goBack(); return 0;
         }
+    }
+    if (m == WM_MOUSEWHEEL) {
+        int delta = GET_WHEEL_DELTA_WPARAM(w);
+        if (delta) scrollList(delta > 0 ? -kScrollRows : kScrollRows);
+        return 0;
     }
     if (m == WM_CHAR && (w == VK_RETURN || w == VK_ESCAPE)) return 0;  // no beep
     if (m == WM_CHAR && w == 0x7F) {  // Ctrl+Backspace: the plain EDIT control inserts a box instead
@@ -367,7 +502,7 @@ static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
 
 static void paint(HDC dc, const RECT& rc) {
     FillRect(dc, &rc, g_bgBrush);
-    if (g_results.empty()) return;
+    if (g_rows.empty()) return;
     HPEN line = CreatePen(PS_SOLID, 1, kSel);
     HGDIOBJ oldPen = SelectObject(dc, line);
     MoveToEx(dc, 0, S(kBar), nullptr);
@@ -377,53 +512,35 @@ static void paint(HDC dc, const RECT& rc) {
     SelectObject(dc, g_rowFont);
     SetBkMode(dc, TRANSPARENT);
     HDC iconDc = CreateCompatibleDC(dc);
-    for (int i = 0; i < (int)g_results.size(); ++i) {
+    RowView view;
+    int visible = listview::visibleCount((int)g_rows.size(), kMaxRows);
+    for (int i = 0; i < visible && g_scroll + i < (int)g_rows.size(); ++i) {
+        int row = g_scroll + i;
         int top = S(kBar) + S(kPad) + i * S(kRow);
-        if (i == g_sel) {
+        if (row == g_sel) {
             SelectObject(dc, sel);
             SelectObject(dc, selPen);
             RoundRect(dc, S(kPad), top, rc.right - S(kPad), top + S(kRow), S(10), S(10));
         }
         RECT name{S(56), top, rc.right - S(120), top + S(kRow)}, kind{rc.right - S(120), top, rc.right - S(20), top + S(kRow)};
-        auto text = [&](const std::wstring& title, const wchar_t* detail) {
-            SetTextColor(dc, kText);
-            DrawTextW(dc, title.c_str(), -1, &name, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-            SetTextColor(dc, kSub);
-            DrawTextW(dc, detail, -1, &kind, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
-        };
-        if (g_mode == Mode::Clipboard) {
-            const clip::Entry& e = g_clips.entries[g_results[i]];
-            text(clip::preview(e.text), clip::age(e.copiedAt, now()).c_str());
-            continue;
-        }
-        if (g_results[i] == kClipboardRow) {
-            text(kClipboardCommand.name, L"Command");
-            continue;
-        }
-        if (g_results[i] == kAnswerRow) {
+        g_screens.back()->describe(g_rows[row], view);
+        if (view.lead) {
             SetTextColor(dc, kSub);
             RECT equals{S(20), top, S(56), top + S(kRow)};
-            DrawTextW(dc, L"=", -1, &equals, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-            SetTextColor(dc, kText);
-            DrawTextW(dc, g_answer->display.c_str(), -1, &name, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-            SetTextColor(dc, kSub);
-            DrawTextW(dc, L"Copy answer", -1, &kind, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
-            continue;
-        }
-        const App& app = g_apps[g_results[i]];
-        if (HBITMAP icon = iconFor(app.id)) {
+            DrawTextW(dc, view.lead, -1, &equals, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+        } else if (view.icon) {
             BITMAP bm;
-            GetObjectW(icon, sizeof bm, &bm);
-            HGDIOBJ old = SelectObject(iconDc, icon);
+            GetObjectW(view.icon, sizeof bm, &bm);
+            HGDIOBJ old = SelectObject(iconDc, view.icon);
             BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
             AlphaBlend(dc, S(20), top + (S(kRow) - S(kIcon)) / 2, S(kIcon), S(kIcon), iconDc, 0, 0, bm.bmWidth,
                        bm.bmHeight, blend);
             SelectObject(iconDc, old);
         }
         SetTextColor(dc, kText);
-        DrawTextW(dc, app.name.c_str(), -1, &name, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+        DrawTextW(dc, view.title.c_str(), -1, &name, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
         SetTextColor(dc, kSub);
-        DrawTextW(dc, L"Application", -1, &kind, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
+        DrawTextW(dc, view.detail.c_str(), -1, &kind, DT_SINGLELINE | DT_VCENTER | DT_RIGHT);
     }
     DeleteDC(iconDc);
     SelectObject(dc, oldPen);
@@ -525,8 +642,9 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     switch (m) {
     case WM_HOTKEY: {
-        Mode mode = w == kClipboardHotkey ? Mode::Clipboard : Mode::Apps;
-        IsWindowVisible(h) && g_mode == mode ? hide() : show(mode);
+        const Screen* screen = w == kClipboardHotkey ? &kClipboardScreen : &kAppsScreen;
+        bool direct = w == kClipboardHotkey;
+        IsWindowVisible(h) && !g_screens.empty() && g_screens.back() == screen ? hide() : show(screen, direct);
         return 0;
     }
     case WM_CLIPBOARDUPDATE:
@@ -543,7 +661,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (LOWORD(w) == WA_INACTIVE) hide();
         return 0;
     case WM_COMMAND:
-        if (HIWORD(w) == EN_CHANGE) refilter();
+        if (HIWORD(w) == EN_CHANGE && !g_switchingScreen) refilter();
         if (LOWORD(w) == 2) DestroyWindow(h);  // tray "Quit"
         if (LOWORD(w) == 3) setStartAtLogin(!startsAtLogin());
         if (LOWORD(w) == 4) ShellExecuteW(nullptr, L"open", g_settingsPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -563,7 +681,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_TRAY:
-        if (l == WM_LBUTTONUP) show(Mode::Apps);
+        if (l == WM_LBUTTONUP) show(&kAppsScreen, false);
         if (l == WM_RBUTTONUP) {
             HMENU menu = CreatePopupMenu();
             AppendMenuW(menu, MF_STRING | (startsAtLogin() ? MF_CHECKED : 0), 3, L"Start at login");
@@ -581,7 +699,13 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_LBUTTONDOWN: {
         int y = GET_Y_LPARAM(l) - S(kBar) - S(kPad);
-        if (y >= 0) launch(y / S(kRow), false);
+        int row = listview::hitRow(y, S(kRow), g_scroll, (int)g_rows.size(), kMaxRows);
+        if (row >= 0 && !g_screens.empty()) g_screens.back()->activate(g_rows[row], false);
+        return 0;
+    }
+    case WM_MOUSEWHEEL: {
+        int delta = GET_WHEEL_DELTA_WPARAM(w);
+        if (delta) scrollList(delta > 0 ? -kScrollRows : kScrollRows);
         return 0;
     }
     case WM_DPICHANGED:
@@ -665,7 +789,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     g_edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, g_wnd,
                              (HMENU)1, inst, nullptr);
     SetWindowSubclass(g_edit, editProc, 0, 0);
-    SendMessageW(g_edit, EM_SETCUEBANNER, TRUE, (LPARAM)L"Search apps...");
+    SendMessageW(g_edit, EM_SETCUEBANNER, TRUE, (LPARAM)kAppsScreen.cue);
     SendMessageW(g_edit, EM_LIMITTEXT, 255, 0);
 
     BOOL dark = TRUE;
