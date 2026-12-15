@@ -306,6 +306,21 @@ static void testSearch() {
     auto both = search(dir, L"alpha beta");
     assert(both.size() == 1 && both[0].summary.id == L"Untitled.md");
     assert(search(dir, L"   ").empty());
+
+    // Cached search matches list() and search() identically across queries, and releases on clear().
+    SearchCache cache;
+    auto listed = list(dir);
+    auto cachedEmpty = searchCached(dir, cache, L"");
+    assert(cachedEmpty.size() == listed.size());
+    for (size_t i = 0; i < listed.size(); ++i) assert(cachedEmpty[i].id == listed[i].id);
+    auto cachedAlpha = searchCached(dir, cache, L"alpha");
+    assert(cachedAlpha.size() == 2 && cachedAlpha[0].id == L"Untitled.md" && cachedAlpha[1].id == L"Other.md");
+    auto cachedBoth = searchCached(dir, cache, L"alpha beta");
+    assert(cachedBoth.size() == 1 && cachedBoth[0].id == L"Untitled.md");
+    assert(searchCached(dir, cache, L"zzzzzz").empty());
+    cache.clear();
+    assert(!cache.loaded && cache.notes.empty());
+
     DeleteFileW((dir + L"\\Untitled.md").c_str());
     DeleteFileW((dir + L"\\Other.md").c_str());
     RemoveDirectoryW(dir.c_str());

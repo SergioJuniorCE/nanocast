@@ -15,8 +15,11 @@
 #include <climits>
 #include <cstdint>
 #include <ctime>
+#include <deque>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include "actions.h"
 #include "ai.h"
 #include "aiui.h"
@@ -117,7 +120,7 @@ constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2, WM_FILES_DONE
                WM_MENU_DONE = WM_APP + 6, WM_CALENDAR_DONE = WM_APP + 7, WM_EXT_EVENT = WM_APP + 8,
                WM_QUICK_DONE = WM_APP + 9, WM_AI_DELTA = WM_APP + 10, WM_AI_DONE = WM_APP + 11,
                WM_MCP_DONE = WM_APP + 12, WM_DICTATION_UPDATE = WM_APP + 13, WM_DICTATION_DONE = WM_APP + 14,
-               WM_SYNC_DONE = WM_APP + 15;
+               WM_SYNC_DONE = WM_APP + 15, WM_ICON_READY = WM_APP + 16;
 constexpr ULONG_PTR kLinkCopyData = 0x544C4E4B;  // "TLNK"
 constexpr int kWidth = 680, kBar = 56, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24, kMaxAppRows = 50;
 constexpr int kScrollRows = 3;
@@ -302,6 +305,8 @@ struct WindowRow : windowlist::Item {
     bool iconTried = false;
 };
 static std::vector<WindowRow> g_windows;  // snapshot per open
+static bool g_windowsLoaded;
+static std::unordered_map<std::wstring, std::wstring> g_fileDescCache;
 static std::vector<layouts::Layout> g_layouts;
 static layouts::Layout g_layoutDraft;
 struct PendingLayoutWindow {
@@ -317,6 +322,7 @@ static std::wstring g_clipsPath, g_clipsDir;
 static std::vector<snippets::Snippet> g_snippets;
 static std::wstring g_snippetsPath;
 static std::vector<notes::Summary> g_noteRows;
+static notes::SearchCache g_noteCache;
 static std::wstring g_notesDir, g_notesLastPath;
 static std::wstring g_aiKeysPath, g_aiChatsDir;
 static quickai::State g_quickAI;
@@ -364,9 +370,34 @@ constexpr UINT_PTR kSaveTimer = 1, kRetryTimer = 2, kFilesTimer = 3, kClipRestor
 static int g_sel, g_scroll;
 static UINT g_dpi;
 static HFONT g_barFont, g_rowFont;
-static HBRUSH g_bgBrush;
+static HBRUSH g_bgBrush, g_selBrush;
+static HPEN g_selPen;
+static HDC g_backDc, g_iconDc;
+static HBITMAP g_backBmp;
+static HGDIOBJ g_backOld;
+static int g_backW, g_backH, g_editHeight, g_winWidth, g_winHeight;
+struct IconRequest {
+    std::wstring key, parsingName;
+    int size = 0;
+    uint64_t generation = 0;
+    bool isFile = false;
+};
+struct IconReady {
+    std::wstring key;
+    HBITMAP bmp = nullptr;
+    uint64_t generation = 0;
+    bool isFile = false;
+};
 static std::unordered_map<std::wstring, HBITMAP> g_icons, g_fileIcons;
+static std::unordered_set<std::wstring> g_iconsPending, g_fileIconsPending;
+static std::atomic<uint64_t> g_iconGen{1}, g_fileIconGen{1};
+static std::mutex g_iconMu;
+static std::deque<IconRequest> g_iconQueue;
+static bool g_iconWorkerRunning = false;
 static std::atomic_bool g_indexing;
+static ULONGLONG g_lastIndexedMs;
+static std::mutex g_clipSaveMu;
+static std::atomic<uint64_t> g_clipSaveGen{0};
 struct FileQueryDone {
     uint64_t generation;
     std::vector<filesearch::Hit> hits;
@@ -408,9 +439,11 @@ struct QuicklinkItem {
 };
 static std::vector<QuicklinkItem> g_quicklinks;  // [Quicklinks]
 static std::vector<customcommands::Entry> g_custom;  // [Commands] and %APPDATA%\Tinycast\scripts
+static std::vector<match::SearchText> g_customText;
 static std::wstring g_rankingPath, g_settingsPath, g_query, g_scriptsDir, g_layoutsPath, g_dataDir;  // g_query: the current query, folded
 static std::wstring g_pendingLink;  // an app deeplink waiting for the first app index
 static std::vector<extensions::Command> g_extCommands;
+static std::vector<match::SearchText> g_extCommandText;
 static extensions::Session g_ext;
 static std::wstring g_extensionsDir, g_extensionDataDir;
 static std::wstring g_updateCheckPath, g_updateDir, g_updateNotified;
@@ -468,7 +501,10 @@ static std::vector<App>* indexApps() {
     return apps;
 }
 
-static void startIndexing() {
+constexpr ULONGLONG kReindexIntervalMs = 30000;
+
+static void startIndexing(bool force = false) {
+    if (!force && g_lastIndexedMs && GetTickCount64() - g_lastIndexedMs < kReindexIntervalMs) return;
     if (g_indexing.exchange(true)) return;
     std::thread([] {
         auto apps = indexApps();
@@ -476,53 +512,130 @@ static void startIndexing() {
     }).detach();
 }
 
-// shortcut: icons load on the UI thread, at most kMaxRows per keystroke and cached; move off-thread if a slow icon stalls typing.
-static HBITMAP iconForParsingName(const std::wstring& parsingName) {
+static HBITMAP iconForParsingName(const std::wstring& parsingName, int size) {
     HBITMAP bmp = nullptr;
-    IShellItemImageFactory* factory;
+    IShellItemImageFactory* factory = nullptr;
     if (SUCCEEDED(SHCreateItemFromParsingName(parsingName.c_str(), nullptr, IID_PPV_ARGS(&factory)))) {
-        factory->GetImage({S(kIcon), S(kIcon)}, SIIGBF_ICONONLY, &bmp);
+        factory->GetImage({size, size}, SIIGBF_ICONONLY, &bmp);
         factory->Release();
     }
     return bmp;
 }
 
+// Loads shell/file icons on a short-lived worker thread (exits when idle for zero idle memory) so typing never blocks on shell I/O.
+static void iconWorker() {
+    bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
+    for (;;) {
+        IconRequest req;
+        {
+            std::lock_guard<std::mutex> lock(g_iconMu);
+            if (g_iconQueue.empty()) {
+                g_iconWorkerRunning = false;
+                break;
+            }
+            req = std::move(g_iconQueue.front());
+            g_iconQueue.pop_front();
+        }
+        uint64_t curGen = req.isFile ? g_fileIconGen.load() : g_iconGen.load();
+        if (req.generation != curGen) continue;
+        HBITMAP bmp = com ? iconForParsingName(req.parsingName, req.size) : nullptr;
+        curGen = req.isFile ? g_fileIconGen.load() : g_iconGen.load();
+        if (req.generation != curGen) {
+            if (bmp) DeleteObject(bmp);
+            continue;
+        }
+        auto* ready = new IconReady{std::move(req.key), bmp, req.generation, req.isFile};
+        if (!g_wnd || !PostMessageW(g_wnd, WM_ICON_READY, 0, (LPARAM)ready)) {
+            if (ready->bmp) DeleteObject(ready->bmp);
+            delete ready;
+        }
+    }
+    if (com) CoUninitialize();
+}
+
+static void enqueueIcon(const std::wstring& key, const std::wstring& parsingName, bool isFile) {
+    auto& pending = isFile ? g_fileIconsPending : g_iconsPending;
+    if (!pending.insert(key).second) return;
+    uint64_t gen = isFile ? g_fileIconGen.load() : g_iconGen.load();
+    int size = S(kIcon);
+    bool start = false;
+    {
+        std::lock_guard<std::mutex> lock(g_iconMu);
+        if (g_iconQueue.size() >= 32) {
+            const auto& dropped = g_iconQueue.front();
+            (dropped.isFile ? g_fileIconsPending : g_iconsPending).erase(dropped.key);
+            g_iconQueue.pop_front();
+        }
+        g_iconQueue.push_back({key, parsingName, size, gen, isFile});
+        if (!g_iconWorkerRunning) {
+            g_iconWorkerRunning = true;
+            start = true;
+        }
+    }
+    if (start) std::thread(iconWorker).detach();
+}
+
 static HBITMAP iconFor(const std::wstring& id) {
     if (auto it = g_icons.find(id); it != g_icons.end()) return it->second;
-    return g_icons[id] = iconForParsingName(L"shell:AppsFolder\\" + id);
+    enqueueIcon(id, L"shell:AppsFolder\\" + id, false);
+    return nullptr;
 }
 
 static HBITMAP fileIconFor(const std::wstring& path) {
     if (auto it = g_fileIcons.find(path); it != g_fileIcons.end()) return it->second;
-    if (g_fileIcons.size() >= 64) {  // keep file icons from accumulating across searches
-        for (auto& [key, bmp] : g_fileIcons) if (bmp) DeleteObject(bmp);
-        g_fileIcons.clear();
-    }
-    return g_fileIcons[path] = iconForParsingName(path);
+    enqueueIcon(path, path, true);
+    return nullptr;
 }
 
 static void clearFileIcons() {
+    g_fileIconGen.fetch_add(1);
+    g_fileIconsPending.clear();
+    {
+        std::lock_guard<std::mutex> lock(g_iconMu);
+        std::erase_if(g_iconQueue, [](const IconRequest& r) { return r.isFile; });
+    }
     for (auto& [path, bmp] : g_fileIcons) if (bmp) DeleteObject(bmp);
     g_fileIcons.clear();
 }
 
 static void clearIcons() {
+    g_iconGen.fetch_add(1);
+    g_iconsPending.clear();
+    {
+        std::lock_guard<std::mutex> lock(g_iconMu);
+        std::erase_if(g_iconQueue, [](const IconRequest& r) { return !r.isFile; });
+    }
     for (auto& [id, bmp] : g_icons) if (bmp) DeleteObject(bmp);
     g_icons.clear();
     clearFileIcons();
 }
 
+// Releases offscreen paint buffers when hidden so idle private memory stays flat.
+static void releaseBackBuffer() {
+    if (g_backDc) {
+        if (g_backOld) SelectObject(g_backDc, g_backOld);
+        if (g_backBmp) DeleteObject(g_backBmp);
+        DeleteDC(g_backDc);
+        g_backDc = nullptr;
+        g_backBmp = nullptr;
+        g_backOld = nullptr;
+        g_backW = g_backH = 0;
+    }
+    if (g_iconDc) {
+        DeleteDC(g_iconDc);
+        g_iconDc = nullptr;
+    }
+}
+
 static void layout() {
     int rows = listview::visibleCount((int)g_rows.size(), kMaxRows);
+    int width = S(kWidth);
     int height = S(kBar) + (rows ? S(kPad) * 2 + rows * S(kRow) : 0);
-    SetWindowPos(g_wnd, nullptr, 0, 0, S(kWidth), height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-    HDC dc = GetDC(g_edit);
-    HGDIOBJ old = SelectObject(dc, g_barFont);
-    TEXTMETRICW tm;
-    GetTextMetricsW(dc, &tm);
-    SelectObject(dc, old);
-    ReleaseDC(g_edit, dc);
-    MoveWindow(g_edit, S(20), (S(kBar) - tm.tmHeight) / 2, S(kWidth) - S(40), tm.tmHeight, TRUE);
+    if (width != g_winWidth || height != g_winHeight) {
+        g_winWidth = width;
+        g_winHeight = height;
+        SetWindowPos(g_wnd, nullptr, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
     InvalidateRect(g_wnd, nullptr, FALSE);
 }
 
@@ -537,6 +650,16 @@ static void applyDpi(UINT dpi) {
     g_barFont = font(20);
     g_rowFont = font(15);
     SendMessageW(g_edit, WM_SETFONT, (WPARAM)g_barFont, FALSE);
+    HDC dc = GetDC(g_edit);
+    HGDIOBJ old = SelectObject(dc, g_barFont);
+    TEXTMETRICW tm{};
+    GetTextMetricsW(dc, &tm);
+    SelectObject(dc, old);
+    ReleaseDC(g_edit, dc);
+    g_editHeight = tm.tmHeight;
+    MoveWindow(g_edit, S(20), (S(kBar) - g_editHeight) / 2, S(kWidth) - S(40), g_editHeight, TRUE);
+    g_winWidth = g_winHeight = 0;
+    releaseBackBuffer();
     clearIcons();
     layout();
 }
@@ -601,10 +724,12 @@ static void hide() {
     unloadDictionary();
     clearMcp();
     ShowWindow(g_wnd, SW_HIDE);
+    releaseBackBuffer();
     clearWindowSnapshot();  // the snapshot lives only while the palette shows
     std::vector<layouts::Entry>().swap(g_layoutDraft.entries);
     clearMenuSnapshot();
     std::vector<notes::Summary>().swap(g_noteRows);
+    g_noteCache.clear();
     if (!g_snippetKeyHook) {  // without keyword expansion, snippets are only needed while the screen is open
         std::vector<snippets::Snippet>().swap(g_snippets);
         std::vector<snippets::KeywordMatcher::Keyword>().swap(g_snippetKeywords.keywords);
@@ -619,9 +744,11 @@ static void enterScreen(const Screen* screen) {
         clearFileIcons();
     }
     clearMenuSnapshot();
+    clearWindowSnapshot();
     if (screen != &kCalendarScreen) cancelCalendar();
     if (screen != &kExtensionScreen) g_ext.close();
     if (screen != &kNotesScreen) std::vector<notes::Summary>().swap(g_noteRows);
+    g_noteCache.clear();  // fresh directory snapshot on every entry; freed on leave/hide
     if (screen == &kDictionaryScreen) loadDictionary();
     else unloadDictionary();
     if (screen == &kMcpScreen) {
@@ -749,10 +876,26 @@ static void saveClipsSoon() {
     SetTimer(g_wnd, kSaveTimer, 2000, nullptr);  // one write for a burst of copies
 }
 
-static void saveClips() {
+static void saveClips(bool async = false) {
     KillTimer(g_wnd, kSaveTimer);
-    if (g_clipsDirty && !g_clipsPath.empty()) clip::save(g_clips, g_clipsPath);
+    if (!g_clipsDirty || g_clipsPath.empty()) {
+        g_clipsDirty = false;
+        return;
+    }
     g_clipsDirty = false;
+    uint64_t gen = g_clipSaveGen.fetch_add(1) + 1;
+    std::vector<BYTE> plain = clip::serialize(g_clips);
+    std::wstring path = g_clipsPath;
+    auto writeNow = [plain = std::move(plain), path = std::move(path), gen]() mutable {
+        std::lock_guard<std::mutex> lock(g_clipSaveMu);
+        if (gen == g_clipSaveGen.load()) {
+            std::vector<BYTE> enc;
+            if (clip::protectData(plain, enc)) clip::writeBytesAtomic(path, enc.data(), enc.size());
+        }
+        if (!plain.empty()) SecureZeroMemory(plain.data(), plain.size());
+    };
+    if (async) std::thread(std::move(writeNow)).detach();
+    else writeNow();
 }
 
 // Records the clipboard's files, text or image, unless an app marked it as private or it is Tinycast's own write.
@@ -1312,17 +1455,25 @@ static void appsCompute(const std::wstring& trimmed, const match::SearchText& qu
         }
     }
     double t = now();
-    std::vector<std::pair<ranking::Candidate, Row>> scored;
+    const int qLength = (int)query.units.size();
+    const int qLetters = match::countLetters(query.units);
+    struct ScoredRow {
+        ranking::Candidate cand;
+        Row row;
+        int order;
+    };
+    std::vector<ScoredRow> scored;
+    int nextOrder = 0;
     auto consider = [&](const std::wstring& name, const std::wstring& id, const match::SearchText& text, Row row) {
-        int length = (int)query.units.size();
-        auto o = match::match(query, text);
+        auto o = match::matchView(query.units, qLetters, text.units, text.humps.data(), text.humps.size());
         auto found = aliases.find(&id);
         const match::SearchText* alias = found == aliases.end() ? nullptr : &found->second;
         auto hit = alias ? ranking::aliasHit(alias->units, query.units) : ranking::AliasHit::None;
         // An alias that is neither an exact nor a prefix hit still counts as one more title, as upstream's alternates do.
         std::optional<match::Outcome> alt;
-        if (alias && hit == ranking::AliasHit::None) alt = match::match(query, *alias);
-        bool titleHit = o && match::accepts(*o, length), altHit = alt && match::accepts(*alt, length);
+        if (alias && hit == ranking::AliasHit::None)
+            alt = match::matchView(query.units, qLetters, alias->units, alias->humps.data(), alias->humps.size());
+        bool titleHit = o && match::accepts(*o, qLength), altHit = alt && match::accepts(*alt, qLength);
         if (hit == ranking::AliasHit::None && !titleHit && !altHit) return;
         long long title = (std::max)(o ? o->value() : LLONG_MIN, alt ? alt->value() : LLONG_MIN);
         bool titleExact = (o && o->exact) || (alt && alt->exact);
@@ -1332,7 +1483,7 @@ static void appsCompute(const std::wstring& trimmed, const match::SearchText& qu
             c.frecency = ranking::frecency(v->second.anchor, t);
             c.term = ranking::termHit(ranking::recentTerms(v->second, t), query.units);
         }
-        scored.push_back({c, row});
+        scored.push_back({c, row, nextOrder++});
     };
     for (int i = 0; i < (int)g_apps.size(); ++i)
         consider(g_apps[i].name, g_apps[i].id, g_apps[i].text, {Row::Kind::App, i});
@@ -1343,16 +1494,23 @@ static void appsCompute(const std::wstring& trimmed, const match::SearchText& qu
     }
     for (int i = 0; i < (int)g_extCommands.size(); ++i) {
         const auto& command = g_extCommands[(size_t)i];
-        consider(command.name, command.id, match::text(command.name), {Row::Kind::ExtensionCommand, i});
+        consider(command.name, command.id, g_extCommandText[(size_t)i], {Row::Kind::ExtensionCommand, i});
     }
     for (int i = 0; i < (int)g_quicklinks.size(); ++i)
         consider(g_quicklinks[i].name, g_quicklinks[i].id, g_quicklinks[i].text, {Row::Kind::Quicklink, i});
     for (int i = 0; i < (int)g_custom.size(); ++i)
-        consider(g_custom[i].name, g_custom[i].id, match::text(g_custom[i].name), {Row::Kind::Custom, i});
+        consider(g_custom[i].name, g_custom[i].id, g_customText[(size_t)i], {Row::Kind::Custom, i});
     size_t length = query.units.size();
-    std::stable_sort(scored.begin(), scored.end(),
-                     [&](auto& a, auto& b) { return ranking::compare(a.first, b.first, length) < 0; });
-    for (int i = 0; i < (int)scored.size() && i < kMaxAppRows; ++i) out.push_back(scored[i].second);
+    auto less = [&](const ScoredRow& a, const ScoredRow& b) {
+        int c = ranking::compare(a.cand, b.cand, length);
+        return c != 0 ? c < 0 : a.order < b.order;
+    };
+    // Only the first kMaxAppRows rows are shown; partial_sort with original order matches stable_sort identically.
+    if (scored.size() > (size_t)kMaxAppRows)
+        std::partial_sort(scored.begin(), scored.begin() + kMaxAppRows, scored.end(), less);
+    else
+        std::sort(scored.begin(), scored.end(), less);
+    for (int i = 0; i < (int)scored.size() && i < kMaxAppRows; ++i) out.push_back(scored[i].row);
     if (g_aiOn && !trimmed.empty()) out.push_back({Row::Kind::QuickAI, -1, trimmed});
 }
 
@@ -1574,7 +1732,10 @@ static std::wstring exeStem(const std::wstring& path) {
     return path.substr(start, dot - start);
 }
 
+// shortcut: caches up to 64 exe file descriptions for the process lifetime; clear if an exe is upgraded in place.
 static std::wstring fileDescription(const std::wstring& path) {
+    if (auto it = g_fileDescCache.find(path); it != g_fileDescCache.end()) return it->second;
+    std::wstring result;
     DWORD unused = 0;
     DWORD bytes = GetFileVersionInfoSizeW(path.c_str(), &unused);
     if (bytes) {
@@ -1590,11 +1751,14 @@ static std::wstring fileDescription(const std::wstring& path) {
                 wchar_t* desc = nullptr;
                 UINT descLen = 0;
                 if (VerQueryValueW(data.data(), key, (void**)&desc, &descLen) && descLen && desc[0])
-                    return desc;
+                    result = desc;
             }
         }
     }
-    return exeStem(path);
+    if (result.empty()) result = exeStem(path);
+    if (g_fileDescCache.size() >= 64) g_fileDescCache.clear();
+    g_fileDescCache[path] = result;
+    return result;
 }
 
 static std::wstring processName(DWORD pid) {
@@ -1654,11 +1818,13 @@ static void clearWindowSnapshot() {
     for (auto& w : g_windows)
         if (w.icon) DeleteObject(w.icon);
     std::vector<WindowRow>().swap(g_windows);  // release the buffer too, not just its contents
+    g_windowsLoaded = false;
 }
 
 static void refreshWindows() {
     clearWindowSnapshot();
     EnumWindows(collectWindow, (LPARAM)&g_windows);
+    g_windowsLoaded = true;
 }
 
 static HBITMAP bitmapFromIcon(HICON icon) {
@@ -1714,8 +1880,8 @@ static void emojiActivate(const Row& row, bool alternate) {
     pasteText(emoji::at(i).glyph, alternate);
 }
 
-static void windowCompute(const std::wstring& trimmed, const match::SearchText& query, std::vector<Row>& out) {
-    if (trimmed.empty()) refreshWindows();  // one sweep per open; EnumWindows order is the recency order
+static void windowCompute(const std::wstring&, const match::SearchText& query, std::vector<Row>& out) {
+    if (!g_windowsLoaded) refreshWindows();  // one sweep per open; EnumWindows order is the recency order
     auto found = windowlist::search(g_windows, query);
     out.reserve(out.size() + found.size());
     for (int i : found) out.push_back({Row::Kind::Window, i});
@@ -2194,9 +2360,7 @@ static void layoutsActivate(const Row& row, bool) {
 
 
 static void notesCompute(const std::wstring& trimmed, const match::SearchText&, std::vector<Row>& out) {
-    g_noteRows.clear();
-    if (trimmed.empty()) g_noteRows = notes::list(g_notesDir);
-    else for (auto& hit : notes::search(g_notesDir, trimmed)) g_noteRows.push_back(std::move(hit.summary));
+    g_noteRows = notes::searchCached(g_notesDir, g_noteCache, trimmed);
     for (int i = 0; i < (int)g_noteRows.size(); ++i) out.push_back({Row::Kind::Note, i});
 }
 
@@ -2600,7 +2764,10 @@ static void actionsMenu() {
             std::wstring title = g_noteRows[g_rows[i].index].displayTitle();
             std::wstring question = L"Move \"" + title + L"\" to the Recycle Bin?";
             if (MessageBoxW(g_wnd, question.c_str(), L"Tinycast", MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
-            if (notes::trashNote(g_notesDir, id)) refilter();
+            if (notes::trashNote(g_notesDir, id)) {
+                g_noteCache.clear();
+                refilter();
+            }
         },
         [](void*) { hide(); },
     });
@@ -2668,66 +2835,66 @@ static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
 static void paint(HDC dc, const RECT& rc) {
     FillRect(dc, &rc, g_bgBrush);
     if (g_rows.empty()) return;
-    HPEN line = CreatePen(PS_SOLID, 1, kSel);
-    HGDIOBJ oldPen = SelectObject(dc, line);
+    HGDIOBJ oldPen = SelectObject(dc, g_selPen);
     MoveToEx(dc, 0, S(kBar), nullptr);
     LineTo(dc, rc.right, S(kBar));
-    HBRUSH sel = CreateSolidBrush(kSel);
-    HPEN selPen = CreatePen(PS_SOLID, 1, kSel);
-    SelectObject(dc, g_rowFont);
+    HGDIOBJ oldBrush = SelectObject(dc, g_selBrush);
+    HGDIOBJ oldFont = SelectObject(dc, g_rowFont);
     SetBkMode(dc, TRANSPARENT);
-    HDC iconDc = CreateCompatibleDC(dc);
+    if (!g_iconDc) g_iconDc = CreateCompatibleDC(dc);
     RowView view;
     int visible = listview::visibleCount((int)g_rows.size(), kMaxRows);
     for (int i = 0; i < visible && g_scroll + i < (int)g_rows.size(); ++i) {
         int row = g_scroll + i;
         int top = S(kBar) + S(kPad) + i * S(kRow);
-        if (row == g_sel) {
-            SelectObject(dc, sel);
-            SelectObject(dc, selPen);
-            RoundRect(dc, S(kPad), top, rc.right - S(kPad), top + S(kRow), S(10), S(10));
-        }
+        if (row == g_sel) RoundRect(dc, S(kPad), top, rc.right - S(kPad), top + S(kRow), S(10), S(10));
         view.sub.clear();
         g_screens.back()->describe(g_rows[row], view);
         // The detail takes the width it needs, up to half the row, so the title keeps the rest.
-        RECT measure{0, 0, 0, 0};
-        DrawTextW(dc, view.detail.c_str(), -1, &measure, DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX);
-        int detailLeft = (std::max)(rc.right - S(20) - (int)measure.right, rc.right / 2);
+        int detailLeft = rc.right - S(20);
+        if (!view.detail.empty()) {
+            RECT measure{0, 0, 0, 0};
+            DrawTextW(dc, view.detail.c_str(), (int)view.detail.size(), &measure, DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX);
+            detailLeft = (std::max)(rc.right - S(20) - (int)measure.right, rc.right / 2);
+        }
         RECT name{S(56), top, detailLeft - S(12), top + S(kRow)}, kind{detailLeft, top, rc.right - S(20), top + S(kRow)};
         if (view.lead) {
             SetTextColor(dc, kSub);
             RECT equals{S(20), top, S(56), top + S(kRow)};
             DrawTextW(dc, view.lead, -1, &equals, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-        } else if (view.icon) {
+        } else if (view.icon && g_iconDc) {
             BITMAP bm;
             GetObjectW(view.icon, sizeof bm, &bm);
-            HGDIOBJ old = SelectObject(iconDc, view.icon);
+            HGDIOBJ old = SelectObject(g_iconDc, view.icon);
             BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-            AlphaBlend(dc, S(20), top + (S(kRow) - S(kIcon)) / 2, S(kIcon), S(kIcon), iconDc, 0, 0, bm.bmWidth,
+            AlphaBlend(dc, S(20), top + (S(kRow) - S(kIcon)) / 2, S(kIcon), S(kIcon), g_iconDc, 0, 0, bm.bmWidth,
                        bm.bmHeight, blend);
-            SelectObject(iconDc, old);
+            SelectObject(g_iconDc, old);
         }
         SetTextColor(dc, kText);
         if (view.sub.empty()) {
-            DrawTextW(dc, view.title.c_str(), -1, &name, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            DrawTextW(dc, view.title.c_str(), (int)view.title.size(), &name,
+                      DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
         } else {
             RECT titleRect{name.left, top + S(2), name.right, top + S(kRow) / 2 + S(2)};
             RECT subRect{name.left, top + S(kRow) / 2 - S(2), name.right, top + S(kRow)};
-            DrawTextW(dc, view.title.c_str(), -1, &titleRect, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            DrawTextW(dc, view.title.c_str(), (int)view.title.size(), &titleRect,
+                      DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
             SetTextColor(dc, kSub);
-            DrawTextW(dc, view.sub.c_str(), -1, &subRect, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            DrawTextW(dc, view.sub.c_str(), (int)view.sub.size(), &subRect,
+                      DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
             SetTextColor(dc, kText);
         }
-        SetTextColor(dc, kSub);
-        DrawTextW(dc, view.detail.c_str(), -1, &kind,
-                  DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX |
-                      (view.detail.find(L'\\') != std::wstring::npos ? DT_PATH_ELLIPSIS : DT_END_ELLIPSIS));
+        if (!view.detail.empty()) {
+            SetTextColor(dc, kSub);
+            DrawTextW(dc, view.detail.c_str(), (int)view.detail.size(), &kind,
+                      DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX |
+                          (view.detail.find(L'\\') != std::wstring::npos ? DT_PATH_ELLIPSIS : DT_END_ELLIPSIS));
+        }
     }
-    DeleteDC(iconDc);
+    SelectObject(dc, oldFont);
+    SelectObject(dc, oldBrush);
     SelectObject(dc, oldPen);
-    DeleteObject(line);
-    DeleteObject(selPen);
-    DeleteObject(sel);
 }
 
 // The registry is the only record, so Settings > Apps > Startup and this menu always agree.
@@ -3241,6 +3408,9 @@ static void applySettings() {
     g_layouts = layouts::load(g_layoutsPath);
     g_custom = customcommands::parseSection(settingSection(L"Commands"));
     if (!g_scriptsDir.empty()) customcommands::appendScripts(g_custom, g_scriptsDir);
+    g_customText.clear();
+    g_customText.reserve(g_custom.size());
+    for (const auto& c : g_custom) g_customText.push_back(match::text(c.name));
     g_cameraOn = camera::enabledFromSection(settingSection(L"Camera"));
     g_clipsOn = _wcsicmp(setting(L"clipboardHistory").c_str(), L"off") != 0;  // on unless switched off
     if (g_clipsOn != listening)
@@ -3268,6 +3438,9 @@ static void applySettings() {
                             _wcsicmp(extensionsSwitch, L"true") == 0;
         if (extensionsOn) g_extCommands = extensions::scanExtensions(g_extensionsDir);
     }
+    g_extCommandText.clear();
+    g_extCommandText.reserve(g_extCommands.size());
+    for (const auto& c : g_extCommands) g_extCommandText.push_back(match::text(c.name));
 
     UnregisterHotKey(g_wnd, kLauncherHotkey);
     UnregisterHotKey(g_wnd, kClipboardHotkey);
@@ -3546,7 +3719,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return FALSE;
     }
     case WM_TIMER:
-        if (w == kSaveTimer) saveClips();
+        if (w == kSaveTimer) saveClips(true);
         if (w == kRetryTimer) {
             KillTimer(h, kRetryTimer);
             captureClipboard();
@@ -3624,14 +3797,40 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_APPS_INDEXED: {
         auto apps = (std::vector<App>*)l;
-        g_apps = std::move(*apps);
+        bool changed = apps->size() != g_apps.size();
+        for (size_t i = 0; !changed && i < apps->size(); ++i)
+            if ((*apps)[i].id != g_apps[i].id || (*apps)[i].name != g_apps[i].name) changed = true;
+        if (changed) g_apps = std::move(*apps);
         delete apps;
         g_indexing = false;
-        if (IsWindowVisible(h)) refilter();
+        g_lastIndexedMs = GetTickCount64();
+        if (changed && IsWindowVisible(h) && !g_screens.empty() && g_screens.back() == &kAppsScreen) refilter();
         if (!g_pendingLink.empty()) {
             std::wstring link = std::move(g_pendingLink);
             g_pendingLink.clear();
             openLink(link);
+        }
+        return 0;
+    }
+    case WM_ICON_READY: {
+        auto* ready = (IconReady*)l;
+        if (ready) {
+            auto& pending = ready->isFile ? g_fileIconsPending : g_iconsPending;
+            pending.erase(ready->key);
+            uint64_t curGen = ready->isFile ? g_fileIconGen.load() : g_iconGen.load();
+            if (ready->generation == curGen) {
+                auto& cache = ready->isFile ? g_fileIcons : g_icons;
+                if (ready->isFile && cache.size() >= 64) {  // keep file icons from accumulating across searches
+                    for (auto& [k, b] : cache) if (b) DeleteObject(b);
+                    cache.clear();
+                }
+                if (auto it = cache.find(ready->key); it != cache.end() && it->second) DeleteObject(it->second);
+                cache[ready->key] = ready->bmp;
+                if (IsWindowVisible(h)) InvalidateRect(h, nullptr, FALSE);
+            } else if (ready->bmp) {
+                DeleteObject(ready->bmp);
+            }
+            delete ready;
         }
         return 0;
     }
@@ -3925,14 +4124,29 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         HDC dc = BeginPaint(h, &ps);
         RECT rc;
         GetClientRect(h, &rc);
-        HDC mem = CreateCompatibleDC(dc);
-        HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
-        HGDIOBJ old = SelectObject(mem, bmp);
-        paint(mem, rc);
-        BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, old);
-        DeleteObject(bmp);
-        DeleteDC(mem);
+        if (rc.right > 0 && rc.bottom > 0) {
+            if (!g_backDc) g_backDc = CreateCompatibleDC(dc);
+            if (g_backDc && (!g_backBmp || rc.right != g_backW || rc.bottom != g_backH)) {
+                if (g_backBmp) {
+                    if (g_backOld) SelectObject(g_backDc, g_backOld);
+                    DeleteObject(g_backBmp);
+                    g_backBmp = nullptr;
+                    g_backOld = nullptr;
+                }
+                g_backBmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+                if (g_backBmp) {
+                    g_backOld = SelectObject(g_backDc, g_backBmp);
+                    g_backW = rc.right;
+                    g_backH = rc.bottom;
+                }
+            }
+            if (g_backDc && g_backBmp) {
+                paint(g_backDc, rc);
+                BitBlt(dc, 0, 0, rc.right, rc.bottom, g_backDc, 0, 0, SRCCOPY);
+            } else {
+                paint(dc, rc);
+            }
+        }
         EndPaint(h, &ps);
         return 0;
     }
@@ -3955,6 +4169,11 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         saveClips();  // a copy from the last two seconds is still only in memory
         notesui::flush();
         clearMcp();
+        clearIcons();
+        releaseBackBuffer();
+        if (g_selBrush) DeleteObject(g_selBrush);
+        if (g_selPen) DeleteObject(g_selPen);
+        if (g_bgBrush) DeleteObject(g_bgBrush);
         trayIcon(NIM_DELETE);
         PostQuitMessage(0);
         return 0;
@@ -3991,7 +4210,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         g_clips.dir = g_clipsDir;
         g_snippetsPath = dir + L"\\snippets.ini";
         g_layoutsPath = dir + L"\\layouts.ini";
-        g_layouts = layouts::load(g_layoutsPath);
         if (GetFileAttributesW(g_layoutsPath.c_str()) == INVALID_FILE_ATTRIBUTES) layouts::save({}, g_layoutsPath);
         g_settingsPath = dir + L"\\settings.ini";
         g_updateCheckPath = dir + L"\\" + updates::kCheckFileName;
@@ -4135,6 +4353,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     }
 
     g_bgBrush = CreateSolidBrush(kBg);
+    g_selBrush = CreateSolidBrush(kSel);
+    g_selPen = CreatePen(PS_SOLID, 1, kSel);
     WNDCLASSW wc{};
     wc.lpfnWndProc = wndProc;
     wc.hInstance = inst;
@@ -4160,7 +4380,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     applySettings();
     if (startsAtLogin()) setStartAtLogin(true);  // follow the exe if it moved
     registerProtocol();
-    startIndexing();
+    startIndexing(true);
     if (!link.empty()) openLink(link);
 
     MSG msg;

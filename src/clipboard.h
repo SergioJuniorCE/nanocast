@@ -422,11 +422,47 @@ inline bool deleteImage(const std::wstring& dir, const std::wstring& hash) {
     return DeleteFileW(imagePath(dir, hash).c_str()) != 0;
 }
 
-inline bool contains(const std::wstring& hay, const std::wstring& query) {
-    if (query.empty()) return true;
+namespace detail {
+inline bool isSafeAscii(wchar_t c) {
+    return (c >= 0x20 && c < 0x80) || c == L'\t' || c == L'\r' || c == L'\n';
+}
+inline wchar_t asciiLower(wchar_t c) { return (c >= L'A' && c <= L'Z') ? (wchar_t)(c + 32) : c; }
+inline bool containsNls(const std::wstring& hay, const std::wstring& query) {
     return FindNLSStringEx(LOCALE_NAME_INVARIANT, FIND_FROMSTART | LINGUISTIC_IGNORECASE | LINGUISTIC_IGNOREDIACRITIC,
                            hay.c_str(), (int)hay.size(), query.c_str(), (int)query.size(), nullptr, nullptr,
                            nullptr, 0) >= 0;
+}
+}  // namespace detail
+
+inline bool contains(const std::wstring& hay, const std::wstring& query) {
+    if (query.empty()) return true;
+    // Fast ASCII path avoids slow Windows NLS collation on plain-ASCII clipboard text; any non-ASCII falls back to NLS.
+    const size_t qLen = query.size();
+    wchar_t qStack[256];
+    std::wstring qHeap;
+    wchar_t* qLow = qLen <= 256 ? qStack : (qHeap.resize(qLen), qHeap.data());
+    for (size_t i = 0; i < qLen; ++i) {
+        if (!detail::isSafeAscii(query[i])) return detail::containsNls(hay, query);
+        qLow[i] = detail::asciiLower(query[i]);
+    }
+    const size_t hLen = hay.size();
+    const wchar_t* h = hay.data();
+    const wchar_t q0 = qLow[0];
+    const wchar_t q0Up = (q0 >= L'a' && q0 <= L'z') ? (wchar_t)(q0 - 32) : q0;
+    for (size_t i = 0; i < hLen; ++i) {
+        wchar_t c = h[i];
+        if (!detail::isSafeAscii(c)) return detail::containsNls(hay, query);
+        if ((c == q0 || c == q0Up) && i + qLen <= hLen) {
+            size_t k = 1;
+            for (; k < qLen; ++k) {
+                wchar_t hc = h[i + k];
+                if (!detail::isSafeAscii(hc)) return detail::containsNls(hay, query);
+                if (detail::asciiLower(hc) != qLow[k]) break;
+            }
+            if (k == qLen) return true;
+        }
+    }
+    return false;
 }
 
 inline bool matches(const Entry& e, const std::wstring& query) {

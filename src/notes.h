@@ -1138,26 +1138,30 @@ inline std::optional<long long> scoreNote(const Query& query, const Summary& sum
     if (query.empty()) return std::nullopt;
     long long titleScore = 0;
     int titleMatches = 0;
-    std::wstring foldedSource;
-    bool sourceReady = false;
+    match::SearchText titleText = match::text(summary.displayTitle());
+    match::SearchText bodyText;
+    bool bodyReady = false;
     for (auto& term : query.terms) {
         auto termText = match::text(term);
-        auto o = match::match(termText, match::text(summary.displayTitle()));
-        if (o && match::accepts(*o, (int)termText.units.size())) {
+        int qLen = (int)termText.units.size();
+        int qLetters = match::countLetters(termText.units);
+        auto o = match::matchView(termText.units, qLetters, titleText.units, titleText.humps.data(),
+                                  titleText.humps.size());
+        if (o && match::accepts(*o, qLen)) {
             ++titleMatches;
             titleScore += o->exact ? 100000 : (std::min)((long long)o->score * 100, 500000LL);
             continue;
         }
         if (!source) return std::nullopt;
-        if (!sourceReady) {
-            foldedSource = match::normalized(*source);
-            sourceReady = true;
+        if (!bodyReady) {
+            bodyText = match::text(*source);
+            bodyReady = true;
         }
-        std::wstring foldedTerm = match::normalized(term);
-        if (foldedTerm.empty() || foldedSource.find(foldedTerm) == std::wstring::npos) {
+        if (termText.units.empty() || bodyText.units.find(termText.units) == std::wstring::npos) {
             // Upstream scans the body for a substring; a fuzzy hit on the body still counts as a body match.
-            auto bodyMatch = match::match(termText, match::text(*source));
-            if (!bodyMatch || !match::accepts(*bodyMatch, (int)termText.units.size())) return std::nullopt;
+            auto bodyMatch = match::matchView(termText.units, qLetters, bodyText.units, bodyText.humps.data(),
+                                              bodyText.humps.size());
+            if (!bodyMatch || !match::accepts(*bodyMatch, qLen)) return std::nullopt;
         }
     }
     long long band = titleMatches == (int)query.terms.size() ? 2000000 : titleMatches > 0 ? 1000000 : 0;
@@ -1168,6 +1172,119 @@ struct SearchResult {
     Summary summary;
     long long score = 0;
 };
+
+// Session-scoped cache kept only while the Notes screen is open, so typing does not re-read every note from disk.
+struct CachedNote {
+    Summary summary;
+    match::SearchText titleText;
+    std::wstring foldedTitle;
+    bool bodyLoaded = false;
+    bool bodyOk = false;
+    match::SearchText bodyText;
+};
+
+struct SearchCache {
+    bool loaded = false;
+    std::vector<CachedNote> notes;
+
+    void clear() {
+        loaded = false;
+        std::vector<CachedNote>().swap(notes);
+    }
+
+    void ensureLoaded(const std::wstring& dir) {
+        if (loaded) return;
+        loaded = true;
+        auto summaries = list(dir);
+        notes.reserve(summaries.size());
+        for (auto& s : summaries) {
+            CachedNote cn;
+            std::wstring display = s.displayTitle();
+            cn.titleText = match::text(display);
+            cn.foldedTitle = cn.titleText.units;
+            cn.summary = std::move(s);
+            notes.push_back(std::move(cn));
+        }
+    }
+};
+
+inline std::vector<Summary> searchCached(const std::wstring& dir, SearchCache& cache, const std::wstring& rawQuery,
+                                         size_t limit = 200) {
+    cache.ensureLoaded(dir);
+    Query query = makeQuery(rawQuery);
+    std::vector<Summary> out;
+    if (query.empty()) {
+        out.reserve(cache.notes.size());
+        for (const auto& cn : cache.notes) out.push_back(cn.summary);
+        return out;
+    }
+    if (limit == 0) return out;
+    struct PreparedTerm {
+        match::SearchText text;
+        int len = 0, letters = 0;
+    };
+    std::vector<PreparedTerm> terms;
+    terms.reserve(query.terms.size());
+    for (const auto& term : query.terms) {
+        auto t = match::text(term);
+        int len = (int)t.units.size();
+        int letters = match::countLetters(t.units);
+        terms.push_back({std::move(t), len, letters});
+    }
+    struct Hit {
+        size_t index;
+        long long score;
+    };
+    std::vector<Hit> hits;
+    for (size_t i = 0; i < cache.notes.size(); ++i) {
+        CachedNote& cn = cache.notes[i];
+        long long titleScore = 0;
+        int titleMatches = 0;
+        bool matched = true;
+        for (const auto& term : terms) {
+            auto o = match::matchView(term.text.units, term.letters, cn.titleText.units, cn.titleText.humps.data(),
+                                      cn.titleText.humps.size());
+            if (o && match::accepts(*o, term.len)) {
+                ++titleMatches;
+                titleScore += o->exact ? 100000 : (std::min)((long long)o->score * 100, 500000LL);
+                continue;
+            }
+            if (!cn.bodyLoaded) {
+                cn.bodyLoaded = true;
+                if (auto text = readNote(dir, cn.summary.id)) {
+                    cn.bodyText = match::text(*text);
+                    cn.bodyOk = true;
+                }
+            }
+            if (!cn.bodyOk) {
+                matched = false;
+                break;
+            }
+            if (term.text.units.empty() || cn.bodyText.units.find(term.text.units) == std::wstring::npos) {
+                auto bodyMatch = match::matchView(term.text.units, term.letters, cn.bodyText.units,
+                                                  cn.bodyText.humps.data(), cn.bodyText.humps.size());
+                if (!bodyMatch || !match::accepts(*bodyMatch, term.len)) {
+                    matched = false;
+                    break;
+                }
+            }
+        }
+        if (!matched) continue;
+        long long band = titleMatches == (int)terms.size() ? 2000000 : titleMatches > 0 ? 1000000 : 0;
+        hits.push_back({i, band + titleScore});
+    }
+    std::sort(hits.begin(), hits.end(), [&](const Hit& a, const Hit& b) {
+        if (a.score != b.score) return a.score > b.score;
+        const CachedNote& na = cache.notes[a.index];
+        const CachedNote& nb = cache.notes[b.index];
+        if (na.summary.modified != nb.summary.modified) return na.summary.modified > nb.summary.modified;
+        return na.foldedTitle < nb.foldedTitle;
+    });
+    if (hits.size() > limit) hits.resize(limit);
+    out.reserve(hits.size());
+    for (const auto& h : hits) out.push_back(cache.notes[h.index].summary);
+    return out;
+}
 
 inline std::vector<SearchResult> search(const std::wstring& dir, const std::wstring& rawQuery, size_t limit = 200) {
     std::vector<SearchResult> results;

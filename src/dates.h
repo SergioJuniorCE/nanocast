@@ -21,6 +21,7 @@
 #include <ctime>
 #include <cwchar>
 #include <cwctype>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -526,10 +527,8 @@ inline bool zoneAliasEndsWith(const std::wstring& foldedWord) {
         while (a && *a) {
             const wchar_t* end = a;
             while (*end && *end != L'|') ++end;
-            std::wstring alias(a, (size_t)(end - a));
-            if (alias.size() > suffix.size() &&
-                alias.compare(alias.size() - suffix.size(), suffix.size(), suffix) == 0)
-                return true;
+            std::wstring_view alias(a, (size_t)(end - a));
+            if (alias.size() > suffix.size() && alias.ends_with(suffix)) return true;
             a = *end ? end + 1 : end;
         }
     }
@@ -554,12 +553,33 @@ inline std::wstring labelForKey(const std::wstring& key) {
 
 // The real Windows time zone database (EnumDynamicTimeZoneInformation + the dynamic conversion calls).
 class WindowsTimeZones final : public TimeZones {
+    // shortcut: caches up to 32 Windows time zone records for the process lifetime; clear on WM_TIMECHANGE if live OS TZ updates matter.
     static bool findInfo(const std::wstring& key, DYNAMIC_TIME_ZONE_INFORMATION& info) {
+        DYNAMIC_TIME_ZONE_INFORMATION local{};
+        if (GetDynamicTimeZoneInformation(&local) != TIME_ZONE_ID_INVALID &&
+            _wcsicmp(local.TimeZoneKeyName, key.c_str()) == 0) {
+            info = local;
+            return true;
+        }
+        static std::mutex mu;
+        static std::vector<DYNAMIC_TIME_ZONE_INFORMATION> cache;
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            for (const auto& entry : cache) {
+                if (_wcsicmp(entry.TimeZoneKeyName, key.c_str()) == 0) {
+                    info = entry;
+                    return true;
+                }
+            }
+        }
         for (DWORD i = 0;; ++i) {
             DYNAMIC_TIME_ZONE_INFORMATION candidate{};
             if (EnumDynamicTimeZoneInformation(i, &candidate) != ERROR_SUCCESS) return false;
             if (_wcsicmp(candidate.TimeZoneKeyName, key.c_str()) == 0) {
                 info = candidate;
+                std::lock_guard<std::mutex> lock(mu);
+                if (cache.size() >= 32) cache.erase(cache.begin());
+                cache.push_back(candidate);
                 return true;
             }
         }
@@ -874,21 +894,13 @@ inline std::optional<Date> holidayDate(const std::wstring& name, int year) {
 }
 
 inline bool isHolidaySignalWord(const std::wstring& word) {
-    static const wchar_t* excluded[] = {L"of", L"day", L"start", L"end", L"new", L"year", L"years", L"eve",
-                                        L"good", L"holy", L"saint", L"sunday", L"friday", L"saturday",
-                                        L"monday", L"festival", L"al", L"ul"};
-    for (const wchar_t* e : excluded)
-        if (word == e) return false;
-    for (const auto& h : kHolidays) {
-        std::wstring name = h.name;
-        size_t i = 0;
-        while (i < name.size()) {
-            while (i < name.size() && isBlank(name[i])) ++i;
-            size_t start = i;
-            while (i < name.size() && !isBlank(name[i])) ++i;
-            if (i > start && word == name.substr(start, i - start)) return true;
-        }
-    }
+    // Distinct non-excluded words from kHolidays; avoids splitting every holiday name per keystroke.
+    static constexpr const wchar_t* kSignals[] = {
+        L"christmas", L"xmas", L"boxing", L"nye", L"halloween",
+        L"valentines", L"valentine", L"orthodox", L"easter", L"pascha",
+    };
+    for (const wchar_t* s : kSignals)
+        if (word == s) return true;
     return false;
 }
 
@@ -2385,9 +2397,17 @@ inline std::optional<calc::Result> evaluateDateFacts(const std::wstring& raw, co
     static const wchar_t* starters = L"wdabchmsWDABCHMS";
     if (!raw.empty() && !std::wcschr(starters, raw[0])) return std::nullopt;
     const std::wstring query = joinWords(wordsOf(lowerText(raw)));
-    auto nowLocal = zones.toLocal(ctx.now, zone);
-    if (!nowLocal) return std::nullopt;
-    const Date today = dateOf(*nowLocal);
+    // Resolve local time lazily so ordinary two-word app queries skip time-zone lookups.
+    std::optional<Civil> nowLocal;
+    Date today{};
+    auto ensureNow = [&]() -> bool {
+        if (!nowLocal) {
+            nowLocal = zones.toLocal(ctx.now, zone);
+            if (!nowLocal) return false;
+            today = dateOf(*nowLocal);
+        }
+        return true;
+    };
 
     auto formatCard = [&](double value, const std::wstring& suffix) {
         std::wstring text = numberWithSuffix(value, suffix);
@@ -2403,6 +2423,7 @@ inline std::optional<calc::Result> evaluateDateFacts(const std::wstring& raw, co
                 bool remaining = words[at] == L"left" || words[at] == L"remaining";
                 if (remaining) ++at;
                 if (at + 1 < words.size() && words[at] == L"in") {
+                    if (!ensureNow()) return std::nullopt;
                     const std::wstring phrase = joinWords(words, at + 1, words.size(), L" ");
                     std::optional<Date> start, end;
                     if (phrase == L"the year" || phrase == L"this year" || phrase == L"year") {
@@ -2486,6 +2507,7 @@ inline std::optional<calc::Result> evaluateDateFacts(const std::wstring& raw, co
     if (query.starts_with(L"week ")) {
         auto words = wordsOf(query);
         if (words.size() == 2 || words.size() == 3) {
+            if (!ensureNow()) return std::nullopt;
             int week = 0, year = weekYearOf(today);
             if (parseIntFull(words[1], week) && week >= 1 && week <= 53 &&
                 (words.size() == 2 || (parseIntFull(words[2], year) && year >= 1 && year <= 9999))) {
@@ -2517,14 +2539,15 @@ inline std::optional<calc::Result> evaluateDateFacts(const std::wstring& raw, co
     int fact = -1;
     size_t phraseLength = 0;
     for (const auto& p : phrases) {
-        const std::wstring phrase = p.phrase;
-        if (query == phrase || query.starts_with(phrase + L" ")) {
+        const std::wstring_view phrase = p.phrase;
+        if (query == phrase || (query.size() > phrase.size() && query.starts_with(phrase) && query[phrase.size()] == L' ')) {
             fact = p.fact;
             phraseLength = phrase.size();
             break;
         }
     }
     if (fact < 0) return std::nullopt;
+    if (!ensureNow()) return std::nullopt;
     std::wstring rest = trim(query.substr(phraseLength));
     if (fact != 2) {
         for (const wchar_t* lead : {L"of ", L"for ", L"on "}) {
