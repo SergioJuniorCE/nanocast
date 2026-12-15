@@ -82,7 +82,13 @@ inline long long daysFromCivil(int y, unsigned m, unsigned d) {
     return era * 146097 + (long long)doe - 719468;
 }
 
-// Upstream's JSONEncoder uses ISO-8601 without fractional seconds.
+// SettingsBackup slices (settings, quicklinks, custom commands, window management) use a plain
+// JSONEncoder/JSONDecoder upstream, so their Dates are seconds since 2001-01-01T00:00:00Z.
+// Manifest, clipboard items and learning use BackupBundle's ISO-8601 coder instead.
+constexpr double kAppleReferenceEpoch = 978307200.0;
+inline double appleReferenceTime(double epoch) { return epoch - kAppleReferenceEpoch; }
+
+// Upstream's BackupBundle JSONEncoder uses ISO-8601 without fractional seconds.
 inline std::string isoTime(double epoch) {
     long long secs = (long long)std::floor(epoch);
     long long days = secs >= 0 ? secs / 86400 : -((-secs + 86399) / 86400);
@@ -163,6 +169,12 @@ struct Json {
         j.integer = n;
         j.number = (double)n;
         j.isInteger = true;
+        return j;
+    }
+    static Json numberValue(double n) {
+        Json j;
+        j.kind = Kind::Number;
+        j.number = n;
         return j;
     }
     static Json stringValue(std::string s) {
@@ -1207,6 +1219,7 @@ inline ArchiveResult decodeArchive(const uint8_t* data, size_t size, Bundle& out
                 break;
             case 'S':
                 if (!need(8)) return error = "truncated field", ArchiveResult::Damaged;
+                if (key == "MTM") mtime = (int64_t)le64(data + p);
                 p += 8;
                 break;
             case 'T':
@@ -1845,7 +1858,7 @@ inline bool buildBundle(const Model& model, const std::string& appVersion, doubl
         std::string id = uuidFor("quicklink:", name);
         quicklinkIds[name] = id;
         Json q = emptyObject();
-        q.object["createdAt"] = Json::stringValue(isoTime(now));
+        q.object["createdAt"] = Json::numberValue(appleReferenceTime(now));
         q.object["id"] = Json::stringValue(id);
         q.object["isEnabled"] = Json::booleanValue(true);
         q.object["link"] = wideJson(target);
@@ -2047,9 +2060,12 @@ inline bool buildBundle(const Model& model, const std::string& appVersion, doubl
         int written = 0;
         for (auto& note : model.notes) {
             std::string name = utf8(note.name);
-            if (!safeArchivePath(name, false) || name.size() < 4 || name.find('/') != std::string::npos ||
+            if (name.size() < 4 || name.find('/') != std::string::npos ||
                 _stricmp(name.c_str() + name.size() - 3, ".md") != 0)
                 continue;
+            // Upstream's documents(in:extension:) compares pathExtension == "md" case-sensitively.
+            name.replace(name.size() - 3, 3, ".md");
+            if (!safeArchivePath(name, false)) continue;
             bundle["notes/" + name] = BundleFile{note.data, note.mtime};
             ++written;
         }

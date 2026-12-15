@@ -83,6 +83,18 @@ static std::vector<uint8_t> hexBytes(const char* hex) {
     return out;
 }
 
+static bool isUuidString(const std::string& s) {
+    if (s.size() != 36) return false;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (s[i] != '-') return false;
+        } else if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 int main() {
     // Time helpers: round-trip ISO-8601 without relying on local time state.
     assert(isoTime(1700000000) == "2023-11-14T22:13:20Z");
@@ -374,6 +386,227 @@ int main() {
         assert(again.clipboard == 0 && again.snippets == 0 && again.notes == 2);
     }
 
+    // Export output checked field-by-field against the upstream Swift Codable shapes and date strategies.
+    {
+        const double t0 = 1700000000.5;
+        const double refEpoch = 978307200.0;  // 2001-01-01T00:00:00Z, Foundation's deferred Date epoch
+        Model m;
+        m.hotkey = L"Ctrl+Shift+Space";
+        m.clipboardHotkey = L"Alt+Shift+V";
+        m.clipboardHistory = false;
+        m.aliases = {{L"vs", L"Visual Studio Code"}};
+        m.favorites = {L"Calculator"};
+        m.quicklinks = {{L"Search", L"https://example.com/?q={query}"}};
+        m.commands = {{L"Say", L"!cmd.exe /d /c echo {query}", L"command:Say"}};
+        m.hotkeys = {{L"Ctrl+Alt+G", L"quicklink:Search"},
+                     {L"Ctrl+Alt+S", L"command:Say"},
+                     {L"Ctrl+Alt+L", L"tinycast:lock-screen"},
+                     {L"Ctrl+Alt+W", L"tinycast:window-left-half"},
+                     {L"Ctrl+Alt+T", L"Windows Terminal"}};
+        m.snippets = {{L"Meeting Notes", L"!sig", L"Line 1\nLine 2"}};
+        m.notes = {{L"Upper.MD", "upper note", 1700000000}, {L"Hello.md", "# Hello", 1700000001}};
+        m.ranking[L"server:index"] = ranking::Visit{t0 + 1000, t0, {L"term"}};
+        auto png = testPng(2, 3, "shape");
+        std::wstring hash = clip::hashBytes(png.data(), png.size());
+        m.images[hash] = png;
+        clip::Entry te;
+        te.kind = clip::Kind::Text;
+        te.text = L"one\ntwo";
+        te.copiedAt = t0;
+        clip::Entry ie;
+        ie.kind = clip::Kind::Image;
+        ie.hash = hash;
+        ie.width = 2;
+        ie.height = 3;
+        ie.bytes = (UINT32)png.size();
+        ie.copiedAt = t0 + 1;
+        ie.pinnedAt = t0 + 2;
+        clip::Entry fe;
+        fe.kind = clip::Kind::Files;
+        fe.paths = {L"C:\\Temp\\f.txt"};
+        fe.copiedAt = t0 + 3;
+        m.clips.entries = {te, ie, fe};
+        Bundle b;
+        ExportSummary sum;
+        assert(buildBundle(m, "0.1.1", t0, b, sum));
+
+        // BackupManifest: format Int 2, appVersion String, createdAt ISO-8601 String, counts [String: Int].
+        auto manifest = parseJson(b["manifest.json"].data);
+        assert(manifest && manifest->kind == Json::Kind::Object && manifest->object.size() == 4);
+        assert(manifest->get("format")->kind == Json::Kind::Number && manifest->get("format")->i() == 2);
+        assert(manifest->get("appVersion")->str() && *manifest->get("appVersion")->str() == "0.1.1");
+        assert(manifest->get("createdAt")->str() && parseIsoTime(*manifest->get("createdAt")->str()));
+        assert(manifest->get("counts")->kind == Json::Kind::Object);
+        for (auto* key : {"configuration", "clipboard", "snippets", "notes", "quicklinks", "customCommands",
+                          "windowManagement", "learning"}) {
+            const Json* count = manifest->get("counts")->get(key);
+            assert(count && count->kind == Json::Kind::Number);
+        }
+        assert(manifest->get("counts")->get("notes")->i() == 2);
+
+        auto checkCombo = [&](const Json* binding) {
+            assert(binding && binding->kind == Json::Kind::Object && binding->object.size() == 1);
+            const Json* combo = binding->get("combo");
+            assert(combo && combo->kind == Json::Kind::Object);
+            const Json* zero = combo->get("_0");
+            assert(zero && zero->kind == Json::Kind::Object && zero->object.size() == 2);
+            assert(zero->get("carbonKeyCode") && zero->get("carbonKeyCode")->kind == Json::Kind::Number);
+            assert(zero->get("carbonModifiers") && zero->get("carbonModifiers")->kind == Json::Kind::Number);
+        };
+
+        // SettingsBackup slice: all optional in Swift, with HotKeyBinding.combo {"combo":{"_0":...}}.
+        auto settings = parseJson(b["settings.json"].data);
+        assert(settings && settings->kind == Json::Kind::Object);
+        for (auto* key : {"favoriteApps", "hiddenLauncherItems", "hiddenLauncherKinds", "hotkeys",
+                          "launcherAliases", "pinnedEmoji", "settings"})
+            assert(settings->get(key));
+        assert(settings->get("favoriteApps")->kind == Json::Kind::Array);
+        assert(settings->get("hiddenLauncherItems")->kind == Json::Kind::Array);
+        assert(settings->get("hiddenLauncherKinds")->kind == Json::Kind::Array);
+        assert(settings->get("pinnedEmoji")->kind == Json::Kind::Array);
+        assert(settings->get("launcherAliases")->get("vs") &&
+               settings->get("launcherAliases")->get("vs")->str() &&
+               *settings->get("launcherAliases")->get("vs")->str() == "Visual Studio Code");
+        const Json* clipFlag = settings->get("settings")->get("clipboardEnabled");
+        assert(clipFlag && clipFlag->kind == Json::Kind::Bool && !clipFlag->b());
+        const Json* hk = settings->get("hotkeys");
+        assert(hk && hk->kind == Json::Kind::Object);
+        checkCombo(hk->get("togglePalette"));
+        checkCombo(hk->get("apps")->get("Windows Terminal"));
+        checkCombo(hk->get("commands")->get("command:clipboard-history"));
+        checkCombo(hk->get("systemActions")->get("lock-screen"));
+        checkCombo(hk->get("windowCommands")->get("left-half"));
+
+        // Quicklink: SettingsBackup uses plain JSONEncoder/JSONDecoder, so DateTime is a reference-date
+        // Double (seconds since 2001-01-01), not an ISO-8601 string.
+        auto ql = parseJson(b["quicklinks.json"].data);
+        assert(ql && ql->kind == Json::Kind::Object);
+        assert(ql->get("hotkeys")->get("quicklinks")->kind == Json::Kind::Object);
+        assert(ql->get("quicklinks")->kind == Json::Kind::Array && ql->get("quicklinks")->array.size() == 1);
+        const Json& q = ql->get("quicklinks")->array[0];
+        const Json* created = q.get("createdAt");
+        assert(created && created->kind == Json::Kind::Number);
+        assert(std::fabs(created->number - (t0 - refEpoch)) < 1e-6);
+        const Json* qid = q.get("id");
+        assert(qid && qid->str() && isUuidString(*qid->str()));
+        assert(q.get("name") && q.get("name")->str() && *q.get("name")->str() == "Search");
+        assert(q.get("link") && q.get("link")->str() &&
+               *q.get("link")->str() == "https://example.com/?q={query}");
+        assert(q.get("isEnabled") && q.get("isEnabled")->kind == Json::Kind::Bool && q.get("isEnabled")->b());
+        assert(q.get("showsInRootSearch") && q.get("showsInRootSearch")->kind == Json::Kind::Bool &&
+               q.get("showsInRootSearch")->b());
+        const Json* qHotkeys = ql->get("hotkeys")->get("quicklinks");
+        assert(qHotkeys->object.size() == 1);
+        checkCombo(qHotkeys->get(*qid->str()));
+
+        // CustomCommand: required id UUID, name, command; optional flags and arguments.
+        auto cc = parseJson(b["custom-commands.json"].data);
+        assert(cc && cc->kind == Json::Kind::Object);
+        assert(cc->get("customCommands")->kind == Json::Kind::Array &&
+               cc->get("customCommands")->array.size() == 1);
+        const Json& cmd = cc->get("customCommands")->array[0];
+        const Json* cid = cmd.get("id");
+        assert(cid && cid->str() && isUuidString(*cid->str()));
+        assert(cmd.get("name")->str() && *cmd.get("name")->str() == "Say");
+        assert(cmd.get("command")->str() && *cmd.get("command")->str() == "cmd.exe /d /c echo {query}");
+        assert(cmd.get("arguments") && cmd.get("arguments")->kind == Json::Kind::Array &&
+               cmd.get("arguments")->array.empty());
+        for (auto* key : {"isEnabled", "loadsShellEnvironment", "requiresConfirmation", "showsConfirmation",
+                          "showsInRootSearch", "showsOutput"})
+            assert(cmd.get(key) && cmd.get(key)->kind == Json::Kind::Bool);
+        assert(cmd.get("showsOutput")->b());
+        const Json* cHotkeys = cc->get("hotkeys")->get("customCommands");
+        assert(cHotkeys && cHotkeys->object.size() == 1);
+        checkCombo(cHotkeys->get(*cid->str()));
+
+        // Window management slice: empty arrays and HotkeyBackup object.
+        auto wm = parseJson(b["window-management.json"].data);
+        assert(wm && wm->kind == Json::Kind::Object && wm->object.size() == 4);
+        for (auto* key : {"customWindowSizes", "windowLayouts", "windowRooms"})
+            assert(wm->get(key)->kind == Json::Kind::Array && wm->get(key)->array.empty());
+        assert(wm->get("hotkeys")->kind == Json::Kind::Object && wm->get("hotkeys")->object.empty());
+
+        // BackupClipboardItem lines: compact JSONL, ISO-8601 dates, only the Codable keys.
+        const std::string& clipLines = b["clipboard/items.jsonl"].data;
+        assert(std::count(clipLines.begin(), clipLines.end(), '\n') == 3);
+        size_t at = 0;
+        int linesSeen = 0;
+        while (at < clipLines.size()) {
+            size_t end = clipLines.find('\n', at);
+            auto line = parseJson(clipLines.substr(at, end - at));
+            at = end + 1;
+            assert(line && line->kind == Json::Kind::Object);
+            const Json* kind = line->get("kind");
+            assert(kind && kind->str() &&
+                   (*kind->str() == "text" || *kind->str() == "image" || *kind->str() == "file"));
+            const Json* createdAt = line->get("createdAt");
+            assert(createdAt && createdAt->str() && parseIsoTime(*createdAt->str()));
+            for (auto& [key, value] : line->object) {
+                (void)value;
+                assert(key == "kind" || key == "createdAt" || key == "pinnedAt" || key == "text" ||
+                       key == "imageName");
+            }
+            if (*kind->str() == "image") {
+                assert(line->get("imageName") && line->get("imageName")->str());
+                assert(b.count("clipboard/images/" + *line->get("imageName")->str()));
+                const Json* pinned = line->get("pinnedAt");
+                assert(pinned && pinned->str() && parseIsoTime(*pinned->str()));
+            } else {
+                assert(line->get("text") && line->get("text")->str());
+                assert(!line->get("imageName"));
+            }
+            ++linesSeen;
+        }
+        assert(linesSeen == 3);
+
+        // LauncherVisit: anchor/openedAt ISO-8601 strings, searchTerms [String]. Emoji/calculator arrays.
+        auto rk = parseJson(b["learning/ranking.json"].data);
+        assert(rk && rk->kind == Json::Kind::Object);
+        const Json* visit = rk->get("server:index");
+        assert(visit && visit->kind == Json::Kind::Object && visit->object.size() == 3);
+        assert(visit->get("anchor")->str() && parseIsoTime(*visit->get("anchor")->str()));
+        assert(visit->get("openedAt")->str() && parseIsoTime(*visit->get("openedAt")->str()));
+        assert(visit->get("searchTerms")->kind == Json::Kind::Array &&
+               visit->get("searchTerms")->array[0].str() &&
+               *visit->get("searchTerms")->array[0].str() == "term");
+        assert(parseJson(b["learning/emoji.json"].data)->kind == Json::Kind::Array);
+        assert(parseJson(b["learning/calculator.json"].data)->kind == Json::Kind::Array);
+
+        // Snippets use upstream's Markdown serializer; notes get a lowercase .md extension for Mac's reader.
+        assert(b.count("snippets/meeting-notes.md"));
+        assert(b["snippets/meeting-notes.md"].data ==
+               "---\nname: \"Meeting Notes\"\nkeyword: \"!sig\"\nenabled: true\nshow_confirmation: false\n---\n"
+               "Line 1\nLine 2");
+        assert(b.count("notes/Upper.md") && !b.count("notes/Upper.MD"));
+        assert(b.count("notes/Hello.md") && b["notes/Hello.md"].mtime == 1700000001);
+
+        // An 8-byte timespec (subtype 'S') for MTM is still read as the note's mtime.
+        std::string raw;
+        raw.append("AA01", 4);
+        putLe(raw, 0, 2);
+        raw.append("TYP", 3);
+        raw += '1';
+        raw += 'F';
+        raw.append("PAT", 3);
+        raw += 'P';
+        putLe(raw, 4, 2);
+        raw += "a.md";
+        raw.append("DAT", 3);
+        raw += 'A';
+        putLe(raw, 2, 2);
+        raw.append("MTM", 3);
+        raw += 'S';
+        putLe(raw, 1700000000, 8);
+        uint16_t rawSize = (uint16_t)raw.size();
+        raw[4] = (char)(rawSize & 0xFF);
+        raw[5] = (char)(rawSize >> 8);
+        raw += "hi";
+        Bundle mtmBundle;
+        assert(decodeArchive((const uint8_t*)raw.data(), raw.size(), mtmBundle, error) == ArchiveResult::Ok);
+        assert(mtmBundle.count("a.md") && mtmBundle["a.md"].data == "hi" &&
+               mtmBundle["a.md"].mtime == 1700000000);
+    }
+
     // Hand-built fixture in the exact upstream schema (as a Mac Tinycast would write it).
     {
         Bundle b;
@@ -381,7 +614,7 @@ int main() {
             "{\n  \"appVersion\": \"1.2.3\",\n  \"counts\": {\n    \"clipboard\": 2,\n    \"configuration\": 1,\n"
             "    \"customCommands\": 1,\n    \"learning\": 1,\n    \"notes\": 1,\n    \"quicklinks\": 1,\n"
             "    \"snippets\": 1,\n    \"windowManagement\": 0\n  },\n  \"createdAt\": \"2023-11-14T22:13:20Z\",\n"
-            "  \"format\": 2\n}\n",
+            "  \"format\": 2,\n  \"futureField\": true\n}\n",
             0};
         b["settings.json"] = BundleFile{
             "{\n  \"favoriteApps\": [\"com.apple.Safari\", \"Calculator\"],\n"
@@ -400,15 +633,16 @@ int main() {
         b["quicklinks.json"] = BundleFile{
             "{\n  \"hotkeys\": {\"quicklinks\": {\"" + quickId + "\": {\"combo\": {\"_0\": {\"carbonKeyCode\": 3, "
             "\"carbonModifiers\": 4096}}}}},\n"
-            "  \"quicklinks\": [{\"createdAt\": \"2023-01-02T03:04:05Z\", \"id\": \"" + quickId + "\", "
+            "  \"quicklinks\": [{\"createdAt\": 694321445, \"id\": \"" + quickId + "\", "
             "\"isEnabled\": true, \"link\": \"https://example.com/?q={query}\", \"name\": \"Example\", "
-            "\"showsInRootSearch\": true}]\n}\n",
+            "\"pinnedAt\": 694321445, \"showsInRootSearch\": true, \"futureField\": {\"x\": 1}}]\n}\n",
             0};
         const std::string cmdId = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
         b["custom-commands.json"] = BundleFile{
             "{\n  \"customCommands\": [{\"arguments\": [], \"command\": \"echo hi\", \"id\": \"" + cmdId + "\", "
             "\"isEnabled\": true, \"loadsShellEnvironment\": false, \"name\": \"Hi\", \"requiresConfirmation\": "
-            "false, \"showsConfirmation\": false, \"showsInRootSearch\": true, \"showsOutput\": true}],\n"
+            "false, \"showsConfirmation\": false, \"showsInRootSearch\": true, \"showsOutput\": true, "
+            "\"futureField\": 7}],\n"
             "  \"hotkeys\": {\"customCommands\": {\"" + cmdId + "\": {\"combo\": {\"_0\": {\"carbonKeyCode\": 17, "
             "\"carbonModifiers\": 4096}}}}}\n}\n",
             0};
@@ -427,7 +661,7 @@ int main() {
         b["notes/Hello.md"] = BundleFile{"# Hello\nbody", 1700000000};
         b["learning/ranking.json"] = BundleFile{
             "{\n  \"server:index\": {\n    \"anchor\": \"2023-11-15T00:00:00Z\",\n    \"openedAt\": "
-            "\"2023-11-14T22:13:20Z\",\n    \"searchTerms\": [\"term\"]\n  }\n}\n",
+            "\"2023-11-14T22:13:20Z\",\n    \"searchTerms\": [\"term\"],\n    \"futureField\": true\n  }\n}\n",
             0};
         b["learning/emoji.json"] = BundleFile{"[]", 0};
         b["learning/calculator.json"] = BundleFile{"[]", 0};
@@ -490,6 +724,50 @@ int main() {
         Model wrongModel;
         applyPatch(wrongModel, wrong, wrongSummary, 1700000000);
         assert(wrongModel.commands.empty() && wrongModel.quicklinks.empty() && wrongModel.hotkeys.empty());
+    }
+
+    // Old Windows exports wrote quicklinks.createdAt as ISO-8601; import still accepts them,
+    // and unknown archive files are ignored.
+    {
+        Bundle b;
+        b["manifest.json"] = BundleFile{
+            "{\"format\":2,\"appVersion\":\"0.1.0\",\"createdAt\":\"2023-11-14T22:13:20Z\","
+            "\"counts\":{\"configuration\":0,\"quicklinks\":1,\"customCommands\":0}}", 0};
+        b["quicklinks.json"] = BundleFile{
+            "{\"hotkeys\":{\"quicklinks\":{}},\"quicklinks\":[{\"createdAt\":\"2023-11-14T22:13:20Z\","
+            "\"id\":\"11111111-2222-3333-8444-555555555555\",\"isEnabled\":true,"
+            "\"link\":\"https://example.com\",\"name\":\"Old\",\"showsInRootSearch\":true}]}", 0};
+        b["future.json"] = BundleFile{"{\"unknown\":true}", 0};
+        b["clipboard/images/ignored.txt"] = BundleFile{"x", 0};
+        ModelPatch patch;
+        ImportSummary summary;
+        assert(parseBundle(b, patch, summary, error));
+        assert(patch.quicklinks && patch.quicklinks->size() == 1 && (*patch.quicklinks)[0].first == L"Old" &&
+               (*patch.quicklinks)[0].second == L"https://example.com");
+    }
+
+    // Mac-shaped minimal files: absent optional fields fall back to the upstream defaults and
+    // unknown keys/archive entries are ignored.
+    {
+        Bundle b;
+        b["manifest.json"] = BundleFile{
+            "{\"appVersion\":\"1\",\"counts\":{\"configuration\":1,\"quicklinks\":1,\"customCommands\":1},"
+            "\"createdAt\":\"2023-11-14T22:13:20Z\",\"format\":2,\"futureField\":1}", 0};
+        b["settings.json"] = BundleFile{
+            "{\"futureTopLevel\":{\"nested\":[1,2,3]},\"settings\":{\"clipboardEnabled\":true,"
+            "\"futureSetting\":\"x\"}}", 0};
+        b["quicklinks.json"] = BundleFile{
+            "{\"quicklinks\":[{\"name\":\"Min\",\"link\":\"https://example.com\",\"futureField\":null}]}", 0};
+        b["custom-commands.json"] = BundleFile{
+            "{\"customCommands\":[{\"id\":\"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\",\"name\":\"Hi\","
+            "\"command\":\"echo hi\",\"futureField\":true}]}", 0};
+        ModelPatch patch;
+        ImportSummary summary;
+        assert(parseBundle(b, patch, summary, error));
+        assert(patch.clipboardHistory && *patch.clipboardHistory);
+        assert(patch.quicklinks && patch.quicklinks->size() == 1 &&
+               (*patch.quicklinks)[0].first == L"Min" && (*patch.quicklinks)[0].second == L"https://example.com");
+        assert(patch.commands && patch.commands->size() == 1 && (*patch.commands)[0].line == L"echo hi");
     }
 
     // Manifest version must match exactly; unreadable manifests are rejected.
