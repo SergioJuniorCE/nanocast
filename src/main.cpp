@@ -47,6 +47,7 @@
 #include "dictationworker.h"
 #include "dictationui.h"
 #include "hotkey.h"
+#include "fallbacks.h"
 #include "gridview.h"
 #include "gridtile.h"
 #include "idletrim.h"
@@ -514,6 +515,8 @@ struct QuicklinkItem {
     match::SearchText text;
 };
 static std::vector<QuicklinkItem> g_quicklinks;  // [Quicklinks]
+static std::vector<fallbacks::Entry> g_fallbackEntries;  // [Fallbacks] items, resolved on settings load
+static std::wstring g_fallbackSection;  // current "Use ... with..." header; rows point at its buffer
 static std::vector<customcommands::Entry> g_custom;  // [Commands] and %APPDATA%\Tinycast\scripts
 static std::vector<match::SearchText> g_customText;
 static std::vector<windowsizes::Preset> g_windowSizes;  // [WindowSizes]
@@ -1247,6 +1250,16 @@ static void pushScreen(const Screen* screen) {
     g_direct = false;
     g_screens.push_back(screen);
     enterScreen(screen);
+}
+
+// Fallback rows open a screen with the typed text already filtering it.
+static void pushScreenWithQuery(const Screen* screen, const std::wstring& query) {
+    pushScreen(screen);
+    g_switchingScreen = true;
+    SetWindowTextW(g_edit, query.c_str());
+    SendMessageW(g_edit, EM_SETSEL, (WPARAM)query.size(), (LPARAM)query.size());
+    g_switchingScreen = false;
+    refilter();
 }
 
 static void show(const Screen* screen, bool direct) {
@@ -2188,7 +2201,21 @@ static void appsCompute(const std::wstring& trimmed, const match::SearchText& qu
     else
         std::sort(scored.begin(), scored.end(), less);
     for (int i = 0; i < (int)scored.size() && i < kMaxAppRows; ++i) out.push_back(scored[i].row);
-    if (g_aiOn && !trimmed.empty()) out.push_back({Row::Kind::QuickAI, -1, trimmed});
+    g_fallbackSection = fallbacks::sectionTitle(trimmed);
+    auto commandRowIndex = [](const wchar_t* id) {
+        for (int i = 0; i < (int)std::size(kCommands); ++i)
+            if (kCommands[i].id == id) return i;
+        return 0;  // unreachable: both fallback commands are built in
+    };
+    fallbacks::appendRows(out, g_fallbackEntries, [&](const fallbacks::Entry& entry) {
+        const wchar_t* section = g_fallbackSection.c_str();
+        if (entry.kind == fallbacks::Kind::QuickAI) return Row{Row::Kind::QuickAI, -1, trimmed, section};
+        if (entry.kind == fallbacks::Kind::Snippets)
+            return Row{Row::Kind::Command, commandRowIndex(fallbacks::kSnippetsId), trimmed, section};
+        if (entry.kind == fallbacks::Kind::Files)
+            return Row{Row::Kind::Command, commandRowIndex(fallbacks::kFilesId), trimmed, section};
+        return Row{Row::Kind::Quicklink, entry.quicklink, trimmed, section};
+    });
 }
 
 static void appsDescribe(const Row& row, RowView& view) {
@@ -2209,6 +2236,7 @@ static void appsDescribe(const Row& row, RowView& view) {
     case Row::Kind::Command: {
         const Command& command = kCommands[row.index];
         view.title = command.name;
+        if (!row.argument.empty()) view.sub = singleLine(row.argument);
         view.detail = quickNeedsAi(command.id) ? L"Needs AI (set up AI chat)" : L"Command";
         break;
     }
@@ -2219,6 +2247,7 @@ static void appsDescribe(const Row& row, RowView& view) {
     case Row::Kind::Quicklink:
         view.title = g_quicklinks[row.index].name;
         view.detail = L"Quicklink";
+        if (!row.argument.empty()) view.sub = singleLine(row.argument);
         break;
     case Row::Kind::Custom:
         view.title = g_custom[row.index].name;
@@ -2376,8 +2405,10 @@ static void appsActivate(const Row& row, bool) {
     case Row::Kind::Command:
         if (quickNeedsAi(kCommands[row.index].id)) break;
         recordVisit(kCommands[row.index].id);
-        if (kCommands[row.index].screen) pushScreen(kCommands[row.index].screen);
-        else runCommand(kCommands[row.index]);
+        if (kCommands[row.index].screen) {
+            if (row.argument.empty()) pushScreen(kCommands[row.index].screen);
+            else pushScreenWithQuery(kCommands[row.index].screen, row.argument);
+        } else runCommand(kCommands[row.index]);
         break;
     case Row::Kind::ExtensionCommand:
         recordVisit(g_extCommands[row.index].id);
@@ -5268,6 +5299,10 @@ static void applySettings() {
     g_quicklinks.clear();
     for (auto& [name, target] : quicklinks::parse(settingSection(L"Quicklinks")))
         g_quicklinks.push_back({name, target, L"quicklink:" + name, match::text(name)});
+    std::vector<fallbacks::Quicklink> fallbackLinks;
+    fallbackLinks.reserve(g_quicklinks.size());
+    for (const QuicklinkItem& q : g_quicklinks) fallbackLinks.push_back({q.id, quicklinks::hasQuery(q.target)});
+    g_fallbackEntries = fallbacks::resolve(sectionSetting(L"Fallbacks", L"items"), g_aiOn, fallbackLinks);
     g_layouts = layouts::load(g_layoutsPath);
     g_rooms = rooms::loadRooms(g_roomsPath);
     if (!g_currentRoom.empty() && rooms::findByName(g_rooms, g_currentRoom) < 0) g_currentRoom.clear();
@@ -6388,6 +6423,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
                   "[Quicklinks]\n"
                   "; Search Google=https://www.google.com/search?q={query}\n"
                   "; Notes=C:\\Users\\me\\Notes\n"
+                  "\n"
+                  "; Rows shown after search results that run with the typed text, in this order.\n"
+                  "; items is a comma list of command IDs; empty uses the defaults: Ask Quick AI when AI is\n"
+                  "; on, Search Snippets, Search Files, then quicklinks that use {query}.\n"
+                  "[Fallbacks]\n"
+                  "; items=tinycast:quick-ai, tinycast:snippets, tinycast:files, quicklink:Search Google\n"
                   "\n"
                   "; AI is off by default. API keys are never stored here: run Set AI API Key from the\n"
                   "; launcher, which saves them encrypted with Windows DPAPI in ai-keys.bin beside this file.\n"
