@@ -305,6 +305,8 @@ struct WindowRow : windowlist::Item {
     bool iconTried = false;
 };
 static std::vector<WindowRow> g_windows;  // snapshot per open
+static bool g_windowsLoaded;
+static std::unordered_map<std::wstring, std::wstring> g_fileDescCache;
 static std::vector<layouts::Layout> g_layouts;
 static layouts::Layout g_layoutDraft;
 struct PendingLayoutWindow {
@@ -393,6 +395,9 @@ static std::mutex g_iconMu;
 static std::deque<IconRequest> g_iconQueue;
 static bool g_iconWorkerRunning = false;
 static std::atomic_bool g_indexing;
+static ULONGLONG g_lastIndexedMs;
+static std::mutex g_clipSaveMu;
+static std::atomic<uint64_t> g_clipSaveGen{0};
 struct FileQueryDone {
     uint64_t generation;
     std::vector<filesearch::Hit> hits;
@@ -496,7 +501,10 @@ static std::vector<App>* indexApps() {
     return apps;
 }
 
-static void startIndexing() {
+constexpr ULONGLONG kReindexIntervalMs = 30000;
+
+static void startIndexing(bool force = false) {
+    if (!force && g_lastIndexedMs && GetTickCount64() - g_lastIndexedMs < kReindexIntervalMs) return;
     if (g_indexing.exchange(true)) return;
     std::thread([] {
         auto apps = indexApps();
@@ -736,6 +744,7 @@ static void enterScreen(const Screen* screen) {
         clearFileIcons();
     }
     clearMenuSnapshot();
+    clearWindowSnapshot();
     if (screen != &kCalendarScreen) cancelCalendar();
     if (screen != &kExtensionScreen) g_ext.close();
     if (screen != &kNotesScreen) std::vector<notes::Summary>().swap(g_noteRows);
@@ -867,10 +876,26 @@ static void saveClipsSoon() {
     SetTimer(g_wnd, kSaveTimer, 2000, nullptr);  // one write for a burst of copies
 }
 
-static void saveClips() {
+static void saveClips(bool async = false) {
     KillTimer(g_wnd, kSaveTimer);
-    if (g_clipsDirty && !g_clipsPath.empty()) clip::save(g_clips, g_clipsPath);
+    if (!g_clipsDirty || g_clipsPath.empty()) {
+        g_clipsDirty = false;
+        return;
+    }
     g_clipsDirty = false;
+    uint64_t gen = g_clipSaveGen.fetch_add(1) + 1;
+    std::vector<BYTE> plain = clip::serialize(g_clips);
+    std::wstring path = g_clipsPath;
+    auto writeNow = [plain = std::move(plain), path = std::move(path), gen]() mutable {
+        std::lock_guard<std::mutex> lock(g_clipSaveMu);
+        if (gen == g_clipSaveGen.load()) {
+            std::vector<BYTE> enc;
+            if (clip::protectData(plain, enc)) clip::writeBytesAtomic(path, enc.data(), enc.size());
+        }
+        if (!plain.empty()) SecureZeroMemory(plain.data(), plain.size());
+    };
+    if (async) std::thread(std::move(writeNow)).detach();
+    else writeNow();
 }
 
 // Records the clipboard's files, text or image, unless an app marked it as private or it is Tinycast's own write.
@@ -1707,7 +1732,10 @@ static std::wstring exeStem(const std::wstring& path) {
     return path.substr(start, dot - start);
 }
 
+// shortcut: caches up to 64 exe file descriptions for the process lifetime; clear if an exe is upgraded in place.
 static std::wstring fileDescription(const std::wstring& path) {
+    if (auto it = g_fileDescCache.find(path); it != g_fileDescCache.end()) return it->second;
+    std::wstring result;
     DWORD unused = 0;
     DWORD bytes = GetFileVersionInfoSizeW(path.c_str(), &unused);
     if (bytes) {
@@ -1723,11 +1751,14 @@ static std::wstring fileDescription(const std::wstring& path) {
                 wchar_t* desc = nullptr;
                 UINT descLen = 0;
                 if (VerQueryValueW(data.data(), key, (void**)&desc, &descLen) && descLen && desc[0])
-                    return desc;
+                    result = desc;
             }
         }
     }
-    return exeStem(path);
+    if (result.empty()) result = exeStem(path);
+    if (g_fileDescCache.size() >= 64) g_fileDescCache.clear();
+    g_fileDescCache[path] = result;
+    return result;
 }
 
 static std::wstring processName(DWORD pid) {
@@ -1787,11 +1818,13 @@ static void clearWindowSnapshot() {
     for (auto& w : g_windows)
         if (w.icon) DeleteObject(w.icon);
     std::vector<WindowRow>().swap(g_windows);  // release the buffer too, not just its contents
+    g_windowsLoaded = false;
 }
 
 static void refreshWindows() {
     clearWindowSnapshot();
     EnumWindows(collectWindow, (LPARAM)&g_windows);
+    g_windowsLoaded = true;
 }
 
 static HBITMAP bitmapFromIcon(HICON icon) {
@@ -1847,8 +1880,8 @@ static void emojiActivate(const Row& row, bool alternate) {
     pasteText(emoji::at(i).glyph, alternate);
 }
 
-static void windowCompute(const std::wstring& trimmed, const match::SearchText& query, std::vector<Row>& out) {
-    if (trimmed.empty()) refreshWindows();  // one sweep per open; EnumWindows order is the recency order
+static void windowCompute(const std::wstring&, const match::SearchText& query, std::vector<Row>& out) {
+    if (!g_windowsLoaded) refreshWindows();  // one sweep per open; EnumWindows order is the recency order
     auto found = windowlist::search(g_windows, query);
     out.reserve(out.size() + found.size());
     for (int i : found) out.push_back({Row::Kind::Window, i});
@@ -3686,7 +3719,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return FALSE;
     }
     case WM_TIMER:
-        if (w == kSaveTimer) saveClips();
+        if (w == kSaveTimer) saveClips(true);
         if (w == kRetryTimer) {
             KillTimer(h, kRetryTimer);
             captureClipboard();
@@ -3764,10 +3797,14 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_APPS_INDEXED: {
         auto apps = (std::vector<App>*)l;
-        g_apps = std::move(*apps);
+        bool changed = apps->size() != g_apps.size();
+        for (size_t i = 0; !changed && i < apps->size(); ++i)
+            if ((*apps)[i].id != g_apps[i].id || (*apps)[i].name != g_apps[i].name) changed = true;
+        if (changed) g_apps = std::move(*apps);
         delete apps;
         g_indexing = false;
-        if (IsWindowVisible(h)) refilter();
+        g_lastIndexedMs = GetTickCount64();
+        if (changed && IsWindowVisible(h) && !g_screens.empty() && g_screens.back() == &kAppsScreen) refilter();
         if (!g_pendingLink.empty()) {
             std::wstring link = std::move(g_pendingLink);
             g_pendingLink.clear();
@@ -4173,7 +4210,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         g_clips.dir = g_clipsDir;
         g_snippetsPath = dir + L"\\snippets.ini";
         g_layoutsPath = dir + L"\\layouts.ini";
-        g_layouts = layouts::load(g_layoutsPath);
         if (GetFileAttributesW(g_layoutsPath.c_str()) == INVALID_FILE_ATTRIBUTES) layouts::save({}, g_layoutsPath);
         g_settingsPath = dir + L"\\settings.ini";
         g_updateCheckPath = dir + L"\\" + updates::kCheckFileName;
@@ -4344,7 +4380,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     applySettings();
     if (startsAtLogin()) setStartAtLogin(true);  // follow the exe if it moved
     registerProtocol();
-    startIndexing();
+    startIndexing(true);
     if (!link.empty()) openLink(link);
 
     MSG msg;
