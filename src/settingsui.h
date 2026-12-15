@@ -590,7 +590,8 @@ inline void createControls(State* state) {
     state->all.push_back(state->pageBg);
 
     const DWORD editStyle = WS_TABSTOP | ES_AUTOHSCROLL;
-    const DWORD captureStyle = WS_TABSTOP | ES_AUTOHSCROLL | ES_READONLY;
+    // Not ES_READONLY: read-only edits hide the cue banner; captureProc blocks typing instead.
+    const DWORD captureStyle = WS_TABSTOP | ES_AUTOHSCROLL;
     const DWORD checkStyle = WS_TABSTOP | BS_AUTOCHECKBOX;
     const DWORD buttonStyle = WS_TABSTOP | BS_PUSHBUTTON;
 
@@ -688,6 +689,11 @@ inline void createControls(State* state) {
         }
     for (HWND child : {state->hotkey, state->clipHotkey, state->uninstallKey})
         if (child) SetWindowSubclass(child, captureProc, 0, 0);
+    // What an empty field means, matching applySettings in main.cpp.
+    if (state->hotkey)
+        SendMessageW(state->hotkey, EM_SETCUEBANNER, TRUE, (LPARAM)L"Alt+Space (or Ctrl+Alt+Space if taken)");
+    if (state->clipHotkey) SendMessageW(state->clipHotkey, EM_SETCUEBANNER, TRUE, (LPARAM)L"None");
+    if (state->uninstallKey) SendMessageW(state->uninstallKey, EM_SETCUEBANNER, TRUE, (LPARAM)L"Off");
 }
 
 inline bool ensureWindow() {
