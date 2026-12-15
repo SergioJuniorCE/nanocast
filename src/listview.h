@@ -1,6 +1,7 @@
 // Pure scroll arithmetic for a fixed-height list that shows at most `page` rows at a time.
 #pragma once
 #include <algorithm>
+#include <type_traits>
 #include <vector>
 
 namespace listview {
@@ -73,26 +74,34 @@ struct Slot {
     bool header;
 };
 
+// A fixed row height, or a callable giving each row's height (the calculator's answer card is taller).
+template <typename RowHeight>
+inline int heightOf(const RowHeight& rowHeight, int row) {
+    if constexpr (std::is_invocable_v<const RowHeight&, int>) return rowHeight(row);
+    else return rowHeight;
+}
+
 // Lays out the visible slice with a section header before the first visible row
 // and before any row whose group differs from the row above it. Returns the
 // number of slots written (up to capacity) and sets height to the total height.
-template <typename SameGroup>
-inline int layoutSlots(int scroll, int count, int page, int rowHeight, int headerHeight, int startY,
+template <typename RowHeight, typename SameGroup>
+inline int layoutSlots(int scroll, int count, int page, RowHeight rowHeight, int headerHeight, int startY,
                        SameGroup sameGroup, Slot* out, int capacity, int& height) {
     height = 0;
-    if (rowHeight <= 0 || headerHeight < 0) return 0;
+    if (headerHeight < 0) return 0;
     int y = startY, written = 0;
     int visible = visibleCount(count, page);
     for (int i = 0; i < visible && scroll + i < count; ++i) {
-        int row = scroll + i;
+        int row = scroll + i, rowH = heightOf(rowHeight, row);
+        if (rowH <= 0) return 0;
         if (i == 0 || !sameGroup(row - 1, row)) {
             if (out && written < capacity) out[written] = {row, y, headerHeight, true};
             if (written < capacity) ++written;
             y += headerHeight;
         }
-        if (out && written < capacity) out[written] = {row, y, rowHeight, false};
+        if (out && written < capacity) out[written] = {row, y, rowH, false};
         if (written < capacity) ++written;
-        y += rowHeight;
+        y += rowH;
     }
     height = y - startY;
     return written;
