@@ -99,6 +99,6 @@ Done (see above), each off by default. Left over:
 ## Suggested next
 
 1. Try everything on a real desktop: paste targets, keyword expansion, Ctrl+K menus, notes, menu search, calendar, backup, AI with a real key and MCP tools, dictation, camera, sync between two PCs, the MSI install/upgrade/uninstall.
-2. [v0.1.1](https://github.com/SergioJuniorCE/tinycast-win/releases/tag/v0.1.1) is out (zip + MSI). Next: the first winget submission, then code signing (SmartScreen warns on unsigned downloads).
+2. [v0.1.1](https://github.com/SergioJuniorCE/tinycast-win/releases/tag/v0.1.1) is out (zip + MSI). `installer/winget/` is updated to v0.1.1 and passes `winget validate`; next is sending the first winget submission, then adding a code-signing certificate through the optional `SIGN_PFX_BASE64` / `SIGN_PFX_PASSWORD` secrets in `release.yml` (SmartScreen warns on unsigned downloads).
 3. Try popular Raycast store extensions against the new API (fetch, timers, Detail, Form, navigation, Grid).
 5. Re-measure a real session after the memory fixes (icons, WIC DLLs, heap and buffers freed on hide). Long clipboard text now lives in encrypted blobs (256-char preview in memory).
