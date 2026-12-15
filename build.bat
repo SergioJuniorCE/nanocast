@@ -36,6 +36,8 @@ cl %FLAGS% /Fe:build\clipboard_test.exe tests\clipboard_test.cpp || exit /b 1
 build\clipboard_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\listview_test.exe tests\listview_test.cpp || exit /b 1
 build\listview_test.exe || exit /b 1
+cl %FLAGS% /Fe:build\grid_test.exe tests\grid_test.cpp || exit /b 1
+build\grid_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\actions_test.exe tests\actions_test.cpp || exit /b 1
 build\actions_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\filesearch_test.exe tests\filesearch_test.cpp || exit /b 1
