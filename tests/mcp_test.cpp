@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <string>
 #include <vector>
+#include "../src/ai.h"
 #include "../src/mcp.h"
 
 using namespace mcp;
@@ -204,6 +205,14 @@ int main() {
     assert(enabledFromSection(std::wstring(L"other=0\0enabled=1", 17)));
     assert(enabledFromSection(std::wstring(L" enabled = ON \0", 14)));
     assert(!enabledFromSection(L"enabled=false"));
+    // Per-server chat tool opt-in is separate from [MCP] enabled and off by default.
+    assert(!serverToolsEnabled(L"", "fake"));
+    assert(!serverToolsEnabled(L"enabled=1", "fake"));
+    assert(serverToolsEnabled(L"tools.fake=1", "fake"));
+    assert(!serverToolsEnabled(L"tools.fake=0", "fake"));
+    assert(!serverToolsEnabled(L"tools.other=1", "fake"));
+    assert(serverToolsEnabled(L" tools.fake = on ", "fake"));
+    assert(toolsSettingKey("fake") == L"tools.fake");
 
     // Real stdio round trip against the fake server built next to this test.
     wchar_t selfPath[MAX_PATH] = L"";
@@ -256,6 +265,59 @@ int main() {
     assert(manager.callTool(0, "echo", "{\"text\":\"x\"}", out, error) && out.content == "echo: x");
     manager.disconnectAll();
     assert(!manager.connected(0));
+
+    // Chat tool loop pieces against the fake server: offer its tools, decode a streamed call,
+    // run it, and send the result back in both providers' request shapes.
+    Client chatClient(server);
+    assert(chatClient.connect(error));
+    auto offered = chatClient.listTools(error);
+    std::vector<ai::Tool> definitions;
+    for (const auto& t : offered)
+        definitions.push_back({ai::toWide("mcp__fake__" + t.name), ai::toWide(t.description), t.inputSchema});
+    ai::Request firstRequest;
+    firstRequest.model = L"fake-model";
+    firstRequest.tools = definitions;
+    ai::Message userMessage;
+    userMessage.role = L"user";
+    userMessage.text = L"run echo";
+    firstRequest.messages.push_back(userMessage);
+    std::string firstBody = ai::requestBody(ai::Provider::OpenAICompatible, firstRequest);
+    assert(firstBody.find("\"tools\"") != std::string::npos);
+    assert(firstBody.find("\"mcp__fake__echo\"") != std::string::npos);
+    ai::Decoder decoder(ai::Provider::OpenAICompatible);
+    std::vector<std::wstring> deltas;
+    std::wstring decodeError;
+    const std::string stream =
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\","
+        "\"function\":{\"name\":\"mcp__fake__echo\",\"arguments\":\"{\\\"text\\\":\\\"hi\\\"}\"}}]}}]}\n\n"
+        "data: [DONE]\n\n";
+    assert(decoder.feed(stream, deltas, decodeError) && decodeError.empty() && decoder.isTerminal());
+    auto decoded = decoder.toolCalls();
+    assert(decoded.size() == 1 && decoded[0].name == L"mcp__fake__echo");
+    mcp::ToolOutput toolOut;
+    assert(chatClient.callTool("echo", decoded[0].argumentsJson, toolOut, error));
+    assert(!toolOut.isError && toolOut.content == "echo: hi");
+    ai::Request followUp;
+    followUp.model = L"fake-model";
+    followUp.tools = definitions;
+    followUp.messages.push_back(userMessage);
+    ai::Message assistantTurn;
+    assistantTurn.role = L"assistant";
+    assistantTurn.toolCalls.push_back({decoded[0].id, decoded[0].name, decoded[0].argumentsJson});
+    followUp.messages.push_back(assistantTurn);
+    ai::Message toolTurn;
+    toolTurn.role = L"tool";
+    toolTurn.text = ai::toWide(toolOut.content);
+    toolTurn.toolCallId = decoded[0].id;
+    followUp.messages.push_back(toolTurn);
+    std::string followOpenAi = ai::requestBody(ai::Provider::OpenAICompatible, followUp);
+    assert(followOpenAi.find("\"tool_call_id\":\"call_1\"") != std::string::npos);
+    assert(followOpenAi.find("\"content\":\"echo: hi\"") != std::string::npos);
+    std::string followAnthropic = ai::requestBody(ai::Provider::Anthropic, followUp);
+    assert(followAnthropic.find("\"type\":\"tool_use\"") != std::string::npos);
+    assert(followAnthropic.find("\"type\":\"tool_result\"") != std::string::npos);
+    assert(followAnthropic.find("\"content\":\"echo: hi\"") != std::string::npos);
+    chatClient.disconnect();
 
     // Bad command fails cleanly and leaves no connection behind.
     Server missing = server;

@@ -91,6 +91,29 @@ static void testStorage() {
     auto again = loadConversation(dir, c.id);
     assert(again && again->messages.back().text == c.messages.back().text);
 
+    // Tool calls and tool results survive saving and loading.
+    Conversation withTools;
+    withTools.id = newId();
+    withTools.title = L"Tools";
+    withTools.created = withTools.updated = 400;
+    Message assistant{L"assistant", L"Checking", L"complete"};
+    assistant.toolCalls = {{L"call_1", L"echo", L"{\"text\":\"hi\"}"}};
+    Message result{L"tool", L"echo: hi", L"complete"};
+    result.toolCallId = L"call_1";
+    result.toolName = L"echo";
+    result.toolError = true;
+    withTools.messages = {{L"user", L"run", L"complete"}, assistant, result};
+    assert(saveConversation(dir, withTools));
+    auto loadedTools = loadConversation(dir, withTools.id);
+    assert(loadedTools && loadedTools->messages.size() == 3);
+    assert(loadedTools->messages[1].toolCalls.size() == 1);
+    assert(loadedTools->messages[1].toolCalls[0].id == L"call_1" &&
+           loadedTools->messages[1].toolCalls[0].name == L"echo" &&
+           loadedTools->messages[1].toolCalls[0].arguments == L"{\"text\":\"hi\"}");
+    assert(loadedTools->messages[2].role == L"tool" && loadedTools->messages[2].toolCallId == L"call_1" &&
+           loadedTools->messages[2].toolName == L"echo" && loadedTools->messages[2].toolError);
+    assert(deleteConversation(dir, withTools.id));
+
     assert(!loadConversation(dir, L"../bad"));
     assert(!loadConversation(dir, newId()));  // missing file
     assert(parseConversation("{not json}") == std::nullopt);
@@ -102,6 +125,13 @@ static void testStorage() {
     assert(deleteConversation(dir, c.id));
     assert(listConversations(dir).empty());
     RemoveDirectoryW(dir.c_str());
+}
+
+static void testCompactPreview() {
+    assert(compactPreview(L"  a\n\n b\tc  ", 20) == L"a b c");
+    assert(compactPreview(L"abcdef", 6) == L"abcdef");
+    assert(compactPreview(L"abcdef", 4) == L"abc\u2026");
+    assert(compactPreview(L"   ", 5).empty());
 }
 
 static void testMarkdownSpans() {
@@ -161,6 +191,7 @@ static void testMarkdownSpans() {
 int main() {
     testTitlesAndIds();
     testStorage();
+    testCompactPreview();
     testMarkdownSpans();
     std::printf("aichat tests passed\n");
     return 0;

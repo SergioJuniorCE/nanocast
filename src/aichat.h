@@ -15,10 +15,18 @@
 
 namespace aichat {
 
+struct ToolCall {
+    std::wstring id, name, arguments;
+};
+
 struct Message {
-    std::wstring role;   // "user" or "assistant"
+    std::wstring role;   // "user", "assistant" or "tool"
     std::wstring text;
     std::wstring state;  // "complete", "streaming" or "failed"
+    std::vector<ToolCall> toolCalls;  // assistant tool calls
+    std::wstring toolCallId;          // tool result: id of the call it answers
+    std::wstring toolName;            // tool result: display name
+    bool toolError = false;
 };
 
 struct Conversation {
@@ -137,6 +145,20 @@ inline std::string conversationJson(const Conversation& c) {
         item.object["role"] = backup::Json::stringValue(toUtf8(m.role));
         item.object["text"] = backup::Json::stringValue(toUtf8(m.text));
         item.object["state"] = backup::Json::stringValue(toUtf8(m.state));
+        if (!m.toolCalls.empty()) {
+            backup::Json calls = backup::Json::arrayValue();
+            for (const auto& call : m.toolCalls) {
+                backup::Json entry = backup::Json::objectValue();
+                entry.object["id"] = backup::Json::stringValue(toUtf8(call.id));
+                entry.object["name"] = backup::Json::stringValue(toUtf8(call.name));
+                entry.object["arguments"] = backup::Json::stringValue(toUtf8(call.arguments));
+                calls.array.push_back(std::move(entry));
+            }
+            item.object["toolCalls"] = std::move(calls);
+        }
+        if (!m.toolCallId.empty()) item.object["toolCallId"] = backup::Json::stringValue(toUtf8(m.toolCallId));
+        if (!m.toolName.empty()) item.object["toolName"] = backup::Json::stringValue(toUtf8(m.toolName));
+        if (m.toolError) item.object["toolError"] = backup::Json::booleanValue(true);
         messages.array.push_back(std::move(item));
     }
     root.object["messages"] = std::move(messages);
@@ -168,9 +190,25 @@ inline std::optional<Conversation> parseConversation(const std::string& text) {
         if (!role || !role->str() || !msgText || !msgText->str()) return std::nullopt;
         Message m;
         m.role = toWide(*role->str());
-        if (m.role != L"user" && m.role != L"assistant") return std::nullopt;
+        if (m.role != L"user" && m.role != L"assistant" && m.role != L"tool") return std::nullopt;
         m.text = toWide(*msgText->str());
         m.state = state && state->str() ? toWide(*state->str()) : L"complete";
+        if (const auto* calls = item.get("toolCalls")) {
+            if (calls->kind != backup::Json::Kind::Array) return std::nullopt;
+            for (const auto& entry : calls->array) {
+                if (entry.kind != backup::Json::Kind::Object) return std::nullopt;
+                const auto* callId = entry.get("id");
+                const auto* name = entry.get("name");
+                const auto* args = entry.get("arguments");
+                if (!callId || !callId->str() || !name || !name->str() || !args || !args->str())
+                    return std::nullopt;
+                m.toolCalls.push_back({toWide(*callId->str()), toWide(*name->str()), toWide(*args->str())});
+            }
+        }
+        if (const auto* callId = item.get("toolCallId"); callId && callId->str()) m.toolCallId = toWide(*callId->str());
+        if (const auto* name = item.get("toolName"); name && name->str()) m.toolName = toWide(*name->str());
+        if (const auto* err = item.get("toolError"); err && err->kind == backup::Json::Kind::Bool)
+            m.toolError = err->boolean;
         c.messages.push_back(std::move(m));
     }
     return c;
@@ -251,6 +289,23 @@ inline std::vector<Conversation> listConversations(const std::wstring& dir) {
 inline bool deleteConversation(const std::wstring& dir, const std::wstring& id) {
     if (!validId(id)) return false;
     return DeleteFileW(chatPath(dir, id).c_str()) != 0 || GetLastError() == ERROR_FILE_NOT_FOUND;
+}
+
+// One-line transcript preview: whitespace folded, long text cut with an ellipsis.
+inline std::wstring compactPreview(const std::wstring& text, size_t maxChars) {
+    std::wstring folded;
+    bool space = false;
+    for (wchar_t c : trim(text)) {
+        if (iswspace(c)) {
+            space = !folded.empty();
+            continue;
+        }
+        if (space) folded += L' ';
+        space = false;
+        folded += c;
+    }
+    if (folded.size() > maxChars) return folded.substr(0, maxChars > 0 ? maxChars - 1 : 0) + L"\u2026";
+    return folded;
 }
 
 // ---- Markdown styling spans ----------------------------------------------

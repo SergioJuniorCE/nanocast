@@ -708,7 +708,7 @@ inline bool settingEnabled(std::wstring_view value) {
 }
 
 // settings.ini section as GetPrivateProfileSectionW returns it: NUL-separated "key=value" lines.
-inline bool enabledFromSection(const std::wstring& section) {
+inline bool keyEnabledInSection(const std::wstring& section, const std::wstring& wanted) {
     size_t start = 0;
     while (start < section.size()) {
         size_t end = section.find(L'\0', start);
@@ -721,10 +721,23 @@ inline bool enabledFromSection(const std::wstring& section) {
         size_t a = key.find_first_not_of(L" \t");
         size_t b = key.find_last_not_of(L" \t");
         if (a == std::wstring::npos) continue;
-        if (_wcsicmp(key.substr(a, b - a + 1).c_str(), L"enabled") == 0)
+        if (_wcsicmp(key.substr(a, b - a + 1).c_str(), wanted.c_str()) == 0)
             return settingEnabled(std::wstring_view(line).substr(eq + 1));
     }
     return false;
+}
+
+inline bool enabledFromSection(const std::wstring& section) {
+    return keyEnabledInSection(section, L"enabled");
+}
+
+// Per-server opt-in for offering a server's tools to AI chat: [MCP] tools.<slug>=1 (off by default).
+inline std::wstring toolsSettingKey(const std::string& slug) {
+    return L"tools." + toWide(slug);
+}
+
+inline bool serverToolsEnabled(const std::wstring& section, const std::string& slug) {
+    return keyEnabledInSection(section, toolsSettingKey(slug));
 }
 
 namespace detail {
