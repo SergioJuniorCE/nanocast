@@ -452,6 +452,7 @@ static std::wstring g_extensionsDir, g_extensionDataDir;
 static std::wstring g_updateCheckPath, g_updateDir, g_updateNotified;
 static std::atomic_bool g_updateBusy{false};
 static bool g_checkUpdates, g_restartAfterExit;
+static std::wstring g_pendingMsiPath;
 static hotkey::Hotkey g_uninstallKey{0, VK_DELETE};  // [General] uninstallKey; vk 0 turns it off
 static std::wstring g_dictationLanguage;
 static std::shared_ptr<dictationsource::Session> g_dictationSession;
@@ -3242,6 +3243,27 @@ static std::wstring linkArgument() {
     return result;
 }
 
+static bool quitRequested() {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    bool found = false;
+    for (int i = 1; argv && i < argc; ++i)
+        if (_wcsicmp(argv[i], L"--quit") == 0) {
+            found = true;
+            break;
+        }
+    if (argv) LocalFree(argv);
+    return found;
+}
+
+// Installer helper: ask the running instance to use its normal tray Quit path and wait for it to exit.
+static void quitRunningInstance() {
+    if (HWND target = FindWindowW(L"TinycastPalette", nullptr)) {
+        PostMessageW(target, WM_COMMAND, MAKEWPARAM(2, 0), 0);
+        for (int i = 0; i < 100 && IsWindow(target); ++i) Sleep(50);
+    }
+}
+
 // Hands a deeplink to the running instance. The first instance may still be creating its window.
 static void forwardLink(const std::wstring& url) {
     for (int attempt = 0; attempt < 40; ++attempt) {
@@ -3423,13 +3445,18 @@ struct UpdateCheckDone {
     updates::Release release;
 };
 struct UpdateInstallDone {
-    bool ok = false, needsPage = false;
-    std::wstring error, version, releasePage;
+    bool ok = false, needsPage = false, msi = false;
+    std::wstring error, version, releasePage, msiPath;
 };
 
 static std::wstring currentExePath() {
     wchar_t exe[MAX_PATH] = L"";
     return GetModuleFileNameW(nullptr, exe, MAX_PATH) ? std::wstring(exe) : L"";
+}
+
+static std::wstring localAppDataPath() {
+    wchar_t local[MAX_PATH] = L"";
+    return GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH) - 1u < MAX_PATH - 1u ? std::wstring(local) : L"";
 }
 
 static void trayBalloon(const std::wstring& title, const std::wstring& text) {
@@ -3470,14 +3497,15 @@ static void startUpdateCheck(bool automatic) {
         return;
     }
     std::wstring checkPath = g_updateCheckPath;
-    std::thread([automatic, checkPath] {
+    bool msi = updates::isMsiInstall(currentExePath(), localAppDataPath());
+    std::thread([automatic, checkPath, msi] {
         auto* done = new UpdateCheckDone;
         done->automatic = automatic;
         std::string body;
         done->answered = updates::httpFetch(updates::kApiUrl, updates::kGitHubHeaders, &body, L"");
         if (done->answered || automatic) updates::writeLastCheck(checkPath, (long long)time(nullptr));
         if (done->answered) {
-            auto release = updates::parseReleaseJson(updates::widen(body));
+            auto release = updates::parseReleaseJson(updates::widen(body), msi);
             auto running = updates::parseVersion(updates::widen(TINYCAST_VERSION_STR));
             if (release && running && updates::isNewer(*release, *running)) {
                 done->newer = true;
@@ -3496,7 +3524,8 @@ static void checkForUpdates() { startUpdateCheck(false); }
 static void beginInstall(const updates::Release& release) {
     if (g_updateBusy.exchange(true)) return;
     std::wstring exe = currentExePath(), updateDir = g_updateDir;
-    if (exe.empty() || updateDir.empty() || !updates::folderWritable(updates::folderOf(exe))) {
+    bool msi = updates::isMsiInstall(exe, localAppDataPath());
+    if (exe.empty() || updateDir.empty() || (!msi && !updates::folderWritable(updates::folderOf(exe)))) {
         g_updateBusy = false;
         std::wstring page = updates::releasePage(release);
         MessageBoxW(nullptr,
@@ -3506,11 +3535,15 @@ static void beginInstall(const updates::Release& release) {
         ShellExecuteW(nullptr, L"open", page.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         return;
     }
-    std::thread([release, exe, updateDir] {
+    std::thread([release, exe, updateDir, msi] {
         auto* done = new UpdateInstallDone;
         done->version = release.versionText;
         done->releasePage = updates::releasePage(release);
-        done->ok = updates::prepareAndSwap(release, updateDir, exe, done->error, done->needsPage);
+        done->msi = msi;
+        if (msi)
+            done->ok = updates::prepareMsiUpdate(release, updateDir, done->msiPath, done->error);
+        else
+            done->ok = updates::prepareAndSwap(release, updateDir, exe, done->error, done->needsPage);
         if (!PostMessageW(g_wnd, WM_UPDATE_INSTALLED, 0, (LPARAM)done)) {
             delete done;
             g_updateBusy = false;
@@ -4039,6 +4072,12 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_UPDATE_INSTALLED: {
         auto* done = (UpdateInstallDone*)l;
         g_updateBusy = false;
+        if (done->ok && done->msi) {
+            g_pendingMsiPath = std::move(done->msiPath);
+            DestroyWindow(h);  // run msiexec after the process and its single-instance mutex are gone
+            delete done;
+            return 0;
+        }
         if (done->ok) {
             std::wstring text = L"Tinycast " + done->version +
                                 L" is installed. The new version starts the next time you open Tinycast.\n\nRestart "
@@ -4347,6 +4386,10 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
+    if (quitRequested()) {
+        quitRunningInstance();
+        return 0;
+    }
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"TinycastWin.SingleInstance");
     bool alreadyRunning = GetLastError() == ERROR_ALREADY_EXISTS;
     std::wstring link = linkArgument();
@@ -4564,6 +4607,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     if (g_restartAfterExit) {
         std::wstring exe = currentExePath();
         if (!exe.empty()) ShellExecuteW(nullptr, L"open", exe.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    } else if (!g_pendingMsiPath.empty()) {
+        std::wstring args = L"/i \"" + g_pendingMsiPath + L"\" /passive";
+        ShellExecuteW(nullptr, L"open", L"msiexec.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
     }
     return 0;
 }

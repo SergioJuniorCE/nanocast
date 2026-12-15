@@ -149,6 +149,45 @@ int main() {
     assert(releasePage(fallback) == kReleasePage);
     assert(parseReleaseJson(L"") == std::nullopt);
 
+    // MSI installs pick the release's .msi; portable copies still pick the .zip when both exist.
+    const std::wstring bothAssets = std::wstring(L"{\"tag_name\":\"v1.0.0\",\"assets\":[") +
+        L"{\"name\":\"tinycast-v1.0.0-x64.zip.sha256\",\"size\":64,\"browser_download_url\":\"https://x/z.sha256\"},"
+        L"{\"name\":\"tinycast-v1.0.0-x64.zip\",\"size\":100,\"browser_download_url\":\"https://x/z.zip\"},"
+        L"{\"name\":\"tinycast-v1.0.0-x64.msi.sha256\",\"size\":64,\"browser_download_url\":\"https://x/m.msi.sha256\"},"
+        L"{\"name\":\"tinycast-v1.0.0-x64.msi\",\"size\":200,\"browser_download_url\":\"https://x/m.msi\"}"
+        L"]}";
+    Release portable = mustParse(bothAssets);
+    assert(portable.assetName == L"tinycast-v1.0.0-x64.zip");
+    assert(portable.checksumUrl == L"https://x/z.sha256");
+    assert(portable.assetSize == 100);
+    auto msi = parseReleaseJson(bothAssets, true);
+    assert(msi);
+    assert(msi->assetName == L"tinycast-v1.0.0-x64.msi");
+    assert(msi->assetUrl == L"https://x/m.msi");
+    assert(msi->checksumUrl == L"https://x/m.msi.sha256");
+    assert(msi->assetSize == 200);
+    // MSI installs never fall back to the zip asset.
+    assert(!parseReleaseJson(
+        L"{\"tag_name\":\"v1.0.0\",\"assets\":["
+        L"{\"name\":\"tinycast-v1.0.0-x64.zip\",\"size\":1,\"browser_download_url\":\"https://x/y.zip\"}]}",
+        true));
+    auto fallbackMsi = parseReleaseJson(
+        std::wstring(L"{\"tag_name\":\"v1.0.0\",\"assets\":["
+                     L"{\"name\":\"Tinycast-OTHER.MSI\",\"size\":10,\"browser_download_url\":\"https://x/o.msi\"}]}"),
+        true);
+    assert(fallbackMsi && fallbackMsi->assetName == L"Tinycast-OTHER.MSI");
+    assert(fallbackMsi->checksumUrl.empty());
+
+    // MSI install detection: exe must be under <LOCALAPPDATA>\Programs\Tinycast.
+    const std::wstring local = L"C:\\Users\\me\\AppData\\Local";
+    assert(isMsiInstall(local + L"\\Programs\\Tinycast\\tinycast.exe", local));
+    assert(isMsiInstall(L"C:\\USERS\\ME\\appdata\\local\\PROGRAMS\\tinycast\\TINYCAST.EXE", local + L"\\"));
+    assert(!isMsiInstall(local + L"\\Programs\\Tinycast2\\tinycast.exe", local));
+    assert(!isMsiInstall(local + L"\\Programs\\Other\\tinycast.exe", local));
+    assert(!isMsiInstall(L"C:\\Portable\\tinycast.exe", local));
+    assert(!isMsiInstall(L"", local));
+    assert(!isMsiInstall(local + L"\\Programs\\Tinycast\\tinycast.exe", L""));
+
     // Unusable releases: draft, prerelease, beta tag, bad tag, no zip, malformed JSON.
     auto withTag = [](const wchar_t* tag, const wchar_t* flags, const wchar_t* assets) {
         return std::wstring(L"{\"tag_name\":\"") + tag + L"\"," + flags + L",\"assets\":" + assets + L"}";

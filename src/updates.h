@@ -367,6 +367,15 @@ struct RawAsset {
     long long size = 0;
 };
 
+inline const RawAsset* pickAsset(const std::vector<RawAsset>& assets, const std::wstring& tag, const wchar_t* extension) {
+    const std::wstring preferred = L"tinycast-" + tag + L"-x64" + extension;
+    for (const auto& a : assets)
+        if (equalsIgnoreCase(a.name, preferred)) return &a;
+    for (const auto& a : assets)
+        if (endsWithIgnoreCase(a.name, extension)) return &a;
+    return nullptr;
+}
+
 inline bool parseAssets(Json& p, std::vector<RawAsset>& out) {
     if (!p.take(L'[')) return false;
     if (p.take(L']')) return true;
@@ -400,9 +409,10 @@ inline bool parseAssets(Json& p, std::vector<RawAsset>& out) {
 
 }  // namespace detail
 
-// Parses one release object from /releases/latest. Drafts, prereleases and releases without a zip
-// are unusable (upstream ReleaseFeed.release, stable channel only).
-inline std::optional<Release> parseReleaseJson(const std::wstring& json) {
+// Parses one release object from /releases/latest. Drafts, prereleases and releases without the
+// requested asset (.zip for portable copies, .msi for MSI installs) are unusable (upstream
+// ReleaseFeed.release, stable channel only).
+inline std::optional<Release> parseReleaseJson(const std::wstring& json, bool preferMsi = false) {
     detail::Json p(json);
     Release release;
     bool draft = false, prerelease = false;
@@ -436,29 +446,33 @@ inline std::optional<Release> parseReleaseJson(const std::wstring& json) {
     release.version = *version;
     release.versionText = versionString(*version);
 
-    const std::wstring preferred = L"tinycast-" + release.tag + L"-x64.zip";
-    const detail::RawAsset* zip = nullptr;
+    const detail::RawAsset* asset = detail::pickAsset(assets, release.tag, preferMsi ? L".msi" : L".zip");
+    if (!asset || asset->url.empty()) return std::nullopt;
+    release.assetName = asset->name;
+    release.assetUrl = asset->url;
+    release.assetSize = asset->size;
     for (const auto& a : assets)
-        if (equalsIgnoreCase(a.name, preferred)) {
-            zip = &a;
-            break;
-        }
-    if (!zip)
-        for (const auto& a : assets)
-            if (endsWithIgnoreCase(a.name, L".zip")) {
-                zip = &a;
-                break;
-            }
-    if (!zip || zip->url.empty()) return std::nullopt;
-    release.assetName = zip->name;
-    release.assetUrl = zip->url;
-    release.assetSize = zip->size;
-    for (const auto& a : assets)
-        if (equalsIgnoreCase(a.name, zip->name + L".sha256")) {
+        if (equalsIgnoreCase(a.name, asset->name + L".sha256")) {
             release.checksumUrl = a.url;
             break;
         }
     return release;
+}
+
+// True when exePath is under <localAppData>\Programs\Tinycast, where the per-user MSI installs.
+inline bool isMsiInstall(const std::wstring& exePath, const std::wstring& localAppData) {
+    if (exePath.empty() || localAppData.empty()) return false;
+    auto normalize = [](std::wstring s) {
+        for (wchar_t& c : s) {
+            if (c == L'/') c = L'\\';
+            c = (wchar_t)towlower(c);
+        }
+        return s;
+    };
+    std::wstring root = normalize(localAppData);
+    while (!root.empty() && root.back() == L'\\') root.pop_back();
+    root += L"\\programs\\tinycast\\";
+    return normalize(exePath).starts_with(root);
 }
 
 // Win32 side: WinHTTP, BCrypt SHA-256, Shell extraction and the exe swap. Runs on worker threads.
@@ -747,6 +761,36 @@ inline bool extractZip(const std::wstring& zipPath, const std::wstring& destDir)
     return ok;
 }
 
+// Downloads the release asset to destPath and checks it against the release's SHA-256 file.
+inline bool downloadVerified(const Release& release, const std::wstring& destPath, std::wstring& error) {
+    if (release.checksumUrl.empty()) {
+        error = L"This release has no SHA-256 checksum file, so Tinycast will not install it.";
+        return false;
+    }
+    DeleteFileW(destPath.c_str());
+    std::string checksumBody;
+    if (!httpFetch(release.checksumUrl, nullptr, &checksumBody, L"")) {
+        error = L"Could not download the update checksum.";
+        return false;
+    }
+    auto expected = parseChecksum(widen(checksumBody));
+    if (!expected) {
+        error = L"The update checksum file could not be read.";
+        return false;
+    }
+    if (!httpFetch(release.assetUrl, nullptr, nullptr, destPath)) {
+        error = L"Could not download the update.";
+        return false;
+    }
+    auto actual = sha256File(destPath);
+    if (!actual || *actual != *expected) {
+        DeleteFileW(destPath.c_str());
+        error = L"The downloaded update did not match its SHA-256 checksum, so it was discarded.";
+        return false;
+    }
+    return true;
+}
+
 // Downloads, verifies against the release's SHA-256 file, extracts, then renames the running exe aside
 // and puts the new one in place. A running exe can be renamed but not overwritten on Windows.
 inline bool prepareAndSwap(const Release& release, const std::wstring& updateDir, const std::wstring& exePath,
@@ -760,10 +804,6 @@ inline bool prepareAndSwap(const Release& release, const std::wstring& updateDir
         needsPage = true;
         return false;
     }
-    if (release.checksumUrl.empty()) {
-        error = L"This release has no SHA-256 checksum file, so Tinycast will not install it.";
-        return false;
-    }
     if (!ensureDirectory(updateDir)) {
         error = L"Could not create the update folder.";
         return false;
@@ -775,26 +815,7 @@ inline bool prepareAndSwap(const Release& release, const std::wstring& updateDir
     DeleteFileW(stagedExe.c_str());
     removeTree(extractDir);
 
-    std::string checksumBody;
-    if (!httpFetch(release.checksumUrl, nullptr, &checksumBody, L"")) {
-        error = L"Could not download the update checksum.";
-        return false;
-    }
-    auto expected = parseChecksum(widen(checksumBody));
-    if (!expected) {
-        error = L"The update checksum file could not be read.";
-        return false;
-    }
-    if (!httpFetch(release.assetUrl, nullptr, nullptr, zipPath)) {
-        error = L"Could not download the update.";
-        return false;
-    }
-    auto actual = sha256File(zipPath);
-    if (!actual || *actual != *expected) {
-        DeleteFileW(zipPath.c_str());
-        error = L"The downloaded update did not match its SHA-256 checksum, so it was discarded.";
-        return false;
-    }
+    if (!downloadVerified(release, zipPath, error)) return false;
     bool extracted = extractZip(zipPath, extractDir);
     DeleteFileW(zipPath.c_str());
     if (!extracted) {
@@ -825,6 +846,21 @@ inline bool prepareAndSwap(const Release& release, const std::wstring& updateDir
     }
     RemoveDirectoryW(updateDir.c_str());
     return true;
+}
+
+// MSI installs run the installer instead of swapping files; the caller launches msiexec after quitting.
+inline bool prepareMsiUpdate(const Release& release, const std::wstring& updateDir, std::wstring& msiPath,
+                             std::wstring& error) {
+    if (updateDir.empty()) {
+        error = L"Tinycast could not find its update folder.";
+        return false;
+    }
+    if (!ensureDirectory(updateDir)) {
+        error = L"Could not create the update folder.";
+        return false;
+    }
+    msiPath = updateDir + L"\\download.msi";
+    return downloadVerified(release, msiPath, error);
 }
 
 }  // namespace updates

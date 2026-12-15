@@ -11,6 +11,8 @@ permissions:
 jobs:
   release:
     runs-on: windows-latest
+    env:
+      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
     steps:
       - uses: actions/checkout@v4
       - name: Build and test
@@ -20,9 +22,20 @@ jobs:
         shell: pwsh
         run: |
           $tag = $env:GITHUB_REF_NAME
-          Compress-Archive -Path build/tinycast.exe, build/dictionary.bin, LICENSE, res/WORDNET-LICENSE.txt, README.md -DestinationPath "tinycast-$tag-x64.zip"
+          Compress-Archive -Path build/tinycast.exe, build/tinycast-ext.exe, build/dictionary.bin, LICENSE, res/WORDNET-LICENSE.txt, README.md -DestinationPath "tinycast-$tag-x64.zip"
           $hash = (Get-FileHash -Algorithm SHA256 "tinycast-$tag-x64.zip").Hash.ToLowerInvariant()
           "$hash  tinycast-$tag-x64.zip" | Set-Content -Encoding ascii "tinycast-$tag-x64.zip.sha256"
+      - name: Build MSI
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.*
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tag = $env:GITHUB_REF_NAME
+          # shortcut: MSI ProductVersion is numeric only, so prerelease tag suffixes drop to the base triple.
+          $version = ($tag -replace '^v', '') -replace '-.*$', ''
+          ./installer/build-msi.ps1 -Version $version -OutputPath "tinycast-$tag-x64.msi"
+          $hash = (Get-FileHash -Algorithm SHA256 "tinycast-$tag-x64.msi").Hash.ToLowerInvariant()
+          "$hash  tinycast-$tag-x64.msi" | Set-Content -Encoding ascii "tinycast-$tag-x64.msi.sha256"
       - name: Create release
         shell: pwsh
         env:
@@ -30,4 +43,22 @@ jobs:
         # shortcut: no code signing, add Authenticode signing before distributing binaries widely.
         run: |
           $tag = $env:GITHUB_REF_NAME
-          gh release create $tag "tinycast-$tag-x64.zip" "tinycast-$tag-x64.zip.sha256" --generate-notes
+          gh release create $tag "tinycast-$tag-x64.zip" "tinycast-$tag-x64.zip.sha256" "tinycast-$tag-x64.msi" "tinycast-$tag-x64.msi.sha256" --generate-notes
+      - name: Update winget manifest
+        if: ${{ env.WINGET_TOKEN != '' }}
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $version = ($tag -replace '^v', '') -replace '-.*$', ''
+          $msiUrl = "https://github.com/SergioJuniorCE/tinycast-win/releases/download/$tag/tinycast-$tag-x64.msi"
+          $wingetcreate = Join-Path $env:USERPROFILE '.dotnet\tools\wingetcreate.exe'
+          if (-not (Test-Path $wingetcreate)) {
+            dotnet tool install --global Microsoft.WingetCreate
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          & $wingetcreate update SergioJuniorCE.Tinycast --version $version --urls $msiUrl --submit --token $env:WINGET_TOKEN
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Skip winget update
+        if: ${{ env.WINGET_TOKEN == '' }}
+        shell: pwsh
+        run: Write-Output "::notice::WINGET_TOKEN is not set; skipping winget manifest update."
