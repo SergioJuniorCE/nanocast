@@ -20,6 +20,7 @@
 #include <vector>
 #include "camera.h"
 #include "clipimage.h"
+#include "theme.h"
 #pragma comment(lib, "mf")
 #pragma comment(lib, "mfplat")
 #pragma comment(lib, "mfreadwrite")
@@ -33,8 +34,8 @@ namespace cameraui {
 inline constexpr UINT kMsgFrame = WM_APP + 64;
 inline constexpr UINT kMsgError = WM_APP + 65;
 inline constexpr const wchar_t* kWindowClass = L"TinycastCamera";
-inline constexpr COLORREF kBg = RGB(30, 30, 32), kStage = RGB(0, 0, 0), kText = RGB(238, 238, 240),
-                          kSub = RGB(140, 140, 148), kSel = RGB(56, 56, 62), kEdge = RGB(72, 72, 80);
+inline constexpr COLORREF kBg = theme::kBg, kStage = RGB(0, 0, 0), kText = theme::kText,
+                          kSub = theme::kSub, kSel = theme::kSel, kEdge = theme::kKeyEdge;
 
 struct State {
     HWND hwnd = nullptr;
@@ -259,7 +260,7 @@ inline void createFonts(State* st) {
     if (st->font) DeleteObject(st->font);
     st->font = CreateFontW(-MulDiv(15, (int)st->dpi, 96), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS,
-                           L"Segoe UI");
+                           theme::uiFace());
 }
 
 struct Layout {

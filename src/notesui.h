@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 #include "notes.h"
+#include "theme.h"
 #pragma comment(lib, "user32")
 #pragma comment(lib, "gdi32")
 #pragma comment(lib, "shell32")
@@ -22,9 +23,9 @@
 
 namespace notesui {
 
-inline constexpr COLORREF kBg = RGB(30, 30, 32), kText = RGB(238, 238, 240), kSub = RGB(140, 140, 148),
+inline constexpr COLORREF kBg = theme::kBg, kText = theme::kText, kSub = theme::kSub,
                           kMarker = RGB(100, 100, 110), kLink = RGB(122, 162, 247),
-                          kCodeBg = RGB(44, 44, 48);
+                          kCodeBg = theme::kFieldBg;
 inline constexpr const wchar_t* kWindowClass = L"TinycastNotes";
 inline constexpr UINT_PTR kSaveTimer = 1;
 inline constexpr UINT kDebounceMs = 300;
@@ -145,7 +146,7 @@ inline void applyCharFormat(int start, int end, const TextStyle& s) {
     cf.yHeight = (LONG)s.dip * 15;  // twips: 1 dip = 1/96 inch = 15 twips
     cf.crTextColor = s.color;
     cf.crBackColor = s.back;
-    wcscpy_s(cf.szFaceName, LF_FACESIZE, s.mono ? L"Consolas" : L"Segoe UI");
+    wcscpy_s(cf.szFaceName, LF_FACESIZE, s.mono ? L"Consolas" : theme::uiFace());
     SendMessageW(g->edit, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
 }
 
@@ -900,7 +901,7 @@ inline bool ensureWindow() {
     cf.yHeight = (LONG)base.dip * 15;
     cf.crTextColor = kText;
     cf.crBackColor = kBg;
-    wcscpy_s(cf.szFaceName, LF_FACESIZE, L"Segoe UI");
+    wcscpy_s(cf.szFaceName, LF_FACESIZE, theme::uiFace());
     SendMessageW(state->edit, EM_SETCHARFORMAT, SCF_DEFAULT, (LPARAM)&cf);
     layoutEdit();
     return true;

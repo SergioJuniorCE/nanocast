@@ -66,6 +66,7 @@
 #include "updates.h"
 #include "../res/version.h"
 #include "layouts.h"
+#include "theme.h"
 
 #pragma comment(lib, "user32")
 #pragma comment(lib, "gdi32")
@@ -122,9 +123,10 @@ constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2, WM_FILES_DONE
                WM_MCP_DONE = WM_APP + 12, WM_DICTATION_UPDATE = WM_APP + 13, WM_DICTATION_DONE = WM_APP + 14,
                WM_SYNC_DONE = WM_APP + 15, WM_ICON_READY = WM_APP + 16;
 constexpr ULONG_PTR kLinkCopyData = 0x544C4E4B;  // "TLNK"
-constexpr int kWidth = 680, kBar = 56, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24, kMaxAppRows = 50;
+constexpr int kWidth = 680, kBar = 60, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24, kHeader = 26, kFooter = 38,
+              kMaxAppRows = 50;
 constexpr int kScrollRows = 3;
-constexpr COLORREF kBg = RGB(30, 30, 32), kSel = RGB(56, 56, 62), kText = RGB(238, 238, 240), kSub = RGB(140, 140, 148);
+constexpr COLORREF kBg = theme::kBg, kSel = theme::kSel, kText = theme::kText, kSub = theme::kSub;
 
 static void appsCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
 static void appsDescribe(const Row&, RowView&);
@@ -171,7 +173,7 @@ static void quickAIDescribe(const Row&, RowView&);
 static void quickAIActivate(const Row&, bool);
 static void startQuickAI(const std::wstring& question);
 
-static const Screen kAppsScreen{L"Search apps...", appsCompute, appsDescribe, appsActivate};
+static const Screen kAppsScreen{L"Search for apps and commands...", appsCompute, appsDescribe, appsActivate};
 static const Screen kClipboardScreen{L"Search clipboard...", clipboardCompute, clipboardDescribe, clipboardActivate};
 static const Screen kFilesScreen{L"Search files...", filesCompute, filesDescribe, filesActivate};
 static const Screen kMenuScreen{L"Search menu items...", menuCompute, menuDescribe, menuActivate};
@@ -369,9 +371,10 @@ constexpr UINT_PTR kSaveTimer = 1, kRetryTimer = 2, kFilesTimer = 3, kClipRestor
                    kUpdateTimer = 6, kLayoutTimer = 7, kQuickTimer = 8, kSyncTimer = 9;
 static int g_sel, g_scroll;
 static UINT g_dpi;
-static HFONT g_barFont, g_rowFont;
-static HBRUSH g_bgBrush, g_selBrush;
-static HPEN g_selPen;
+static HFONT g_barFont, g_rowFont, g_subFont, g_smallFont;
+static HBRUSH g_bgBrush, g_selBrush, g_keyBrush;
+static HPEN g_divPen, g_keyPen, g_borderPen;
+static bool g_drawBorder;
 static HDC g_backDc, g_iconDc;
 static HBITMAP g_backBmp;
 static HGDIOBJ g_backOld;
@@ -627,10 +630,81 @@ static void releaseBackBuffer() {
     }
 }
 
+static const wchar_t* groupLabel(Row::Kind kind) {
+    switch (kind) {
+    case Row::Kind::App: return L"Applications";
+    case Row::Kind::Command:
+    case Row::Kind::Custom:
+    case Row::Kind::ExtensionCommand: return L"Commands";
+    case Row::Kind::Answer: return L"Answer";
+    case Row::Kind::Clip: return L"Clipboard";
+    case Row::Kind::Quicklink: return L"Quicklinks";
+    case Row::Kind::Window: return L"Windows";
+    case Row::Kind::Emoji: return L"Emoji";
+    case Row::Kind::File: return L"Files";
+    case Row::Kind::Snippet: return L"Snippets";
+    case Row::Kind::Layout: return L"Layouts";
+    case Row::Kind::Menu: return L"Menu Items";
+    case Row::Kind::Calendar: return L"Calendar";
+    case Row::Kind::Note: return L"Notes";
+    case Row::Kind::Dictionary: return L"Dictionary";
+    case Row::Kind::Extension: return L"Extensions";
+    case Row::Kind::QuickAI: return L"Quick AI";
+    case Row::Kind::Mcp: return L"MCP";
+    case Row::Kind::Sync: return L"Sync";
+    }
+    return L"";
+}
+
+static bool sameGroup(int a, int b) {
+    return lstrcmpW(groupLabel(g_rows[(size_t)a].kind), groupLabel(g_rows[(size_t)b].kind)) == 0;
+}
+
+// Writes the visible header/row slots and the total content height; returns the slot count.
+static int makeSlots(listview::Slot* slots, int startY, int& height) {
+    if (g_rows.empty()) {
+        height = 0;
+        return 0;
+    }
+    return listview::layoutSlots(g_scroll, (int)g_rows.size(), kMaxRows, S(kRow), S(kHeader), startY, sameGroup,
+                                 slots, 2 * kMaxRows, height);
+}
+
+static const wchar_t* primaryVerb(const Row& row) {
+    switch (row.kind) {
+    case Row::Kind::Answer:
+    case Row::Kind::Clip:
+    case Row::Kind::Emoji:
+    case Row::Kind::Dictionary: return L"Copy";
+    case Row::Kind::Snippet: return L"Paste";
+    case Row::Kind::QuickAI: return L"Ask";
+    case Row::Kind::Mcp: return L"Connect";
+    case Row::Kind::Sync: return L"Run";
+    case Row::Kind::Window: return L"Switch";
+    case Row::Kind::Layout: return row.index < 0 ? L"Save" : L"Open";
+    default: return L"Open";
+    }
+}
+
+static int rowTop(int row) {
+    listview::Slot slots[2 * kMaxRows];
+    int height = 0;
+    int count = makeSlots(slots, S(kBar) + S(kPad), height);
+    for (int i = 0; i < count; ++i)
+        if (!slots[i].header && slots[i].row == row) return slots[i].top;
+    return S(kBar) + S(kPad);
+}
+
 static void layout() {
     int rows = listview::visibleCount((int)g_rows.size(), kMaxRows);
     int width = S(kWidth);
-    int height = S(kBar) + (rows ? S(kPad) * 2 + rows * S(kRow) : 0);
+    int height = S(kBar) + S(kFooter);
+    if (rows) {
+        listview::Slot slots[2 * kMaxRows];
+        int content = 0;
+        makeSlots(slots, 0, content);
+        height += S(kPad) * 2 + content;
+    }
     if (width != g_winWidth || height != g_winHeight) {
         g_winWidth = width;
         g_winHeight = height;
@@ -642,13 +716,12 @@ static void layout() {
 static void applyDpi(UINT dpi) {
     if (dpi == g_dpi) return;
     g_dpi = dpi;
-    if (g_barFont) DeleteObject(g_barFont);
-    if (g_rowFont) DeleteObject(g_rowFont);
-    auto font = [](int px) {
-        return CreateFontW(-S(px), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
-    };
-    g_barFont = font(20);
-    g_rowFont = font(15);
+    for (HFONT f : {g_barFont, g_rowFont, g_subFont, g_smallFont})
+        if (f) DeleteObject(f);
+    g_barFont = theme::font(S(19), true);
+    g_rowFont = theme::font(S(16));
+    g_subFont = theme::font(S(14));
+    g_smallFont = theme::font(S(12));
     SendMessageW(g_edit, WM_SETFONT, (WPARAM)g_barFont, FALSE);
     HDC dc = GetDC(g_edit);
     HGDIOBJ old = SelectObject(dc, g_barFont);
@@ -657,7 +730,7 @@ static void applyDpi(UINT dpi) {
     SelectObject(dc, old);
     ReleaseDC(g_edit, dc);
     g_editHeight = tm.tmHeight;
-    MoveWindow(g_edit, S(20), (S(kBar) - g_editHeight) / 2, S(kWidth) - S(40), g_editHeight, TRUE);
+    MoveWindow(g_edit, S(22), (S(kBar) - g_editHeight) / 2, S(kWidth) - S(44), g_editHeight, TRUE);
     g_winWidth = g_winHeight = 0;
     releaseBackBuffer();
     clearIcons();
@@ -786,6 +859,11 @@ static void show(const Screen* screen, bool direct) {
     SetWindowPos(g_wnd, HWND_TOPMOST, work.left + (work.right - work.left - S(kWidth)) / 2,
                  work.top + (work.bottom - work.top) / 4, 0, 0, SWP_NOSIZE);
     enterScreen(screen);
+    RECT wr{};
+    if (GetWindowRect(g_wnd, &wr) && wr.bottom > mi.rcWork.bottom) {
+        int y = (std::max)(mi.rcWork.top, mi.rcWork.bottom - (wr.bottom - wr.top));
+        SetWindowPos(g_wnd, nullptr, wr.left, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
     ShowWindow(g_wnd, SW_SHOW);
     SetForegroundWindow(g_wnd);
     SetFocus(g_edit);
@@ -2602,7 +2680,7 @@ static void mcpActivate(const Row& row, bool) {
 static void selectRow(int row) {
     g_sel = row;
     g_scroll = listview::reveal(g_scroll, g_sel, (int)g_rows.size(), kMaxRows);
-    InvalidateRect(g_wnd, nullptr, FALSE);
+    layout();
 }
 
 static void moveSelection(int delta) {
@@ -2619,7 +2697,7 @@ static void movePage(int delta) {
 
 static void scrollList(int delta) {
     g_scroll = listview::scrollBy(g_scroll, delta, (int)g_rows.size(), kMaxRows);
-    InvalidateRect(g_wnd, nullptr, FALSE);
+    layout();
 }
 
 static void goBack() {  // back out of a pushed screen, unless its own hotkey opened it or it is the root
@@ -2639,7 +2717,7 @@ static void actionsMenu() {
         if (row.index < 0 || row.index >= (int)g_ext.view.rows.size()) return;
         const extensions::RowItem& item = g_ext.view.rows[(size_t)row.index];
         if (item.header || item.actions.empty()) return;
-        POINT at{S(kWidth) - S(kPad), S(kBar) + S(kPad) + (g_sel - g_scroll) * S(kRow)};
+        POINT at{S(kWidth) - S(kPad), rowTop(g_sel)};
         ClientToScreen(g_wnd, &at);
         int chosen = extensions::showActionMenu(g_wnd, at, item.actions);
         if (chosen >= 0 && chosen < (int)item.actions.size() && !item.actions[(size_t)chosen].handler.empty())
@@ -2722,7 +2800,7 @@ static void actionsMenu() {
         target.pinned = g_clips.entries[row.index].isPinned();
         break;
     }
-    POINT at{S(kWidth) - S(kPad), S(kBar) + S(kPad) + (g_sel - g_scroll) * S(kRow)};
+    POINT at{S(kWidth) - S(kPad), rowTop(g_sel)};
     ClientToScreen(g_wnd, &at);
     actions::show(g_wnd, at, target, {
         nullptr,
@@ -2834,64 +2912,141 @@ static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
 
 static void paint(HDC dc, const RECT& rc) {
     FillRect(dc, &rc, g_bgBrush);
-    if (g_rows.empty()) return;
-    HGDIOBJ oldPen = SelectObject(dc, g_selPen);
-    MoveToEx(dc, 0, S(kBar), nullptr);
-    LineTo(dc, rc.right, S(kBar));
-    HGDIOBJ oldBrush = SelectObject(dc, g_selBrush);
-    HGDIOBJ oldFont = SelectObject(dc, g_rowFont);
     SetBkMode(dc, TRANSPARENT);
-    if (!g_iconDc) g_iconDc = CreateCompatibleDC(dc);
-    RowView view;
-    int visible = listview::visibleCount((int)g_rows.size(), kMaxRows);
-    for (int i = 0; i < visible && g_scroll + i < (int)g_rows.size(); ++i) {
-        int row = g_scroll + i;
-        int top = S(kBar) + S(kPad) + i * S(kRow);
-        if (row == g_sel) RoundRect(dc, S(kPad), top, rc.right - S(kPad), top + S(kRow), S(10), S(10));
-        view.sub.clear();
-        g_screens.back()->describe(g_rows[row], view);
-        // The detail takes the width it needs, up to half the row, so the title keeps the rest.
-        int detailLeft = rc.right - S(20);
-        if (!view.detail.empty()) {
-            RECT measure{0, 0, 0, 0};
-            DrawTextW(dc, view.detail.c_str(), (int)view.detail.size(), &measure, DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX);
-            detailLeft = (std::max)(rc.right - S(20) - (int)measure.right, rc.right / 2);
-        }
-        RECT name{S(56), top, detailLeft - S(12), top + S(kRow)}, kind{detailLeft, top, rc.right - S(20), top + S(kRow)};
-        if (view.lead) {
-            SetTextColor(dc, kSub);
-            RECT equals{S(20), top, S(56), top + S(kRow)};
-            DrawTextW(dc, view.lead, -1, &equals, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-        } else if (view.icon && g_iconDc) {
-            BITMAP bm;
-            GetObjectW(view.icon, sizeof bm, &bm);
-            HGDIOBJ old = SelectObject(g_iconDc, view.icon);
-            BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-            AlphaBlend(dc, S(20), top + (S(kRow) - S(kIcon)) / 2, S(kIcon), S(kIcon), g_iconDc, 0, 0, bm.bmWidth,
-                       bm.bmHeight, blend);
-            SelectObject(g_iconDc, old);
-        }
-        SetTextColor(dc, kText);
-        if (view.sub.empty()) {
-            DrawTextW(dc, view.title.c_str(), (int)view.title.size(), &name,
-                      DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-        } else {
-            RECT titleRect{name.left, top + S(2), name.right, top + S(kRow) / 2 + S(2)};
-            RECT subRect{name.left, top + S(kRow) / 2 - S(2), name.right, top + S(kRow)};
-            DrawTextW(dc, view.title.c_str(), (int)view.title.size(), &titleRect,
-                      DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-            SetTextColor(dc, kSub);
-            DrawTextW(dc, view.sub.c_str(), (int)view.sub.size(), &subRect,
-                      DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+    HGDIOBJ oldPen = SelectObject(dc, g_divPen);
+    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    HGDIOBJ oldFont = SelectObject(dc, g_rowFont);
+    int barBottom = S(kBar), footerTop = rc.bottom - S(kFooter);
+    if (g_drawBorder) {
+        SelectObject(dc, g_borderPen);
+        Rectangle(dc, 0, 0, rc.right, rc.bottom);
+        SelectObject(dc, g_divPen);
+    }
+    MoveToEx(dc, 0, barBottom - 1, nullptr);
+    LineTo(dc, rc.right, barBottom - 1);
+    if (footerTop != barBottom) {
+        MoveToEx(dc, 0, footerTop, nullptr);
+        LineTo(dc, rc.right, footerTop);
+    }
+    SelectObject(dc, GetStockObject(NULL_PEN));
+    if (!g_rows.empty() && !g_screens.empty() && g_screens.back()) {
+        listview::Slot slots[2 * kMaxRows];
+        int content = 0;
+        int count = makeSlots(slots, barBottom + S(kPad), content);
+        if (!g_iconDc) g_iconDc = CreateCompatibleDC(dc);
+        RowView view;
+        for (int i = 0; i < count; ++i) {
+            const listview::Slot& slot = slots[i];
+            if (slot.header) {
+                SelectObject(dc, g_smallFont);
+                SetTextColor(dc, kSub);
+                RECT header{S(22), slot.top, rc.right - S(22), slot.top + slot.height};
+                DrawTextW(dc, groupLabel(g_rows[(size_t)slot.row].kind), -1, &header,
+                          DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+                continue;
+            }
+            int row = slot.row, top = slot.top;
+            if (row == g_sel) {
+                HGDIOBJ b = SelectObject(dc, g_selBrush);
+                RoundRect(dc, S(kPad), top, rc.right - S(kPad), top + slot.height, S(16), S(16));
+                SelectObject(dc, b);
+            }
+            view.title.clear();
+            view.detail.clear();
+            view.sub.clear();
+            view.icon = nullptr;
+            view.lead = nullptr;
+            g_screens.back()->describe(g_rows[(size_t)row], view);
+            if (view.lead) {
+                SelectObject(dc, g_rowFont);
+                SetTextColor(dc, kSub);
+                RECT lead{S(20), top, S(56), top + slot.height};
+                DrawTextW(dc, view.lead, -1, &lead, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            } else if (view.icon && g_iconDc) {
+                BITMAP bm;
+                GetObjectW(view.icon, sizeof bm, &bm);
+                HGDIOBJ old = SelectObject(g_iconDc, view.icon);
+                BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+                AlphaBlend(dc, S(20), top + (slot.height - S(kIcon)) / 2, S(kIcon), S(kIcon), g_iconDc, 0, 0,
+                           bm.bmWidth, bm.bmHeight, blend);
+                SelectObject(g_iconDc, old);
+            }
+            // The detail takes the width it needs, up to half the row, so the title keeps the rest.
+            SelectObject(dc, g_subFont);
+            int detailLeft = rc.right - S(22);
+            if (!view.detail.empty()) {
+                SIZE ds{};
+                GetTextExtentPoint32W(dc, view.detail.c_str(), (int)view.detail.size(), &ds);
+                detailLeft = (std::max)(rc.right - S(22) - (int)ds.cx, rc.right / 2);
+            }
+            RECT name{S(56), top, detailLeft - S(12), top + slot.height};
+            RECT kind{detailLeft, top, rc.right - S(22), top + slot.height};
+            SelectObject(dc, g_rowFont);
             SetTextColor(dc, kText);
-        }
-        if (!view.detail.empty()) {
-            SetTextColor(dc, kSub);
-            DrawTextW(dc, view.detail.c_str(), (int)view.detail.size(), &kind,
-                      DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX |
-                          (view.detail.find(L'\\') != std::wstring::npos ? DT_PATH_ELLIPSIS : DT_END_ELLIPSIS));
+            if (view.sub.empty()) {
+                DrawTextW(dc, view.title.c_str(), (int)view.title.size(), &name,
+                          DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            } else {
+                SIZE ts{};
+                if (!view.title.empty())
+                    GetTextExtentPoint32W(dc, view.title.c_str(), (int)view.title.size(), &ts);
+                int avail = (std::max)(0, (int)(name.right - name.left));
+                int maxTitle = (std::min)(avail, (std::max)(avail * 3 / 5, S(48)));
+                int titleW = (std::min)((int)ts.cx, maxTitle);
+                RECT titleRect{name.left, top, name.left + titleW, top + slot.height};
+                if (titleW > 0)
+                    DrawTextW(dc, view.title.c_str(), (int)view.title.size(), &titleRect,
+                              DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+                SelectObject(dc, g_subFont);
+                SetTextColor(dc, kSub);
+                int subLeft = name.left + titleW + S(10);
+                if (subLeft < name.right) {
+                    RECT subRect{subLeft, top, name.right, top + slot.height};
+                    DrawTextW(dc, view.sub.c_str(), (int)view.sub.size(), &subRect,
+                              DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+                }
+                SelectObject(dc, g_rowFont);
+            }
+            if (!view.detail.empty()) {
+                SelectObject(dc, g_subFont);
+                SetTextColor(dc, kSub);
+                DrawTextW(dc, view.detail.c_str(), (int)view.detail.size(), &kind,
+                          DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX |
+                              (view.detail.find(L'\\') != std::wstring::npos ? DT_PATH_ELLIPSIS : DT_END_ELLIPSIS));
+            }
         }
     }
+    SelectObject(dc, g_smallFont);
+    SetTextColor(dc, kSub);
+    RECT brand{S(22), footerTop, rc.right / 2, rc.bottom};
+    DrawTextW(dc, L"Tinycast", -1, &brand, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+    auto keycap = [&](int right, const wchar_t* text) {
+        SIZE sz{};
+        GetTextExtentPoint32W(dc, text, lstrlenW(text), &sz);
+        int bw = sz.cx + S(14), bh = S(20);
+        int bx = right - bw, by = footerTop + (S(kFooter) - bh) / 2;
+        HGDIOBJ ob = SelectObject(dc, g_keyBrush);
+        HGDIOBJ op = SelectObject(dc, g_keyPen);
+        RoundRect(dc, bx, by, right, by + bh, S(10), S(10));
+        SelectObject(dc, ob);
+        SelectObject(dc, op);
+        SetTextColor(dc, kText);
+        RECT tr{bx, by, right, by + bh};
+        DrawTextW(dc, text, -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+        return bx;
+    };
+    auto labelLeftOf = [&](int boxLeft, const wchar_t* label) {
+        SetTextColor(dc, kSub);
+        SIZE sz{};
+        GetTextExtentPoint32W(dc, label, lstrlenW(label), &sz);
+        RECT lr{boxLeft - S(6) - sz.cx, footerTop, boxLeft - S(6), rc.bottom};
+        DrawTextW(dc, label, -1, &lr, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
+        return lr.left - S(16);
+    };
+    int right = rc.right - S(22);
+    int actionsLeft = labelLeftOf(keycap(right, L"Ctrl K"), L"Actions");
+    if (g_sel >= 0 && g_sel < (int)g_rows.size())
+        labelLeftOf(keycap(actionsLeft, L"\u21B5"), primaryVerb(g_rows[(size_t)g_sel]));
     SelectObject(dc, oldFont);
     SelectObject(dc, oldBrush);
     SelectObject(dc, oldPen);
@@ -4100,9 +4255,11 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_LBUTTONDOWN: {
-        int y = GET_Y_LPARAM(l) - S(kBar) - S(kPad);
-        int row = listview::hitRow(y, S(kRow), g_scroll, (int)g_rows.size(), kMaxRows);
-        if (row >= 0 && !g_screens.empty()) g_screens.back()->activate(g_rows[row], false);
+        listview::Slot slots[2 * kMaxRows];
+        int content = 0;
+        int count = makeSlots(slots, S(kBar) + S(kPad), content);
+        int row = listview::hitSlot(slots, count, GET_Y_LPARAM(l));
+        if (row >= 0 && row < (int)g_rows.size() && !g_screens.empty()) g_screens.back()->activate(g_rows[row], false);
         return 0;
     }
     case WM_MOUSEWHEEL: {
@@ -4172,8 +4329,13 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         clearIcons();
         releaseBackBuffer();
         if (g_selBrush) DeleteObject(g_selBrush);
-        if (g_selPen) DeleteObject(g_selPen);
+        if (g_keyBrush) DeleteObject(g_keyBrush);
         if (g_bgBrush) DeleteObject(g_bgBrush);
+        if (g_divPen) DeleteObject(g_divPen);
+        if (g_keyPen) DeleteObject(g_keyPen);
+        if (g_borderPen) DeleteObject(g_borderPen);
+        for (HFONT f : {g_barFont, g_rowFont, g_subFont, g_smallFont})
+            if (f) DeleteObject(f);
         trayIcon(NIM_DELETE);
         PostQuitMessage(0);
         return 0;
@@ -4354,7 +4516,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 
     g_bgBrush = CreateSolidBrush(kBg);
     g_selBrush = CreateSolidBrush(kSel);
-    g_selPen = CreatePen(PS_SOLID, 1, kSel);
+    g_keyBrush = CreateSolidBrush(theme::kKeyBg);
+    g_divPen = CreatePen(PS_SOLID, 1, theme::kDivider);
+    g_keyPen = CreatePen(PS_SOLID, 1, theme::kKeyEdge);
+    g_borderPen = CreatePen(PS_SOLID, 1, theme::kBorder);
     WNDCLASSW wc{};
     wc.lpfnWndProc = wndProc;
     wc.hInstance = inst;
@@ -4373,6 +4538,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     DwmSetWindowAttribute(g_wnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof dark);
     DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_ROUND;
     DwmSetWindowAttribute(g_wnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof corners);
+    COLORREF borderColor = theme::kBorder;
+    g_drawBorder = FAILED(DwmSetWindowAttribute(g_wnd, 34 /* DWMWA_BORDER_COLOR */, &borderColor, sizeof borderColor));
     DwmSetWindowAttribute(g_wnd, DWMWA_TRANSITIONS_FORCEDISABLED, &dark, sizeof dark);  // appear instantly, no fade
     applyDpi(GetDpiForWindow(g_wnd));
 
