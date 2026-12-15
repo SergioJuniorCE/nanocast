@@ -317,6 +317,7 @@ static std::wstring g_clipsPath, g_clipsDir;
 static std::vector<snippets::Snippet> g_snippets;
 static std::wstring g_snippetsPath;
 static std::vector<notes::Summary> g_noteRows;
+static notes::SearchCache g_noteCache;
 static std::wstring g_notesDir, g_notesLastPath;
 static std::wstring g_aiKeysPath, g_aiChatsDir;
 static quickai::State g_quickAI;
@@ -605,6 +606,7 @@ static void hide() {
     std::vector<layouts::Entry>().swap(g_layoutDraft.entries);
     clearMenuSnapshot();
     std::vector<notes::Summary>().swap(g_noteRows);
+    g_noteCache.clear();
     if (!g_snippetKeyHook) {  // without keyword expansion, snippets are only needed while the screen is open
         std::vector<snippets::Snippet>().swap(g_snippets);
         std::vector<snippets::KeywordMatcher::Keyword>().swap(g_snippetKeywords.keywords);
@@ -622,6 +624,7 @@ static void enterScreen(const Screen* screen) {
     if (screen != &kCalendarScreen) cancelCalendar();
     if (screen != &kExtensionScreen) g_ext.close();
     if (screen != &kNotesScreen) std::vector<notes::Summary>().swap(g_noteRows);
+    g_noteCache.clear();  // fresh directory snapshot on every entry; freed on leave/hide
     if (screen == &kDictionaryScreen) loadDictionary();
     else unloadDictionary();
     if (screen == &kMcpScreen) {
@@ -2194,9 +2197,7 @@ static void layoutsActivate(const Row& row, bool) {
 
 
 static void notesCompute(const std::wstring& trimmed, const match::SearchText&, std::vector<Row>& out) {
-    g_noteRows.clear();
-    if (trimmed.empty()) g_noteRows = notes::list(g_notesDir);
-    else for (auto& hit : notes::search(g_notesDir, trimmed)) g_noteRows.push_back(std::move(hit.summary));
+    g_noteRows = notes::searchCached(g_notesDir, g_noteCache, trimmed);
     for (int i = 0; i < (int)g_noteRows.size(); ++i) out.push_back({Row::Kind::Note, i});
 }
 
@@ -2600,7 +2601,10 @@ static void actionsMenu() {
             std::wstring title = g_noteRows[g_rows[i].index].displayTitle();
             std::wstring question = L"Move \"" + title + L"\" to the Recycle Bin?";
             if (MessageBoxW(g_wnd, question.c_str(), L"Tinycast", MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
-            if (notes::trashNote(g_notesDir, id)) refilter();
+            if (notes::trashNote(g_notesDir, id)) {
+                g_noteCache.clear();
+                refilter();
+            }
         },
         [](void*) { hide(); },
     });
