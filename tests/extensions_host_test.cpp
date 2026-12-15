@@ -2,8 +2,13 @@
 #include <cassert>
 #include <cstdio>
 #include <string>
+#include <thread>
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include "../src/extensions.h"
+
+#pragma comment(lib, "ws2_32")
 
 using namespace extensions;
 
@@ -117,16 +122,126 @@ static std::wstring testSupportDir() {
     assert(n > 0 && n < MAX_PATH);
     std::wstring dir = std::wstring(temp, n) + L"tinycast-ext-test-" + std::to_wstring(GetCurrentProcessId());
     DeleteFileW((dir + L"\\storage.json").c_str());
+    DeleteFileW((dir + L"\\preferences.json").c_str());
     RemoveDirectoryW(dir.c_str());
     return dir;
 }
 
+static bool writeTextFile(const std::wstring& path, const std::string& text) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    bool ok = text.empty() || (WriteFile(file, text.data(), (DWORD)text.size(), &written, nullptr) &&
+                               written == text.size());
+    CloseHandle(file);
+    return ok;
+}
+
 static std::wstring quote(const std::wstring& value) { return L"\"" + value + L"\""; }
 
-static std::wstring commandFor(const std::wstring& command, const std::wstring& supportDir) {
-    return quote(L"build\\tinycast-ext.exe") + L" " + quote(L"tests\\fixtures\\raycast-hello") + L" " + quote(command) +
-           L" " + quote(supportDir);
+static std::wstring commandForExt(const std::wstring& fixture, const std::wstring& command,
+                                  const std::wstring& supportDir) {
+    return quote(L"build\\tinycast-ext.exe") + L" " + quote(fixture) + L" " + quote(command) + L" " +
+           quote(supportDir);
 }
+
+static std::wstring commandFor(const std::wstring& command, const std::wstring& supportDir) {
+    return commandForExt(L"tests\\fixtures\\raycast-hello", command, supportDir);
+}
+
+// Minimal loopback HTTP server for the fetch fixture; no internet, one connection at a time.
+class LoopbackServer {
+public:
+    bool start() {
+        WSADATA data{};
+        if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return false;
+        listenSocket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (listenSocket == INVALID_SOCKET) return false;
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(47321);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (bind(listenSocket, (sockaddr*)&addr, sizeof addr) != 0) return false;
+        if (listen(listenSocket, 8) != 0) return false;
+        thread = std::thread([this] { serve(); });
+        return true;
+    }
+
+    void join() {
+        if (thread.joinable()) thread.join();
+    }
+
+    ~LoopbackServer() {
+        stop = true;
+        if (listenSocket != INVALID_SOCKET) {
+            closesocket(listenSocket);
+            listenSocket = INVALID_SOCKET;
+        }
+        join();
+        WSACleanup();
+    }
+
+    std::string seen;
+
+private:
+    void serve() {
+        for (int index = 0; index < 4 && !stop; ++index) {
+            SOCKET client = accept(listenSocket, nullptr, nullptr);
+            if (client == INVALID_SOCKET) return;
+            std::string request;
+            char buffer[4096];
+            size_t expected = std::string::npos;
+            while (true) {
+                int got = recv(client, buffer, sizeof buffer, 0);
+                if (got <= 0) break;
+                request.append(buffer, got);
+                size_t headerEnd = request.find("\r\n\r\n");
+                if (headerEnd != std::string::npos) {
+                    if (expected == std::string::npos) {
+                        expected = headerEnd + 4;
+                        size_t lower = request.find("content-length:");
+                        if (lower == std::string::npos) lower = request.find("Content-Length:");
+                        if (lower != std::string::npos && lower < headerEnd) {
+                            size_t lineEnd = request.find("\r\n", lower);
+                            expected += (size_t)atoi(request.substr(lower + 15, lineEnd - lower - 15).c_str());
+                        }
+                    }
+                    if (request.size() >= expected) break;
+                }
+            }
+            seen += request + "\n---\n";
+            std::string path = request.substr(request.find(' ') + 1);
+            path = path.substr(0, path.find(' '));
+            std::string status = "200 OK", extra = "", body;
+            if (path == "/get") {
+                body = "hello-get";
+                extra = "X-Reply: pong\r\n";
+            } else if (path == "/post") {
+                size_t headerEnd = request.find("\r\n\r\n");
+                std::string sent = headerEnd == std::string::npos ? "" : request.substr(headerEnd + 4);
+                body = "{\"received\":" + extensions::jsonQuote(sent) + "}";
+                extra = "Content-Type: application/json\r\n";
+            } else if (path == "/missing") {
+                status = "404 Not Found";
+                body = "nope";
+            } else if (path == "/slow") {
+                Sleep(1500);
+                body = "late";
+            } else {
+                status = "404 Not Found";
+                body = "unknown";
+            }
+            std::string response = "HTTP/1.1 " + status + "\r\n" + extra + "Content-Length: " +
+                                   std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            send(client, response.data(), (int)response.size(), 0);
+            closesocket(client);
+        }
+    }
+
+    SOCKET listenSocket = INVALID_SOCKET;
+    std::thread thread;
+    volatile bool stop = false;
+};
 
 int main() {
     assert(GetFileAttributesW(L"build\\tinycast-ext.exe") != INVALID_FILE_ATTRIBUTES);
@@ -225,6 +340,250 @@ int main() {
             }
         }
         assert(sawToast && sawClipboard && sawDone);
+        child.close();
+        RemoveDirectoryW(support.c_str());
+    }
+
+    // fetch: GET with request and response headers, POST JSON body, 404 and timeout.
+    {
+        LoopbackServer server;
+        assert(server.start());
+        std::wstring support = testSupportDir();
+        Child child;
+        assert(child.start(commandForExt(L"tests\\fixtures\\raycast-api", L"fetch", support)));
+        std::vector<std::wstring> lines;
+        Event event;
+        for (int i = 0; i < 5 && lines.empty(); ++i) {
+            child.readEvent(event, 8000);
+            assert(event.type == Event::Type::Render);
+            RenderView view = mapTree(event.tree);
+            if (view.rows.size() >= 4) {
+                for (const auto& row : view.rows) lines.push_back(row.title);
+            }
+        }
+        assert(lines.size() == 4);
+        assert(lines[0] == L"get:200:pong:hello-get");
+        assert(lines[1] == L"post:200:{\"received\":\"{\\\"a\\\":1}\"}");
+        assert(lines[2] == L"missing:404:false:nope");
+        assert(lines[3] == L"timeout:true");
+        child.close();
+        server.join();
+        std::string seen = server.seen;
+        for (auto& c : seen) c = (char)tolower((unsigned char)c);
+        assert(seen.find("x-test: yes") != std::string::npos);
+        assert(seen.find("{\"a\":1}") != std::string::npos);
+        RemoveDirectoryW(support.c_str());
+    }
+
+    // Timers: timeouts fire without input, intervals repeat, clearTimeout cancels.
+    {
+        std::wstring support = testSupportDir();
+        Child child;
+        assert(child.start(commandForExt(L"tests\\fixtures\\raycast-api", L"timers", support)));
+        Event event;
+        std::vector<std::wstring> lines;
+        bool sawCancelled = false;
+        for (int i = 0; i < 20; ++i) {
+            child.readEvent(event);
+            assert(event.type == Event::Type::Render);
+            RenderView view = mapTree(event.tree);
+            lines.clear();
+            for (const auto& row : view.rows) {
+                lines.push_back(row.title);
+                if (row.title.find(L"cancelled") != std::wstring::npos) sawCancelled = true;
+            }
+            bool timeout = !lines.empty() && lines[1] == L"log: timeout";
+            bool ticks = !lines.empty() && lines[0].starts_with(L"ticks:") &&
+                         lines[0] != L"ticks:0" && lines[0] != L"ticks:1";
+            if (timeout && ticks) break;
+        }
+        assert(lines.size() == 2);
+        assert(lines[0] != L"ticks:0" && lines[0] != L"ticks:1");
+        assert(lines[1] == L"log: timeout");
+        assert(!sawCancelled);
+        child.close();
+        RemoveDirectoryW(support.c_str());
+    }
+
+    // Stored preferences override defaults; LocalStorage persists across helper launches.
+    {
+        std::wstring support = testSupportDir();
+        CreateDirectoryW(support.c_str(), nullptr);
+        assert(writeTextFile(support + L"\\preferences.json",
+                             "{\"saved\":\"persisted\",\"enabled\":true,\"mode\":\"b\"}"));
+        auto run = [&](const wchar_t* expectCounter) {
+            Child child;
+            assert(child.start(commandForExt(L"tests\\fixtures\\raycast-api", L"prefs", support)));
+            Event event;
+            std::vector<std::wstring> lines;
+            for (int i = 0; i < 5; ++i) {
+                child.readEvent(event);
+                assert(event.type == Event::Type::Render);
+                RenderView view = mapTree(event.tree);
+                lines.clear();
+                for (const auto& row : view.rows) lines.push_back(row.title);
+                if (!lines.empty() && lines.back() == std::wstring(L"counter:") + expectCounter) break;
+            }
+            assert(lines.size() == 4);
+            assert(lines[0] == L"saved:persisted");
+            assert(lines[1] == L"enabled:true");
+            assert(lines[2] == L"mode:b");
+            assert(lines[3] == std::wstring(L"counter:") + expectCounter);
+            child.close();
+        };
+        run(L"1");
+        run(L"2");
+        DeleteFileW((support + L"\\storage.json").c_str());
+        DeleteFileW((support + L"\\preferences.json").c_str());
+        RemoveDirectoryW(support.c_str());
+    }
+
+    // Detail: markdown lines, metadata items and actions map into rows.
+    {
+        std::wstring support = testSupportDir();
+        Child child;
+        assert(child.start(commandForExt(L"tests\\fixtures\\raycast-api", L"detail", support)));
+        Event event;
+        child.readEvent(event);
+        assert(event.type == Event::Type::Render);
+        RenderView view = mapTree(event.tree);
+        assert(view.valid && view.kind == RenderView::Kind::Detail);
+        assert(view.detailActions.size() == 1 && view.detailActions[0].title == L"Copy");
+        assert(view.metadata.size() == 3 && view.metadata[2].separator);
+        assert(view.rows.size() == 7);
+        assert(view.rows[0].header && view.rows[0].title == L"Details");
+        assert(view.rows[1].title == L"Field" && view.rows[1].subtitle == L"Value");
+        assert(view.rows[2].title == L"Site" && view.rows[2].linkUrl == L"https://example.test/");
+        assert(view.rows[3].mdStyle == MarkdownLine::Style::Heading1 && view.rows[3].title == L"Title");
+        assert(view.rows[4].runs.size() == 7);
+        assert(view.rows[4].linkUrl == L"https://example.test/");
+        assert(view.rows[5].mdStyle == MarkdownLine::Style::Bullet && view.rows[5].title == L"\u2022 item one");
+        assert(view.rows[6].mdStyle == MarkdownLine::Style::Code && view.rows[6].title == L"let x = 1;");
+        assert(view.rows[3].actions.size() == 1 && view.rows[3].actions[0].title == L"Copy");
+        child.close();
+        RemoveDirectoryW(support.c_str());
+    }
+
+    // Form: fields, change handlers and submit action collecting values.
+    {
+        std::wstring support = testSupportDir();
+        Child child;
+        assert(child.start(commandForExt(L"tests\\fixtures\\raycast-api", L"form", support)));
+        Event event;
+        child.readEvent(event);
+        assert(event.type == Event::Type::Render);
+        RenderView view = mapTree(event.tree);
+        assert(view.valid && view.kind == RenderView::Kind::Form);
+        assert(view.fields.size() == 4);
+        assert(view.fields[0].type == L"textfield" && view.fields[0].title == L"Name" && view.fields[0].value == L"start");
+        assert(!view.fields[0].handler.empty());
+        assert(view.fields[1].type == L"textarea" && view.fields[1].title == L"Bio");
+        assert(view.fields[2].type == L"checkbox" && view.fields[2].value == L"false");
+        assert(view.fields[3].type == L"dropdown" && view.fields[3].value == L"red");
+        assert(view.fields[3].options.size() == 2 && view.fields[3].options[1].value == L"blue" &&
+               view.fields[3].options[1].title == L"Blue");
+        assert(view.formActions.size() == 1 && view.formActions[0].title == L"Save");
+        assert(view.rows.size() == 5);
+        assert(view.rows[0].formField == 0 && view.rows[3].formField == 3);
+        assert(view.rows[4].title == L"Save");
+
+        assert(child.send(requestAction(view.fields[0].handler, "[\"Alice\"]")));
+        child.readEvent(event);
+        assert(event.type == Event::Type::Render);
+        view = mapTree(event.tree);
+        assert(view.fields[0].value == L"Alice" && view.rows[0].subtitle == L"Alice");
+
+        assert(child.send(requestAction(view.fields[2].handler, "[true]")));
+        child.readEvent(event);
+        assert(event.type == Event::Type::Render);
+        view = mapTree(event.tree);
+        assert(view.fields[2].value == L"true" && view.rows[2].subtitle == L"[x]");
+
+        assert(child.send(requestAction(view.fields[3].handler, "[\"blue\"]")));
+        child.readEvent(event);
+        assert(event.type == Event::Type::Render);
+        view = mapTree(event.tree);
+        assert(view.fields[3].value == L"blue" && view.rows[3].subtitle == L"Blue");
+
+        assert(child.send(requestAction(view.formActions[0].handler)));
+        child.readEvent(event);
+        assert(event.type == Event::Type::Toast);
+        assert(event.title == L"Saved");
+        assert(event.message == L"{\"name\":\"Alice\",\"bio\":\"\",\"agree\":true,\"color\":\"blue\"}");
+        child.close();
+        RemoveDirectoryW(support.c_str());
+    }
+
+    // Navigation: push, back, pop via useNavigation, and root state after pop.
+    {
+        std::wstring support = testSupportDir();
+        Child child;
+        assert(child.start(commandForExt(L"tests\\fixtures\\raycast-api", L"nav", support)));
+        Event event;
+        child.readEvent(event);
+        assert(event.type == Event::Type::Render);
+        RenderView view = mapTree(event.tree);
+        assert(view.valid && view.kind == RenderView::Kind::List && !view.canGoBack);
+        assert(view.rows.size() == 1 && view.rows[0].title == L"Home");
+        assert(view.rows[0].actions.size() == 1 && !view.rows[0].actions[0].handler.empty());
+
+        assert(child.send(requestAction(view.rows[0].actions[0].handler)));
+        child.readEvent(event);
+        assert(event.type == Event::Type::Render);
+        view = mapTree(event.tree);
+        assert(view.canGoBack && view.rows.size() == 2);
+        assert(view.rows[0].title == L"Second pushed");
+        assert(view.rows[1].title == L"Pop via hook");
+
+        assert(child.send(requestBack()));
+        child.readEvent(event);
+        assert(event.type == Event::Type::Render);
+        view = mapTree(event.tree);
+        assert(!view.canGoBack && view.rows.size() == 1 && view.rows[0].title == L"Home");
+
+        assert(child.send(requestAction(view.rows[0].actions[0].handler)));
+        child.readEvent(event);
+        view = mapTree(event.tree);
+        assert(view.canGoBack && view.rows.size() == 2 && view.rows[1].actions.size() == 1);
+        assert(child.send(requestAction(view.rows[1].actions[0].handler)));
+        child.readEvent(event);
+        view = mapTree(event.tree);
+        assert(!view.canGoBack && view.rows.size() == 1 && view.rows[0].title == L"Home");
+        child.close();
+        RemoveDirectoryW(support.c_str());
+    }
+
+    // Grid: sections, items, actions and asset icons.
+    {
+        std::wstring support = testSupportDir();
+        Child child;
+        assert(child.start(commandForExt(L"tests\\fixtures\\raycast-api", L"grid", support)));
+        Event event;
+        child.readEvent(event);
+        assert(event.type == Event::Type::Render);
+        RenderView view = mapTree(event.tree, L"tests\\fixtures\\raycast-api");
+        assert(view.valid && view.kind == RenderView::Kind::Grid);
+        assert(view.rows.size() == 3);
+        assert(view.rows[0].header && view.rows[0].title == L"Tiles");
+        assert(view.rows[1].title == L"First tile" && view.rows[1].subtitle == L"One" && view.rows[1].iconText == L"G");
+        assert(view.rows[1].actions.size() == 1 && view.rows[1].actions[0].title == L"Copy");
+        assert(view.rows[2].title == L"Second tile" && view.rows[2].iconPath == L"tests\\fixtures\\raycast-api\\assets\\icon.png");
+        child.close();
+        RemoveDirectoryW(support.c_str());
+    }
+
+    // Icons: PNG asset path resolution and glyph fallback.
+    {
+        std::wstring support = testSupportDir();
+        Child child;
+        assert(child.start(commandForExt(L"tests\\fixtures\\raycast-api", L"icon", support)));
+        Event event;
+        child.readEvent(event);
+        assert(event.type == Event::Type::Render);
+        RenderView view = mapTree(event.tree, L"tests\\fixtures\\raycast-api");
+        assert(view.rows.size() == 2);
+        assert(view.rows[0].iconPath == L"tests\\fixtures\\raycast-api\\assets\\icon.png" && view.rows[0].iconText.empty());
+        assert(view.rows[1].iconPath.empty() && view.rows[1].iconText == L"G");
         child.close();
         RemoveDirectoryW(support.c_str());
     }

@@ -10,6 +10,7 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <winver.h>
+#include <wincodec.h>
 #include <atomic>
 #include <chrono>
 #include <climits>
@@ -83,6 +84,7 @@
 #pragma comment(lib, "uuid")
 #pragma comment(lib, "advapi32")
 #pragma comment(lib, "version")
+#pragma comment(lib, "windowscodecs")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 struct App {
@@ -101,6 +103,8 @@ struct RowView {
     std::wstring title, detail, sub;
     HBITMAP icon = nullptr;
     const wchar_t* lead = nullptr;  // glyph in the icon gutter, such as "=" for an answer
+    const std::vector<extensions::TextRun>* runs = nullptr;
+    extensions::MarkdownLine::Style mdStyle = extensions::MarkdownLine::Style::Paragraph;
 };
 
 struct Screen {
@@ -389,7 +393,7 @@ constexpr UINT kSyncFolderDebounceMs = 1500;
 static int g_sel, g_scroll, g_hover = -1;  // g_hover: the row under the mouse, -1 when none
 static bool g_trackingMouse, g_filesPending;  // g_filesPending: a file query is debouncing or running
 static UINT g_dpi;
-static HFONT g_barFont, g_rowFont, g_subFont, g_smallFont, g_iconFont, g_keyIconFont, g_emptyIconFont;
+static HFONT g_barFont, g_rowFont, g_subFont, g_smallFont, g_iconFont, g_keyIconFont, g_emptyIconFont, g_boldFont, g_codeFont;
 static HBRUSH g_bgBrush;
 static HPEN g_divPen, g_borderPen;
 static bool g_drawBorder;
@@ -409,7 +413,7 @@ struct IconReady {
     uint64_t generation = 0;
     bool isFile = false;
 };
-static std::unordered_map<std::wstring, HBITMAP> g_icons, g_fileIcons;
+static std::unordered_map<std::wstring, HBITMAP> g_icons, g_fileIcons, g_extIcons;
 static std::unordered_set<std::wstring> g_iconsPending, g_fileIconsPending;
 static std::atomic<uint64_t> g_iconGen{1}, g_fileIconGen{1};
 static std::mutex g_iconMu;
@@ -476,6 +480,7 @@ static std::wstring g_pendingLink;  // an app deeplink waiting for the first app
 static std::vector<extensions::Command> g_extCommands;
 static std::vector<match::SearchText> g_extCommandText;
 static extensions::Session g_ext;
+static int g_formField = -1;  // Form field currently edited in the search box, -1 when none
 static std::wstring g_extensionsDir, g_extensionDataDir;
 static std::wstring g_updateCheckPath, g_updateDir, g_updateNotified;
 static std::atomic_bool g_updateBusy{false};
@@ -701,7 +706,67 @@ static HBITMAP clipThumbnail(const std::wstring& hash) {
     return bmp;
 }
 
+static void clearExtensionIcons() {
+    for (auto& [path, bmp] : g_extIcons) if (bmp) DeleteObject(bmp);
+    g_extIcons.clear();
+}
+
+// Decodes an extension PNG/JPEG asset to a premultiplied 32bpp bitmap for AlphaBlend.
+static HBITMAP decodeExtensionIcon(const std::wstring& path, int size) {
+    IWICImagingFactory* factory = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))))
+        return nullptr;
+    IWICBitmapDecoder* decoder = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    IWICFormatConverter* converter = nullptr;
+    IWICBitmapScaler* scaler = nullptr;
+    HBITMAP result = nullptr;
+    if (SUCCEEDED(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                                     WICDecodeMetadataCacheOnDemand, &decoder)) &&
+        SUCCEEDED(decoder->GetFrame(0, &frame)) && SUCCEEDED(factory->CreateFormatConverter(&converter)) &&
+        SUCCEEDED(converter->Initialize(frame, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0,
+                                        WICBitmapPaletteTypeCustom)) &&
+        SUCCEEDED(factory->CreateBitmapScaler(&scaler)) &&
+        SUCCEEDED(scaler->Initialize(converter, (UINT)size, (UINT)size, WICBitmapInterpolationModeHighQualityCubic))) {
+        std::vector<BYTE> pixels((size_t)size * size * 4);
+        if (SUCCEEDED(scaler->CopyPixels(nullptr, (UINT)size * 4, (UINT)pixels.size(), pixels.data()))) {
+            BITMAPINFO info{};
+            info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            info.bmiHeader.biWidth = size;
+            info.bmiHeader.biHeight = -size;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = BI_RGB;
+            void* bits = nullptr;
+            HDC screen = GetDC(nullptr);
+            HBITMAP bmp = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+            ReleaseDC(nullptr, screen);
+            if (bmp && bits) {
+                memcpy(bits, pixels.data(), pixels.size());
+                result = bmp;
+            } else if (bmp) {
+                DeleteObject(bmp);
+            }
+        }
+    }
+    if (scaler) scaler->Release();
+    if (converter) converter->Release();
+    if (frame) frame->Release();
+    if (decoder) decoder->Release();
+    factory->Release();
+    return result;
+}
+
+static HBITMAP extensionIconFor(const std::wstring& path) {
+    if (auto it = g_extIcons.find(path); it != g_extIcons.end()) return it->second;
+    if (g_extIcons.size() >= 64) clearExtensionIcons();
+    HBITMAP bmp = decodeExtensionIcon(path, S(kIcon));
+    g_extIcons[path] = bmp;
+    return bmp;
+}
+
 static void clearIcons() {
+    clearExtensionIcons();
     g_iconGen.fetch_add(1);
     g_iconsPending.clear();
     {
@@ -822,7 +887,7 @@ static void layout() {
 static void applyDpi(UINT dpi) {
     if (dpi == g_dpi) return;
     g_dpi = dpi;
-    for (HFONT f : {g_barFont, g_rowFont, g_subFont, g_smallFont, g_iconFont, g_keyIconFont, g_emptyIconFont})
+    for (HFONT f : {g_barFont, g_rowFont, g_subFont, g_smallFont, g_iconFont, g_keyIconFont, g_emptyIconFont, g_boldFont, g_codeFont})
         if (f) DeleteObject(f);
     g_barFont = theme::font(S(19), true);
     g_rowFont = theme::font(S(16));
@@ -831,6 +896,10 @@ static void applyDpi(UINT dpi) {
     g_iconFont = theme::iconFont(S(15));
     g_keyIconFont = theme::iconFont(S(11));
     g_emptyIconFont = theme::iconFont(S(28));
+    g_boldFont = CreateFontW(-S(16), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
+                             theme::uiFace());
+    g_codeFont = CreateFontW(-S(14), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
+                             L"Consolas");
     SendMessageW(g_edit, WM_SETFONT, (WPARAM)g_barFont, FALSE);
     HDC dc = GetDC(g_edit);
     HGDIOBJ old = SelectObject(dc, g_barFont);
@@ -904,6 +973,7 @@ static bool loadDictionary() {
 }
 
 static void hide() {
+    g_formField = -1;
     g_ext.close();
     cancelFiles();
     cancelCalendar();
@@ -928,6 +998,7 @@ static void hide() {
 }
 
 static void enterScreen(const Screen* screen) {
+    g_formField = -1;
     quickai::reset(g_quickAI);
     if (screen != &kFilesScreen) {
         cancelFiles();
@@ -938,7 +1009,10 @@ static void enterScreen(const Screen* screen) {
     clearMenuSnapshot();
     clearWindowSnapshot();
     if (screen != &kCalendarScreen) cancelCalendar();
-    if (screen != &kExtensionScreen) g_ext.close();
+    if (screen != &kExtensionScreen) {
+        g_ext.close();
+        clearExtensionIcons();
+    }
     if (screen != &kNotesScreen) std::vector<notes::Summary>().swap(g_noteRows);
     g_noteCache.clear();  // fresh directory snapshot on every entry; freed on leave/hide
     if (screen == &kDictionaryScreen) loadDictionary();
@@ -2943,6 +3017,8 @@ static void extensionDescribe(const Row& row, RowView& view) {
     view.sub.clear();
     view.icon = nullptr;
     view.lead = nullptr;
+    view.runs = nullptr;
+    view.mdStyle = extensions::MarkdownLine::Style::Paragraph;
     if (row.kind != Row::Kind::Extension) return;
     if (row.index < 0) {
         view.title = row.argument;
@@ -2953,13 +3029,69 @@ static void extensionDescribe(const Row& row, RowView& view) {
     view.title = item.title;
     view.sub = item.subtitle;
     view.detail = item.detail;
-    if (!item.iconText.empty()) view.lead = item.iconText.c_str();
+    if (!item.iconPath.empty()) view.icon = extensionIconFor(item.iconPath);
+    else if (!item.iconText.empty()) view.lead = item.iconText.c_str();
+    if (!item.runs.empty()) {
+        view.runs = &item.runs;
+        view.mdStyle = item.mdStyle;
+    }
+}
+
+static void stopFormEdit() {
+    if (g_formField < 0) return;
+    g_formField = -1;
+    g_switchingScreen = true;
+    SetWindowTextW(g_edit, L"");
+    g_switchingScreen = false;
+}
+
+static void beginFormEdit(int fieldIndex) {
+    if (fieldIndex < 0 || fieldIndex >= (int)g_ext.view.fields.size()) return;
+    g_formField = fieldIndex;
+    const std::wstring& value = g_ext.view.fields[(size_t)fieldIndex].value;
+    g_switchingScreen = true;
+    SetWindowTextW(g_edit, value.c_str());
+    g_switchingScreen = false;
+    SendMessageW(g_edit, EM_SETSEL, (WPARAM)value.size(), (LPARAM)value.size());
+    SetFocus(g_edit);
 }
 
 static void extensionActivate(const Row& row, bool) {
     if (row.kind != Row::Kind::Extension || row.index < 0 || row.index >= (int)g_ext.view.rows.size()) return;
     const extensions::RowItem& item = g_ext.view.rows[(size_t)row.index];
     if (item.header) return;
+    if (!item.linkUrl.empty()) {
+        ShellExecuteW(nullptr, L"open", item.linkUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    if (g_ext.view.kind == extensions::RenderView::Kind::Form && item.formField >= 0 &&
+        item.formField < (int)g_ext.view.fields.size()) {
+        const extensions::FormField& field = g_ext.view.fields[(size_t)item.formField];
+        if (field.type == L"checkbox") {
+            if (!field.handler.empty())
+                g_ext.host.send(extensions::requestAction(field.handler, field.value == L"true" ? "[false]" : "[true]"));
+            return;
+        }
+        if (field.type == L"dropdown") {
+            if (field.options.empty() || field.handler.empty()) return;
+            std::vector<extensions::Action> choices;
+            for (const auto& option : field.options) {
+                extensions::Action choice;
+                choice.title = option.title;
+                choices.push_back(std::move(choice));
+            }
+            POINT at{S(kWidth) - S(kPad), rowTop(g_sel)};
+            ClientToScreen(g_wnd, &at);
+            int chosen = extensions::showActionMenu(g_wnd, at, choices);
+            if (chosen >= 0 && chosen < (int)field.options.size()) {
+                std::string arg = "[" + extensions::jsonQuote(raycastimport::toUtf8(field.options[(size_t)chosen].value)) + "]";
+                g_ext.host.send(extensions::requestAction(field.handler, arg));
+            }
+            return;
+        }
+        beginFormEdit(item.formField);
+        return;
+    }
     const extensions::Action* action = extensions::primaryAction(item.actions);
     if (!action || action->handler.empty()) return;
     g_ext.host.send(extensions::requestAction(action->handler));
@@ -3094,6 +3226,10 @@ static void scrollList(int delta) {
 }
 
 static void goBack() {  // back out of a pushed screen, unless its own hotkey opened it or it is the root
+    if (!g_screens.empty() && g_screens.back() == &kExtensionScreen && g_ext.view.canGoBack) {
+        g_ext.host.send(extensions::requestBack());
+        return;
+    }
     if (g_direct || g_screens.size() <= 1) {
         hide();
         return;
@@ -3266,6 +3402,19 @@ static bool uninstallSelectedApp(HWND edit) {
 }
 
 static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
+    if (m == WM_KEYDOWN && g_formField >= 0) {
+        if (w == VK_RETURN) {
+            stopFormEdit();
+            const extensions::Action* action = extensions::primaryAction(g_ext.view.formActions);
+            if (action && !action->handler.empty()) g_ext.host.send(extensions::requestAction(action->handler));
+            return 0;
+        }
+        if (w == VK_ESCAPE) {
+            stopFormEdit();
+            return 0;
+        }
+        return DefSubclassProc(h, m, w, l);
+    }
     if ((m == WM_KEYDOWN || m == WM_SYSKEYDOWN) && g_uninstallKey.vk && w == g_uninstallKey.vk && uninstallSelectedApp(h))
         return 0;  // SYSKEYDOWN carries Alt combinations
     if (m == WM_KEYDOWN) {
@@ -3476,6 +3625,8 @@ static void paint(HDC dc, const RECT& rc) {
             view.sub.clear();
             view.icon = nullptr;
             view.lead = nullptr;
+            view.runs = nullptr;
+            view.mdStyle = extensions::MarkdownLine::Style::Paragraph;
             g_screens.back()->describe(g_rows[(size_t)row], view);
             RECT gutter{S(20), top + (slot.height - S(kIcon)) / 2, S(20) + S(kIcon), 0};
             gutter.bottom = gutter.top + S(kIcon);
@@ -3508,8 +3659,29 @@ static void paint(HDC dc, const RECT& rc) {
             SelectObject(dc, g_rowFont);
             SetTextColor(dc, kText);
             if (view.sub.empty()) {
-                DrawTextW(dc, view.title.c_str(), (int)view.title.size(), &name,
-                          DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+                if (view.runs && !view.runs->empty()) {
+                    int x = name.left;
+                    for (const auto& run : *view.runs) {
+                        if (x >= name.right || run.text.empty()) continue;
+                        bool bold = run.bold || view.mdStyle == extensions::MarkdownLine::Style::Heading2 ||
+                                    view.mdStyle == extensions::MarkdownLine::Style::Heading3;
+                        HFONT font = view.mdStyle == extensions::MarkdownLine::Style::Heading1 ? g_barFont
+                                     : (run.code || view.mdStyle == extensions::MarkdownLine::Style::Code) ? g_codeFont
+                                     : bold ? g_boldFont : g_rowFont;
+                        SelectObject(dc, font);
+                        SetTextColor(dc, !run.url.empty() ? RGB(110, 170, 255) : kText);
+                        SIZE runSize{};
+                        GetTextExtentPoint32W(dc, run.text.c_str(), (int)run.text.size(), &runSize);
+                        RECT runRect{x, top, name.right, top + slot.height};
+                        DrawTextW(dc, run.text.c_str(), (int)run.text.size(), &runRect,
+                                  DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS);
+                        x += runSize.cx;
+                    }
+                    SelectObject(dc, g_rowFont);
+                } else {
+                    DrawTextW(dc, view.title.c_str(), (int)view.title.size(), &name,
+                              DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+                }
             } else {
                 SIZE ts{};
                 if (!view.title.empty())
@@ -4610,7 +4782,19 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (LOWORD(w) == WA_INACTIVE) hide();
         return 0;
     case WM_COMMAND:
-        if (HIWORD(w) == EN_CHANGE && !g_switchingScreen) refilter();
+        if (HIWORD(w) == EN_CHANGE && !g_switchingScreen) {
+            if (g_formField >= 0 && g_formField < (int)g_ext.view.fields.size() && !g_screens.empty() &&
+                g_screens.back() == &kExtensionScreen) {
+                wchar_t buf[1024];
+                GetWindowTextW(g_edit, buf, 1024);
+                const extensions::FormField& field = g_ext.view.fields[(size_t)g_formField];
+                if (!field.handler.empty())
+                    g_ext.host.send(extensions::requestAction(
+                        field.handler, "[" + extensions::jsonQuote(raycastimport::toUtf8(std::wstring(buf))) + "]"));
+                return 0;
+            }
+            refilter();
+        }
         if (LOWORD(w) == 2) DestroyWindow(h);  // tray "Quit"
         if (LOWORD(w) == 3) setStartAtLogin(!startsAtLogin());
         if (LOWORD(w) == 4) ShellExecuteW(nullptr, L"open", g_settingsPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -4787,10 +4971,21 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         delete raw;
         if (!parsed) return 0;
         switch (event.type) {
-        case extensions::Event::Type::Render:
+        case extensions::Event::Type::Render: {
+            int prevSel = g_sel;
+            bool keepForm = g_formField >= 0 && g_ext.view.kind == extensions::RenderView::Kind::Form;
             g_ext.onRender(event.tree);
+            if (g_ext.view.kind != extensions::RenderView::Kind::Form ||
+                g_formField >= (int)g_ext.view.fields.size())
+                g_formField = -1;
             if (IsWindowVisible(h) && !g_screens.empty() && g_screens.back() == &kExtensionScreen) refilter();
+            if (keepForm && g_ext.view.kind == extensions::RenderView::Kind::Form && g_sel != prevSel && g_sel == 0 &&
+                prevSel < (int)g_rows.size()) {
+                g_sel = prevSel;
+                layout();
+            }
             break;
+        }
         case extensions::Event::Type::Toast:
             if (!event.title.empty() || !event.message.empty())
                 trayBalloon(event.title.empty() ? L"Extension" : event.title, event.message);
@@ -4818,6 +5013,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             break;
         case extensions::Event::Type::Done:
             g_ext.close();
+            g_formField = -1;
             break;
         case extensions::Event::Type::Log:
         case extensions::Event::Type::Unknown:
@@ -5100,7 +5296,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (g_bgBrush) DeleteObject(g_bgBrush);
         if (g_divPen) DeleteObject(g_divPen);
         if (g_borderPen) DeleteObject(g_borderPen);
-        for (HFONT f : {g_barFont, g_rowFont, g_subFont, g_smallFont, g_iconFont, g_keyIconFont, g_emptyIconFont})
+        for (HFONT f : {g_barFont, g_rowFont, g_subFont, g_smallFont, g_iconFont, g_keyIconFont, g_emptyIconFont, g_boldFont, g_codeFont})
             if (f) DeleteObject(f);
         trayIcon(NIM_DELETE);
         PostQuitMessage(0);

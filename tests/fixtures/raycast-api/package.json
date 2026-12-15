@@ -1,0 +1,20 @@
+{
+  "name": "api-ext",
+  "title": "API Fixture",
+  "description": "Tiny hand-written CommonJS fixture for the extension host tests.",
+  "commands": [
+    { "name": "fetch", "title": "Fixture Fetch", "mode": "view" },
+    { "name": "timers", "title": "Fixture Timers", "mode": "view" },
+    { "name": "prefs", "title": "Fixture Preferences", "mode": "view" },
+    { "name": "detail", "title": "Fixture Detail", "mode": "view" },
+    { "name": "form", "title": "Fixture Form", "mode": "view" },
+    { "name": "nav", "title": "Fixture Navigation", "mode": "view" },
+    { "name": "grid", "title": "Fixture Grid", "mode": "view" },
+    { "name": "icon", "title": "Fixture Icons", "mode": "view" }
+  ],
+  "preferences": [
+    { "name": "saved", "type": "textfield", "default": "fallback" },
+    { "name": "enabled", "type": "checkbox", "default": false },
+    { "name": "mode", "type": "dropdown", "default": "a" }
+  ]
+}

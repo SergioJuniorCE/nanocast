@@ -1,13 +1,20 @@
 // tinycast-ext.exe: the QuickJS extension host. One process per extension command, line-delimited
 // JSON on stdin/stdout. AGPL-3.0, as Tinycast; QuickJS is MIT (third_party/quickjs).
 #include <windows.h>
+#include <winhttp.h>
 #include <cstdint>
 #include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 #include "../third_party/quickjs/quickjs.h"
 #include "extensions.h"
 #include "extensionsruntime.h"
+
+#pragma comment(lib, "winhttp")
 
 static HANDLE g_stdout = nullptr;
 static std::wstring g_storagePath;
@@ -116,6 +123,184 @@ static JSValue nativeStorageSave(JSContext* ctx, JSValueConst, int argc, JSValue
     return JS_NewBool(ctx, ok);
 }
 
+namespace {
+struct HandleCloser {
+    HINTERNET handle = nullptr;
+    ~HandleCloser() {
+        if (handle) WinHttpCloseHandle(handle);
+    }
+    HandleCloser() = default;
+    HandleCloser(const HandleCloser&) = delete;
+    HandleCloser& operator=(const HandleCloser&) = delete;
+};
+}  // namespace
+
+static std::string errorJson(const std::string& message) {
+    return "{\"ok\":false,\"error\":" + extensions::jsonQuote(message) + "}";
+}
+
+// Runs on a worker thread so the caller can enforce the timeout even on a slow or silent server.
+static std::string performFetch(const std::string& method, const std::string& urlUtf8,
+                                const std::string& headersJson, const std::string& body, bool hasBody,
+                                int timeoutMs) {
+    std::wstring url = raycastimport::toWide(urlUtf8);
+    URL_COMPONENTS uc{};
+    uc.dwStructSize = sizeof uc;
+    uc.dwHostNameLength = (DWORD)-1;
+    uc.dwUrlPathLength = (DWORD)-1;
+    uc.dwExtraInfoLength = (DWORD)-1;
+    if (url.empty() || !WinHttpCrackUrl(url.c_str(), (DWORD)url.size(), 0, &uc) ||
+        (uc.nScheme != INTERNET_SCHEME_HTTP && uc.nScheme != INTERNET_SCHEME_HTTPS) || !uc.lpszHostName ||
+        uc.dwHostNameLength == 0)
+        return errorJson("Invalid URL: " + urlUtf8);
+    std::wstring host(uc.lpszHostName, uc.dwHostNameLength);
+    std::wstring target(uc.lpszUrlPath ? uc.lpszUrlPath : L"/", uc.dwUrlPathLength);
+    if (uc.lpszExtraInfo && uc.dwExtraInfoLength) target.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
+    if (target.empty()) target = L"/";
+
+    std::wstring headers;
+    raycastimport::Json list;
+    if (raycastimport::parseJson((const BYTE*)headersJson.data(), headersJson.size(), list) &&
+        list.type == raycastimport::Json::Type::Array) {
+        for (const auto& entry : list.array) {
+            if (entry.type != raycastimport::Json::Type::Array || entry.array.size() != 2 ||
+                entry.array[0].type != raycastimport::Json::Type::String ||
+                entry.array[1].type != raycastimport::Json::Type::String)
+                continue;
+            std::wstring name = raycastimport::toWide(entry.array[0].string);
+            std::wstring value = raycastimport::toWide(entry.array[1].string);
+            for (auto& c : name)
+                if (c == L'\r' || c == L'\n' || c == L':') c = L'_';
+            for (auto& c : value)
+                if (c == L'\r' || c == L'\n') c = L' ';
+            if (name.empty()) continue;
+            headers += name + L": " + value + L"\r\n";
+        }
+    }
+
+    std::wstring wmethod = raycastimport::toWide(method.empty() ? "GET" : method);
+    HandleCloser session, connect, request;
+    session.handle = WinHttpOpen(L"Tinycast/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
+                                 WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session.handle)
+        session.handle = WinHttpOpen(L"Tinycast/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+                                     WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session.handle) return errorJson("Could not open WinHTTP.");
+    WinHttpSetTimeouts(session.handle, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
+    connect.handle = WinHttpConnect(session.handle, host.c_str(), uc.nPort, 0);
+    if (!connect.handle) return errorJson("Could not connect to " + raycastimport::toUtf8(host));
+    DWORD flags = uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
+    request.handle = WinHttpOpenRequest(connect.handle, wmethod.c_str(), target.c_str(), nullptr,
+                                        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    if (!request.handle) return errorJson("Could not create the HTTP request.");
+    const wchar_t* headerPtr = headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str();
+    DWORD headerLen = headers.empty() ? 0 : (DWORD)headers.size();
+    DWORD bodyLen = hasBody ? (DWORD)body.size() : 0;
+    LPVOID bodyPtr = hasBody && bodyLen ? (LPVOID)body.data() : nullptr;
+    if (!WinHttpSendRequest(request.handle, headerPtr, headerLen, bodyPtr, bodyLen, bodyLen, 0))
+        return errorJson("Request failed (" + std::to_string(GetLastError()) + ")");
+    if (!WinHttpReceiveResponse(request.handle, nullptr))
+        return errorJson("No response (" + std::to_string(GetLastError()) + ")");
+
+    DWORD status = 0, statusSize = sizeof status;
+    WinHttpQueryHeaders(request.handle, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
+                        &status, &statusSize, WINHTTP_NO_HEADER_INDEX);
+    wchar_t statusText[256] = L"";
+    DWORD statusTextSize = sizeof statusText;
+    WinHttpQueryHeaders(request.handle, WINHTTP_QUERY_STATUS_TEXT, WINHTTP_HEADER_NAME_BY_INDEX, statusText,
+                        &statusTextSize, WINHTTP_NO_HEADER_INDEX);
+    std::string responseHeaders;
+    DWORD rawSize = 0;
+    WinHttpQueryHeaders(request.handle, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX, WINHTTP_NO_OUTPUT_BUFFER,
+                        &rawSize, WINHTTP_NO_HEADER_INDEX);
+    if (rawSize > 0) {
+        std::wstring raw(rawSize / sizeof(wchar_t) + 1, L'\0');
+        if (WinHttpQueryHeaders(request.handle, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX, raw.data(),
+                                &rawSize, WINHTTP_NO_HEADER_INDEX)) {
+            raw.resize(wcsnlen(raw.c_str(), raw.size()));
+            responseHeaders = raycastimport::toUtf8(raw);
+        }
+    }
+    std::string responseBody;
+    for (;;) {
+        DWORD available = 0;
+        if (!WinHttpQueryDataAvailable(request.handle, &available))
+            return errorJson("Could not read the response (" + std::to_string(GetLastError()) + ")");
+        if (!available) break;
+        char buffer[8192];
+        DWORD want = available < sizeof buffer ? available : (DWORD)sizeof buffer;
+        DWORD got = 0;
+        if (!WinHttpReadData(request.handle, buffer, want, &got))
+            return errorJson("Could not read the response (" + std::to_string(GetLastError()) + ")");
+        if (!got) break;
+        if (responseBody.size() + got > (16u << 20)) return errorJson("Response is too large.");
+        responseBody.append(buffer, got);
+    }
+
+    // Response headers as [[name, value], ...] for the JS Headers class.
+    std::string headerPairs = "[";
+    bool firstHeader = true;
+    size_t lineStart = 0;
+    bool firstLine = true;
+    while (lineStart < responseHeaders.size()) {
+        size_t end = responseHeaders.find("\r\n", lineStart);
+        if (end == std::string::npos) end = responseHeaders.size();
+        std::string line = responseHeaders.substr(lineStart, end - lineStart);
+        lineStart = end + 2;
+        if (firstLine) {
+            firstLine = false;
+            continue;
+        }
+        size_t colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        std::string name = line.substr(0, colon), value = line.substr(colon + 1);
+        while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) value.erase(0, 1);
+        if (!firstHeader) headerPairs += ',';
+        firstHeader = false;
+        headerPairs += "[" + extensions::jsonQuote(name) + "," + extensions::jsonQuote(value) + "]";
+    }
+    headerPairs += "]";
+    std::string result = "{\"ok\":true,\"status\":" + std::to_string(status) + ",\"statusText\":" +
+                         extensions::jsonQuote(raycastimport::toUtf8(statusText)) + ",\"body\":" +
+                         extensions::jsonQuote(responseBody) + ",\"headers\":" + headerPairs + "}";
+    return result;
+}
+
+// The JS side wraps this in a Promise. Waiting here blocks the helper's JS loop but not the palette;
+// on timeout the worker is detached and finishes on its own.
+static JSValue nativeFetch(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    std::string method = argc > 0 ? jsString(ctx, argv[0]) : "GET";
+    std::string url = argc > 1 ? jsString(ctx, argv[1]) : "";
+    std::string headers = argc > 2 ? jsString(ctx, argv[2]) : "[]";
+    std::string body = argc > 3 ? jsString(ctx, argv[3]) : "";
+    bool hasBody = argc > 4 && JS_ToBool(ctx, argv[4]) != 0;
+    int timeoutMs = 30000;
+    if (argc > 5) {
+        int32_t value = 0;
+        if (JS_ToInt32(ctx, &value, argv[5]) == 0 && value > 0) timeoutMs = value;
+    }
+    auto result = std::make_shared<std::string>();
+    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!done) return JS_NewString(ctx, errorJson("Could not create a timeout event.").c_str());
+    std::thread worker([result, done, method, url, headers, body, hasBody, timeoutMs] {
+        *result = performFetch(method, url, headers, body, hasBody, timeoutMs);
+        SetEvent(done);
+    });
+    DWORD waited = WaitForSingleObject(done, (DWORD)timeoutMs);
+    std::string output;
+    if (waited == WAIT_OBJECT_0) {
+        worker.join();
+        output = *result;
+    } else {
+        // shortcut: the worker keeps its socket until WinHTTP returns, close the handles to cancel
+        // in-flight requests if slow servers become a real memory concern.
+        worker.detach();
+        output = errorJson("Request timed out");
+    }
+    CloseHandle(done);
+    return JS_NewStringLen(ctx, output.data(), output.size());
+}
+
 static bool callTinycast(JSContext* ctx, const char* method, int argc, JSValueConst* argv) {
     JSValue global = JS_GetGlobalObject(ctx);
     JSValue api = JS_GetPropertyStr(ctx, global, "__tinycast");
@@ -128,6 +313,21 @@ static bool callTinycast(JSContext* ctx, const char* method, int argc, JSValueCo
     JS_FreeValue(ctx, api);
     JS_FreeValue(ctx, global);
     return ok;
+}
+
+static double callTinycastNumber(JSContext* ctx, const char* method, double fallback) {
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue api = JS_GetPropertyStr(ctx, global, "__tinycast");
+    JSValue fn = JS_GetPropertyStr(ctx, api, method);
+    JSValue result = JS_Call(ctx, fn, api, 0, nullptr);
+    double out = fallback;
+    if (JS_IsException(result)) emitError(exceptionText(ctx));
+    else if (JS_ToFloat64(ctx, &out, result) != 0) out = fallback;
+    JS_FreeValue(ctx, result);
+    JS_FreeValue(ctx, fn);
+    JS_FreeValue(ctx, api);
+    JS_FreeValue(ctx, global);
+    return out;
 }
 
 static void pump(JSContext* ctx, JSRuntime* rt) {
@@ -155,27 +355,73 @@ static void pump(JSContext* ctx, JSRuntime* rt) {
     }
 }
 
+static std::string preferenceOverrideJson(const extensions::Preference& preference, const raycastimport::Json& value) {
+    using raycastimport::Json;
+    const Json* chosen = &value;
+    if (value.type == Json::Type::Object) {
+        if (const auto* windows = value.get("windows")) chosen = windows;
+        else if (const auto* macos = value.get("macOS")) chosen = macos;
+    }
+    if (preference.type == "checkbox") {
+        bool on = false;
+        if (chosen->type == Json::Type::Bool) on = chosen->boolean;
+        else if (chosen->type == Json::Type::Number) on = chosen->number != "0" && !chosen->number.empty();
+        else if (chosen->type == Json::Type::String) {
+            std::string lower = chosen->string;
+            for (auto& c : lower) c = (char)tolower((unsigned char)c);
+            on = lower == "1" || lower == "true" || lower == "on" || lower == "yes";
+        }
+        return on ? "true" : "false";
+    }
+    std::string text;
+    switch (chosen->type) {
+    case Json::Type::String: text = chosen->string; break;
+    case Json::Type::Number: text = chosen->number; break;
+    case Json::Type::Bool: text = chosen->boolean ? "true" : "false"; break;
+    default: break;
+    }
+    return extensions::jsonQuote(text);
+}
+
 static std::string preferredJson(const std::vector<extensions::Preference>& extensionPrefs,
-                                 const std::vector<extensions::Preference>& commandPrefs) {
-    std::vector<std::pair<std::string, std::string>> values;
+                                 const std::vector<extensions::Preference>& commandPrefs,
+                                 const std::wstring& supportDir) {
+    struct Entry {
+        const extensions::Preference* preference;
+        std::string json;
+    };
+    std::vector<Entry> values;
     auto set = [&](const extensions::Preference& preference) {
         std::string json = extensions::jsonStringify(*extensions::effectivePreferenceDefault(preference));
         for (auto& entry : values) {
-            if (entry.first == preference.name) {
-                entry.second = json;
+            if (entry.preference->name == preference.name) {
+                entry.preference = &preference;
+                entry.json = json;
                 return;
             }
         }
-        values.push_back({preference.name, json});
+        values.push_back({&preference, json});
     };
     for (const auto& preference : extensionPrefs) set(preference);
     for (const auto& preference : commandPrefs) set(preference);
+
+    std::string stored;
+    raycastimport::Json overrides;
+    if (!supportDir.empty() && extensions::readTextFileUtf8(supportDir + L"\\preferences.json", stored) &&
+        raycastimport::parseJson((const BYTE*)stored.data(), stored.size(), overrides) &&
+        overrides.type == raycastimport::Json::Type::Object) {
+        for (auto& entry : values) {
+            if (const auto* value = overrides.get(entry.preference->name.c_str()))
+                entry.json = preferenceOverrideJson(*entry.preference, *value);
+        }
+    }
+
     std::string out = "{";
     for (size_t i = 0; i < values.size(); ++i) {
         if (i) out += ',';
-        out += extensions::jsonQuote(values[i].first);
+        out += extensions::jsonQuote(values[i].preference->name);
         out += ':';
-        out += values[i].second;
+        out += values[i].json;
     }
     out += '}';
     return out;
@@ -237,7 +483,7 @@ int wmain(int argc, wchar_t** argv) {
     environment += '}';
 
     std::string config = "{\"environment\":" + environment +
-                         ",\"preferences\":" + preferredJson(manifest->preferences, command->preferences) +
+                         ",\"preferences\":" + preferredJson(manifest->preferences, command->preferences, supportDir) +
                          ",\"launchProps\":{\"launchType\":\"userInitiated\",\"arguments\":{}},\"mode\":" +
                          extensions::jsonQuote(raycastimport::toUtf8(command->mode)) + "}";
 
@@ -260,6 +506,7 @@ int wmain(int argc, wchar_t** argv) {
     JS_SetPropertyStr(ctx, native, "log", JS_NewCFunction(ctx, nativeLog, "log", 2));
     JS_SetPropertyStr(ctx, native, "storageLoad", JS_NewCFunction(ctx, nativeStorageLoad, "storageLoad", 0));
     JS_SetPropertyStr(ctx, native, "storageSave", JS_NewCFunction(ctx, nativeStorageSave, "storageSave", 1));
+    JS_SetPropertyStr(ctx, native, "fetch", JS_NewCFunction(ctx, nativeFetch, "fetch", 6));
     JS_SetPropertyStr(ctx, global, "__native", native);
     JS_FreeValue(ctx, global);
 
@@ -285,25 +532,66 @@ int wmain(int argc, wchar_t** argv) {
     for (auto& arg : startArgs) JS_FreeValue(ctx, arg);
     pump(ctx, rt);
 
-    std::string pending;
-    char buffer[4096];
-    for (;;) {
-        DWORD count = 0;
-        if (!ReadFile(input, buffer, sizeof buffer, &count, nullptr) || count == 0) break;
-        pending.append(buffer, count);
+    struct Incoming {
+        std::mutex mutex;
+        std::deque<std::string> lines;
+        bool eof = false;
+        HANDLE event = nullptr;
+    };
+    auto incoming = std::make_shared<Incoming>();
+    incoming->event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!incoming->event) {
+        emitError("Could not create the input event.");
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        return 1;
+    }
+    std::thread reader([input, incoming] {
+        std::string pending;
+        char buffer[4096];
         for (;;) {
-            size_t newline = pending.find('\n');
-            if (newline == std::string::npos) break;
-            std::string line = pending.substr(0, newline);
-            pending.erase(0, newline + 1);
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line.empty()) continue;
+            DWORD count = 0;
+            if (!ReadFile(input, buffer, sizeof buffer, &count, nullptr) || count == 0) break;
+            pending.append(buffer, count);
+            std::vector<std::string> lines;
+            for (;;) {
+                size_t newline = pending.find('\n');
+                if (newline == std::string::npos) break;
+                std::string line = pending.substr(0, newline);
+                pending.erase(0, newline + 1);
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (!line.empty()) lines.push_back(std::move(line));
+            }
+            if (!lines.empty()) {
+                std::lock_guard<std::mutex> lock(incoming->mutex);
+                for (auto& line : lines) incoming->lines.push_back(std::move(line));
+                SetEvent(incoming->event);
+            }
+        }
+        std::lock_guard<std::mutex> lock(incoming->mutex);
+        incoming->eof = true;
+        SetEvent(incoming->event);
+    });
+
+    DWORD timeout = 0;
+    for (;;) {
+        WaitForSingleObject(incoming->event, timeout);
+        ResetEvent(incoming->event);
+        std::deque<std::string> batch;
+        bool eof = false;
+        {
+            std::lock_guard<std::mutex> lock(incoming->mutex);
+            batch.swap(incoming->lines);
+            eof = incoming->eof;
+        }
+        for (const auto& line : batch) {
             raycastimport::Json message;
             if (!raycastimport::parseJson((const BYTE*)line.data(), line.size(), message) ||
                 message.type != raycastimport::Json::Type::Object)
                 continue;
             std::string type = extensions::stringField(message, "type");
             if (type == "stop") {
+                reader.detach();
                 JS_FreeContext(ctx);
                 JS_FreeRuntime(rt);
                 return 0;
@@ -313,6 +601,9 @@ int wmain(int argc, wchar_t** argv) {
                 JSValue arg = JS_NewStringLen(ctx, text.data(), text.size());
                 callTinycast(ctx, "search", 1, &arg);
                 JS_FreeValue(ctx, arg);
+                pump(ctx, rt);
+            } else if (type == "back") {
+                callTinycast(ctx, "back", 0, nullptr);
                 pump(ctx, rt);
             } else if (type == "action") {
                 std::string handler = extensions::stringField(message, "handler");
@@ -328,7 +619,14 @@ int wmain(int argc, wchar_t** argv) {
                 pump(ctx, rt);
             }
         }
+        if (eof && batch.empty()) break;
+        callTinycast(ctx, "runTimers", 0, nullptr);
+        pump(ctx, rt);
+        double delay = callTinycastNumber(ctx, "nextTimerDelay", -1);
+        timeout = delay < 0 ? INFINITE : (DWORD)delay;
     }
+    if (reader.joinable()) reader.join();
+    CloseHandle(incoming->event);
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
     return 0;

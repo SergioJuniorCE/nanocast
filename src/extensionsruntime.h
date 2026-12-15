@@ -17,11 +17,15 @@ inline const char* extensionRuntimeJs() {
   let handlers = new Map();
   let rootElement = null;
   let rootInstance = null;
+  const navigationStack = [];
   let currentInstance = null;
   let hookIndex = 0;
   let dirty = false;
   let rendering = false;
   let nextNodeId = 1;
+  let nextTimerId = 1;
+  const timers = new Map();
+  let formValues = {};
 
   function errorText(error) {
     if (error && typeof error === "object") {
@@ -332,6 +336,24 @@ inline const char* extensionRuntimeJs() {
       out.push({ type: "#text", text: String(inst.text) });
       return;
     }
+    if (inst.type.startsWith("Form.")) {
+      const fieldId = inst.props.id !== undefined ? String(inst.props.id)
+        : inst.props.title !== undefined ? String(inst.props.title) : "";
+      if (inst.type === "Form.Checkbox") {
+        formValues[fieldId] = inst.props.value !== undefined ? Boolean(inst.props.value)
+          : Boolean(inst.props.defaultValue);
+      } else if (inst.type === "Form.Dropdown" || inst.type === "Form.TextField" || inst.type === "Form.TextArea") {
+        if (inst.type !== "Form.Dropdown.Item") {
+          let value = inst.props.value !== undefined ? inst.props.value : inst.props.defaultValue;
+          if (value === undefined && inst.type === "Form.Dropdown") {
+            const item = inst.children.find((child) => child.kind === "host" && child.type === "Form.Dropdown.Item");
+            if (item) value = item.props.value !== undefined ? item.props.value : item.props.title;
+          }
+          if (value === undefined) value = "";
+          formValues[fieldId] = value;
+        }
+      }
+    }
     const props = {};
     const node = { id: inst.id, type: inst.type, props, children: [] };
     if (inst.type === "List" && typeof inst.props.onSearchTextChange === "function")
@@ -373,9 +395,12 @@ inline const char* extensionRuntimeJs() {
   function serializeTree() {
     handlers = new Map();
     searchFn = null;
+    formValues = {};
     const roots = [];
     serializeInto(rootInstance, roots);
-    const screens = roots.length ? [{ id: 0, type: "__screen", props: { active: true }, children: roots }] : [];
+    const screens = roots.length
+      ? [{ id: 0, type: "__screen", props: { active: true, canGoBack: navigationStack.length > 1 }, children: roots }]
+      : [];
     return { children: screens };
   }
 
@@ -385,15 +410,110 @@ inline const char* extensionRuntimeJs() {
     rendering = true;
     try {
       rootInstance = reconcile(rootInstance, rootElement, null);
+      const top = navigationStack[navigationStack.length - 1];
+      if (top) {
+        top.element = rootElement;
+        top.instance = rootInstance;
+      }
+      // Effects run before the render event leaves the process, so side effects such as storage
+      // writes are on disk by the time the palette (or a test) sees the render.
+      runEffects(rootInstance);
       rendering = false;
       const tree = serializeTree();
       native.emit(JSON.stringify({ type: "render", tree }));
-      runEffects(rootInstance);
     } catch (error) {
       rendering = false;
       fail(error);
     }
     return 1;
+  }
+
+  // ---- timers ----
+
+  function addTimer(fn, delay, args, repeat) {
+    if (typeof fn !== "function") return 0;
+    const id = nextTimerId++;
+    const wait = Math.max(0, Number(delay) || 0);
+    timers.set(id, { id, fn, args, due: Date.now() + wait, interval: Math.max(1, wait), repeat });
+    return id;
+  }
+
+  function setTimeout(fn, delay, ...args) { return addTimer(fn, delay, args, false); }
+  function setInterval(fn, delay, ...args) { return addTimer(fn, delay, args, true); }
+  function clearTimeout(id) { timers.delete(Number(id)); }
+  function clearInterval(id) { timers.delete(Number(id)); }
+
+  function nextTimerDelay() {
+    let soonest = null;
+    const now = Date.now();
+    for (const timer of timers.values()) {
+      const wait = timer.due - now;
+      if (soonest === null || wait < soonest) soonest = wait;
+    }
+    return soonest === null ? -1 : Math.max(0, soonest);
+  }
+
+  function runTimers() {
+    const now = Date.now();
+    const due = [];
+    for (const timer of timers.values()) if (timer.due <= now) due.push(timer.id);
+    let ran = 0;
+    for (const id of due) {
+      const timer = timers.get(id);
+      if (!timer) continue;
+      if (timer.repeat) timer.due = now + timer.interval;
+      else timers.delete(id);
+      ran++;
+      try {
+        const result = timer.fn.apply(null, timer.args);
+        if (result && typeof result.then === "function") Promise.resolve(result).catch((error) => fail(error));
+      } catch (error) { fail(error); }
+      if (ran > 1000) break;
+    }
+    return ran;
+  }
+
+  globalThis.setTimeout = setTimeout;
+  globalThis.setInterval = setInterval;
+  globalThis.clearTimeout = clearTimeout;
+  globalThis.clearInterval = clearInterval;
+
+  // ---- navigation ----
+
+  function pushScreen(element) {
+    const top = navigationStack[navigationStack.length - 1];
+    if (top) top.instance = rootInstance;
+    navigationStack.push({ element, instance: null });
+    rootElement = element;
+    rootInstance = null;
+    dirty = true;
+  }
+
+  function popScreen() {
+    if (navigationStack.length <= 1) return;
+    const removed = navigationStack.pop();
+    if (removed && removed.instance) unmount(removed.instance);
+    const prev = navigationStack[navigationStack.length - 1];
+    rootElement = prev.element;
+    rootInstance = prev.instance;
+    dirty = true;
+  }
+
+  const navigation = {
+    push(component, props) {
+      if (component && component.__el) pushScreen(component);
+      else if (typeof component === "function") pushScreen(createElement(component, props || {}));
+    },
+    pop() {
+      popScreen();
+    },
+    popToRoot() {
+      while (navigationStack.length > 1) popScreen();
+    },
+  };
+
+  function useNavigation() {
+    return navigation;
   }
 
   // ---- @raycast/api components ----
@@ -435,6 +555,60 @@ inline const char* extensionRuntimeJs() {
   List.Section = Section("List.Section");
   List.EmptyView = Section("List.EmptyView");
 
+  function Grid(props) {
+    const rest = omit(props, ["children", "actions", "searchBarAccessory"]);
+    if (rest.filtering === undefined) rest.filtering = props.onSearchTextChange === undefined;
+    return createElement("Grid", rest,
+      slot("actions", props.actions),
+      slot("searchBarAccessory", props.searchBarAccessory),
+      props.children);
+  }
+  function GridItem(props) {
+    return createElement("Grid.Item", omit(props, ["children", "actions"]),
+      slot("actions", props.actions),
+      props.children);
+  }
+  Grid.Item = GridItem;
+  Grid.Section = Section("Grid.Section");
+  Grid.EmptyView = Section("Grid.EmptyView");
+
+  function Detail(props) {
+    return createElement("Detail", omit(props, ["children", "actions", "metadata"]),
+      slot("actions", props.actions),
+      slot("metadata", props.metadata),
+      props.children);
+  }
+  Detail.Metadata = Section("Detail.Metadata");
+  Detail.Metadata.Label = Section("Detail.Metadata.Label");
+  Detail.Metadata.Link = Section("Detail.Metadata.Link");
+  Detail.Metadata.TagList = Section("Detail.Metadata.TagList");
+  Detail.Metadata.TagList.Item = Section("Detail.Metadata.TagList.Tag");
+  Detail.Metadata.Separator = function Separator() {
+    return createElement("Detail.Metadata.Separator", {});
+  };
+
+  function Form(props) {
+    return createElement("Form", omit(props, ["children", "actions"]),
+      slot("actions", props.actions),
+      props.children);
+  }
+  function FormField(type) {
+    return function FormFieldComponent(props) {
+      return createElement(type, Object.assign({}, props));
+    };
+  }
+  Form.TextField = FormField("Form.TextField");
+  Form.TextArea = FormField("Form.TextArea");
+  Form.Checkbox = FormField("Form.Checkbox");
+  Form.Dropdown = FormField("Form.Dropdown");
+  Form.Dropdown.Item = FormField("Form.Dropdown.Item");
+  Form.Separator = function FormSeparator() {
+    return createElement("Form.Separator", {});
+  };
+  Form.Description = function FormDescription(props) {
+    return createElement("Form.Description", Object.assign({}, props));
+  };
+
   function ActionPanel(props) {
     return createElement("ActionPanel", omit(props, ["children"]), props.children);
   }
@@ -469,6 +643,107 @@ inline const char* extensionRuntimeJs() {
     native.emit(JSON.stringify({ type: "open", url: String(target === undefined || target === null ? "" : target) }));
     return Promise.resolve();
   }
+
+)TCEXT"
+        R"TCEXT(
+  // ---- fetch ----
+
+  class Headers {
+    constructor(init) {
+      this._pairs = [];
+      if (init instanceof Headers) {
+        for (const pair of init._pairs) this._pairs.push([pair[0], pair[1]]);
+      } else if (Array.isArray(init)) {
+        for (const pair of init) if (pair && pair.length >= 2) this.append(pair[0], pair[1]);
+      } else if (init && typeof init === "object") {
+        for (const key of Object.keys(init)) this.set(key, init[key]);
+      }
+    }
+    append(name, value) { this._pairs.push([String(name).toLowerCase(), String(value)]); }
+    set(name, value) {
+      const key = String(name).toLowerCase();
+      this._pairs = this._pairs.filter((pair) => pair[0] !== key);
+      this._pairs.push([key, String(value)]);
+    }
+    get(name) {
+      const key = String(name).toLowerCase();
+      for (const pair of this._pairs) if (pair[0] === key) return pair[1];
+      return null;
+    }
+    has(name) { return this.get(name) !== null; }
+    delete(name) {
+      const key = String(name).toLowerCase();
+      this._pairs = this._pairs.filter((pair) => pair[0] !== key);
+    }
+    forEach(callback, thisArg) {
+      for (const pair of this._pairs) callback.call(thisArg, pair[1], pair[0], this);
+    }
+    entries() { return this._pairs[Symbol.iterator](); }
+    keys() { return this._pairs.map((pair) => pair[0])[Symbol.iterator](); }
+    values() { return this._pairs.map((pair) => pair[1])[Symbol.iterator](); }
+    [Symbol.iterator]() { return this.entries(); }
+  }
+
+  class AbortSignal {
+    constructor() {
+      this.aborted = false;
+      this.timeout = null;
+      this._listeners = [];
+    }
+    addEventListener(type, callback) {
+      if (type === "abort" && typeof callback === "function") this._listeners.push(callback);
+    }
+    removeEventListener(type, callback) {
+      if (type === "abort") this._listeners = this._listeners.filter((entry) => entry !== callback);
+    }
+    static timeout(ms) {
+      const signal = new AbortSignal();
+      signal.timeout = Math.max(0, Number(ms) || 0);
+      return signal;
+    }
+  }
+
+  function fetch(input, init) {
+    return new Promise((resolve, reject) => {
+      try {
+        const options = init || {};
+        const url = typeof input === "string" ? input : input && input.url ? String(input.url) : String(input);
+        const method = String(options.method || (input && input.method) || "GET").toUpperCase();
+        const headers = new Headers(options.headers || (input && input.headers));
+        const bodyValue = options.body !== undefined ? options.body : input && input.body;
+        let body = "";
+        let hasBody = 0;
+        if (bodyValue !== undefined && bodyValue !== null) {
+          hasBody = 1;
+          body = typeof bodyValue === "string" ? bodyValue : JSON.stringify(bodyValue);
+        }
+        let timeout = 30000;
+        const signal = options.signal || (input && input.signal);
+        if (signal && typeof signal.timeout === "number") timeout = signal.timeout;
+        if (typeof options.timeout === "number") timeout = options.timeout;
+        const raw = native.fetch(method, url, JSON.stringify(headers._pairs), body, hasBody, Math.floor(timeout));
+        const data = JSON.parse(raw);
+        if (!data || !data.ok) throw new Error(data && data.error ? data.error : "Network request failed");
+        const response = {
+          ok: data.status >= 200 && data.status < 300,
+          status: data.status,
+          statusText: data.statusText || "",
+          url,
+          redirected: false,
+          headers: new Headers(data.headers || []),
+          text: () => Promise.resolve(data.body || ""),
+          json: () => Promise.resolve().then(() => JSON.parse(data.body || "")),
+        };
+        resolve(response);
+      } catch (error) {
+        reject(error);
+      }
+    });
+  }
+
+  globalThis.fetch = fetch;
+  globalThis.Headers = Headers;
+  globalThis.AbortSignal = AbortSignal;
 
   const Clipboard = {
     copy(content) { return emitClipboard("copy", content); },
@@ -516,6 +791,20 @@ inline const char* extensionRuntimeJs() {
     };
     return createElement(Action, {
       title: props.title === undefined ? "Open in Browser" : props.title,
+      icon: props.icon,
+      shortcut: props.shortcut,
+      style: props.style,
+      autoFocus: props.autoFocus,
+      onAction: action,
+    });
+  };
+
+  Action.SubmitForm = function SubmitForm(props) {
+    const action = async () => {
+      if (typeof props.onSubmit === "function") await props.onSubmit(Object.assign({}, formValues));
+    };
+    return createElement(Action, {
+      title: props.title === undefined ? "Submit" : props.title,
       icon: props.icon,
       shortcut: props.shortcut,
       style: props.style,
@@ -607,6 +896,10 @@ inline const char* extensionRuntimeJs() {
 
   const raycastApi = {
     List,
+    Grid,
+    Detail,
+    Form,
+    useNavigation,
     ActionPanel,
     Action,
     Toast,
@@ -614,6 +907,9 @@ inline const char* extensionRuntimeJs() {
     LocalStorage,
     getPreferenceValues,
     environment,
+    fetch,
+    Headers,
+    AbortSignal,
     showToast,
     showHUD,
     closeMainWindow,
@@ -705,7 +1001,9 @@ inline const char* extensionRuntimeJs() {
           return "ok";
         }
         if (typeof entry !== "function") throw new Error("A view command must default-export a React component.");
+        navigationStack.length = 0;
         rootElement = createElement(entry, config.launchProps);
+        navigationStack.push({ element: rootElement, instance: null });
         dirty = true;
       } catch (error) {
         fail(error);
@@ -734,8 +1032,21 @@ inline const char* extensionRuntimeJs() {
       return "1";
     },
 
+    back() {
+      popScreen();
+      return "ok";
+    },
+
     flushRender() {
       return flushRender();
+    },
+
+    nextTimerDelay() {
+      return nextTimerDelay();
+    },
+
+    runTimers() {
+      return runTimers();
     },
   };
 })();
