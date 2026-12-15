@@ -79,6 +79,7 @@
 #include "layouts.h"
 #include "rooms.h"
 #include "theme.h"
+#include "shot.h"
 
 #pragma comment(lib, "user32")
 #pragma comment(lib, "gdi32")
@@ -458,6 +459,8 @@ static COLORREF g_paletteBg = kBg;  // black under acrylic: DWM adds painted col
 static HPEN g_divPen, g_borderPen;
 static bool g_drawBorder;
 static bool g_actionsOpen;  // the Ctrl+K menu is up
+static bool g_shotMode;  // headless --shot/--snap/--tree render: no window, tray icon, hotkeys or timers
+static shot::Options g_shotOpts;
 static HDC g_backDc, g_iconDc;
 static HBITMAP g_backBmp;
 static HGDIOBJ g_backOld;
@@ -4180,30 +4183,16 @@ static void goBack() {  // back out of a pushed screen, unless its own hotkey op
     enterScreen(g_screens.back());
 }
 
-// Ctrl+K: the selected row's secondary actions, in a popover above the footer's right end.
-static void openActions() {
-    if (g_sel < 0 || g_sel >= (int)g_rows.size()) return;
-    const Row& row = g_rows[g_sel];
+// Fills the Ctrl+K target for a row; shared by the live popover and the offscreen action-popover shot.
+static bool buildActionsTarget(int rowIndex, actions::Target& target, std::wstring& title, std::wstring& noteText,
+                               std::wstring& dictionaryDefinition, std::wstring& toolName) {
+    if (rowIndex < 0 || rowIndex >= (int)g_rows.size() || g_screens.empty() || !g_screens.back()) return false;
+    const Row& row = g_rows[(size_t)rowIndex];
     RowView view;
     g_screens.back()->describe(row, view);
-    POINT at = actionsAnchor();
-    if (row.kind == Row::Kind::Extension) {
-        if (row.index < 0 || row.index >= (int)g_ext.view.rows.size()) return;
-        const extensions::RowItem& item = g_ext.view.rows[(size_t)row.index];
-        if (item.header || item.actions.empty()) return;
-        auto actions = item.actions;  // the extension may replace its rows while the menu is open
-        int chosen = extensions::showActionMenu(g_wnd, at, view.title.c_str(), actions);
-        if (chosen >= 0 && !actions[(size_t)chosen].handler.empty())
-            g_ext.host.send(extensions::requestAction(actions[(size_t)chosen].handler));
-        if (IsWindowVisible(g_wnd)) SetFocus(g_edit);
-        return;
-    }
-    actions::Target target;
-    target.row = g_sel;
-    target.title = view.title.c_str();
-    std::wstring noteText;
-    std::wstring dictionaryDefinition;
-    std::wstring toolName;
+    title = view.title;
+    target.row = rowIndex;
+    target.title = title.c_str();
     switch (row.kind) {
     case Row::Kind::App:
         target.kind = actions::Kind::App;
@@ -4227,26 +4216,26 @@ static void openActions() {
     case Row::Kind::Window: target.kind = actions::Kind::Window; break;
     case Row::Kind::Emoji: target.kind = actions::Kind::Emoji; break;
     case Row::Kind::Layout:
-        if (row.index < 0 || row.index >= (int)g_layouts.size()) return;
+        if (row.index < 0 || row.index >= (int)g_layouts.size()) return false;
         target.kind = actions::Kind::Layout;
         break;
     case Row::Kind::Room:
-        if (row.index < 0 || row.index >= (int)g_rooms.size()) return;
+        if (row.index < 0 || row.index >= (int)g_rooms.size()) return false;
         target.kind = actions::Kind::Room;
         break;
-    case Row::Kind::RoomPick: return;
-    case Row::Kind::Snippet: return;
-    case Row::Kind::Menu: return;
-    case Row::Kind::Extension: return;
-    case Row::Kind::QuickAI: return;
-    case Row::Kind::Sync: return;
-    case Row::Kind::ScriptOutput: return;
+    case Row::Kind::RoomPick: return false;
+    case Row::Kind::Snippet: return false;
+    case Row::Kind::Menu: return false;
+    case Row::Kind::Extension: return false;
+    case Row::Kind::QuickAI: return false;
+    case Row::Kind::Sync: return false;
+    case Row::Kind::ScriptOutput: return false;
     case Row::Kind::Calendar: {
-        if (row.index < 0 || row.index >= (int)g_calendarRows.size()) return;
+        if (row.index < 0 || row.index >= (int)g_calendarRows.size()) return false;
         const CalendarDisplayRow& display = g_calendarRows[row.index];
-        if (display.header || display.event < 0 || display.event >= (int)g_calendarEvents.size()) return;
+        if (display.header || display.event < 0 || display.event >= (int)g_calendarEvents.size()) return false;
         const calendar::Event& event = g_calendarEvents[display.event];
-        if (!event.link) return;
+        if (!event.link) return false;
         target.kind = actions::Kind::Calendar;
         target.calendarLink = &event.link->url;
         break;
@@ -4262,7 +4251,7 @@ static void openActions() {
         dictionary::Sense sense;
         if (row.index < 0 || g_dictionaryWord.empty() || !g_dictionary.isOpen() ||
             !g_dictionary.dict().senseAt(g_dictionaryEntry, (uint32_t)row.index, sense))
-            return;
+            return false;
         dictionaryDefinition = dictionary::utf8ToWide(sense.definition);
         target.kind = actions::Kind::Dictionary;
         target.word = &g_dictionaryWord;
@@ -4270,7 +4259,7 @@ static void openActions() {
         break;
     }
     case Row::Kind::Mcp: {
-        if (!g_mcpToolsView || row.index < 0 || row.index >= (int)g_mcpTools.size()) return;
+        if (!g_mcpToolsView || row.index < 0 || row.index >= (int)g_mcpTools.size()) return false;
         toolName = mcp::toWide(g_mcpTools[row.index].name);
         target.kind = actions::Kind::McpTool;
         target.toolName = &toolName;
@@ -4281,6 +4270,46 @@ static void openActions() {
         target.pinned = g_clips.entries[row.index].isPinned();
         break;
     }
+    return true;
+}
+
+// The same entries actions::show would place in its popover, without creating or showing its window.
+static bool buildShotActionEntries(int rowIndex, std::wstring& title, std::vector<actionmenu::Entry>& entries) {
+    actions::Target target;
+    std::wstring noteText, dictionaryDefinition, toolName;
+    if (!buildActionsTarget(rowIndex, target, title, noteText, dictionaryDefinition, toolName)) return false;
+    // Headless render skips the shell context-menu verb probe: without a visible foreground shell it can block
+    // indefinitely, and the base action list is the same for Store apps and apps with no extra verbs.
+    actions::ShellVerbs verbs;
+    auto items = actions::itemsFor(target.kind, verbs.runAs, verbs.location, target.pinned,
+                                   target.calendarLink != nullptr);
+    if (items.empty()) return false;
+    for (const actions::Item& item : items)
+        entries.push_back({actions::glyph(item.id), item.label, actions::keys(item.id), actions::group(item.id)});
+    return true;
+}
+
+// Ctrl+K: the selected row's secondary actions, in a popover above the footer's right end.
+static void openActions() {
+    if (g_sel < 0 || g_sel >= (int)g_rows.size()) return;
+    const Row& row = g_rows[g_sel];
+    POINT at = actionsAnchor();
+    if (row.kind == Row::Kind::Extension) {
+        RowView view;
+        g_screens.back()->describe(row, view);
+        if (row.index < 0 || row.index >= (int)g_ext.view.rows.size()) return;
+        const extensions::RowItem& item = g_ext.view.rows[(size_t)row.index];
+        if (item.header || item.actions.empty()) return;
+        auto actions = item.actions;  // the extension may replace its rows while the menu is open
+        int chosen = extensions::showActionMenu(g_wnd, at, view.title.c_str(), actions);
+        if (chosen >= 0 && !actions[(size_t)chosen].handler.empty())
+            g_ext.host.send(extensions::requestAction(actions[(size_t)chosen].handler));
+        if (IsWindowVisible(g_wnd)) SetFocus(g_edit);
+        return;
+    }
+    actions::Target target;
+    std::wstring title, noteText, dictionaryDefinition, toolName;
+    if (!buildActionsTarget(g_sel, target, title, noteText, dictionaryDefinition, toolName)) return;
     actions::show(g_wnd, at, target, {
         nullptr,
         [](void*, int i, bool alternate) { g_screens.back()->activate(g_rows[i], alternate); },
@@ -4950,6 +4979,7 @@ static void setStartAtLogin(bool on) {
 }
 
 static void trayIcon(DWORD action) {  // NIM_ADD, NIM_MODIFY or NIM_DELETE
+    if (g_shotMode) return;
     NOTIFYICONDATAW nid{sizeof nid};
     nid.hWnd = g_wnd;
     nid.uID = 1;
@@ -4967,7 +4997,7 @@ constexpr int kLauncherHotkey = 1, kClipboardHotkey = 2, kFirstBindingHotkey = 1
 
 static bool tryHotkey(const std::wstring& text, int id = kLauncherHotkey) {
     auto key = hotkey::parse(text);
-    if (!key || !RegisterHotKey(g_wnd, id, key->mods | MOD_NOREPEAT, key->vk)) return false;
+    if (!key || (!g_shotMode && !RegisterHotKey(g_wnd, id, key->mods | MOD_NOREPEAT, key->vk))) return false;
     if (id == kLauncherHotkey) g_hotkey = text;
     return true;
 }
@@ -5026,7 +5056,7 @@ static void applyBindings(std::wstring& problem) {
     auto commands = commandIds();
     for (auto& b : parsed.bindings) {
         int id = kFirstBindingHotkey + (int)g_bindingTargets.size();
-        if (RegisterHotKey(g_wnd, id, b.key.mods | MOD_NOREPEAT, b.key.vk)) {
+        if (g_shotMode || RegisterHotKey(g_wnd, id, b.key.mods | MOD_NOREPEAT, b.key.vk)) {
             g_bindingTargets.push_back(b.target);
             g_bindingKeys.push_back(b.hotkeyText);
         } else {
@@ -5324,7 +5354,7 @@ static LRESULT CALLBACK snippetMouseProc(int code, WPARAM w, LPARAM l) {
 }
 
 static void applySnippetKeywords(bool enabled) {
-    if (enabled && !g_snippetKeyHook && g_wnd) {
+    if (enabled && !g_shotMode && !g_snippetKeyHook && g_wnd) {
         g_snippetKeyHook = SetWindowsHookExW(WH_KEYBOARD_LL, snippetKeyProc, GetModuleHandleW(nullptr), 0);
         if (g_snippetKeyHook) {
             g_snippetMouseHook = SetWindowsHookExW(WH_MOUSE_LL, snippetMouseProc, GetModuleHandleW(nullptr), 0);
@@ -5367,6 +5397,7 @@ static std::wstring localAppDataPath() {
 }
 
 static void trayBalloon(const std::wstring& title, const std::wstring& text) {
+    if (g_shotMode) return;
     NOTIFYICONDATAW nid{sizeof nid};
     nid.hWnd = g_wnd;
     nid.uID = 1;
@@ -5557,6 +5588,7 @@ static bool syncPushDue() {
 // shortcut: painted colours are added onto the blur, so icons wash out over bright desktops; make icon pixels
 // opaque in a 32bpp back buffer if that shows.
 static void applyBackdrop() {
+    if (g_shotMode) return;  // shots always use the solid opaque palette background, never acrylic blur
     HIGHCONTRASTW contrast{sizeof contrast};
     bool highContrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof contrast, &contrast, 0) &&
                         (contrast.dwFlags & HCF_HIGHCONTRASTON);
@@ -5609,7 +5641,7 @@ static void applySettings() {
     g_dictationLanguage = dictationSettings.language;
     if (!g_dictationOn && g_dictationSession) g_dictationSession->cancel();
     KillTimer(g_wnd, kUpdateTimer);
-    if (g_checkUpdates) {
+    if (g_checkUpdates && !g_shotMode) {
         SetTimer(g_wnd, kUpdateTimer, 3600000, nullptr);
         startUpdateCheck(true);
     }
@@ -5637,7 +5669,7 @@ static void applySettings() {
     for (const auto& w : g_windowSizes) g_windowSizeText.push_back(match::text(w.name));
     g_cameraOn = camera::enabledFromSection(settingSection(L"Camera"));
     g_clipsOn = _wcsicmp(setting(L"clipboardHistory").c_str(), L"off") != 0;  // on unless switched off
-    if (g_clipsOn != listening)
+    if (!g_shotMode && g_clipsOn != listening)
         listening = g_clipsOn ? AddClipboardFormatListener(g_wnd) : !RemoveClipboardFormatListener(g_wnd);
     g_quickActionsOn = quickactions::enabled(sectionSetting(L"QuickActions", L"enabled"));
     if (!g_quickActionsOn) cancelQuickAction();
@@ -5698,6 +5730,7 @@ static void applySettings() {
     g_syncFolder = setting(L"syncFolder");
     while (g_syncFolder.size() > 3 && (g_syncFolder.back() == L'\\' || g_syncFolder.back() == L'/'))
         g_syncFolder.pop_back();
+    if (g_shotMode) g_syncOn = false;  // one-shot render: no watchers, timers or sync traffic
     if (g_syncOn && !g_syncFolder.empty() && !g_dataDir.empty()) {
         if (g_syncId.id.empty()) g_syncId = sync::loadOrCreateIdentity(g_dataDir);
         sync::loadState(g_dataDir, g_syncState);
@@ -5732,7 +5765,7 @@ static void applySettings() {
         g_syncDebounce.clear();
     }
     trayIcon(NIM_MODIFY);
-    if (!problem.empty())
+    if (!problem.empty() && !g_shotMode)
         MessageBoxW(nullptr,
                     (problem + L"\n\nChange it with Settings or Open settings.ini in the tray menu.").c_str(),
                     L"Tinycast", MB_ICONWARNING);
@@ -6037,7 +6070,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_ACTIVATE:
-        if (LOWORD(w) == WA_INACTIVE) hide();
+        if (LOWORD(w) == WA_INACTIVE && !g_shotMode) hide();
         return 0;
     case WM_COMMAND:
         if (HIWORD(w) == EN_CHANGE && !g_switchingScreen) {
@@ -6506,7 +6539,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_DPICHANGED:
-        applyDpi(HIWORD(w));
+        if (!g_shotMode) applyDpi(HIWORD(w));
         return 0;
     case WM_CTLCOLOREDIT:
         SetTextColor((HDC)w, kText);
@@ -6555,7 +6588,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_DESTROY:
-        if (!g_roomLedger.entries.empty()) rooms::restoreLedger(g_roomLedger, g_roomLedgerPath);
+        if (!g_shotMode && !g_roomLedger.entries.empty()) rooms::restoreLedger(g_roomLedger, g_roomLedgerPath);
         g_syncWatcher.stop();
         g_ext.close();
         if (g_dictationSession) g_dictationSession->cancel();
@@ -6564,8 +6597,10 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (g_snippetMouseHook) UnhookWindowsHookEx(g_snippetMouseHook);
         cancelQuickAction();
         finishClipboardRestore();
-        saveClips();  // a copy from the last two seconds is still only in memory
-        notesui::flush();
+        if (!g_shotMode) {
+            saveClips();  // a copy from the last two seconds is still only in memory
+            notesui::flush();
+        }
         clearMcp();
         clearIcons();
         clearClipThumbnails();
@@ -6583,25 +6618,517 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 
-int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
-    if (quitRequested()) {
-        quitRunningInstance();
-        return 0;
+// ---- Headless screenshot mode: --shot/--snap/--list-scenes/--scene/--tree/--settle/--dpi/--scale ----
+
+static void shotOutput(const std::wstring& text, bool err) {
+    HANDLE handle = GetStdHandle(err ? STD_ERROR_HANDLE : STD_OUTPUT_HANDLE);
+    bool closeHandle = false;
+    if (!handle || handle == INVALID_HANDLE_VALUE) {
+        if (AttachConsole(ATTACH_PARENT_PROCESS)) {
+            handle = CreateFileW(L"CONOUT$", GENERIC_WRITE, FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (handle == INVALID_HANDLE_VALUE) handle = nullptr;
+            else closeHandle = true;
+        } else {
+            handle = nullptr;
+        }
     }
+    if (!handle) return;
+    DWORD mode = 0;
+    if (GetConsoleMode(handle, &mode)) {
+        DWORD written = 0;
+        WriteConsoleW(handle, text.c_str(), (DWORD)text.size(), &written, nullptr);
+    } else {
+        int needed = WideCharToMultiByte(CP_UTF8, 0, text.data(), (int)text.size(), nullptr, 0, nullptr, nullptr);
+        if (needed > 0) {
+            std::string utf8((size_t)needed, '\0');
+            WideCharToMultiByte(CP_UTF8, 0, text.data(), (int)text.size(), utf8.data(), needed, nullptr, nullptr);
+            DWORD written = 0;
+            WriteFile(handle, utf8.data(), (DWORD)utf8.size(), &written, nullptr);
+        }
+    }
+    if (closeHandle) CloseHandle(handle);
+}
+
+static void shotPump(int milliseconds) {
+    ULONGLONG end = GetTickCount64() + (milliseconds > 0 ? (ULONGLONG)milliseconds : 0);
+    for (;;) {
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) continue;
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (GetTickCount64() >= end) break;
+        Sleep(5);
+    }
+}
+
+template <class F>
+static bool shotWaitUntil(F done, int timeoutMs) {
+    ULONGLONG end = GetTickCount64() + (ULONGLONG)timeoutMs;
+    for (;;) {
+        shotPump(0);
+        if (done()) return true;
+        if (GetTickCount64() >= end) return false;
+        shotPump(10);
+    }
+}
+
+static bool shotIconsSettled() {
+    if (!g_iconsPending.empty() || !g_fileIconsPending.empty()) return false;
+    std::lock_guard<std::mutex> lock(g_iconMu);
+    return g_iconQueue.empty() && !g_iconWorkerRunning;
+}
+
+static bool shotWaitIcons(int timeoutMs) {
+    return shotWaitUntil([] { return shotIconsSettled(); }, timeoutMs);
+}
+
+struct ShotSurface {
+    HDC dc = nullptr;
+    HBITMAP bmp = nullptr;
+    HGDIOBJ old = nullptr;
+    void* bits = nullptr;
+    int width = 0, height = 0;
+
+    bool create(int w, int h) {
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = w;
+        info.bmiHeader.biHeight = -h;  // top-down rows
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        HDC screen = GetDC(nullptr);
+        bmp = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        ReleaseDC(nullptr, screen);
+        if (!bmp || !bits) {
+            destroy();
+            return false;
+        }
+        dc = CreateCompatibleDC(nullptr);
+        if (!dc) {
+            destroy();
+            return false;
+        }
+        old = SelectObject(dc, bmp);
+        width = w;
+        height = h;
+        return true;
+    }
+
+    void destroy() {
+        if (dc) {
+            if (old) SelectObject(dc, old);
+            DeleteDC(dc);
+            dc = nullptr;
+            old = nullptr;
+        }
+        if (bmp) {
+            DeleteObject(bmp);
+            bmp = nullptr;
+        }
+        bits = nullptr;
+        width = height = 0;
+    }
+};
+
+static const wchar_t* shotRowKindName(Row::Kind kind) {
+    switch (kind) {
+    case Row::Kind::App: return L"App";
+    case Row::Kind::Command: return L"Command";
+    case Row::Kind::Answer: return L"Answer";
+    case Row::Kind::Clip: return L"Clip";
+    case Row::Kind::Quicklink: return L"Quicklink";
+    case Row::Kind::Window: return L"Window";
+    case Row::Kind::Custom: return L"Custom";
+    case Row::Kind::Emoji: return L"Emoji";
+    case Row::Kind::File: return L"File";
+    case Row::Kind::Snippet: return L"Snippet";
+    case Row::Kind::Layout: return L"Layout";
+    case Row::Kind::Room: return L"Room";
+    case Row::Kind::RoomPick: return L"RoomPick";
+    case Row::Kind::Menu: return L"Menu";
+    case Row::Kind::Calendar: return L"Calendar";
+    case Row::Kind::Note: return L"Note";
+    case Row::Kind::Dictionary: return L"Dictionary";
+    case Row::Kind::ExtensionCommand: return L"ExtensionCommand";
+    case Row::Kind::Extension: return L"Extension";
+    case Row::Kind::QuickAI: return L"QuickAI";
+    case Row::Kind::Mcp: return L"Mcp";
+    case Row::Kind::Sync: return L"Sync";
+    case Row::Kind::WindowSize: return L"WindowSize";
+    case Row::Kind::ScriptOutput: return L"ScriptOutput";
+    }
+    return L"Row";
+}
+
+static void shotBuildTree(std::string& out, const RECT& palette, const shot::PopoverGeometry* popover,
+                          const std::wstring& popTitle, const std::vector<actionmenu::Entry>& popEntries) {
+    auto addStr = [](std::string& s, std::wstring_view value) {
+        s += '"';
+        s += shot::escapeJson(value);
+        s += '"';
+    };
+    auto addBool = [](std::string& s, bool value) { s += value ? "true" : "false"; };
+    auto addRect = [](std::string& s, const RECT& r) {
+        s += '[';
+        s += std::to_string(r.left) + "," + std::to_string(r.top) + "," + std::to_string(r.right) + "," +
+             std::to_string(r.bottom);
+        s += ']';
+    };
+    auto join = [](const std::vector<std::string>& items) {
+        std::string s;
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (i) s += ',';
+            s += items[i];
+        }
+        return s;
+    };
+
+    std::wstring query = editText(g_edit);
+    std::wstring scene = g_shotOpts.sceneName.empty() ? L"custom" : g_shotOpts.sceneName;
+    std::wstring cue = !g_screens.empty() && g_screens.back() ? g_screens.back()->cue : L"";
+    int barBottom = barHeight();
+    int footerTop = palette.bottom - S(kFooter);
+    std::vector<std::string> elements;
+
+    {
+        std::string e = "{\"role\":\"search\",\"key\":\"palette.search\",\"text\":";
+        addStr(e, query);
+        e += ",\"placeholder\":";
+        addStr(e, cue);
+        e += ",\"rect\":";
+        addRect(e, RECT{0, 0, palette.right, barBottom});
+        e += ",\"clipped\":";
+        addBool(e, !shot::rectInside(RECT{0, 0, palette.right, barBottom}, palette));
+        e += '}';
+        elements.push_back(std::move(e));
+    }
+
+    RECT listRect{0, barBottom, palette.right, footerTop};
+    std::vector<std::string> children;
+    if (!g_rows.empty() && !g_screens.empty() && g_screens.back()) {
+        listview::Slot slots[2 * kMaxRows];
+        int content = 0;
+        int count = makeSlots(slots, barBottom + S(kPad), content);
+        for (int i = 0; i < count; ++i) {
+            const listview::Slot& slot = slots[i];
+            if (slot.row < 0 || slot.row >= (int)g_rows.size()) continue;
+            int rowIndex = slot.row;
+            const Row& row = g_rows[(size_t)rowIndex];
+            RowView view;
+            g_screens.back()->describe(row, view);
+            if (slot.header) {
+                RECT r{S(16), slot.top, palette.right - S(16), slot.top + slot.height};
+                std::string e = "{\"role\":\"section\",\"key\":\"section.";
+                e += std::to_string(rowIndex);
+                e += "\",\"label\":";
+                addStr(e, headerLabel(row));
+                e += ",\"text\":";
+                addStr(e, headerLabel(row));
+                e += ",\"rect\":";
+                addRect(e, r);
+                e += ",\"clipped\":";
+                addBool(e, !shot::rectInside(r, palette));
+                e += '}';
+                children.push_back(std::move(e));
+                continue;
+            }
+            RECT r{S(kPad), slot.top, palette.right - S(kPad), slot.top + slot.height};
+            std::string e = "{\"role\":\"row\",\"key\":\"row.";
+            e += std::to_string(rowIndex);
+            e += "\",\"index\":" + std::to_string(rowIndex) + ",\"kind\":";
+            addStr(e, shotRowKindName(row.kind));
+            e += ",\"label\":";
+            addStr(e, view.title);
+            e += ",\"title\":";
+            addStr(e, view.title);
+            e += ",\"subtitle\":";
+            addStr(e, view.sub);
+            e += ",\"detail\":";
+            addStr(e, view.detail);
+            e += ",\"icon\":";
+            addStr(e, view.icon ? L"bitmap" : view.lead ? L"lead" : L"glyph");
+            e += ",\"selected\":";
+            addBool(e, rowIndex == g_sel);
+            e += ",\"hover\":";
+            addBool(e, rowIndex == g_hover);
+            if (answerCard(rowIndex)) e += ",\"card\":true";
+            e += ",\"rect\":";
+            addRect(e, r);
+            e += ",\"clipped\":";
+            addBool(e, !shot::rectInside(r, palette));
+            e += '}';
+            children.push_back(std::move(e));
+        }
+    } else if (!g_screens.empty() && g_screens.back()) {
+        EmptyState empty = emptyState();
+        std::string e = "{\"role\":\"empty\",\"key\":\"empty\",\"title\":";
+        addStr(e, empty.title);
+        e += ",\"text\":";
+        addStr(e, empty.title);
+        e += ",\"hint\":";
+        addStr(e, empty.hint);
+        e += ",\"rect\":";
+        addRect(e, listRect);
+        e += ",\"clipped\":";
+        addBool(e, !shot::rectInside(listRect, palette));
+        e += '}';
+        children.push_back(std::move(e));
+    }
+    {
+        std::string e = "{\"role\":\"list\",\"key\":\"palette.results\",\"rect\":";
+        addRect(e, listRect);
+        e += ",\"clipped\":";
+        addBool(e, !shot::rectInside(listRect, palette));
+        e += ",\"children\":[";
+        e += join(children);
+        e += "]}";
+        elements.push_back(std::move(e));
+    }
+
+    {
+        RECT r{0, footerTop, palette.right, palette.bottom};
+        std::string e = "{\"role\":\"footer\",\"key\":\"palette.footer\",\"rect\":";
+        addRect(e, r);
+        e += ",\"clipped\":";
+        addBool(e, !shot::rectInside(r, palette));
+        e += ",\"primaryAction\":";
+        if (g_sel >= 0 && g_sel < (int)g_rows.size()) addStr(e, primaryLabel(g_rows[(size_t)g_sel]));
+        else addStr(e, L"");
+        e += ",\"actionsKeycaps\":\"Ctrl K\",\"actionsHighlighted\":";
+        addBool(e, g_actionsOpen);
+        e += '}';
+        elements.push_back(std::move(e));
+    }
+
+    if (g_actionsOpen && popover) {
+        RECT popRect = popover->rect;
+        std::vector<std::string> popChildren;
+        {
+            RECT head{popRect.left, popRect.top, popRect.right, popRect.top + actionmenu::S(actionmenu::kHeader, g_dpi)};
+            std::string e = "{\"role\":\"popover-header\",\"key\":\"actions.header\",\"text\":";
+            addStr(e, popTitle);
+            e += ",\"label\":";
+            addStr(e, popTitle);
+            e += ",\"rect\":";
+            addRect(e, head);
+            e += ",\"clipped\":";
+            addBool(e, !shot::rectInside(head, popRect) || !shot::rectInside(head, palette));
+            e += '}';
+            popChildren.push_back(std::move(e));
+        }
+        int popRowH = actionmenu::S(actionmenu::kRow, g_dpi);
+        int popListTop = popRect.top + actionmenu::S(actionmenu::kHeader, g_dpi);
+        for (size_t i = 0; i < popover->shown.size(); ++i) {
+            int entryIndex = popover->shown[i];
+            if (entryIndex < 0 || entryIndex >= (int)popEntries.size()) continue;
+            const actionmenu::Entry& entry = popEntries[(size_t)entryIndex];
+            int y = popListTop + popover->layout.tops[i];
+            RECT r{popRect.left + actionmenu::S(6, g_dpi), y, popRect.right - actionmenu::S(6, g_dpi), y + popRowH};
+            std::string e = "{\"role\":\"action-row\",\"key\":\"actions.row.";
+            e += std::to_string(i);
+            e += "\",\"index\":" + std::to_string(entryIndex) + ",\"label\":";
+            addStr(e, actionmenu::plain(entry.label));
+            e += ",\"text\":";
+            addStr(e, actionmenu::plain(entry.label));
+            e += ",\"keys\":";
+            addStr(e, entry.keys ? entry.keys : L"");
+            e += ",\"group\":" + std::to_string(entry.group);
+            e += ",\"selected\":";
+            addBool(e, i == 0);
+            e += ",\"hover\":false,\"rect\":";
+            addRect(e, r);
+            e += ",\"clipped\":";
+            addBool(e, !shot::rectInside(r, popRect) || !shot::rectInside(r, palette));
+            e += '}';
+            popChildren.push_back(std::move(e));
+        }
+        {
+            RECT searchRect{popRect.left, popRect.bottom - actionmenu::S(actionmenu::kSearch, g_dpi), popRect.right,
+                            popRect.bottom};
+            std::string e = "{\"role\":\"popover-search\",\"key\":\"actions.search\",\"text\":\"\",\"placeholder\":";
+            addStr(e, L"Search for actions...");
+            e += ",\"rect\":";
+            addRect(e, searchRect);
+            e += ",\"clipped\":";
+            addBool(e, !shot::rectInside(searchRect, popRect) || !shot::rectInside(searchRect, palette));
+            e += '}';
+            popChildren.push_back(std::move(e));
+        }
+        std::string e = "{\"role\":\"popover\",\"key\":\"actions\",\"title\":";
+        addStr(e, popTitle);
+        e += ",\"rect\":";
+        addRect(e, popRect);
+        e += ",\"clipped\":";
+        addBool(e, !shot::rectInside(popRect, palette));
+        e += ",\"children\":[";
+        e += join(popChildren);
+        e += "]}";
+        elements.push_back(std::move(e));
+    }
+
+    out.clear();
+    out += "{\n  \"scene\": ";
+    addStr(out, scene);
+    out += ",\n  \"query\": ";
+    addStr(out, query);
+    out += ",\n  \"dpi\": " + std::to_string(g_dpi);
+    out += ",\n  \"width\": " + std::to_string(palette.right);
+    out += ",\n  \"height\": " + std::to_string(palette.bottom);
+    out += ",\n  \"actionsOpen\": ";
+    addBool(out, g_actionsOpen);
+    out += ",\n  \"window\": {\"role\":\"window\",\"key\":\"palette\",\"rect\":";
+    addRect(out, palette);
+    out += "},\n  \"elements\": [\n";
+    for (size_t i = 0; i < elements.size(); ++i) {
+        if (i) out += ",\n";
+        out += "    ";
+        out += elements[i];
+    }
+    out += "\n  ]\n}\n";
+}
+
+static int runShot() {
+    // The app index arrives asynchronously via WM_APPS_INDEXED; wait headlessly until it lands (bounded).
+    shotWaitUntil([] { return !g_indexing.load(); }, 20000);
+
+    g_screens.clear();
+    g_screens.push_back(&kAppsScreen);
+    enterScreen(&kAppsScreen);
+    g_switchingScreen = true;
+    SetWindowTextW(g_edit, g_shotOpts.query.c_str());
+    g_switchingScreen = false;
+    refilter();
+    if (g_shotOpts.hasSelect) {
+        if (g_shotOpts.select < 0 || g_shotOpts.select >= (int)g_rows.size()) {
+            shotOutput(L"tinycast: --select " + std::to_wstring(g_shotOpts.select) + L" is out of range (rows: " +
+                           std::to_wstring(g_rows.size()) + L")\n",
+                       true);
+            return 1;
+        }
+        selectRow(g_shotOpts.select);
+    }
+    layout();
+
+    int width = g_winWidth > 0 ? g_winWidth : S(kWidth);
+    int height = g_winHeight > 0 ? g_winHeight : S(kBar) + S(kFooter);
+    RECT palette{0, 0, width, height};
+
+    std::vector<actionmenu::Entry> actionEntries;
+    std::wstring actionTitle;
+    shot::PopoverGeometry popGeo;
+    if (g_shotOpts.actions) {
+        if (!buildShotActionEntries(g_sel, actionTitle, actionEntries) ||
+            !shot::layoutActionPopover(POINT{palette.right - S(8), palette.bottom - S(kFooter) - S(8)}, g_dpi,
+                                       actionEntries, popGeo)) {
+            shotOutput(L"tinycast: the selected row has no Ctrl+K actions\n", true);
+            return 1;
+        }
+    }
+
+    ShotSurface surface;
+    if (!surface.create(width, height)) {
+        shotOutput(L"tinycast: could not allocate the offscreen screenshot bitmap\n", true);
+        return 1;
+    }
+    g_actionsOpen = g_shotOpts.actions;
+    auto render = [&] {
+        paint(surface.dc, palette);
+        if (g_shotOpts.actions)
+            shot::drawActionPopover(surface.dc, palette, popGeo, actionTitle, actionEntries, g_dpi);
+    };
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        render();
+        if (shotIconsSettled()) break;
+        if (!shotWaitIcons(6000)) break;
+    }
+    if (g_shotOpts.settle) {
+        shotWaitIcons(6000);
+        shotPump(50);
+        render();
+    }
+
+    std::wstring error;
+    bool ok = true;
+    if (!g_shotOpts.treePath.empty()) {
+        std::string json;
+        shotBuildTree(json, palette, g_shotOpts.actions ? &popGeo : nullptr, actionTitle,
+                      g_shotOpts.actions ? actionEntries : std::vector<actionmenu::Entry>{});
+        if (!shot::writeBytes(g_shotOpts.treePath, json.data(), json.size(), error)) {
+            shotOutput(L"tinycast: " + error + L"\n", true);
+            ok = false;
+        }
+    }
+    if (ok && !g_shotOpts.outPath.empty()) {
+        if (!shot::savePng(g_shotOpts.outPath, (UINT)width, (UINT)height, surface.bits, error)) {
+            shotOutput(L"tinycast: could not save \"" + g_shotOpts.outPath + L"\": " + error + L"\n", true);
+            ok = false;
+        }
+    }
+    // If the tree's describe calls happened to enqueue anything, wait for the helper to drain and exit.
+    if (!shotIconsSettled()) shotWaitIcons(6000);
+    surface.destroy();
+    g_actionsOpen = false;
+    return ok ? 0 : 1;
+}
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     if (cmdLine) {
         while (*cmdLine == L' ' || *cmdLine == L'\t') ++cmdLine;
         if (wcscmp(cmdLine, L"--dictation-helper") == 0) return dictationworker::runHelper();
         if (wcscmp(cmdLine, L"--icon-helper") == 0) return iconworker::runHelper();
     }
-    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"TinycastWin.SingleInstance");
-    bool alreadyRunning = GetLastError() == ERROR_ALREADY_EXISTS;
-    std::wstring link = linkArgument();
-    if (alreadyRunning) {
-        if (!link.empty()) forwardLink(link);
-        CloseHandle(mutex);
+    {
+        int argc = 0;
+        LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        shot::Options opts;
+        std::wstring error;
+        bool headless = shot::parseArgs(argc, argv, opts, error);
+        if (argv) LocalFree(argv);
+        if (headless) {
+            if (opts.help) {
+                shotOutput(shot::usage(), false);
+                return 0;
+            }
+            if (!error.empty()) {
+                shotOutput(L"tinycast: " + error + L"\n\n" + shot::usage(), true);
+                return 2;
+            }
+            if (opts.listScenes) {
+                shotOutput(shot::scenesText(), false);
+                return 0;
+            }
+            if (!opts.scriptPath.empty()) {
+                shotOutput(L"tinycast: --script replay is not implemented in this build\n", true);
+                return 2;
+            }
+            if (opts.outPath.empty() && opts.treePath.empty()) {
+                shotOutput(L"tinycast: no output requested (use --shot/--snap <out.png> or --tree <out.json>)\n", true);
+                return 2;
+            }
+            g_shotMode = true;
+            g_shotOpts = std::move(opts);
+        }
+    }
+    if (quitRequested()) {
+        quitRunningInstance();
         return 0;
     }
-    updates::removeOldExe(currentExePath());
+    HANDLE mutex = nullptr;
+    std::wstring link;
+    if (!g_shotMode) {
+        mutex = CreateMutexW(nullptr, TRUE, L"TinycastWin.SingleInstance");
+        bool alreadyRunning = GetLastError() == ERROR_ALREADY_EXISTS;
+        link = linkArgument();
+        if (alreadyRunning) {
+            if (!link.empty()) forwardLink(link);
+            CloseHandle(mutex);
+            return 0;
+        }
+        updates::removeOldExe(currentExePath());
+    }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 1;
 
@@ -6826,7 +7353,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     COLORREF borderColor = theme::kBorder;
     g_drawBorder = FAILED(DwmSetWindowAttribute(g_wnd, 34 /* DWMWA_BORDER_COLOR */, &borderColor, sizeof borderColor));
     DwmSetWindowAttribute(g_wnd, DWMWA_TRANSITIONS_FORCEDISABLED, &dark, sizeof dark);  // appear instantly, no fade
-    applyDpi(GetDpiForWindow(g_wnd));
+    applyDpi(g_shotMode ? g_shotOpts.dpi : GetDpiForWindow(g_wnd));
+
+    if (g_shotMode) {
+        applySettings();
+        startIndexing(true);
+        int shotResult = runShot();
+        DestroyWindow(g_wnd);
+        CoUninitialize();
+        return shotResult;
+    }
 
     trayIcon(NIM_ADD);
     loadPendingMsi();
