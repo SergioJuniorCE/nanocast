@@ -2,12 +2,16 @@
 // AGPL-3.0, as Tinycast. All pure crypto/mapping/merging lives in raycastimport.h.
 #pragma once
 #include <windows.h>
+#include <shellscalingapi.h>
 #include <shobjidl.h>
 #include <chrono>
 #include <optional>
 #include <string>
 #include <vector>
 #include "raycastimport.h"
+#include "theme.h"
+#include "ui.h"
+#pragma comment(lib, "shcore")
 
 namespace raycastui {
 
@@ -132,6 +136,8 @@ struct PasswordState {
     std::wstring password;
     bool accepted = false;
     HWND edit = nullptr;
+    HFONT font = nullptr;
+    UINT dpi = 96;
 };
 
 inline LRESULT CALLBACK passwordProc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -141,17 +147,19 @@ inline LRESULT CALLBACK passwordProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         auto* cs = (CREATESTRUCTW*)l;
         state = (PasswordState*)cs->lpCreateParams;
         SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)state);
-        HFONT font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
-        HWND label = CreateWindowExW(0, L"STATIC", L"Passphrase for this Raycast export:", WS_CHILD | WS_VISIBLE,
-                                     16, 16, 372, 20, h, nullptr, cs->hInstance, nullptr);
-        state->edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-                                      WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL, 16, 44, 372, 24,
-                                      h, (HMENU)(INT_PTR)100, cs->hInstance, nullptr);
-        HWND ok = CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 204, 88,
-                                  88, 28, h, (HMENU)(INT_PTR)IDOK, cs->hInstance, nullptr);
-        HWND cancel = CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 300,
-                                      88, 88, 28, h, (HMENU)(INT_PTR)IDCANCEL, cs->hInstance, nullptr);
-        for (HWND child : {label, state->edit, ok, cancel}) SendMessageW(child, WM_SETFONT, (WPARAM)font, TRUE);
+        auto S = [state](int v) { return MulDiv(v, (int)state->dpi, 96); };
+        HWND label = CreateWindowExW(0, L"STATIC", L"&Passphrase for this Raycast export:", WS_CHILD | WS_VISIBLE,
+                                     S(20), S(18), S(380), S(20), h, nullptr, cs->hInstance, nullptr);
+        state->edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL,
+                                      0, 0, 10, 10, h, (HMENU)(INT_PTR)100, cs->hInstance, nullptr);
+        HWND cancel = CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                                      S(208), S(104), S(92), S(32), h, (HMENU)(INT_PTR)IDCANCEL, cs->hInstance, nullptr);
+        HWND ok = CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, S(308),
+                                  S(104), S(92), S(32), h, (HMENU)(INT_PTR)IDOK, cs->hInstance, nullptr);
+        state->font = theme::font(S(14));
+        for (HWND child : {label, state->edit, ok, cancel}) SendMessageW(child, WM_SETFONT, (WPARAM)state->font, TRUE);
+        ui::setTone(label, ui::kToneSub);
+        ui::placeField(state->edit, RECT{S(20), S(46), S(400), S(78)}, S(10));
         SendMessageW(state->edit, EM_LIMITTEXT, 1024, 0);
         SetFocus(state->edit);
         return 0;
@@ -178,6 +186,7 @@ inline LRESULT CALLBACK passwordProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         DestroyWindow(h);
         return 0;
     }
+    if (LRESULT out = 0; state && ui::handle(h, m, w, l, out, state->dpi)) return out;
     return DefWindowProcW(h, m, w, l);
 }
 
@@ -190,16 +199,25 @@ inline std::optional<std::wstring> promptPassword(HWND owner) {
         wc.lpfnWndProc = passwordProc;
         wc.hInstance = inst;
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
         wc.lpszClassName = cls;
         if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) return std::nullopt;
         registered = true;
     }
     PasswordState state;
-    HWND h = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST | WS_EX_CONTROLPARENT, cls,
-                             L"Import from Raycast", WS_POPUP | WS_CAPTION | WS_SYSMENU, 0, 0, 420, 170, owner,
-                             nullptr, inst, &state);
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    UINT dpiY = 96;
+    if (FAILED(GetDpiForMonitor(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &state.dpi,
+                                &dpiY)))
+        state.dpi = 96;
+    RECT size{0, 0, MulDiv(420, (int)state.dpi, 96), MulDiv(156, (int)state.dpi, 96)};
+    const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+                exStyle = WS_EX_DLGMODALFRAME | WS_EX_TOPMOST | WS_EX_CONTROLPARENT;
+    AdjustWindowRectExForDpi(&size, style, FALSE, exStyle, state.dpi);
+    HWND h = CreateWindowExW(exStyle, cls, L"Import from Raycast", style, 0, 0, size.right - size.left,
+                             size.bottom - size.top, owner, nullptr, inst, &state);
     if (!h) return std::nullopt;
+    ui::frame(h);
     RECT work{};
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     RECT rc{};
@@ -212,6 +230,7 @@ inline std::optional<std::wstring> promptPassword(HWND owner) {
     SetFocus(state.edit);
     MSG msg;
     while (IsWindow(h) && GetMessageW(&msg, nullptr, 0, 0)) {
+        if (ui::enterPressesFocusedButton(&msg)) continue;
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_RETURN) {
             SendMessageW(h, WM_COMMAND, IDOK, 0);
             continue;
@@ -225,6 +244,7 @@ inline std::optional<std::wstring> promptPassword(HWND owner) {
             DispatchMessageW(&msg);
         }
     }
+    if (state.font) DeleteObject(state.font);
     std::optional<std::wstring> result;
     if (state.accepted) {
         result = state.password;

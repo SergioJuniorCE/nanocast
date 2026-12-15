@@ -14,6 +14,7 @@
 #include "ai.h"
 #include "aichat.h"
 #include "theme.h"
+#include "ui.h"
 #pragma comment(lib, "user32")
 #pragma comment(lib, "gdi32")
 #pragma comment(lib, "shell32")
@@ -77,6 +78,8 @@ inline std::wstring windowText(HWND h) {
 struct KeyPrompt {
     HWND hwnd = nullptr, edit = nullptr;
     HBRUSH brush = nullptr;
+    HFONT font = nullptr;
+    UINT dpi = 96;
     bool done = false, accepted = false;
 };
 inline KeyPrompt* g_keyPrompt = nullptr;
@@ -123,15 +126,6 @@ inline LRESULT CALLBACK keyWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     }
-    case WM_CTLCOLORSTATIC:
-    case WM_CTLCOLOREDIT:
-        if (p && p->brush) {
-            HDC dc = (HDC)w;
-            SetTextColor(dc, kText);
-            SetBkColor(dc, kBg);
-            return (LRESULT)p->brush;
-        }
-        break;
     case WM_CLOSE:
         DestroyWindow(h);
         return 0;
@@ -141,6 +135,7 @@ inline LRESULT CALLBACK keyWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     default:
         break;
     }
+    if (LRESULT out = 0; p && ui::handle(h, m, w, l, out, p->dpi)) return out;
     return DefWindowProcW(h, m, w, l);
 }
 
@@ -168,12 +163,24 @@ inline void promptApiKey() {
         }
         g_keyClassRegistered = true;
     }
-    UINT dpi = GetDpiForSystem();
-    auto S = [dpi](int v) { return MulDiv(v, (int)dpi, 96); };
     HWND owner = GetForegroundWindow();
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+    UINT dpi = 96, dpiY = 96;
+    if (FAILED(GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &dpi, &dpiY))) dpi = 96;
+    auto S = [dpi](int v) { return MulDiv(v, (int)dpi, 96); };
+    p.dpi = dpi;
+    MONITORINFO mi{sizeof mi};
+    GetMonitorInfoW(monitor, &mi);
+    RECT size{0, 0, S(460), S(176)};
+    AdjustWindowRectExForDpi(&size, WS_CAPTION | WS_SYSMENU, FALSE, 0, dpi);
+    int width = size.right - size.left, height = size.bottom - size.top;
     g_keyPrompt = &p;
-    p.hwnd = CreateWindowExW(0, kKeyClass, L"Set AI API Key", WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-                             CW_USEDEFAULT, CW_USEDEFAULT, S(460), S(190), owner, nullptr, inst, nullptr);
+    p.hwnd = CreateWindowExW(0, kKeyClass, L"Set AI API Key", WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+                             mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - width) / 2,
+                             mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - height) / 2, width, height, owner,
+                             nullptr, inst, nullptr);
     if (!p.hwnd) {
         g_keyPrompt = nullptr;
         if (g_keyClassRegistered) {
@@ -187,25 +194,33 @@ inline void promptApiKey() {
                                  (L"API key for " + providerLabel(cfg.provider) +
                                   L". Stored encrypted with Windows DPAPI:")
                                      .c_str(),
-                                 WS_CHILD | WS_VISIBLE, S(16), S(14), S(420), S(36), p.hwnd, (HMENU)100, inst, nullptr);
-    p.edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-                             WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL, S(16), S(58), S(416),
-                             S(24), p.hwnd, (HMENU)101, inst, nullptr);  // not 1 or 2: the edit's EN_SETFOCUS would read as IDOK/IDCANCEL
-    HWND save = CreateWindowExW(0, L"BUTTON", L"Save", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, S(260),
-                                S(98), S(80), S(28), p.hwnd, (HMENU)IDOK, inst, nullptr);
-    HWND cancel = CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP, S(350), S(98), S(80),
-                                  S(28), p.hwnd, (HMENU)IDCANCEL, inst, nullptr);
-    HFONT font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
-    for (HWND child : {label, p.edit, save, cancel}) SendMessageW(child, WM_SETFONT, (WPARAM)font, FALSE);
+                                 WS_CHILD | WS_VISIBLE, S(20), S(18), S(420), S(40), p.hwnd, (HMENU)100, inst, nullptr);
+    p.edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL, 0, 0,
+                             10, 10, p.hwnd, (HMENU)101, inst, nullptr);  // not 1 or 2: the edit's EN_SETFOCUS would read as IDOK/IDCANCEL
+    HWND cancel = CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP, S(248), S(124), S(92),
+                                  S(32), p.hwnd, (HMENU)IDCANCEL, inst, nullptr);
+    HWND save = CreateWindowExW(0, L"BUTTON", L"Save", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, S(348),
+                                S(124), S(92), S(32), p.hwnd, (HMENU)IDOK, inst, nullptr);
+    p.font = theme::font(S(14));
+    for (HWND child : {label, p.edit, save, cancel}) SendMessageW(child, WM_SETFONT, (WPARAM)p.font, FALSE);
+    ui::setTone(label, ui::kToneSub);
+    ui::placeField(p.edit, RECT{S(20), S(66), S(440), S(98)}, S(10));
     SetWindowSubclass(p.edit, keyEditProc, 0, 0);
+    ui::frame(p.hwnd);
+    ShowWindow(p.hwnd, SW_SHOW);
     SetForegroundWindow(p.hwnd);
     SetFocus(p.edit);
     MSG msg;
     while (!p.done && GetMessageW(&msg, nullptr, 0, 0)) {
+        // Tab between the key and the buttons; Enter on a focused button presses it.
+        if (IsWindow(p.hwnd) && (msg.hwnd == p.hwnd || IsChild(p.hwnd, msg.hwnd)) &&
+            (ui::enterPressesFocusedButton(&msg) || IsDialogMessageW(p.hwnd, &msg)))
+            continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
     g_keyPrompt = nullptr;
+    if (p.font) DeleteObject(p.font);
     if (g_keyClassRegistered) {
         UnregisterClassW(kKeyClass, inst);
         g_keyClassRegistered = false;
@@ -374,20 +389,23 @@ inline void layoutChat() {
     RECT rc{};
     GetClientRect(g->hwnd, &rc);
     int w = (int)(rc.right - rc.left), h = (int)(rc.bottom - rc.top);
-    int pad = S(8), side = S(200), btnH = S(30), compH = S(30);
-    int listH = (std::max)(S(40), h - pad * 3 - btnH);
-    MoveWindow(g->list, pad, pad, side - pad, listH, TRUE);
-    int half = (side - pad * 2) / 2;
-    MoveWindow(g->newBtn, pad, pad + listH + pad, half, btnH, TRUE);
-    MoveWindow(g->deleteBtn, pad + half + pad, pad + listH + pad, half, btnH, TRUE);
-    int mainX = side + pad;
-    int mainW = (std::max)(S(100), w - mainX - pad);
-    int transcriptH = (std::max)(S(100), h - pad * 3 - compH);
+    int pad = S(14), side = S(224), btnH = S(32), compH = S(40), gap = S(8);
+    SendMessageW(g->list, LB_SETITEMHEIGHT, 0, S(34));
+    int half = (side - pad - gap) / 2;
+    MoveWindow(g->newBtn, pad, pad, half, btnH, TRUE);
+    MoveWindow(g->deleteBtn, pad + half + gap, pad, half, btnH, TRUE);
+    int listTop = pad + btnH + S(12);
+    MoveWindow(g->list, pad - S(6), listTop, side - pad + S(6), (std::max)(S(40), h - listTop - pad), TRUE);
+    int mainX = side + S(24);
+    int mainW = (std::max)(S(100), w - mainX - S(24));
+    int transcriptH = (std::max)(S(100), h - pad * 2 - S(16) - compH);
     MoveWindow(g->transcript, mainX, pad, mainW, transcriptH, TRUE);
-    int sendW = S(64);
-    int compY = pad + transcriptH + pad;
-    MoveWindow(g->composer, mainX, compY, (std::max)(S(60), mainW - sendW - pad), compH, TRUE);
+    int sendW = S(80);
+    int compY = h - pad - compH;
+    ui::placeField(g->composer, RECT{mainX, compY, mainX + (std::max)(S(60), mainW - sendW - gap), compY + compH},
+                   S(12));
     MoveWindow(g->sendBtn, mainX + mainW - sendW, compY, sendW, compH, TRUE);
+    InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
 inline void rebuildList() {
@@ -693,13 +711,9 @@ inline LRESULT CALLBACK chatWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_CTLCOLORLISTBOX:
-    case WM_CTLCOLOREDIT:
-    case WM_CTLCOLORSTATIC:
-        if (g) {
-            HDC dc = (HDC)w;
-            SetTextColor(dc, kText);
-            SetBkColor(dc, kBg);
-            return (LRESULT)(m == WM_CTLCOLOREDIT ? g->fieldBrush : g->bgBrush);
+        if (g && (HWND)l == g->list) {  // the chat list is a sidebar, not a field
+            SetDCBrushColor((HDC)w, kBg);
+            return (LRESULT)GetStockObject(DC_BRUSH);
         }
         break;
     case WM_SETFOCUS:
@@ -733,6 +747,7 @@ inline LRESULT CALLBACK chatWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     default:
         break;
     }
+    if (LRESULT out = 0; g && ui::handle(h, m, w, l, out, g->dpi)) return out;
     return DefWindowProcW(h, m, w, l);
 }
 
@@ -781,7 +796,7 @@ inline bool ensureWindow() {
     int width = S(860), height = S(600);
     int x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - width) / 2;
     int y = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - height) / 2;
-    state->hwnd = CreateWindowExW(0, kChatClass, L"Tinycast AI Chat", WS_OVERLAPPEDWINDOW, x, y, width, height, nullptr,
+    state->hwnd = CreateWindowExW(0, kChatClass, L"Tinycast AI Chat", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y, width, height, nullptr,
                                   nullptr, inst, nullptr);
     if (!state->hwnd) {
         g = nullptr;
@@ -795,23 +810,24 @@ inline bool ensureWindow() {
         delete state;
         return false;
     }
-    BOOL dark = TRUE;
-    DwmSetWindowAttribute(state->hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof dark);
-    state->list = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
-                                  WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT, 0,
+    ui::frame(state->hwnd);
+    state->list = CreateWindowExW(0, L"LISTBOX", L"Chats",
+                                  WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT |
+                                      LBS_OWNERDRAWFIXED | LBS_HASSTRINGS,
+                                  0,
                                   0, 10, 10, state->hwnd, (HMENU)(INT_PTR)kListId, inst, nullptr);
     state->newBtn = CreateWindowExW(0, L"BUTTON", L"New Chat", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 10, 10,
                                     state->hwnd, (HMENU)(INT_PTR)kNewId, inst, nullptr);
     state->deleteBtn = CreateWindowExW(0, L"BUTTON", L"Delete", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 10, 10,
                                        state->hwnd, (HMENU)(INT_PTR)kDeleteId, inst, nullptr);
-    state->transcript = CreateWindowExW(WS_EX_CLIENTEDGE, MSFTEDIT_CLASS, L"",
+    state->transcript = CreateWindowExW(0, MSFTEDIT_CLASS, L"",
                                         WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_NOHIDESEL |
                                             ES_AUTOVSCROLL,
                                         0, 0, 10, 10, state->hwnd, (HMENU)(INT_PTR)kTranscriptId, inst, nullptr);
-    state->composer = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+    state->composer = CreateWindowExW(0, L"EDIT", L"",
                                       WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0, 10, 10, state->hwnd,
                                       (HMENU)(INT_PTR)kComposerId, inst, nullptr);
-    state->sendBtn = CreateWindowExW(0, L"BUTTON", L"Send", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 10, 10,
+    state->sendBtn = CreateWindowExW(0, L"BUTTON", L"Send", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 0, 0, 10, 10,
                                      state->hwnd, (HMENU)(INT_PTR)kSendId, inst, nullptr);
     if (!state->list || !state->transcript || !state->composer || !state->newBtn || !state->deleteBtn ||
         !state->sendBtn) {
@@ -836,6 +852,9 @@ inline bool ensureWindow() {
         SendMessageW(state->transcript, EM_SETCHARFORMAT, SCF_DEFAULT, (LPARAM)&cf);
     }
     SetWindowSubclass(state->composer, composerProc, 1, 0);
+    ui::field(state->composer);
+    ui::darkScrollbars(state->transcript);
+    ui::darkScrollbars(state->list);
     SendMessageW(state->composer, EM_SETCUEBANNER, TRUE, (LPARAM)L"Type a message, Enter to send...");
     layoutChat();
     return true;
