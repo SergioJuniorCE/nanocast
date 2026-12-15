@@ -148,6 +148,8 @@ build\nanocast.exe
 
 ```
 src/          one header per feature (pure logic + small Win32 layer), main.cpp is the palette
+slate/        Slate: header-only Win32 + GDI UI toolkit (https://github.com/SergioJuniorCE/slate), synced by tools/sync-slate.ps1
+examples/     slate-demo, a standalone Slate demo (own build.bat, headless --snap/--tree/--self-test)
 tests/        an assert-based test program for each feature, run by build.bat
 res/          icons, manifests, generator scripts (icon, emoji table, dictionary, version.h)
 installer/    WiX per-user MSI (installer/NanoCast.wxs, build-msi.ps1) + winget manifests
