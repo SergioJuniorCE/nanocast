@@ -1,6 +1,6 @@
-// TinyGUI agent tooling: a flat element list from paint rects, rect helpers and a small JSON tree writer.
+// Slate agent tooling: a flat element list from paint rects, rect helpers and a small JSON tree writer.
 // Header-only, allocation-light and independent of any app state.
-// TinyGUI header: part of Tinycast, licensed under the GNU AGPL-3.0 (see LICENSE).
+// Slate header: extracted from NanoCast for Windows, licensed under the GNU AGPL-3.0 (see LICENSE).
 #pragma once
 #include <windows.h>
 #include <string>

@@ -6,7 +6,7 @@ call "%VS%\VC\Auxiliary\Build\vcvars64.bat" >nul 2>&1 || exit /b 1
 cd /d "%~dp0"
 if not exist build mkdir build
 
-set FLAGS=/nologo /std:c++20 /EHsc /W4 /MT /utf-8 /DUNICODE /D_UNICODE /I..\..\tinygui /Fobuild\
-cl %FLAGS% /Fe:build\tinygui-demo.exe main.cpp /link /SUBSYSTEM:WINDOWS || exit /b 1
-build\tinygui-demo.exe --self-test || exit /b 1
-echo Built examples\tinygui-demo\build\tinygui-demo.exe
+set FLAGS=/nologo /std:c++20 /EHsc /W4 /MT /utf-8 /DUNICODE /D_UNICODE /I..\..\slate /Fobuild\
+cl %FLAGS% /Fe:build\slate-demo.exe main.cpp /link /SUBSYSTEM:WINDOWS || exit /b 1
+build\slate-demo.exe --self-test || exit /b 1
+echo Built examples\slate-demo\build\slate-demo.exe

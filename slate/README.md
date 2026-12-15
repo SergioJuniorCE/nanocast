@@ -1,6 +1,6 @@
-# TinyGUI
+# Slate
 
-TinyGUI is Tinycast's header-only Win32 + GDI control layer, kept in `tinygui/` so other Windows apps can use the same dark, accessible look without a framework, runtime or DLL. It is part of Tinycast and licensed under the GNU AGPL-3.0 (see `../LICENSE`).
+Slate is a header-only Win32 + GDI control layer for small native Windows apps: a dark, accessible look with no framework, runtime or DLL. It was extracted from [NanoCast for Windows](https://github.com/SergioJuniorCE/nanocast-win) (a port of Tinycast) and lives in the [Slate](https://github.com/SergioJuniorCE/slate) repository.
 
 ## Headers
 
@@ -16,10 +16,10 @@ All headers are header-only, `/W4` clean and allocate nothing while idle: canvas
 
 ## Minimal usage
 
-Compile with `/std:c++20 /utf-8 /DUNICODE /D_UNICODE /W4` and an include path to `tinygui/` (`/Ipath\to\tinygui`). `ui.h` and `theme.h` carry the `user32`, `gdi32`, `comctl32`, `dwmapi`, `uxtheme` link pragmas, `gridtile.h` adds `msimg32`, and `shot.h` adds `windowscodecs` + `ole32`. Include the Common Controls v6 manifest dependency when you use combo boxes or list views.
+Compile with `/std:c++20 /utf-8 /DUNICODE /D_UNICODE /W4` and an include path to `slate/` (`/Ipath\to\slate`). `ui.h` and `theme.h` carry the `user32`, `gdi32`, `comctl32`, `dwmapi`, `uxtheme` link pragmas, `gridtile.h` adds `msimg32`, and `shot.h` adds `windowscodecs` + `ole32`. Include the Common Controls v6 manifest dependency when you use combo boxes or list views.
 
 ```cpp
-// Create ordinary Win32 child controls, then attach the TinyGUI paint behaviour.
+// Create ordinary Win32 child controls, then attach the Slate paint behaviour.
 ui::field(edit);                       // parent paints the rounded frame
 ui::keycapField(hotkey, ui::kBg);      // self-painted keycap field
 ui::combo(combo, ui::kBg);             // CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS
@@ -71,17 +71,17 @@ items.push_back({L"save", L"button", L"Save", L"Save", saveRect, L"enabled prima
 elements::writeJson(L"out.json", items);
 ```
 
-`examples/tinygui-demo` shows the CLI convention: `--list-scenes`, `--scene NAME`, `--snap out.png` (alias `--render`), `--tree out.json`, `--scale N`, `--settle`, `--self-test`. Every headless run renders offscreen, runs pixel checks and returns non-zero on failure; no flag shows a window.
+`examples/slate-demo` shows the CLI convention: `--list-scenes`, `--scene NAME`, `--snap out.png` (alias `--render`), `--tree out.json`, `--scale N`, `--settle`, `--self-test`. Every headless run renders offscreen, runs pixel checks and returns non-zero on failure; no flag shows a window.
 
 ## What stays app-side
 
-Tinycast's command/search/extension/clipboard logic, the borderless acrylic palette shell, tray icon, global hotkeys, Ctrl+K actions popover and extension protocol stay in Tinycast's `src/`. Apps bring their own state, layout, fonts, window classes, event handling and persistence; TinyGUI only paints and wires the standard Win32 controls.
+NanoCast's command/search/extension/clipboard logic, the borderless acrylic palette shell, tray icon, global hotkeys, Ctrl+K actions popover and extension protocol stay in NanoCast's `src/`. Apps bring their own state, layout, fonts, window classes, event handling and persistence; Slate only paints and wires the standard Win32 controls.
 
 ## Demo
 
-`examples/tinygui-demo/` has its own `main.cpp` and `build.bat`, includes only `tinygui/` headers and builds a standalone windowed app:
+`examples/slate-demo/` has its own `main.cpp` and `build.bat`, includes only `slate/` headers and builds a standalone windowed app:
 
 ```bat
-cmd /c examples\tinygui-demo\build.bat
-examples\tinygui-demo\build\tinygui-demo.exe --snap out.png --tree out.json
+cmd /c examples\slate-demo\build.bat
+examples\slate-demo\build\slate-demo.exe --snap out.png --tree out.json
 ```

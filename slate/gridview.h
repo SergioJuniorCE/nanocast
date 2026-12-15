@@ -1,5 +1,5 @@
 // Grid layout and 2D selection arithmetic for Grid extension screens.
-// TinyGUI header: part of Tinycast, licensed under the GNU AGPL-3.0 (see LICENSE).
+// Slate header: extracted from NanoCast for Windows, licensed under the GNU AGPL-3.0 (see LICENSE).
 #pragma once
 #include <algorithm>
 #include <vector>

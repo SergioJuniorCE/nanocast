@@ -7,7 +7,7 @@ cd /d "%~dp0"
 if not exist build mkdir build
 if not exist build\qjs mkdir build\qjs
 
-set FLAGS=/nologo /std:c++20 /EHsc /W4 /MT /utf-8 /DUNICODE /D_UNICODE /Itinygui /Fobuild\
+set FLAGS=/nologo /std:c++20 /EHsc /W4 /MT /utf-8 /DUNICODE /D_UNICODE /Islate /Fobuild\
 set QJSFLAGS=/nologo /std:c11 /O1 /MT /W0 /DWIN32_LEAN_AND_MEAN /D_WIN32_WINNT=0x0601 /D_GNU_SOURCE /DQUICKJS_NG_BUILD /experimental:c11atomics /Ithird_party\quickjs /Fobuild\qjs\
 cl %QJSFLAGS% /c third_party\quickjs\quickjs.c || exit /b 1
 cl %QJSFLAGS% /c third_party\quickjs\libregexp.c || exit /b 1

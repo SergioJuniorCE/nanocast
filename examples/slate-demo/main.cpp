@@ -1,5 +1,5 @@
-// TinyGUI demo: a tiny dark Win32 app using only tinygui/ headers.
-// AGPL-3.0, as Tinycast (see LICENSE).
+// Slate demo: a tiny dark Win32 app using only slate/ headers.
+// AGPL-3.0, part of Slate (extracted from NanoCast for Windows; see LICENSE).
 //
 // Normal launch opens a small window with owner-drawn controls and a tile grid.
 // Headless (no window shown) flags, Rune-style:
@@ -31,7 +31,7 @@
 
 namespace {
 
-constexpr wchar_t kClassName[] = L"TinyGuiDemoWindow";
+constexpr wchar_t kClassName[] = L"SlateDemoWindow";
 constexpr int kClientW = 720, kClientH = 480;
 
 enum : int { kIdEdit = 101, kIdKeycap, kIdCombo, kIdToggle, kIdSave, kIdCancel };
@@ -223,7 +223,7 @@ void paintScene(HDC target, const RECT& clip, const Demo& d, bool full) {
     GetClientRect(d.hwnd, &client);
     ui::Canvas c(target, clip, theme::kBg);
     theme::tile(c.dc, d.iconRect, 0xE8F2, theme::kBlue, d.iconFont, S(d, 10));
-    c.text(L"TinyGUI demo", -1, d.titleRect, ui::kText, d.titleFont,
+    c.text(L"Slate demo", -1, d.titleRect, ui::kText, d.titleFont,
            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     c.text(L"Header-only Win32 + GDI controls and tiles", -1, d.subRect, ui::kSub, d.smallFont,
            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
@@ -334,8 +334,8 @@ std::vector<elements::Element> collectElements(const Demo& d) {
         e.state = state;
         out.push_back(std::move(e));
     };
-    add(L"title", L"label", L"TinyGUI demo", L"TinyGUI demo", d.titleRect, L"");
-    add(L"icon", L"icon", L"TinyGUI", L"", d.iconRect, L"");
+    add(L"title", L"label", L"Slate demo", L"Slate demo", d.titleRect, L"");
+    add(L"icon", L"icon", L"Slate", L"", d.iconRect, L"");
     std::wstring editText = d.edit ? ui::windowText(d.edit) : std::wstring{};
     add(L"search", L"textfield", L"Search", editText.empty() ? std::wstring(L"Search...") : editText, d.editRect,
         L"enabled");
@@ -469,7 +469,7 @@ bool createDemoWindow(Demo& d, bool headless) {
         y = work.top + (work.bottom - work.top - h) / 2;
     }
     g_demo = &d;
-    d.hwnd = CreateWindowExW(0, kClassName, L"TinyGUI demo", style, x, y, w, h, nullptr, nullptr, inst, nullptr);
+    d.hwnd = CreateWindowExW(0, kClassName, L"Slate demo", style, x, y, w, h, nullptr, nullptr, inst, nullptr);
     if (!d.hwnd) {
         g_demo = nullptr;
         destroyFonts(d);
@@ -498,7 +498,7 @@ struct Options {
 
 void printUsage() {
     writeNarrow(
-        "tinygui-demo: TinyGUI example app\n"
+        "slate-demo: Slate example app\n"
         "  (no arguments)            open the demo window\n"
         "  --self-test               headless offscreen render + pixel checks\n"
         "  --snap OUT.png|OUT.bmp    headless render, checks, save image (alias: --render)\n"
@@ -519,7 +519,7 @@ int runHeadless(const Options& opt) {
     for (const Scene& s : kScenes)
         if (opt.scene == s.name) scene = &s;
     if (!scene) {
-        writeLine(L"tinygui-demo: unknown scene: " + opt.scene);
+        writeLine(L"slate-demo: unknown scene: " + opt.scene);
         return 2;
     }
     Demo d;
@@ -529,13 +529,13 @@ int runHeadless(const Options& opt) {
     d.subtitles = scene->subtitles;
     d.statusText = scene->status;
     if (!createDemoWindow(d, true)) {
-        writeLine(L"tinygui-demo: failed to create offscreen controls");
+        writeLine(L"slate-demo: failed to create offscreen controls");
         return 1;
     }
     int W = S(d, kClientW), H = S(d, kClientH);
     shot::Surface surface;
     if (!surface.create(W, H, theme::kBg)) {
-        writeLine(L"tinygui-demo: failed to create offscreen surface");
+        writeLine(L"slate-demo: failed to create offscreen surface");
         DestroyWindow(d.hwnd);
         g_demo = nullptr;
         destroyFonts(d);
@@ -548,22 +548,22 @@ int runHeadless(const Options& opt) {
     bool ok = verify(d, surface, W, H);
     if (!opt.snap.empty()) {
         if (!shot::save(surface, opt.snap.c_str())) {
-            writeLine(L"tinygui-demo: failed to save " + opt.snap);
+            writeLine(L"slate-demo: failed to save " + opt.snap);
             ok = false;
         }
     }
     if (!opt.tree.empty()) {
         std::vector<elements::Element> els = collectElements(d);
         if (!elements::writeJson(opt.tree.c_str(), els)) {
-            writeLine(L"tinygui-demo: failed to write " + opt.tree);
+            writeLine(L"slate-demo: failed to write " + opt.tree);
             ok = false;
         }
     }
-    writeLine(L"tinygui-demo: scene " + opt.scene + L" " + std::to_wstring(W) + L"x" + std::to_wstring(H) +
+    writeLine(L"slate-demo: scene " + opt.scene + L" " + std::to_wstring(W) + L"x" + std::to_wstring(H) +
               (ok ? L" checks passed" : L" checks FAILED"));
-    if (!opt.snap.empty()) writeLine(L"tinygui-demo: saved " + opt.snap);
-    if (!opt.tree.empty()) writeLine(L"tinygui-demo: wrote " + opt.tree);
-    if (opt.selfTest) writeLine(ok ? L"tinygui-demo self-test: all passed" : L"tinygui-demo self-test: FAILED");
+    if (!opt.snap.empty()) writeLine(L"slate-demo: saved " + opt.snap);
+    if (!opt.tree.empty()) writeLine(L"slate-demo: wrote " + opt.tree);
+    if (opt.selfTest) writeLine(ok ? L"slate-demo self-test: all passed" : L"slate-demo self-test: FAILED");
     DestroyWindow(d.hwnd);
     g_demo = nullptr;
     destroyFonts(d);

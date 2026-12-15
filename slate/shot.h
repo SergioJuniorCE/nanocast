@@ -1,6 +1,6 @@
-// Offscreen screenshots for TinyGUI: a 32bpp top-down DIB surface to paint into, saved as PNG or BMP
+// Offscreen screenshots for Slate: a 32bpp top-down DIB surface to paint into, saved as PNG or BMP
 // through Windows Imaging Component (WIC). Header-only, no extra dependencies beyond system DLLs.
-// TinyGUI header: part of Tinycast, licensed under the GNU AGPL-3.0 (see LICENSE).
+// Slate header: extracted from NanoCast for Windows, licensed under the GNU AGPL-3.0 (see LICENSE).
 #pragma once
 #include <windows.h>
 #include <wincodec.h>

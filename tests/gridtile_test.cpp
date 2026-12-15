@@ -2,7 +2,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
-#include "../tinygui/gridtile.h"
+#include "../slate/gridtile.h"
 
 static bool is(SIZE s, int w, int h) { return s.cx == w && s.cy == h; }
 static bool rectIs(const RECT& r, int l, int t, int rr, int b) {
