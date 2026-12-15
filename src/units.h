@@ -482,12 +482,15 @@ struct Resolved {
 
 inline bool isAsciiLetter(wchar_t c) { return (c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z'); }
 
-inline bool aliasMatch(const wchar_t* aliases, const std::wstring& name) {
+inline bool aliasMatch(const wchar_t* aliases, std::wstring_view name) {
+    if (name.empty()) return false;
+    const wchar_t first = name[0];
+    const size_t n = name.size();
     const wchar_t* p = aliases;
     while (*p) {
         const wchar_t* start = p;
         while (*p && *p != L',') ++p;
-        if (name.size() == (size_t)(p - start) && std::wstring_view(start, (size_t)(p - start)) == name) return true;
+        if ((size_t)(p - start) == n && *start == first && std::wstring_view(start, n) == name) return true;
         if (*p == L',') ++p;
     }
     return false;
@@ -525,7 +528,8 @@ inline std::wstring normalizeUnit(std::wstring_view text) {
     return out;
 }
 
-inline const UnitRecord* explicitUnit(const std::wstring& name) {
+inline const UnitRecord* explicitUnit(std::wstring_view name) {
+    if (name.empty()) return nullptr;
     for (const UnitRecord& r : kTable)
         if (aliasMatch(r.aliases, name)) return &r;
     return nullptr;
@@ -535,33 +539,53 @@ inline Resolved resolveRecord(const UnitRecord& r) { return {r.symbol, r.categor
 
 struct MetricPrefix {
     const wchar_t* key;
-    const wchar_t* label;
+    const wchar_t* labelLower;
     double factor;
 };
 
 inline constexpr MetricPrefix kMetricPrefixes[] = {
-    {L"p", L"Pico", 1e-12}, {L"n", L"Nano", 1e-9}, {L"µ", L"Micro", 1e-6}, {L"m", L"Milli", 1e-3},
-    {L"c", L"Centi", 1e-2}, {L"d", L"Deci", 1e-1}, {L"k", L"Kilo", 1e3}, {L"M", L"Mega", 1e6},
-    {L"G", L"Giga", 1e9}, {L"T", L"Tera", 1e12}, {L"P", L"Peta", 1e15},
+    {L"p", L"pico", 1e-12}, {L"n", L"nano", 1e-9}, {L"µ", L"micro", 1e-6}, {L"m", L"milli", 1e-3},
+    {L"c", L"centi", 1e-2}, {L"d", L"deci", 1e-1}, {L"k", L"kilo", 1e3},   {L"M", L"mega", 1e6},
+    {L"G", L"giga", 1e9},   {L"T", L"tera", 1e12}, {L"P", L"peta", 1e15},
 };
 
-inline constexpr const wchar_t* kMetricBases[] = {L"m", L"g", L"s", L"hz", L"n", L"j", L"w", L"pa"};
+struct MetricBase {
+    const wchar_t* symbol;
+    const wchar_t* nounLower;
+    Category category;
+    double factor;
+};
+
+// Matches the kTable entries for m, g, s, hz, n, j, w and pa without scanning kTable per keystroke.
+inline constexpr MetricBase kMetricBases[] = {
+    {L"m", L"meters", Category::length, 1.0},        {L"g", L"grams", Category::weight, 0.001},
+    {L"s", L"seconds", Category::time, 1.0},         {L"Hz", L"hertz", Category::frequency, 1.0},
+    {L"N", L"newtons", Category::force, 1.0},        {L"J", L"joules", Category::energy, 1.0},
+    {L"W", L"watts", Category::power, 1.0},          {L"Pa", L"pascals", Category::pressure, 1.0},
+};
 
 // The metric prefixes upstream generates from m, g, s, hz, n, j, w and pa.
-inline std::optional<Resolved> metricUnit(const std::wstring& name) {
+inline std::optional<Resolved> metricUnit(std::wstring_view name) {
+    if (name.size() < 2) return std::nullopt;
     for (const MetricPrefix& prefix : kMetricPrefixes) {
-        for (const wchar_t* key : kMetricBases) {
-            const UnitRecord* base = explicitUnit(key);
-            if (!base) continue;
-            std::wstring symbol = std::wstring(prefix.key) + base->symbol;
-            std::wstring label = std::wstring(prefix.label) + lower(base->name);
-            std::wstring noun = lower(label);
-            bool hit = name == symbol || name == noun ||
-                       (noun.size() > 1 && noun.back() == L's' && name == noun.substr(0, noun.size() - 1));
-            if (prefix.key[0] == 0x00B5)  // µ accepts u and Greek μ spellings
-                hit = hit || name == L"u" + std::wstring(base->symbol) ||
-                      name == std::wstring(L"\x03BC") + base->symbol;
-            if (hit) return Resolved{symbol, base->category, base->factor * prefix.factor, 0};
+        std::wstring_view keyView(prefix.key);
+        bool symPrefix = name.starts_with(keyView) ||
+                         (prefix.key[0] == 0x00B5 && (name[0] == L'u' || name[0] == 0x03BC));
+        if (symPrefix) {
+            std::wstring_view rest = name.substr(keyView.size());
+            for (const MetricBase& base : kMetricBases) {
+                if (rest == base.symbol)
+                    return Resolved{std::wstring(prefix.key) + base.symbol, base.category, base.factor * prefix.factor, 0};
+            }
+        }
+        std::wstring_view labelView(prefix.labelLower);
+        if (name.size() > labelView.size() && name.starts_with(labelView)) {
+            std::wstring_view rest = name.substr(labelView.size());
+            for (const MetricBase& base : kMetricBases) {
+                std::wstring_view noun(base.nounLower);
+                if (rest == noun || (noun.size() > 1 && noun.back() == L's' && rest == noun.substr(0, noun.size() - 1)))
+                    return Resolved{std::wstring(prefix.key) + base.symbol, base.category, base.factor * prefix.factor, 0};
+            }
         }
     }
     return std::nullopt;
@@ -580,30 +604,62 @@ inline constexpr DataPrefix kDataPrefixes[] = {
 };
 
 // Byte and bit rates upstream's catalog adds for each data prefix.
-inline std::optional<Resolved> dataUnit(const std::wstring& name) {
-    for (const DataPrefix& prefix : kDataPrefixes) {
-        std::wstring bytes = std::wstring(prefix.key) + L"B/s";
-        if (name == bytes) return Resolved{bytes, Category::dataRate, prefix.factor, 0};
-        if (!prefix.key[0]) continue;
-        std::wstring bits = std::wstring(prefix.key) + L"bit";
-        if (name == bits) return Resolved{bits, Category::digitalStorage, prefix.factor / 8, 0};
-        std::wstring rate = bits + L"/s";
-        if (name == rate) return Resolved{rate, Category::dataRate, prefix.factor / 8, 0};
+inline std::optional<Resolved> dataUnit(std::wstring_view name) {
+    if (name.ends_with(L"B/s")) {
+        std::wstring_view head = name.substr(0, name.size() - 3);
+        for (const DataPrefix& prefix : kDataPrefixes)
+            if (head == prefix.key) return Resolved{std::wstring(name), Category::dataRate, prefix.factor, 0};
+    } else if (name.ends_with(L"bit")) {
+        std::wstring_view head = name.substr(0, name.size() - 3);
+        if (!head.empty())
+            for (const DataPrefix& prefix : kDataPrefixes)
+                if (prefix.key[0] && head == prefix.key)
+                    return Resolved{std::wstring(name), Category::digitalStorage, prefix.factor / 8, 0};
+    } else if (name.ends_with(L"bit/s")) {
+        std::wstring_view head = name.substr(0, name.size() - 5);
+        if (!head.empty())
+            for (const DataPrefix& prefix : kDataPrefixes)
+                if (prefix.key[0] && head == prefix.key)
+                    return Resolved{std::wstring(name), Category::dataRate, prefix.factor / 8, 0};
     }
     return std::nullopt;
 }
 
-inline std::optional<Resolved> lookupCombined(const std::wstring& name) {
+inline std::optional<Resolved> lookupCombined(std::wstring_view name) {
     if (auto u = dataUnit(name)) return u;  // upstream adds these last, overwriting earlier keys
     if (const UnitRecord* r = explicitUnit(name)) return resolveRecord(*r);
     return metricUnit(name);
 }
 
 inline std::optional<Resolved> findUnit(std::wstring_view text) {
-    std::wstring normalized = normalizeUnit(text);
-    if (normalized.empty()) return std::nullopt;
+    // Avoid allocating a normalized copy when trimmed text has no collapsible blanks or superscripts.
+    std::wstring_view trimmed = text;
+    while (!trimmed.empty() && calc::detail::blank(trimmed.front())) trimmed.remove_prefix(1);
+    while (!trimmed.empty() && calc::detail::blank(trimmed.back())) trimmed.remove_suffix(1);
+    if (trimmed.empty()) return std::nullopt;
+    bool needsNorm = false, needsLower = false, prevBlank = false;
+    for (wchar_t c : trimmed) {
+        if (calc::detail::blank(c)) {
+            if (c != L' ' || prevBlank) needsNorm = true;
+            prevBlank = true;
+        } else {
+            prevBlank = false;
+            if (c == 0x00B2 || c == 0x00B3) needsNorm = true;
+            if ((c >= L'A' && c <= L'Z') || c >= 0x80) needsLower = true;
+        }
+    }
+    std::wstring owned;
+    std::wstring_view normalized = trimmed;
+    if (needsNorm) {
+        owned = normalizeUnit(trimmed);
+        if (owned.empty()) return std::nullopt;
+        normalized = owned;
+    }
     if (auto u = lookupCombined(normalized)) return u;
-    return lookupCombined(lower(normalized));
+    if (!needsLower) return std::nullopt;
+    std::wstring lowered = lower(normalized);
+    if (lowered == normalized) return std::nullopt;
+    return lookupCombined(lowered);
 }
 
 struct Dim {
@@ -719,7 +775,7 @@ inline bool unitStartChar(wchar_t c) { return isAsciiLetter(c) || c >= 0x80; }
 
 inline std::optional<SplitUnit> splitTrailingUnit(std::wstring_view text, bool allowEmptyPrefix) {
     std::wstring_view s = trimView(text);
-    for (size_t start = 0; start < s.size(); ++start) {
+    for (size_t start = allowEmptyPrefix ? 0 : 1; start < s.size(); ++start) {
         bool boundary = start == 0 || (calc::detail::blank(s[start - 1]) && !calc::detail::blank(s[start])) ||
                         (unitStartChar(s[start]) && !calc::detail::blank(s[start]) &&
                          (calc::detail::digit(s[start - 1]) || s[start - 1] == L')'));
