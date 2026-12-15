@@ -109,6 +109,8 @@ cl %FLAGS% /Fe:build\gridtile_test.exe tests\gridtile_test.cpp || exit /b 1
 build\gridtile_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\sync_test.exe tests\sync_test.cpp || exit /b 1
 build\sync_test.exe || exit /b 1
+cl %FLAGS% /Fe:build\shot_test.exe tests\shot_test.cpp || exit /b 1
+build\shot_test.exe || exit /b 1
 rc /nologo /fo build\nanocast.res res\nanocast.rc || exit /b 1
 cl %FLAGS% /O1 /bigobj /Fe:build\nanocast.exe src\main.cpp build\nanocast.res /link /SUBSYSTEM:WINDOWS || exit /b 1
 powershell -NoProfile -ExecutionPolicy Bypass -File res\make-dictionary.ps1 || exit /b 1
