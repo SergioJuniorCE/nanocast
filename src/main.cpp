@@ -124,8 +124,8 @@ constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2, WM_FILES_DONE
                WM_MCP_DONE = WM_APP + 12, WM_DICTATION_UPDATE = WM_APP + 13, WM_DICTATION_DONE = WM_APP + 14,
                WM_SYNC_DONE = WM_APP + 15, WM_ICON_READY = WM_APP + 16;
 constexpr ULONG_PTR kLinkCopyData = 0x544C4E4B;  // "TLNK"
-constexpr int kWidth = 680, kBar = 60, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24, kHeader = 26, kFooter = 38,
-              kMaxAppRows = 50;
+constexpr int kWidth = 680, kBar = 60, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24, kHeader = 28, kFooter = 40,
+              kEmpty = 112, kMaxAppRows = 50;  // kEmpty: the "No results" panel's height
 constexpr int kScrollRows = 3, kHomeRecent = 5, kHomeSuggestions = 4;
 constexpr COLORREF kBg = theme::kBg, kSel = theme::kSel, kText = theme::kText, kSub = theme::kSub;
 
@@ -174,14 +174,14 @@ static void quickAIDescribe(const Row&, RowView&);
 static void quickAIActivate(const Row&, bool);
 static void startQuickAI(const std::wstring& question);
 
-static const Screen kAppsScreen{L"Search for apps and commands...", appsCompute, appsDescribe, appsActivate};
-static const Screen kClipboardScreen{L"Search clipboard...", clipboardCompute, clipboardDescribe, clipboardActivate};
-static const Screen kFilesScreen{L"Search files...", filesCompute, filesDescribe, filesActivate};
-static const Screen kMenuScreen{L"Search menu items...", menuCompute, menuDescribe, menuActivate};
-static const Screen kCalendarScreen{L"Search calendar...", calendarCompute, calendarDescribe, calendarActivate};
-static const Screen kWindowScreen{L"Search windows...", windowCompute, windowDescribe, windowActivate};
-static const Screen kSaveLayoutScreen{L"Name this layout...", saveLayoutCompute, saveLayoutDescribe, saveLayoutActivate};
-static const Screen kLayoutsScreen{L"Search layouts...", layoutsCompute, layoutsDescribe, layoutsActivate};
+static const Screen kAppsScreen{L"Search for apps and commands\u2026", appsCompute, appsDescribe, appsActivate};
+static const Screen kClipboardScreen{L"Search clipboard\u2026", clipboardCompute, clipboardDescribe, clipboardActivate};
+static const Screen kFilesScreen{L"Search files\u2026", filesCompute, filesDescribe, filesActivate};
+static const Screen kMenuScreen{L"Search menu items\u2026", menuCompute, menuDescribe, menuActivate};
+static const Screen kCalendarScreen{L"Search calendar\u2026", calendarCompute, calendarDescribe, calendarActivate};
+static const Screen kWindowScreen{L"Search windows\u2026", windowCompute, windowDescribe, windowActivate};
+static const Screen kSaveLayoutScreen{L"Name this layout\u2026", saveLayoutCompute, saveLayoutDescribe, saveLayoutActivate};
+static const Screen kLayoutsScreen{L"Search layouts\u2026", layoutsCompute, layoutsDescribe, layoutsActivate};
 static void snippetsCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
 static void snippetsDescribe(const Row&, RowView&);
 static void snippetsActivate(const Row&, bool);
@@ -193,22 +193,22 @@ static void syncCompute(const std::wstring&, const match::SearchText&, std::vect
 static void syncDescribe(const Row&, RowView&);
 static void syncActivate(const Row&, bool);
 static void startSyncPass(bool push, bool manual);
-static const Screen kEmojiScreen{L"Search emoji...", emojiCompute, emojiDescribe, emojiActivate};
-static const Screen kSnippetsScreen{L"Search snippets...", snippetsCompute, snippetsDescribe, snippetsActivate};
-static const Screen kNotesScreen{L"Search notes...", notesCompute, notesDescribe, notesActivate};
-static const Screen kQuickAIScreen{L"Ask AI...", quickAICompute, quickAIDescribe, quickAIActivate};
+static const Screen kEmojiScreen{L"Search emoji\u2026", emojiCompute, emojiDescribe, emojiActivate};
+static const Screen kSnippetsScreen{L"Search snippets\u2026", snippetsCompute, snippetsDescribe, snippetsActivate};
+static const Screen kNotesScreen{L"Search notes\u2026", notesCompute, notesDescribe, notesActivate};
+static const Screen kQuickAIScreen{L"Ask AI\u2026", quickAICompute, quickAIDescribe, quickAIActivate};
 static void dictionaryCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
 static void dictionaryDescribe(const Row&, RowView&);
 static void dictionaryActivate(const Row&, bool);
-static const Screen kDictionaryScreen{L"Define a word...", dictionaryCompute, dictionaryDescribe, dictionaryActivate};
-static const Screen kExtensionScreen{L"Search...", extensionCompute, extensionDescribe, extensionActivate};
+static const Screen kDictionaryScreen{L"Define a word\u2026", dictionaryCompute, dictionaryDescribe, dictionaryActivate};
+static const Screen kExtensionScreen{L"Search\u2026", extensionCompute, extensionDescribe, extensionActivate};
 static void runQuickAction(quickactions::Id id);
 static void mcpCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
 static void mcpDescribe(const Row&, RowView&);
 static void mcpActivate(const Row&, bool);
 static void clearMcp();
-static const Screen kMcpScreen{L"Search MCP...", mcpCompute, mcpDescribe, mcpActivate};
-static const Screen kSyncScreen{L"Sync", syncCompute, syncDescribe, syncActivate};
+static const Screen kMcpScreen{L"Search MCP\u2026", mcpCompute, mcpDescribe, mcpActivate};
+static const Screen kSyncScreen{L"Sync status", syncCompute, syncDescribe, syncActivate};
 
 static HWND g_wnd, g_edit;
 static std::vector<App> g_apps;
@@ -370,11 +370,12 @@ static void quickTransformAi(const std::wstring& system, const std::wstring& tex
 }
 constexpr UINT_PTR kSaveTimer = 1, kRetryTimer = 2, kFilesTimer = 3, kClipRestoreTimer = 4, kSnippetTimer = 5,
                    kUpdateTimer = 6, kLayoutTimer = 7, kQuickTimer = 8, kSyncTimer = 9;
-static int g_sel, g_scroll;
+static int g_sel, g_scroll, g_hover = -1;  // g_hover: the row under the mouse, -1 when none
+static bool g_trackingMouse, g_filesPending;  // g_filesPending: a file query is debouncing or running
 static UINT g_dpi;
-static HFONT g_barFont, g_rowFont, g_subFont, g_smallFont, g_iconFont, g_keyIconFont;
-static HBRUSH g_bgBrush, g_selBrush, g_keyBrush;
-static HPEN g_divPen, g_keyPen, g_borderPen;
+static HFONT g_barFont, g_rowFont, g_subFont, g_smallFont, g_iconFont, g_keyIconFont, g_emptyIconFont;
+static HBRUSH g_bgBrush;
+static HPEN g_divPen, g_borderPen;
 static bool g_drawBorder;
 static HDC g_backDc, g_iconDc;
 static HBITMAP g_backBmp;
@@ -706,6 +707,8 @@ static void layout() {
         int content = 0;
         makeSlots(slots, 0, content);
         height += S(kPad) * 2 + content;
+    } else if (!g_screens.empty()) {
+        height += S(kEmpty);  // room to say why the list is empty rather than collapsing to the bar
     }
     if (width != g_winWidth || height != g_winHeight) {
         g_winWidth = width;
@@ -718,7 +721,7 @@ static void layout() {
 static void applyDpi(UINT dpi) {
     if (dpi == g_dpi) return;
     g_dpi = dpi;
-    for (HFONT f : {g_barFont, g_rowFont, g_subFont, g_smallFont, g_iconFont, g_keyIconFont})
+    for (HFONT f : {g_barFont, g_rowFont, g_subFont, g_smallFont, g_iconFont, g_keyIconFont, g_emptyIconFont})
         if (f) DeleteObject(f);
     g_barFont = theme::font(S(19), true);
     g_rowFont = theme::font(S(16));
@@ -726,6 +729,7 @@ static void applyDpi(UINT dpi) {
     g_smallFont = theme::font(S(12));
     g_iconFont = theme::iconFont(S(15));
     g_keyIconFont = theme::iconFont(S(11));
+    g_emptyIconFont = theme::iconFont(S(28));
     SendMessageW(g_edit, WM_SETFONT, (WPARAM)g_barFont, FALSE);
     HDC dc = GetDC(g_edit);
     HGDIOBJ old = SelectObject(dc, g_barFont);
@@ -734,7 +738,7 @@ static void applyDpi(UINT dpi) {
     SelectObject(dc, old);
     ReleaseDC(g_edit, dc);
     g_editHeight = tm.tmHeight;
-    MoveWindow(g_edit, S(22), (S(kBar) - g_editHeight) / 2, S(kWidth) - S(44), g_editHeight, TRUE);
+    MoveWindow(g_edit, S(20), (S(kBar) - g_editHeight) / 2, S(kWidth) - S(40), g_editHeight, TRUE);
     g_winWidth = g_winHeight = 0;
     releaseBackBuffer();
     clearIcons();
@@ -752,6 +756,7 @@ static void refilter() {
     g_query = query.units;
     g_rows.clear();
     g_sel = 0;
+    g_hover = -1;
     g_scroll = 0;
     g_screens.back()->compute(trimmed, query, g_rows);
     listview::groupBySection(g_rows, [](const Row& a, const Row& b) {
@@ -764,6 +769,7 @@ static void cancelFiles() {
     if (g_wnd) KillTimer(g_wnd, kFilesTimer);
     g_fileGeneration.fetch_add(1);
     g_fileQuery.clear();
+    g_filesPending = false;
     g_files.clear();
 }
 
@@ -1413,7 +1419,7 @@ static void quickAIDescribe(const Row& row, RowView& view) {
     if (row.kind != Row::Kind::QuickAI) return;
     switch (row.index) {
     case 0:
-        view.title = g_quickAI.answer.empty() ? L"Thinking..." : singleLine(g_quickAI.answer);
+        view.title = g_quickAI.answer.empty() ? L"Thinking\u2026" : singleLine(g_quickAI.answer);
         view.sub = singleLine(g_quickAI.question);
         view.detail = L"Streaming";
         break;
@@ -2068,7 +2074,7 @@ static void startMenuWalk() {
 static void menuCompute(const std::wstring& trimmed, const match::SearchText& query, std::vector<Row>& out) {
     if (!g_menuReading && !g_menuDone) startMenuWalk();
     if (g_menuReading) {
-        out.push_back({Row::Kind::Menu, -1, L"Reading menu..."});
+        out.push_back({Row::Kind::Menu, -1, L"Reading menu\u2026"});
         return;
     }
     if (!g_menuTarget) {
@@ -2132,10 +2138,11 @@ static void filesCompute(const std::wstring& trimmed, const match::SearchText&, 
     g_fileQuery = trimmed;
     if (!filesearch::wantsSearch(trimmed)) {
         g_files.clear();
+        g_filesPending = false;
         return;
     }
     for (int i = 0; i < (int)g_files.size(); ++i) out.push_back({Row::Kind::File, i});
-    if (g_wnd) SetTimer(g_wnd, kFilesTimer, filesearch::kDebounceMs, nullptr);
+    if (g_wnd) g_filesPending = SetTimer(g_wnd, kFilesTimer, filesearch::kDebounceMs, nullptr) != 0;
 }
 
 static void filesDescribe(const Row& row, RowView& view) {
@@ -2172,7 +2179,7 @@ static void calendarCompute(const std::wstring& trimmed, const match::SearchText
     }
     g_calendarRows.clear();
     if (!g_calendarLoaded) {
-        g_calendarRows.push_back({true, L"Loading calendar...", -1});
+        g_calendarRows.push_back({true, L"Loading calendar\u2026", -1});
         out.push_back({Row::Kind::Calendar, 0});
         return;
     }
@@ -2668,7 +2675,7 @@ static void mcpDescribe(const Row& row, RowView& view) {
     if (!server.enabled) {
         view.detail = L"Disabled";
     } else if (row.index == g_mcpSelected) {
-        if (g_mcpConnecting) view.detail = L"Connecting...";
+        if (g_mcpConnecting) view.detail = L"Connecting\u2026";
         else if (g_mcpClient) view.detail = std::to_wstring(g_mcpTools.size()) + L" tools";
         else if (!g_mcpError.empty()) view.detail = L"Failed: " + g_mcpError;
         else view.detail = L"Stopped";
@@ -2719,6 +2726,7 @@ static void movePage(int delta) {
 
 static void scrollList(int delta) {
     g_scroll = listview::scrollBy(g_scroll, delta, (int)g_rows.size(), kMaxRows);
+    g_hover = -1;  // another row slides under the pointer; the next mouse move finds it
     layout();
 }
 
@@ -3026,6 +3034,31 @@ static Glyph rowGlyph(const Row& row) {
     return {0xE756, kGrey};
 }
 
+struct EmptyState {
+    wchar_t glyph;
+    const wchar_t* title;
+    std::wstring hint;
+};
+
+// What an empty list says on each screen: still working, nothing matched, or how to fill it.
+static EmptyState emptyState() {
+    const Screen* screen = g_screens.back();
+    if (screen == &kFilesScreen) {
+        if (g_filesPending) return {0xE721, L"Searching…", L"Looking through indexed files"};
+        if (!filesearch::wantsSearch(g_fileQuery))
+            return {0xE8B7, L"Search files", L"Type at least " + std::to_wstring(filesearch::kMinChars) + L" characters"};
+        return {0xE721, L"No files found", L"Only folders Windows Search indexes are searched"};
+    }
+    if (screen == &kSaveLayoutScreen) return {0xE78C, L"Name this layout", L"Type a name, then press Enter"};
+    if (!g_query.empty()) return {0xE721, L"No results", L"Try a different search"};
+    if (screen == &kClipboardScreen) return {0xE77F, L"Clipboard history is empty", L"Copied text, images and files show up here"};
+    if (screen == &kWindowScreen) return {0xE7C4, L"No other windows", L"Open windows show up here"};
+    if (screen == &kSnippetsScreen) return {0xE943, L"No snippets yet", L"Snippets you add show up here"};
+    if (screen == &kNotesScreen) return {0xE70B, L"No notes yet", L"Create one with New Note"};
+    if (screen == &kLayoutsScreen) return {0xE8A1, L"No saved layouts", L"Save one with Save Window Layout"};
+    return {0xE946, L"Nothing here yet", L""};
+}
+
 static void paint(HDC dc, const RECT& rc) {
     FillRect(dc, &rc, g_bgBrush);
     SetBkMode(dc, TRANSPARENT);
@@ -3056,17 +3089,15 @@ static void paint(HDC dc, const RECT& rc) {
             if (slot.header) {
                 SelectObject(dc, g_smallFont);
                 SetTextColor(dc, kSub);
-                RECT header{S(22), slot.top, rc.right - S(22), slot.top + slot.height};
+                RECT header{S(20), slot.top, rc.right - S(20), slot.top + slot.height};
                 DrawTextW(dc, groupLabel(g_rows[(size_t)slot.row]), -1, &header,
                           DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
                 continue;
             }
             int row = slot.row, top = slot.top;
-            if (row == g_sel) {
-                HGDIOBJ b = SelectObject(dc, g_selBrush);
-                RoundRect(dc, S(kPad), top, rc.right - S(kPad), top + slot.height, S(16), S(16));
-                SelectObject(dc, b);
-            }
+            if (row == g_sel || row == g_hover)
+                theme::roundRect(dc, {S(kPad), top, rc.right - S(kPad), top + slot.height}, S(16),
+                                 row == g_sel ? kSel : theme::kHover, row == g_sel ? kSel : theme::kHover);
             view.title.clear();
             view.detail.clear();
             view.sub.clear();
@@ -3093,14 +3124,14 @@ static void paint(HDC dc, const RECT& rc) {
             }
             // The detail takes the width it needs, up to half the row, so the title keeps the rest.
             SelectObject(dc, g_subFont);
-            int detailLeft = rc.right - S(22);
+            int detailLeft = rc.right - S(20);
             if (!view.detail.empty()) {
                 SIZE ds{};
                 GetTextExtentPoint32W(dc, view.detail.c_str(), (int)view.detail.size(), &ds);
-                detailLeft = (std::max)(rc.right - S(22) - (int)ds.cx, rc.right / 2);
+                detailLeft = (std::max)(rc.right - S(20) - (int)ds.cx, rc.right / 2);
             }
             RECT name{S(56), top, detailLeft - S(12), top + slot.height};
-            RECT kind{detailLeft, top, rc.right - S(22), top + slot.height};
+            RECT kind{detailLeft, top, rc.right - S(20), top + slot.height};
             SelectObject(dc, g_rowFont);
             SetTextColor(dc, kText);
             if (view.sub.empty()) {
@@ -3135,38 +3166,55 @@ static void paint(HDC dc, const RECT& rc) {
                               (view.detail.find(L'\\') != std::wstring::npos ? DT_PATH_ELLIPSIS : DT_END_ELLIPSIS));
             }
         }
+        if ((int)g_rows.size() > kMaxRows) {  // a thin thumb in the right margin shows where the visible slice sits
+            int trackTop = barBottom + S(kPad), trackH = footerTop - S(kPad) - trackTop;
+            int thumbH = (std::max)(S(24), trackH * kMaxRows / (int)g_rows.size());
+            int thumbTop = trackTop + (trackH - thumbH) * g_scroll / ((int)g_rows.size() - kMaxRows);
+            theme::roundRect(dc, {rc.right - S(6), thumbTop, rc.right - S(2), thumbTop + thumbH}, S(4), theme::kThumb,
+                             theme::kThumb);
+        }
+    } else if (!g_screens.empty()) {
+        EmptyState empty = emptyState();
+        int mid = barBottom + (footerTop - barBottom) / 2;
+        RECT icon{0, mid - S(40), rc.right, mid - S(4)};
+        SelectObject(dc, g_emptyIconFont);
+        SetTextColor(dc, theme::kFaint);
+        DrawTextW(dc, &empty.glyph, 1, &icon, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+        SelectObject(dc, g_rowFont);
+        SetTextColor(dc, kText);
+        RECT title{S(20), mid, rc.right - S(20), mid + S(24)};
+        DrawTextW(dc, empty.title, -1, &title, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+        SelectObject(dc, g_subFont);
+        SetTextColor(dc, kSub);
+        RECT hint{S(20), mid + S(24), rc.right - S(20), mid + S(44)};
+        DrawTextW(dc, empty.hint.c_str(), -1, &hint, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
     }
     SelectObject(dc, g_smallFont);
     SetTextColor(dc, kSub);
-    RECT brand{S(22), footerTop, rc.right / 2, rc.bottom};
+    RECT brand{S(20), footerTop, rc.right / 2, rc.bottom};
     DrawTextW(dc, L"Tinycast", -1, &brand, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
-    auto keycap = [&](int right, const wchar_t* text) {
+    auto keycap = [&](int right, const wchar_t* text, HFONT font) {
+        SelectObject(dc, font);
         SIZE sz{};
         GetTextExtentPoint32W(dc, text, lstrlenW(text), &sz);
-        int bw = sz.cx + S(14), bh = S(20);
+        int bw = (std::max)((int)sz.cx + S(12), S(24)), bh = S(20);
         int bx = right - bw, by = footerTop + (S(kFooter) - bh) / 2;
-        HGDIOBJ ob = SelectObject(dc, g_keyBrush);
-        HGDIOBJ op = SelectObject(dc, g_keyPen);
-        RoundRect(dc, bx, by, right, by + bh, S(10), S(10));
-        SelectObject(dc, ob);
-        SelectObject(dc, op);
-        SetTextColor(dc, kText);
-        RECT tr{bx, by, right, by + bh};
-        DrawTextW(dc, text, -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+        theme::keycap(dc, {bx, by, right, by + bh}, text, S(8));
+        SelectObject(dc, g_smallFont);
         return bx;
     };
     auto labelLeftOf = [&](int boxLeft, const wchar_t* label) {
         SetTextColor(dc, kSub);
         SIZE sz{};
         GetTextExtentPoint32W(dc, label, lstrlenW(label), &sz);
-        RECT lr{boxLeft - S(6) - sz.cx, footerTop, boxLeft - S(6), rc.bottom};
+        RECT lr{boxLeft - S(8) - sz.cx, footerTop, boxLeft - S(8), rc.bottom};
         DrawTextW(dc, label, -1, &lr, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
         return lr.left - S(16);
     };
-    int right = rc.right - S(22);
-    int actionsLeft = labelLeftOf(keycap(right, L"Ctrl K"), L"Actions");
+    int right = rc.right - S(20);
+    int actionsLeft = labelLeftOf(keycap(right, L"Ctrl K", g_smallFont), L"Actions");
     if (g_sel >= 0 && g_sel < (int)g_rows.size())
-        labelLeftOf(keycap(actionsLeft, L"\u21B5"), primaryVerb(g_rows[(size_t)g_sel]));
+        labelLeftOf(keycap(actionsLeft, L"\uE751", g_keyIconFont), primaryVerb(g_rows[(size_t)g_sel]));  // Return key glyph
     SelectObject(dc, oldFont);
     SelectObject(dc, oldBrush);
     SelectObject(dc, oldPen);
@@ -4114,6 +4162,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (done->generation == g_fileGeneration.load() && !g_screens.empty() && g_screens.back() == &kFilesScreen) {
             clearFileIcons();
             g_files = std::move(done->hits);
+            g_filesPending = false;
             g_rows.clear();
             for (int i = 0; i < (int)g_files.size(); ++i) g_rows.push_back({Row::Kind::File, i});
             g_sel = 0;
@@ -4374,6 +4423,28 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             DestroyMenu(menu);
         }
         return 0;
+    case WM_MOUSEMOVE: {
+        if (!g_trackingMouse) {
+            TRACKMOUSEEVENT track{sizeof track, TME_LEAVE, h, 0};
+            g_trackingMouse = TrackMouseEvent(&track) != FALSE;
+        }
+        listview::Slot slots[2 * kMaxRows];
+        int content = 0;
+        int count = makeSlots(slots, S(kBar) + S(kPad), content);
+        int row = listview::hitSlot(slots, count, GET_Y_LPARAM(l));
+        if (row != g_hover) {
+            g_hover = row;
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        g_trackingMouse = false;
+        if (g_hover >= 0) {
+            g_hover = -1;
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        return 0;
     case WM_LBUTTONDOWN: {
         listview::Slot slots[2 * kMaxRows];
         int content = 0;
@@ -4462,13 +4533,10 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         clearMcp();
         clearIcons();
         releaseBackBuffer();
-        if (g_selBrush) DeleteObject(g_selBrush);
-        if (g_keyBrush) DeleteObject(g_keyBrush);
         if (g_bgBrush) DeleteObject(g_bgBrush);
         if (g_divPen) DeleteObject(g_divPen);
-        if (g_keyPen) DeleteObject(g_keyPen);
         if (g_borderPen) DeleteObject(g_borderPen);
-        for (HFONT f : {g_barFont, g_rowFont, g_subFont, g_smallFont, g_iconFont, g_keyIconFont})
+        for (HFONT f : {g_barFont, g_rowFont, g_subFont, g_smallFont, g_iconFont, g_keyIconFont, g_emptyIconFont})
             if (f) DeleteObject(f);
         trayIcon(NIM_DELETE);
         PostQuitMessage(0);
@@ -4649,10 +4717,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     }
 
     g_bgBrush = CreateSolidBrush(kBg);
-    g_selBrush = CreateSolidBrush(kSel);
-    g_keyBrush = CreateSolidBrush(theme::kKeyBg);
     g_divPen = CreatePen(PS_SOLID, 1, theme::kDivider);
-    g_keyPen = CreatePen(PS_SOLID, 1, theme::kKeyEdge);
     g_borderPen = CreatePen(PS_SOLID, 1, theme::kBorder);
     WNDCLASSW wc{};
     wc.lpfnWndProc = wndProc;
