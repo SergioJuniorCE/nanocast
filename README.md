@@ -26,6 +26,27 @@ build\tinycast.exe
 
 `build.bat` runs the matcher tests, then builds the app. Quit from the tray icon.
 
+## Install and releases
+
+Each `v*` tag publishes a portable zip and a per-user MSI (`tinycast-<tag>-x64.msi`), both with a
+`.sha256` checksum. The MSI installs to `%LOCALAPPDATA%\Programs\Tinycast` without elevation and
+removes the app's "start at login" registry value on uninstall. Tinycast installed from the MSI updates
+through the release MSI; portable copies keep updating themselves from the zip.
+
+### First winget submission
+
+The initial manifests live in `installer/winget/`. Before submitting, replace `PackageVersion`,
+`InstallerUrl` and `InstallerSha256` in those files with the values from the latest release's
+`tinycast-<tag>-x64.msi` and `.sha256`, then run:
+
+```
+wingetcreate submit installer/winget/
+```
+
+After the package is accepted into winget-pkgs, add a `WINGET_TOKEN` repository secret (a GitHub
+token with `public_repo` scope). Future release tags then run `wingetcreate update --submit`; without
+the secret the release workflow skips that step with a notice.
+
 ## License
 
 AGPL-3.0, as a derived work of Tinycast.
