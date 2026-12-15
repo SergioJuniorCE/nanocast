@@ -88,8 +88,8 @@ int main() {
 
     // Fixture in the shape of /repos/.../releases/latest, with extra fields to skip.
     const std::wstring fixture = LR"JSON({
-      "url": "https://api.github.com/repos/SergioJuniorCE/nanocast-win/releases/123",
-      "html_url": "https://github.com/SergioJuniorCE/nanocast-win/releases/tag/v0.2.0",
+      "url": "https://api.github.com/repos/SergioJuniorCE/nanocast/releases/123",
+      "html_url": "https://github.com/SergioJuniorCE/nanocast/releases/tag/v0.2.0",
       "id": 1234567890123,
       "author": {"login": "SergioJuniorCE", "id": 42, "site_admin": false},
       "tag_name": "v0.2.0",
@@ -101,13 +101,13 @@ int main() {
       "reactions": {"total_count": 0, "eyes": 0},
       "assets": [
         {
-          "url": "https://api.github.com/repos/SergioJuniorCE/nanocast-win/releases/assets/1",
+          "url": "https://api.github.com/repos/SergioJuniorCE/nanocast/releases/assets/1",
           "id": 1,
           "name": "nanocast-v0.2.0-x64.zip.sha256",
           "label": null,
           "uploader": {"login": "github-actions[bot]", "id": 41898282},
           "size": 88,
-          "browser_download_url": "https://github.com/SergioJuniorCE/nanocast-win/releases/download/v0.2.0/nanocast-v0.2.0-x64.zip.sha256"
+          "browser_download_url": "https://github.com/SergioJuniorCE/nanocast/releases/download/v0.2.0/nanocast-v0.2.0-x64.zip.sha256"
         },
         {
           "name": "nanocast-v0.2.0-arm64.zip",
@@ -117,22 +117,22 @@ int main() {
         {
           "name": "nanocast-v0.2.0-x64.zip",
           "size": 1500000,
-          "browser_download_url": "https://github.com/SergioJuniorCE/nanocast-win/releases/download/v0.2.0/nanocast-v0.2.0-x64.zip"
+          "browser_download_url": "https://github.com/SergioJuniorCE/nanocast/releases/download/v0.2.0/nanocast-v0.2.0-x64.zip"
         }
       ],
-      "tarball_url": "https://api.github.com/repos/SergioJuniorCE/nanocast-win/tarball/v0.2.0"
+      "tarball_url": "https://api.github.com/repos/SergioJuniorCE/nanocast/tarball/v0.2.0"
     })JSON";
     Release r = mustParse(fixture);
     assert(r.tag == L"v0.2.0");
     assert(r.version == *parseVersion(L"0.2.0"));
     assert(r.versionText == L"0.2.0");
-    assert(r.htmlUrl == L"https://github.com/SergioJuniorCE/nanocast-win/releases/tag/v0.2.0");
+    assert(r.htmlUrl == L"https://github.com/SergioJuniorCE/nanocast/releases/tag/v0.2.0");
     assert(r.assetName == L"nanocast-v0.2.0-x64.zip");
     assert(r.assetUrl ==
-           L"https://github.com/SergioJuniorCE/nanocast-win/releases/download/v0.2.0/nanocast-v0.2.0-x64.zip");
+           L"https://github.com/SergioJuniorCE/nanocast/releases/download/v0.2.0/nanocast-v0.2.0-x64.zip");
     assert(r.assetSize == 1500000);
     assert(r.checksumUrl ==
-           L"https://github.com/SergioJuniorCE/nanocast-win/releases/download/v0.2.0/nanocast-v0.2.0-x64.zip.sha256");
+           L"https://github.com/SergioJuniorCE/nanocast/releases/download/v0.2.0/nanocast-v0.2.0-x64.zip.sha256");
     assert(isNewer(r, *parseVersion(L"0.1.9")));
     assert(!isNewer(r, *parseVersion(L"0.2.0")));
     assert(!isNewer(r, *parseVersion(L"0.3.0")));

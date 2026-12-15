@@ -11,8 +11,8 @@
                   AllowSameVersionUpgrades="yes" />
     <MediaTemplate EmbedCab="yes" />
 
-    <Property Id="ARPHELPLINK" Value="https://github.com/SergioJuniorCE/nanocast-win" />
-    <Property Id="ARPURLINFOABOUT" Value="https://github.com/SergioJuniorCE/nanocast-win" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/SergioJuniorCE/nanocast" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/SergioJuniorCE/nanocast" />
     <Property Id="ARPCOMMENTS" Value="Fast, low-memory keystroke launcher. Licensed under AGPL-3.0." />
     <Icon Id="NanoCastIcon" SourceFile="$(var.RepoDir)\res\nanocast.ico" />
     <Property Id="ARPPRODUCTICON" Value="NanoCastIcon" />

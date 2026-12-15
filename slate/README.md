@@ -1,6 +1,6 @@
 # Slate
 
-Slate is a header-only Win32 + GDI control layer for small native Windows apps: a dark, accessible look with no framework, runtime or DLL. It was extracted from [NanoCast for Windows](https://github.com/SergioJuniorCE/nanocast-win) (a port of Tinycast) and lives in the [Slate](https://github.com/SergioJuniorCE/slate) repository.
+Slate is a header-only Win32 + GDI control layer for small native Windows apps: a dark, accessible look with no framework, runtime or DLL. It was extracted from [NanoCast for Windows](https://github.com/SergioJuniorCE/nanocast) (a port of Tinycast) and lives in the [Slate](https://github.com/SergioJuniorCE/slate) repository.
 
 ## Headers
 

@@ -24,8 +24,8 @@
 
 namespace updates {
 
-constexpr const wchar_t* kApiUrl = L"https://api.github.com/repos/SergioJuniorCE/nanocast-win/releases/latest";
-constexpr const wchar_t* kReleasePage = L"https://github.com/SergioJuniorCE/nanocast-win/releases";
+constexpr const wchar_t* kApiUrl = L"https://api.github.com/repos/SergioJuniorCE/nanocast/releases/latest";
+constexpr const wchar_t* kReleasePage = L"https://github.com/SergioJuniorCE/nanocast/releases";
 constexpr const wchar_t* kUserAgent = L"NanoCast-Windows";
 constexpr long long kCheckIntervalSeconds = 12LL * 60 * 60;
 constexpr const wchar_t* kCheckFileName = L"update-check.txt";

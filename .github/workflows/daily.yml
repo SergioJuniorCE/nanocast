@@ -76,7 +76,7 @@ jobs:
           $version = '${{ steps.version.outputs.version }}'
           $notes = "Nightly build $version from commit $sha."
           if ($previous) {
-            $notes += "`n`nChanges since previous nightly: https://github.com/SergioJuniorCE/nanocast-win/compare/$previous...$sha"
+            $notes += "`n`nChanges since previous nightly: https://github.com/SergioJuniorCE/nanocast/compare/$previous...$sha"
           }
           gh release delete nightly --yes --cleanup-tag 2>$null
           if ($LASTEXITCODE -ne 0) { git push origin :refs/tags/nightly 2>$null }

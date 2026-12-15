@@ -61,7 +61,7 @@ jobs:
         run: |
           $tag = $env:GITHUB_REF_NAME
           $version = ($tag -replace '^v', '') -replace '-.*$', ''
-          $msiUrl = "https://github.com/SergioJuniorCE/nanocast-win/releases/download/$tag/nanocast-$tag-x64.msi"
+          $msiUrl = "https://github.com/SergioJuniorCE/nanocast/releases/download/$tag/nanocast-$tag-x64.msi"
           $wingetcreate = Join-Path $env:RUNNER_TEMP 'wingetcreate.exe'
           Invoke-WebRequest -UseBasicParsing 'https://github.com/microsoft/winget-create/releases/latest/download/wingetcreate.exe' -OutFile $wingetcreate
           & $wingetcreate update SergioJuniorCE.NanoCast --version $version --urls $msiUrl --submit --token $env:WINGET_TOKEN
