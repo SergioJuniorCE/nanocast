@@ -2,6 +2,7 @@
 #include "version.h"
 
 1 ICON "nanocast.ico"
+1 RT_MANIFEST "nanocast.manifest"
 
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION NANOCAST_VERSION
