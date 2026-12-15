@@ -4,7 +4,7 @@ const { Grid, ActionPanel, Action } = require("@raycast/api");
 module.exports.default = function GridCommand() {
   return React.createElement(
     Grid,
-    { columns: 2 },
+    { columns: 2, aspectRatio: "16/9", fit: "fill", inset: "md" },
     React.createElement(
       Grid.Section,
       { title: "Tiles" },

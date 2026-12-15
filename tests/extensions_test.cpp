@@ -1,5 +1,6 @@
 #undef NDEBUG
 #include <cassert>
+#include <cmath>
 #include <cstdio>
 #include <string>
 #include "../src/extensions.h"
@@ -260,13 +261,45 @@ int main() {
     assert(markdown[2].style == MarkdownLine::Style::Bullet && markdown[2].text == L"\u2022 point");
     assert(markdown[3].style == MarkdownLine::Style::Code && markdown[3].text == L"x = 1;");
 
-    // Grid columns prop: default 5, explicit value kept, invalid falls back to default.
+    // Grid props: columns, aspectRatio, fit and inset with upstream defaults.
     auto gridDefault = mapTree(parseTree(R"JSON({"children":[{"type":"__screen","props":{"active":true},"children":[{"type":"Grid","props":{},"children":[]}]}]})JSON"));
     assert(gridDefault.valid && gridDefault.kind == RenderView::Kind::Grid && gridDefault.columns == 5);
+    assert(gridDefault.aspectRatio == 1.0 && gridDefault.fit == GridFit::Contain && gridDefault.inset == GridInset::Zero);
     auto gridTwo = mapTree(parseTree(R"JSON({"children":[{"type":"__screen","props":{"active":true},"children":[{"type":"Grid","props":{"columns":2},"children":[]}]}]})JSON"));
     assert(gridTwo.valid && gridTwo.columns == 2);
     auto gridZero = mapTree(parseTree(R"JSON({"children":[{"type":"__screen","props":{"active":true},"children":[{"type":"Grid","props":{"columns":0},"children":[]}]}]})JSON"));
     assert(gridZero.valid && gridZero.columns == 5);
+
+    auto gridLayout = mapTree(parseTree(R"JSON({"children":[{"type":"__screen","props":{"active":true},"children":[{"type":"Grid","props":{"columns":4,"aspectRatio":"16/9","fit":"fill","inset":"lg"},"children":[{"type":"Grid.Item","props":{"title":"Wide","aspectRatio":"9/16","fit":"contain","inset":"sm"}}]}]}]})JSON"));
+    assert(gridLayout.valid && gridLayout.kind == RenderView::Kind::Grid);
+    assert(gridLayout.columns == 4 && gridLayout.fit == GridFit::Fill && gridLayout.inset == GridInset::Large);
+    assert(std::fabs(gridLayout.aspectRatio - 16.0 / 9.0) < 1e-9);
+    assert(gridLayout.rows.size() == 1 && gridLayout.rows[0].title == L"Wide");
+    // Grid.Item forwards the props through the runtime, but upstream lays out the whole grid from Grid.
+    assert(gridLayout.aspectRatio > 1.0 && gridLayout.fit == GridFit::Fill && gridLayout.inset == GridInset::Large);
+
+    assert(std::fabs(parseAspectRatio("1") - 1.0) < 1e-9);
+    assert(std::fabs(parseAspectRatio("4/3") - 4.0 / 3.0) < 1e-9);
+    assert(std::fabs(parseAspectRatio("3/2") - 1.5) < 1e-9);
+    assert(std::fabs(parseAspectRatio("2/3") - 2.0 / 3.0) < 1e-9);
+    assert(std::fabs(parseAspectRatio("3/4") - 0.75) < 1e-9);
+    assert(std::fabs(parseAspectRatio("9/16") - 9.0 / 16.0) < 1e-9);
+    assert(parseAspectRatio("2") == 2.0);
+    assert(parseAspectRatio("0") == 1.0);       // non-positive and malformed fall back to square
+    assert(parseAspectRatio("-3/2") == 1.0);
+    assert(parseAspectRatio("16/0") == 1.0);
+    assert(parseAspectRatio("wide") == 1.0);
+    assert(parseAspectRatio("") == 1.0);
+    assert(parseAspectRatio("16/x") == 16.0);   // upstream drops the invalid denominator via compactMap
+    assert(parseGridInset("zero") == GridInset::Zero);
+    assert(parseGridInset("sm") == GridInset::Small);
+    assert(parseGridInset("md") == GridInset::Medium);
+    assert(parseGridInset("lg") == GridInset::Large);
+    assert(parseGridInset("none") == GridInset::Zero);
+    assert(parseGridInset("huge") == GridInset::Zero);
+    // Numeric aspectRatio is not a Raycast enum string; upstream reads strings only, so it defaults to 1.
+    auto gridNumeric = mapTree(parseTree(R"JSON({"children":[{"type":"__screen","props":{"active":true},"children":[{"type":"Grid","props":{"aspectRatio":2,"fit":"contain","inset":"md"},"children":[]}]}]})JSON"));
+    assert(gridNumeric.aspectRatio == 1.0 && gridNumeric.fit == GridFit::Contain && gridNumeric.inset == GridInset::Medium);
 
     // TextArea values from Win32 edit controls use CRLF; extensions receive LF only.
     assert(normalizeNewlines(L"a\r\nb\rc\nd") == L"a\nb\nc\nd");

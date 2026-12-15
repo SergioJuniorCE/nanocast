@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -328,12 +329,18 @@ struct FormField {
     std::string handler;
 };
 
+enum class GridFit { Contain, Fill };
+enum class GridInset { Zero, Small, Medium, Large };
+
 struct RenderView {
     enum class Kind { List, Detail, Form, Grid };
     Kind kind = Kind::List;
     bool valid = false;
     bool searchable = false;  // List has onSearchTextChange, or filtering is false
     int columns = 5;          // Grid columns prop; Raycast's default is 5
+    double aspectRatio = 1.0;  // Grid aspectRatio prop ("16/9"); default 1
+    GridFit fit = GridFit::Contain;
+    GridInset inset = GridInset::Zero;
     std::string searchHandler;
     std::vector<Action> listActions;
     std::vector<RowItem> rows;
@@ -358,6 +365,41 @@ inline std::wstring nodeText(const raycastimport::Json* value) {
 inline const raycastimport::Json* nodeProp(const raycastimport::Json& node, const char* key) {
     const auto* props = node.get("props");
     return props && props->type == raycastimport::Json::Type::Object ? props->get(key) : nullptr;
+}
+
+// Upstream ExtensionGridLayout.ratio: split on '/', drop non-numbers, accept one positive number or a
+// positive numerator/denominator; anything else falls back to 1.
+inline double parseAspectRatio(const std::string& text) {
+    double parts[3]{};
+    int count = 0;
+    for (size_t start = 0; start <= text.size();) {
+        size_t slash = text.find('/', start);
+        size_t end = slash == std::string::npos ? text.size() : slash;
+        if (end > start) {
+            std::string token = text.substr(start, end - start);
+            char* parsedEnd = nullptr;
+            double value = std::strtod(token.c_str(), &parsedEnd);
+            if (parsedEnd == token.c_str() + token.size()) {
+                if (count < 3) parts[count] = value;
+                ++count;
+            }
+        }
+        if (slash == std::string::npos) break;
+        start = slash + 1;
+    }
+    if (count == 1) return std::isfinite(parts[0]) && parts[0] > 0 ? parts[0] : 1.0;
+    if (count == 2 && std::isfinite(parts[0]) && std::isfinite(parts[1]) && parts[0] > 0 && parts[1] > 0) {
+        double ratio = parts[0] / parts[1];
+        return std::isfinite(ratio) && ratio > 0 ? ratio : 1.0;
+    }
+    return 1.0;
+}
+
+inline GridInset parseGridInset(const std::string& text) {
+    if (text == "sm") return GridInset::Small;
+    if (text == "md") return GridInset::Medium;
+    if (text == "lg") return GridInset::Large;
+    return GridInset::Zero;
 }
 
 inline std::string handlerId(const raycastimport::Json* value) {
@@ -743,6 +785,9 @@ inline RenderView mapTree(const raycastimport::Json& tree, const std::wstring& e
                 int value = std::atoi(columns->number.c_str());
                 if (value > 0) view.columns = value;
             }
+            view.aspectRatio = parseAspectRatio(stringField(*rootProps, "aspectRatio"));
+            view.fit = stringField(*rootProps, "fit") == "fill" ? GridFit::Fill : GridFit::Contain;
+            view.inset = parseGridInset(stringField(*rootProps, "inset"));
             const auto* filter = rootProps->get("filtering");
             if (filter && filter->type == raycastimport::Json::Type::Bool && !filter->boolean) view.searchable = true;
             const auto* search = rootProps->get("onSearchTextChange");

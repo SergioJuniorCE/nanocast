@@ -571,6 +571,8 @@ int main() {
         RenderView view = mapTree(event.tree, L"tests\\fixtures\\raycast-api");
         assert(view.valid && view.kind == RenderView::Kind::Grid);
         assert(view.columns == 2);
+        assert(view.aspectRatio > 1.77 && view.aspectRatio < 1.78);
+        assert(view.fit == GridFit::Fill && view.inset == GridInset::Medium);
         assert(view.rows.size() == 3);
         assert(view.rows[0].header && view.rows[0].title == L"Tiles");
         assert(view.rows[1].title == L"First tile" && view.rows[1].subtitle == L"One" && view.rows[1].iconText == L"G");
