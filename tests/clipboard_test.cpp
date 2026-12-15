@@ -234,6 +234,13 @@ int main() {
     assert(!clipimage::pngToDib("nope", 4, backDib, badW, badH));
     CoUninitialize();
 
+    assert(contains(L"Hello\r\nWorld", L"world"));
+    assert(contains(L"Café au lait", L"cafe"));
+    assert(contains(L"CAFE au lait", L"café"));
+    assert(!contains(L"co-op", L"coop"));
+    assert(!contains(L"short", L"much longer query"));
+    assert(contains(L"a", L"A") && !contains(L"a", L"b"));
+
     RemoveDirectoryW(clipsDir.c_str());
     std::puts("clipboard_test: all passed");
 }
