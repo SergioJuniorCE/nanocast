@@ -118,6 +118,7 @@ public:
     }
 
     bool failed() const { return failed_; }
+    bool pending() const { return buffer_.size() > offset_; }
 
 private:
     std::string buffer_;

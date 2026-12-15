@@ -70,6 +70,7 @@ public:
     const std::wstring& language() const { return language_; }
     bool finishRequested() const { return finishRequested_.load(); }
     bool cancelRequested() const { return cancelRequested_.load(); }
+    const std::atomic<bool>* cancelSignal() const { return &cancelRequested_; }
     bool completed() const { return completed_.load(); }
     HANDLE wakeEvent() const { return wake_; }
     HANDLE completedEvent() const { return completedEvent_; }
@@ -211,7 +212,8 @@ inline HRESULT activateFactory(const wchar_t* className, REFIID iid, void** out)
 }
 
 template <class TOp, class TResult>
-inline HRESULT awaitOperation(TOp* op, TResult* result, DWORD timeoutMs = 15000) {
+inline HRESULT awaitOperation(TOp* op, TResult* result, DWORD timeoutMs = 15000,
+                              const std::atomic<bool>* cancel = nullptr) {
     if (!op || !result) return E_POINTER;
     Com<ABI::Windows::Foundation::IAsyncInfo> info;
     HRESULT hr = op->QueryInterface(__uuidof(ABI::Windows::Foundation::IAsyncInfo),
@@ -220,6 +222,10 @@ inline HRESULT awaitOperation(TOp* op, TResult* result, DWORD timeoutMs = 15000)
     ABI::Windows::Foundation::AsyncStatus status = ABI::Windows::Foundation::AsyncStatus::Started;
     const ULONGLONG deadline = GetTickCount64() + timeoutMs;
     for (;;) {
+        if (cancel && cancel->load()) {
+            info->Cancel();
+            return E_ABORT;
+        }
         hr = info->get_Status(&status);
         if (FAILED(hr)) return hr;
         if (status != ABI::Windows::Foundation::AsyncStatus::Started) break;
@@ -238,7 +244,8 @@ inline HRESULT awaitOperation(TOp* op, TResult* result, DWORD timeoutMs = 15000)
     return E_ABORT;
 }
 
-inline HRESULT awaitAction(ABI::Windows::Foundation::IAsyncAction* action, DWORD timeoutMs = 15000) {
+inline HRESULT awaitAction(ABI::Windows::Foundation::IAsyncAction* action, DWORD timeoutMs = 15000,
+                            const std::atomic<bool>* cancel = nullptr) {
     if (!action) return E_POINTER;
     Com<ABI::Windows::Foundation::IAsyncInfo> info;
     HRESULT hr = action->QueryInterface(__uuidof(ABI::Windows::Foundation::IAsyncInfo),
@@ -247,6 +254,10 @@ inline HRESULT awaitAction(ABI::Windows::Foundation::IAsyncAction* action, DWORD
     ABI::Windows::Foundation::AsyncStatus status = ABI::Windows::Foundation::AsyncStatus::Started;
     const ULONGLONG deadline = GetTickCount64() + timeoutMs;
     for (;;) {
+        if (cancel && cancel->load()) {
+            info->Cancel();
+            return E_ABORT;
+        }
         hr = info->get_Status(&status);
         if (FAILED(hr)) return hr;
         if (status != ABI::Windows::Foundation::AsyncStatus::Started) break;
@@ -401,9 +412,11 @@ inline HRESULT createRecognizer(const std::wstring& tag,
 }
 
 inline void speechLoop(Session& session) {
+    if (session.cancelRequested()) return;
     const std::wstring tag = session.language();
     Com<ABI::Windows::Media::SpeechRecognition::ISpeechRecognizer> recognizer;
     HRESULT hr = createRecognizer(tag, recognizer);
+    if (session.cancelRequested()) return;
     if (FAILED(hr)) {
         if (!tag.empty() && hr == E_INVALIDARG) session.failError(dictation::Error::LanguageNotInstalled);
         else session.fail((uint32_t)hr);
@@ -457,7 +470,8 @@ inline void speechLoop(Session& session) {
         return;
     }
     Com<ABI::Windows::Media::SpeechRecognition::ISpeechRecognitionCompilationResult> compiled;
-    hr = awaitOperation(compileOp.p, &compiled.p);
+    hr = awaitOperation(compileOp.p, &compiled.p, 15000, session.cancelSignal());
+    if (session.cancelRequested()) return;
     if (FAILED(hr)) {
         session.fail((uint32_t)hr);
         return;
@@ -486,6 +500,7 @@ inline void speechLoop(Session& session) {
         session.fail(FAILED(hr) ? (uint32_t)hr : E_NOINTERFACE);
         return;
     }
+    if (session.cancelRequested()) return;
 
     auto self = session.shared_from_this();
     auto* resultRaw = new ResultHandler(self);
@@ -527,7 +542,8 @@ inline void speechLoop(Session& session) {
     Com<ABI::Windows::Foundation::IAsyncAction> startAction;
     hr = recSession->StartAsync(&startAction.p);
     if (FAILED(hr)) return abortWith(hr);
-    hr = awaitAction(startAction.p, 15000);
+    hr = awaitAction(startAction.p, 15000, session.cancelSignal());
+    if (session.cancelRequested()) return abortWith(E_ABORT);
     if (FAILED(hr)) return abortWith(hr);
 
     session.onStarted();
@@ -541,7 +557,7 @@ inline void speechLoop(Session& session) {
     } else if (session.finishRequested() && !session.completed()) {
         Com<ABI::Windows::Foundation::IAsyncAction> stopAction;
         hr = recSession->StopAsync(&stopAction.p);
-        if (SUCCEEDED(hr)) hr = awaitAction(stopAction.p, 10000);
+        if (SUCCEEDED(hr)) hr = awaitAction(stopAction.p, 10000, session.cancelSignal());
         if (FAILED(hr) && !session.cancelRequested()) session.fail((uint32_t)hr);
         if (!session.completed() && !session.cancelRequested()) {
             WaitForSingleObject(session.completedEvent(), 1500);
@@ -583,7 +599,14 @@ inline int runHelper() {
         if (r < 0) return 1;
         char buffer[4096];
         DWORD n = 0;
-        if (!ReadFile(in, buffer, sizeof buffer, &n, nullptr) || n == 0) return 0;
+        // EOF before Start is a clean no-op only when no partial frame is left buffered.
+        if (!ReadFile(in, buffer, sizeof buffer, &n, nullptr)) {
+            DWORD error = GetLastError();
+            if (error == ERROR_BROKEN_PIPE || error == ERROR_HANDLE_EOF || error == ERROR_PIPE_NOT_CONNECTED)
+                return parser.pending() ? 1 : 0;
+            return 1;
+        }
+        if (n == 0) return parser.pending() ? 1 : 0;
         parser.append(buffer, n);
     }
 
