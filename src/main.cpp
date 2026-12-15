@@ -7336,7 +7336,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     wc.lpfnWndProc = wndProc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.lpszClassName = L"TinycastPalette";
+    wc.lpszClassName = g_shotMode ? L"TinycastPaletteShot" : L"TinycastPalette";  // keep shot hidden from FindWindow
     RegisterClassW(&wc);
     g_wnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, wc.lpszClassName, L"Tinycast", WS_POPUP | WS_CLIPCHILDREN,
                             0, 0, kWidth, kBar, nullptr, nullptr, inst, nullptr);
