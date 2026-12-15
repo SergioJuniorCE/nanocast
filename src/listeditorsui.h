@@ -1,4 +1,4 @@
-// Aliases and Quicklinks editor window: two tabs, report ListView, inline fields, validation.
+// Aliases and Quicklinks editor window: two segments, report ListView, inline fields, validation.
 // Created when opened and destroyed on close. AGPL-3.0, as Tinycast. Logic lives in listeditors.h.
 #pragma once
 #include <windows.h>
@@ -13,6 +13,7 @@
 #include "listeditors.h"
 #include "quicklinks.h"
 #include "theme.h"
+#include "ui.h"
 #pragma comment(lib, "user32")
 #pragma comment(lib, "gdi32")
 #pragma comment(lib, "shell32")
@@ -23,16 +24,16 @@
 namespace listeditorsui {
 
 inline constexpr const wchar_t* kWindowClass = L"TinycastListEditors";
-inline constexpr int kIdTab = 1000, kIdList = 1001, kIdAdd = 1002, kIdEdit = 1003, kIdRemove = 1004,
+inline constexpr int kIdSegAliases = 1000, kIdList = 1001, kIdAdd = 1002, kIdEdit = 1003, kIdRemove = 1004,
                      kIdOpen = 1005, kIdNameLabel = 1006, kIdName = 1007, kIdTargetLabel = 1008,
                      kIdTargetEdit = 1009, kIdTargetCombo = 1010, kIdHint = 1011, kIdStatus = 1012,
-                     kIdSave = 1013, kIdCancel = 1014;
+                     kIdSave = 1013, kIdCancel = 1014, kIdSegQuicklinks = 1015;
 
 using ApplyHook = void (*)();
 using TargetsHook = std::vector<std::wstring> (*)();
 
 struct State {
-    HWND hwnd = nullptr, tab = nullptr, list = nullptr;
+    HWND hwnd = nullptr, segAliases = nullptr, segQuicklinks = nullptr, list = nullptr;
     HWND addBtn = nullptr, editBtn = nullptr, removeBtn = nullptr, openBtn = nullptr;
     HWND nameLabel = nullptr, nameEdit = nullptr, targetLabel = nullptr, targetEdit = nullptr, targetCombo = nullptr;
     HWND hint = nullptr, status = nullptr, saveBtn = nullptr, cancelBtn = nullptr;
@@ -87,7 +88,7 @@ inline void setStatus(const std::wstring& text, int kind) {
     if (!g || !g->status) return;
     g->statusKind = kind;
     SetWindowTextW(g->status, text.c_str());
-    InvalidateRect(g->status, nullptr, TRUE);
+    ui::setTone(g->status, kind == 1 ? ui::kToneError : kind == 2 ? ui::kToneWarning : ui::kToneText);
 }
 
 inline void setDraftControls(bool active) {
@@ -309,6 +310,8 @@ inline void editSelected() {
 inline void applyTab() {
     if (!g) return;
     bool aliases = g->active == listeditors::Tab::Aliases;
+    SendMessageW(g->segAliases, BM_SETCHECK, aliases ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(g->segQuicklinks, BM_SETCHECK, aliases ? BST_UNCHECKED : BST_CHECKED, 0);
     LVCOLUMNW col{};
     col.mask = LVCF_TEXT;
     col.pszText = const_cast<wchar_t*>(aliases ? L"Alias" : L"Name");
@@ -328,67 +331,52 @@ inline void applyTab() {
 }
 
 inline void layout() {
-    if (!g || !g->hwnd || !g->tab || !g->list) return;
+    if (!g || !g->hwnd || !g->segAliases || !g->list) return;
     RECT rc{};
     GetClientRect(g->hwnd, &rc);
-    int m = S(10);
-    int tabW = (std::max)(0, (int)(rc.right - rc.left) - m * 2);
-    int tabH = (std::max)(0, (int)(rc.bottom - rc.top) - m * 2);
-    MoveWindow(g->tab, m, m, tabW, tabH, TRUE);
-    RECT page{0, 0, tabW, tabH};
-    TabCtrl_AdjustRect(g->tab, FALSE, &page);
-    int pad = S(8);
-    int pageX = m + page.left + pad;
-    int pageY = m + page.top + pad;
-    int pageW = (std::max)(0, (int)(page.right - page.left) - pad * 2);
-    int pageH = (std::max)(0, (int)(page.bottom - page.top) - pad * 2);
-    int btnH = S(26);
-    int gap = S(6);
-    int rowH = S(24);
-    int editorH = rowH + gap + rowH + gap + S(18) + S(4) + S(18) + S(8) + btnH;
-    int listH = (std::max)(S(80), pageH - btnH - S(8) - editorH);
-    int listW = pageW;
-    MoveWindow(g->list, pageX, pageY, listW, listH, TRUE);
+    int m = S(20), gap = S(8), fieldH = S(32), btnH = S(32), line = S(20);
+    int w = (std::max)(S(200), (int)rc.right - m * 2);
+    MoveWindow(g->segAliases, m + S(3), m + S(3), S(112), S(30), TRUE);
+    MoveWindow(g->segQuicklinks, m + S(3) + S(112), m + S(3), S(112), S(30), TRUE);
+    int listTop = m + S(36) + S(14);
+    int editorH = fieldH + S(10) + fieldH + S(10) + line + S(2) + line + S(14) + btnH;
+    int listH = (std::max)(S(80), (int)rc.bottom - m - editorH - S(16) - btnH - S(16) - listTop);
+    ui::placeField(g->list, RECT{m, listTop, m + w, listTop + listH}, S(4), S(4));
     int firstCol = S(170);
     ListView_SetColumnWidth(g->list, 0, firstCol);
-    ListView_SetColumnWidth(g->list, 1, (std::max)(S(160), listW - firstCol - S(24)));
+    ListView_SetColumnWidth(g->list, 1, LVSCW_AUTOSIZE_USEHEADER);  // the last column fills the rest
 
-    int bx = pageX;
-    int by = pageY + listH + S(8);
-    MoveWindow(g->addBtn, bx, by, S(76), btnH, TRUE);
-    bx += S(76) + gap;
-    MoveWindow(g->editBtn, bx, by, S(76), btnH, TRUE);
-    bx += S(76) + gap;
-    MoveWindow(g->removeBtn, bx, by, S(88), btnH, TRUE);
-    bx += S(88) + gap;
-    MoveWindow(g->openBtn, bx, by, S(100), btnH, TRUE);
+    int bx = m, by = listTop + listH + S(16);
+    for (auto [btn, bw] : {std::pair{g->addBtn, 76}, {g->editBtn, 76}, {g->removeBtn, 88}, {g->openBtn, 104}}) {
+        MoveWindow(btn, bx, by, S(bw), btnH, TRUE);
+        if (IsWindowVisible(btn) || btn != g->openBtn) bx += S(bw) + gap;
+    }
 
-    int labelW = S(88);
-    int fieldX = pageX + labelW + gap;
-    int fieldW = (std::max)(S(120), pageW - labelW - gap);
-    int ey = by + btnH + S(8);
-    MoveWindow(g->nameLabel, pageX, ey + S(3), labelW, S(20), TRUE);
-    MoveWindow(g->nameEdit, fieldX, ey, fieldW, rowH, TRUE);
-    int ty = ey + rowH + gap;
-    MoveWindow(g->targetLabel, pageX, ty + S(3), labelW, S(20), TRUE);
-    MoveWindow(g->targetEdit, fieldX, ty, fieldW, rowH, TRUE);
-    MoveWindow(g->targetCombo, fieldX, ty, fieldW, S(220), TRUE);
-    int hintY = ty + rowH + gap;
-    MoveWindow(g->hint, pageX, hintY, pageW, S(18), TRUE);
-    int statusY = hintY + S(18) + S(4);
-    MoveWindow(g->status, pageX, statusY, pageW, S(18), TRUE);
-    int saveY = statusY + S(18) + S(8);
-    int saveW = S(84);
-    int cancelX = pageX + pageW - saveW * 2 - gap;
+    int labelW = S(96);
+    int fieldX = m + labelW + gap, fieldW = (std::max)(S(120), w - labelW - gap);
+    int ey = by + btnH + S(16);
+    int lh = ui::lineHeight(g->nameLabel);
+    MoveWindow(g->nameLabel, m, ey + (fieldH - lh) / 2, labelW, lh, TRUE);
+    ui::placeField(g->nameEdit, RECT{fieldX, ey, fieldX + fieldW, ey + fieldH}, S(10));
+    int ty = ey + fieldH + S(10);
+    MoveWindow(g->targetLabel, m, ty + (fieldH - lh) / 2, labelW, lh, TRUE);
+    ui::placeField(g->targetEdit, RECT{fieldX, ty, fieldX + fieldW, ty + fieldH}, S(10));
+    ui::placeCombo(g->targetCombo, RECT{fieldX, ty, fieldX + fieldW, ty + fieldH}, g->dpi, S(220));
+    int hintY = ty + fieldH + S(10);
+    MoveWindow(g->hint, fieldX, hintY, fieldW, line, TRUE);
+    int statusY = hintY + line + S(2);
+    MoveWindow(g->status, fieldX, statusY, fieldW, line, TRUE);
+    int saveY = statusY + line + S(14);
+    int saveW = S(96);
+    int cancelX = m + w - saveW * 2 - gap;
     MoveWindow(g->cancelBtn, cancelX, saveY, saveW, btnH, TRUE);
     MoveWindow(g->saveBtn, cancelX + saveW + gap, saveY, saveW, btnH, TRUE);
+    InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
 inline void applyFont() {
-    HFONT next = CreateFontW(-MulDiv(9, (int)g->dpi, 72), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
-                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                             DEFAULT_PITCH | FF_DONTCARE, theme::uiFace());
-    for (HWND child : {g->tab, g->list, g->addBtn, g->editBtn, g->removeBtn, g->openBtn, g->nameLabel,
+    HFONT next = theme::font(S(14));
+    for (HWND child : {g->segAliases, g->segQuicklinks, g->list, g->addBtn, g->editBtn, g->removeBtn, g->openBtn, g->nameLabel,
                        g->nameEdit, g->targetLabel, g->targetEdit, g->targetCombo, g->hint, g->status,
                        g->saveBtn, g->cancelBtn})
         if (child) SendMessageW(child, WM_SETFONT, (WPARAM)next, TRUE);
@@ -404,20 +392,19 @@ inline HWND makeButton(HWND parent, HINSTANCE inst, int id, const wchar_t* text,
 
 inline void createControls(HINSTANCE inst) {
     HWND h = g->hwnd;
-    g->tab = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | TCS_TABS, 0, 0, 10, 10, h,
-                             (HMENU)(INT_PTR)kIdTab, inst, nullptr);
-    TCITEMW ti{};
-    ti.mask = TCIF_TEXT;
-    ti.pszText = const_cast<wchar_t*>(L"Aliases");
-    TabCtrl_InsertItem(g->tab, 0, &ti);
-    ti.pszText = const_cast<wchar_t*>(L"Quicklinks");
-    TabCtrl_InsertItem(g->tab, 1, &ti);
-    TabCtrl_SetCurSel(g->tab, g->active == listeditors::Tab::Aliases ? 0 : 1);
+    // A radio pair drawn as a segmented control: arrow keys switch, and readers announce "1 of 2".
+    g->segAliases = CreateWindowExW(0, L"BUTTON", L"Aliases",
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_GROUP | BS_AUTORADIOBUTTON, 0, 0, 10, 10, h,
+                                    (HMENU)(INT_PTR)kIdSegAliases, inst, nullptr);
+    g->segQuicklinks = CreateWindowExW(0, L"BUTTON", L"Quicklinks", WS_CHILD | WS_VISIBLE | BS_AUTORADIOBUTTON, 0, 0,
+                                       10, 10, h, (HMENU)(INT_PTR)kIdSegQuicklinks, inst, nullptr);
 
-    g->list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+    g->list = CreateWindowExW(0, WC_LISTVIEWW, L"",
                               WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS, 0,
                               0, 10, 10, h, (HMENU)(INT_PTR)kIdList, inst, nullptr);
     ListView_SetExtendedListViewStyle(g->list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+    ui::darkListView(g->list);
+    ui::field(g->list);
     LVCOLUMNW col{};
     col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
     col.pszText = const_cast<wchar_t*>(L"Alias");
@@ -437,17 +424,18 @@ inline void createControls(HINSTANCE inst) {
     bool aliases = g->active == listeditors::Tab::Aliases;
     g->nameLabel = CreateWindowExW(0, L"STATIC", L"&Alias:", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, h,
                                    (HMENU)(INT_PTR)kIdNameLabel, inst, nullptr);
-    g->nameEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
+    g->nameEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
                                   0, 0, 10, 10, h, (HMENU)(INT_PTR)kIdName, inst, nullptr);
     g->targetLabel = CreateWindowExW(0, L"STATIC", L"&Target:", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, h,
                                      (HMENU)(INT_PTR)kIdTargetLabel, inst, nullptr);
-    g->targetEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+    g->targetEdit = CreateWindowExW(0, L"EDIT", L"",
                                     aliases ? WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL
                                             : WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL,
                                     0, 0, 10, 10, h, (HMENU)(INT_PTR)kIdTargetEdit, inst, nullptr);
     g->targetCombo = CreateWindowExW(0, WC_COMBOBOXW, L"",
                                      (aliases ? WS_CHILD | WS_VISIBLE | WS_TABSTOP
-                                              : WS_CHILD | WS_TABSTOP) | CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL,
+                                              : WS_CHILD | WS_TABSTOP) | CBS_DROPDOWN | CBS_AUTOHSCROLL | CBS_OWNERDRAWFIXED |
+                                         CBS_HASSTRINGS | WS_VSCROLL,
                                      0, 0, 10, 220, h, (HMENU)(INT_PTR)kIdTargetCombo, inst, nullptr);
     g->saveBtn = makeButton(h, inst, kIdSave, L"&Save", true);
     g->cancelBtn = makeButton(h, inst, kIdCancel, L"&Cancel", false);
@@ -456,6 +444,10 @@ inline void createControls(HINSTANCE inst) {
     g->status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, h,
                                 (HMENU)(INT_PTR)kIdStatus, inst, nullptr);
 
+    ui::field(g->nameEdit);
+    ui::field(g->targetEdit);
+    ui::combo(g->targetCombo, ui::kBg);
+    ui::setTone(g->hint, ui::kToneSub);
     SendMessageW(g->nameEdit, EM_LIMITTEXT, 256, 0);
     SendMessageW(g->targetEdit, EM_LIMITTEXT, 2048, 0);
     SendMessageW(g->targetCombo, CB_LIMITTEXT, 512, 0);
@@ -488,7 +480,7 @@ inline LRESULT CALLBACK msgHook(int code, WPARAM w, LPARAM l) {
                     return 1;
                 }
             }
-            if (IsDialogMessageW(g->hwnd, msg)) return 1;
+            if (ui::enterPressesFocusedButton(msg) || IsDialogMessageW(g->hwnd, msg)) return 1;
         }
     }
     return CallNextHookEx(g ? g->hook : nullptr, code, w, l);
@@ -520,6 +512,16 @@ inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_COMMAND:
         if (!g) return 0;
         switch (LOWORD(w)) {
+        case kIdSegAliases:
+        case kIdSegQuicklinks: {
+            listeditors::Tab next = LOWORD(w) == kIdSegQuicklinks ? listeditors::Tab::Quicklinks
+                                                                  : listeditors::Tab::Aliases;
+            if (HIWORD(w) == BN_CLICKED && next != g->active) {
+                g->active = next;
+                applyTab();
+            }
+            return 0;
+        }
         case kIdAdd:
             if (HIWORD(w) == BN_CLICKED) startDraft(-1);
             return 0;
@@ -560,15 +562,7 @@ inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_NOTIFY: {
         auto* hdr = (NMHDR*)l;
         if (!g || !hdr) return 0;
-        if (hdr->idFrom == kIdTab && hdr->code == TCN_SELCHANGE) {
-            listeditors::Tab next =
-                TabCtrl_GetCurSel(g->tab) == 1 ? listeditors::Tab::Quicklinks : listeditors::Tab::Aliases;
-            if (next != g->active) {
-                g->active = next;
-                applyTab();
-            }
-            return 0;
-        }
+        if (LRESULT r = ui::customDraw(l, ui::kBg, g->dpi); r != -1) return r;
         if (hdr->idFrom == kIdList && hdr->code == LVN_KEYDOWN) {
             auto* key = (NMLVKEYDOWN*)l;
             if (key->wVKey == VK_DELETE) {
@@ -582,19 +576,21 @@ inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     }
-    case WM_CTLCOLORSTATIC: {
-        HDC dc = (HDC)w;
-        SetBkMode(dc, TRANSPARENT);
-        SetBkColor(dc, GetSysColor(COLOR_BTNFACE));
-        if (g && (HWND)l == g->status) {
-            COLORREF color = g->statusKind == 1   ? RGB(180, 0, 0)
-                             : g->statusKind == 2 ? RGB(160, 80, 0)
-                                                  : GetSysColor(COLOR_WINDOWTEXT);
-            SetTextColor(dc, color);
-        } else if (g && (HWND)l == g->hint) {
-            SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
+    case WM_PAINT: {
+        if (!g) break;
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(h, &ps);
+        {
+            ui::Canvas c(dc, ps.rcPaint, ui::kBg);
+            RECT track{};
+            GetWindowRect(g->segAliases, &track);
+            MapWindowPoints(nullptr, h, (POINT*)&track, 2);
+            track.right = track.left + (track.right - track.left) * 2;
+            c.shape(ui::inflated(track, S(3)), S(8), ui::kField, ui::kFieldEdge, (std::max)(1, S(1)));
+            ui::paintFields(c, h, g->dpi);
         }
-        return (LRESULT)GetSysColorBrush(COLOR_BTNFACE);
+        EndPaint(h, &ps);
+        return 0;
     }
     case WM_CLOSE:
         closeWindow();
@@ -611,6 +607,7 @@ inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     default:
         break;
     }
+    if (LRESULT out = 0; g && ui::handle(h, m, w, l, out, g->dpi, ui::kBg)) return out;
     return DefWindowProcW(h, m, w, l);
 }
 
@@ -630,7 +627,6 @@ inline bool ensureWindow(HWND owner, listeditors::Tab tab) {
         wc.lpfnWndProc = wndProc;
         wc.hInstance = inst;
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
         wc.lpszClassName = kWindowClass;
         wc.hIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE);
         wc.hIconSm = wc.hIcon;
@@ -640,7 +636,7 @@ inline bool ensureWindow(HWND owner, listeditors::Tab tab) {
         }
         g_classRegistered = true;
     }
-    INITCOMMONCONTROLSEX icc{sizeof icc, ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_STANDARD_CLASSES};
+    INITCOMMONCONTROLSEX icc{sizeof icc, ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
     g = st;
     RECT area{};
@@ -666,8 +662,7 @@ inline bool ensureWindow(HWND owner, listeditors::Tab tab) {
         }
         return false;
     }
-    BOOL dark = TRUE;
-    DwmSetWindowAttribute(st->hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof dark);
+    ui::frame(st->hwnd);
     createControls(inst);
     std::wstring loadedText;
     bool loaded = listeditors::readSettingsText(g_settingsPath, loadedText);
@@ -686,7 +681,6 @@ inline void open(HWND owner, listeditors::Tab tab) {
         else ShowWindow(g->hwnd, SW_SHOW);
         if (g->active != tab) {
             g->active = tab;
-            TabCtrl_SetCurSel(g->tab, tab == listeditors::Tab::Aliases ? 0 : 1);
             applyTab();
         }
         SetForegroundWindow(g->hwnd);
