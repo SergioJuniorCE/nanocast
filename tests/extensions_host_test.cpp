@@ -364,6 +364,36 @@ int main() {
         RemoveDirectoryW(support.c_str());
     }
 
+    // Timers: timeouts fire without input, intervals repeat, clearTimeout cancels.
+    {
+        std::wstring support = testSupportDir();
+        Child child;
+        assert(child.start(commandForExt(L"tests\\fixtures\\raycast-api", L"timers", support)));
+        Event event;
+        std::vector<std::wstring> lines;
+        bool sawCancelled = false;
+        for (int i = 0; i < 20; ++i) {
+            child.readEvent(event);
+            assert(event.type == Event::Type::Render);
+            RenderView view = mapTree(event.tree);
+            lines.clear();
+            for (const auto& row : view.rows) {
+                lines.push_back(row.title);
+                if (row.title.find(L"cancelled") != std::wstring::npos) sawCancelled = true;
+            }
+            bool timeout = !lines.empty() && lines[1] == L"log: timeout";
+            bool ticks = !lines.empty() && lines[0].starts_with(L"ticks:") &&
+                         lines[0] != L"ticks:0" && lines[0] != L"ticks:1";
+            if (timeout && ticks) break;
+        }
+        assert(lines.size() == 2);
+        assert(lines[0] != L"ticks:0" && lines[0] != L"ticks:1");
+        assert(lines[1] == L"log: timeout");
+        assert(!sawCancelled);
+        child.close();
+        RemoveDirectoryW(support.c_str());
+    }
+
     std::puts("extensions host tests passed");
     return 0;
 }

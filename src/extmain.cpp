@@ -4,7 +4,9 @@
 #include <winhttp.h>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -313,6 +315,21 @@ static bool callTinycast(JSContext* ctx, const char* method, int argc, JSValueCo
     return ok;
 }
 
+static double callTinycastNumber(JSContext* ctx, const char* method, double fallback) {
+    JSValue global = JS_GetGlobalObject(ctx);
+    JSValue api = JS_GetPropertyStr(ctx, global, "__tinycast");
+    JSValue fn = JS_GetPropertyStr(ctx, api, method);
+    JSValue result = JS_Call(ctx, fn, api, 0, nullptr);
+    double out = fallback;
+    if (JS_IsException(result)) emitError(exceptionText(ctx));
+    else if (JS_ToFloat64(ctx, &out, result) != 0) out = fallback;
+    JS_FreeValue(ctx, result);
+    JS_FreeValue(ctx, fn);
+    JS_FreeValue(ctx, api);
+    JS_FreeValue(ctx, global);
+    return out;
+}
+
 static void pump(JSContext* ctx, JSRuntime* rt) {
     for (int round = 0; round < 100; ++round) {
         bool did = false;
@@ -469,25 +486,66 @@ int wmain(int argc, wchar_t** argv) {
     for (auto& arg : startArgs) JS_FreeValue(ctx, arg);
     pump(ctx, rt);
 
-    std::string pending;
-    char buffer[4096];
-    for (;;) {
-        DWORD count = 0;
-        if (!ReadFile(input, buffer, sizeof buffer, &count, nullptr) || count == 0) break;
-        pending.append(buffer, count);
+    struct Incoming {
+        std::mutex mutex;
+        std::deque<std::string> lines;
+        bool eof = false;
+        HANDLE event = nullptr;
+    };
+    auto incoming = std::make_shared<Incoming>();
+    incoming->event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!incoming->event) {
+        emitError("Could not create the input event.");
+        JS_FreeContext(ctx);
+        JS_FreeRuntime(rt);
+        return 1;
+    }
+    std::thread reader([input, incoming] {
+        std::string pending;
+        char buffer[4096];
         for (;;) {
-            size_t newline = pending.find('\n');
-            if (newline == std::string::npos) break;
-            std::string line = pending.substr(0, newline);
-            pending.erase(0, newline + 1);
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line.empty()) continue;
+            DWORD count = 0;
+            if (!ReadFile(input, buffer, sizeof buffer, &count, nullptr) || count == 0) break;
+            pending.append(buffer, count);
+            std::vector<std::string> lines;
+            for (;;) {
+                size_t newline = pending.find('\n');
+                if (newline == std::string::npos) break;
+                std::string line = pending.substr(0, newline);
+                pending.erase(0, newline + 1);
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (!line.empty()) lines.push_back(std::move(line));
+            }
+            if (!lines.empty()) {
+                std::lock_guard<std::mutex> lock(incoming->mutex);
+                for (auto& line : lines) incoming->lines.push_back(std::move(line));
+                SetEvent(incoming->event);
+            }
+        }
+        std::lock_guard<std::mutex> lock(incoming->mutex);
+        incoming->eof = true;
+        SetEvent(incoming->event);
+    });
+
+    DWORD timeout = 0;
+    for (;;) {
+        WaitForSingleObject(incoming->event, timeout);
+        ResetEvent(incoming->event);
+        std::deque<std::string> batch;
+        bool eof = false;
+        {
+            std::lock_guard<std::mutex> lock(incoming->mutex);
+            batch.swap(incoming->lines);
+            eof = incoming->eof;
+        }
+        for (const auto& line : batch) {
             raycastimport::Json message;
             if (!raycastimport::parseJson((const BYTE*)line.data(), line.size(), message) ||
                 message.type != raycastimport::Json::Type::Object)
                 continue;
             std::string type = extensions::stringField(message, "type");
             if (type == "stop") {
+                reader.detach();
                 JS_FreeContext(ctx);
                 JS_FreeRuntime(rt);
                 return 0;
@@ -512,7 +570,14 @@ int wmain(int argc, wchar_t** argv) {
                 pump(ctx, rt);
             }
         }
+        if (eof && batch.empty()) break;
+        callTinycast(ctx, "runTimers", 0, nullptr);
+        pump(ctx, rt);
+        double delay = callTinycastNumber(ctx, "nextTimerDelay", -1);
+        timeout = delay < 0 ? INFINITE : (DWORD)delay;
     }
+    if (reader.joinable()) reader.join();
+    CloseHandle(incoming->event);
     JS_FreeContext(ctx);
     JS_FreeRuntime(rt);
     return 0;

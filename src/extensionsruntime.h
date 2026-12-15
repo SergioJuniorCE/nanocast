@@ -22,6 +22,8 @@ inline const char* extensionRuntimeJs() {
   let dirty = false;
   let rendering = false;
   let nextNodeId = 1;
+  let nextTimerId = 1;
+  const timers = new Map();
 
   function errorText(error) {
     if (error && typeof error === "object") {
@@ -398,6 +400,56 @@ inline const char* extensionRuntimeJs() {
     return 1;
   }
 
+  // ---- timers ----
+
+  function addTimer(fn, delay, args, repeat) {
+    if (typeof fn !== "function") return 0;
+    const id = nextTimerId++;
+    const wait = Math.max(0, Number(delay) || 0);
+    timers.set(id, { id, fn, args, due: Date.now() + wait, interval: Math.max(1, wait), repeat });
+    return id;
+  }
+
+  function setTimeout(fn, delay, ...args) { return addTimer(fn, delay, args, false); }
+  function setInterval(fn, delay, ...args) { return addTimer(fn, delay, args, true); }
+  function clearTimeout(id) { timers.delete(Number(id)); }
+  function clearInterval(id) { timers.delete(Number(id)); }
+
+  function nextTimerDelay() {
+    let soonest = null;
+    const now = Date.now();
+    for (const timer of timers.values()) {
+      const wait = timer.due - now;
+      if (soonest === null || wait < soonest) soonest = wait;
+    }
+    return soonest === null ? -1 : Math.max(0, soonest);
+  }
+
+  function runTimers() {
+    const now = Date.now();
+    const due = [];
+    for (const timer of timers.values()) if (timer.due <= now) due.push(timer.id);
+    let ran = 0;
+    for (const id of due) {
+      const timer = timers.get(id);
+      if (!timer) continue;
+      if (timer.repeat) timer.due = now + timer.interval;
+      else timers.delete(id);
+      ran++;
+      try {
+        const result = timer.fn.apply(null, timer.args);
+        if (result && typeof result.then === "function") Promise.resolve(result).catch((error) => fail(error));
+      } catch (error) { fail(error); }
+      if (ran > 1000) break;
+    }
+    return ran;
+  }
+
+  globalThis.setTimeout = setTimeout;
+  globalThis.setInterval = setInterval;
+  globalThis.clearTimeout = clearTimeout;
+  globalThis.clearInterval = clearInterval;
+
   // ---- @raycast/api components ----
 
   function omit(props, keys) {
@@ -472,6 +524,8 @@ inline const char* extensionRuntimeJs() {
     return Promise.resolve();
   }
 
+)TCEXT"
+        R"TCEXT(
   // ---- fetch ----
 
   class Headers {
@@ -840,6 +894,14 @@ inline const char* extensionRuntimeJs() {
 
     flushRender() {
       return flushRender();
+    },
+
+    nextTimerDelay() {
+      return nextTimerDelay();
+    },
+
+    runTimers() {
+      return runTimers();
     },
   };
 })();

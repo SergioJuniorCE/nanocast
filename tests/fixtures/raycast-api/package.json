@@ -3,6 +3,7 @@
   "title": "API Fixture",
   "description": "Tiny hand-written CommonJS fixture for the extension host tests.",
   "commands": [
-    { "name": "fetch", "title": "Fixture Fetch", "mode": "view" }
+    { "name": "fetch", "title": "Fixture Fetch", "mode": "view" },
+    { "name": "timers", "title": "Fixture Timers", "mode": "view" }
   ]
 }
