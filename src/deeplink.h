@@ -138,7 +138,8 @@ inline std::optional<Link> parse(const std::wstring& url) {
         if (pathOpt->empty()) return std::nullopt;
         std::wstring target = *pathOpt;
         bool alreadyScoped = (target.size() >= 9 && _wcsnicmp(target.c_str(), L"tinycast:", 9) == 0) ||
-                             (target.size() >= 7 && _wcsnicmp(target.c_str(), L"layout:", 7) == 0);
+                             (target.size() >= 7 && _wcsnicmp(target.c_str(), L"layout:", 7) == 0) ||
+                             (target.size() >= 5 && _wcsnicmp(target.c_str(), L"room:", 5) == 0);
         if (!alreadyScoped) target = L"tinycast:" + target;
         return Link{Link::Kind::Command, std::move(target), {}};
     }

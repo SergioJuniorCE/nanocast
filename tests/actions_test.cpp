@@ -37,6 +37,8 @@ int main() {
     checkList(itemsFor(Kind::Window), {Id::CloseWindow, Id::MinimizeWindow}, 2);
     checkList(itemsFor(Kind::Emoji), {Id::Paste, Id::Copy}, 2);
     checkList(itemsFor(Kind::Layout), {Id::DeleteLayout}, 1);
+    checkList(itemsFor(Kind::Room),
+              {Id::EnterRoom, Id::NextLayout, Id::RememberArrangement, Id::ChooseWindows, Id::DeleteRoom}, 5);
     checkList(itemsFor(Kind::Note), {Id::Open, Id::CopyContents, Id::DeleteNote}, 3);
     checkList(itemsFor(Kind::Dictionary), {Id::CopyWord, Id::CopyDefinition}, 2);
     checkList(itemsFor(Kind::McpTool), {Id::CopyToolName}, 1);

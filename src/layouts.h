@@ -496,37 +496,36 @@ inline std::vector<int> search(const std::vector<Layout>& all, const std::wstrin
 
 // ---- Win32 glue -------------------------------------------------------------
 
-// shortcut: layouts.ini is capped at 1 MB; move to a streaming format if layouts ever get huge.
-inline std::vector<Layout> load(const std::wstring& path) {
-    if (path.empty()) return {};
+// UTF-8 text files with an optional BOM, capped so a stray huge file cannot cost memory.
+inline std::wstring readTextFile(const std::wstring& path, size_t maxBytes = 1u << 20) {
+    if (path.empty()) return L"";
     HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, 0, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return {};
+    if (f == INVALID_HANDLE_VALUE) return L"";
     LARGE_INTEGER size{};
     std::string bytes;
     DWORD read = 0;
-    if (GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart <= 1 << 20) {
+    if (GetFileSizeEx(f, &size) && size.QuadPart > 0 && (unsigned long long)size.QuadPart <= maxBytes) {
         bytes.resize((size_t)size.QuadPart);
         if (!ReadFile(f, bytes.data(), (DWORD)bytes.size(), &read, nullptr)) read = 0;
     }
     CloseHandle(f);
-    if (!read) return {};
+    if (!read) return L"";
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), (int)read, nullptr, 0);
     UINT flags = MB_ERR_INVALID_CHARS;
     if (n <= 0) {
         flags = 0;
         n = MultiByteToWideChar(CP_UTF8, flags, bytes.data(), (int)read, nullptr, 0);
     }
-    if (n <= 0) return {};
+    if (n <= 0) return L"";
     std::wstring text((size_t)n, L'\0');
     MultiByteToWideChar(CP_UTF8, flags, bytes.data(), (int)read, text.data(), n);
     if (!text.empty() && text[0] == 0xFEFF) text.erase(text.begin());
-    return parse(text);
+    return text;
 }
 
-inline bool save(const std::vector<Layout>& all, const std::wstring& path) {
+inline bool writeTextFile(const std::wstring& path, const std::wstring& text) {
     if (path.empty()) return false;
-    std::wstring text = write(all);
     int bytes = WideCharToMultiByte(CP_UTF8, 0, text.data(), (int)text.size(), nullptr, 0, nullptr, nullptr);
     if (bytes < 0) return false;
     std::string utf8((size_t)bytes, '\0');
@@ -542,6 +541,15 @@ inline bool save(const std::vector<Layout>& all, const std::wstring& path) {
     if (ok) ok = MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
     if (!ok) DeleteFileW(tmp.c_str());
     return ok;
+}
+
+// shortcut: layouts.ini is capped at 1 MB; move to a streaming format if layouts ever get huge.
+inline std::vector<Layout> load(const std::wstring& path) {
+    return parse(readTextFile(path));
+}
+
+inline bool save(const std::vector<Layout>& all, const std::wstring& path) {
+    return writeTextFile(path, write(all));
 }
 
 inline BOOL CALLBACK collectDisplay(HMONITOR monitor, HDC, LPRECT, LPARAM data) {
