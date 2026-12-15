@@ -53,6 +53,7 @@
 #include "notes.h"
 #include "notesui.h"
 #include "quickactions.h"
+#include "quickactionsui.h"
 #include "quickai.h"
 #include "quicklinks.h"
 #include "ranking.h"
@@ -356,6 +357,8 @@ static bool g_clipRestorePending;
 static HWND g_previous;  // what had focus before the palette opened, where a paste lands
 static bool g_quickCapturing, g_quickBusy;
 static quickactions::Transform g_quickTransform = nullptr;
+static quickactionsui::Panel g_quickPanel;
+static std::wstring g_quickResult;
 // Runs a quick action prompt through the AI layer; the reply is gathered on the worker thread and handed over whole.
 static void quickTransformAi(const std::wstring& system, const std::wstring& text,
                              void (*done)(void* ctx, bool ok, const std::wstring& result), void* ctx) {
@@ -1193,7 +1196,9 @@ static void pasteCopied(bool copyOnly) {
 struct QuickDone {
     bool ok = false;
     std::wstring result;
+    uint64_t generation = 0;
 };
+static uint64_t g_quickGeneration = 0;
 static const quickactions::Action* g_quickAction = nullptr;
 static quickactions::Lease g_quickLease;
 static quickactions::SequenceWait g_quickWait;
@@ -1264,20 +1269,35 @@ static bool quickNeedsAi(const std::wstring& commandId) {
     return false;
 }
 
-static void quickAiDone(void*, bool ok, const std::wstring& result) {
-    auto* done = new QuickDone{ok, result};
+static void quickAiDone(void* ctx, bool ok, const std::wstring& result) {
+    const uint64_t generation = ctx ? *(const uint64_t*)ctx : 0;
+    delete (uint64_t*)ctx;
+    auto* done = new QuickDone{ok, result, generation};
     if (!g_wnd || !PostMessageW(g_wnd, WM_QUICK_DONE, 0, (LPARAM)done)) delete done;
 }
 
-static void deliverQuick(const quickactions::Action& action, const std::wstring& result) {
-    g_quickBusy = false;
-    if (result.empty()) return;
-    if (action.previewsResult) {  // upstream shows a panel with Copy/Replace; here the result is shown and copied
-        copyText(result);
-        std::wstring title = std::wstring(L"Tinycast - ") + action.title + L" (copied)";
-        MessageBoxW(nullptr, result.c_str(), title.c_str(), MB_ICONINFORMATION | MB_OK);
-        return;
+// Anchor the result panel at the caret of the app we took the selection from, else at the cursor.
+static POINT quickAnchor() {
+    if (IsWindow(g_previous)) {
+        DWORD pid = 0;
+        const DWORD tid = GetWindowThreadProcessId(g_previous, &pid);
+        GUITHREADINFO info{sizeof info};
+        if (tid && GetGUIThreadInfo(tid, &info) && info.hwndCaret &&
+            (info.rcCaret.right > info.rcCaret.left || info.rcCaret.bottom > info.rcCaret.top)) {
+            POINT point{info.rcCaret.left, info.rcCaret.bottom};
+            if (ClientToScreen(info.hwndCaret, &point)) return point;
+        }
     }
+    POINT cursor{};
+    GetCursorPos(&cursor);
+    return cursor;
+}
+
+static void quickPanelReplace() {
+    const std::wstring result = g_quickResult;
+    g_quickPanel.close();
+    std::wstring().swap(g_quickResult);
+    if (result.empty()) return;
     if (!IsWindow(g_previous)) {
         copyText(result);
         return;
@@ -1288,6 +1308,36 @@ static void deliverQuick(const quickactions::Action& action, const std::wstring&
     copyText(result);
     MessageBoxW(nullptr, L"The result couldn't replace the selection - copied instead.", L"Tinycast",
                 MB_ICONINFORMATION);
+}
+
+static void quickPanelCopy() {
+    if (!g_quickResult.empty()) copyText(g_quickResult);
+}
+
+static void quickPanelClose() {
+    g_quickPanel.close();
+    std::wstring().swap(g_quickResult);
+    if (g_quickAction) {  // closed while the AI was still working; drop the late reply
+        g_quickAction = nullptr;
+        g_quickBusy = false;
+        ++g_quickGeneration;
+    }
+}
+
+static void deliverQuick(const quickactions::Action& action, const std::wstring& result) {
+    g_quickBusy = false;
+    g_quickResult = result;
+    if (result.empty()) {
+        g_quickPanel.close();
+        std::wstring().swap(g_quickResult);
+        return;
+    }
+    if (g_quickPanel.visible()) {
+        g_quickPanel.setResult(result);
+    } else {
+        g_quickPanel.show(quickAnchor(), action.title, result, false, &quickPanelReplace, &quickPanelCopy,
+                          &quickPanelClose);
+    }
 }
 
 static void tickQuickAction() {
@@ -1333,8 +1383,10 @@ static void tickQuickAction() {
         return;
     }
     g_quickAction = action;
+    g_quickResult.clear();
+    g_quickPanel.show(quickAnchor(), action->title, L"", true, &quickPanelReplace, &quickPanelCopy, &quickPanelClose);
     g_quickTransform(quickactions::instructions(action->id), quickactions::message(action->id, selection), &quickAiDone,
-                     nullptr);
+                     new uint64_t(++g_quickGeneration));
 }
 
 static void runQuickAction(quickactions::Id id) {
@@ -1375,6 +1427,9 @@ static void cancelQuickAction() {
     g_quickCapturing = false;
     g_quickBusy = false;
     g_quickAction = nullptr;
+    ++g_quickGeneration;
+    g_quickPanel.close();
+    std::wstring().swap(g_quickResult);
 }
 
 static std::wstring singleLine(const std::wstring& text) {
@@ -4132,12 +4187,19 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_QUICK_DONE: {
         auto* done = (QuickDone*)l;
+        if (done->generation != g_quickGeneration) {
+            delete done;
+            return 0;
+        }
         const quickactions::Action* action = g_quickAction;
         g_quickAction = nullptr;
         if (!done->ok) {
             g_quickBusy = false;
-            MessageBoxW(nullptr, done->result.empty() ? L"The quick action failed." : done->result.c_str(), L"Tinycast",
-                        MB_ICONWARNING);
+            g_quickPanel.close();
+            std::wstring().swap(g_quickResult);
+            if (action)
+                MessageBoxW(nullptr, done->result.empty() ? L"The quick action failed." : done->result.c_str(),
+                            L"Tinycast", MB_ICONWARNING);
         } else if (action && g_quickActionsOn) {
             deliverQuick(*action, done->result);
         } else {
