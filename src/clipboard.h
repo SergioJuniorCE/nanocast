@@ -492,6 +492,17 @@ inline std::vector<int> search(const History& h, const std::wstring& query, size
     return found;
 }
 
+// Zero-based nth pinned entry in pin order (oldest pin first), matching search's pin order; -1 when there is none.
+inline int nthPinned(const History& h, size_t n) {
+    std::vector<int> pins;
+    for (int i = 0; i < (int)h.entries.size(); ++i)
+        if (h.entries[i].isPinned()) pins.push_back(i);
+    if (n >= pins.size()) return -1;
+    std::stable_sort(pins.begin(), pins.end(),
+                     [&](int a, int b) { return h.entries[a].pinnedAt < h.entries[b].pinnedAt; });
+    return pins[n];
+}
+
 // One line for a row: the text from its first non-blank character, whitespace runs folded to one space.
 inline std::wstring preview(const std::wstring& text, size_t max = 200) {
     std::wstring out;

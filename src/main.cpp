@@ -2877,6 +2877,14 @@ static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
     if ((m == WM_KEYDOWN || m == WM_SYSKEYDOWN) && g_uninstallKey.vk && w == g_uninstallKey.vk && uninstallSelectedApp(h))
         return 0;  // SYSKEYDOWN carries Alt combinations
     if (m == WM_KEYDOWN) {
+        if (GetKeyState(VK_CONTROL) < 0 && !g_screens.empty() && g_screens.back() == &kClipboardScreen &&
+            ((w >= '1' && w <= '9') || w == '0')) {
+            int slot = w == '0' ? 9 : (int)(w - '1');
+            if (int index = clip::nthPinned(g_clips, (size_t)slot); index >= 0) {
+                useClip(index, false);
+                return 0;
+            }
+        }
         switch (w) {
         case VK_DOWN: moveSelection(1); return 0;
         case VK_UP: moveSelection(-1); return 0;
