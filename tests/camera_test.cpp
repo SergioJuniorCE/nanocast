@@ -63,6 +63,20 @@ static void testAspectFit() {
     assert(r.left == 0 && r.top == 0 && r.right == 0 && r.bottom == 0);
 }
 
+static void testFrameSelection() {
+    assert(largestFrame({}).width == 0 && largestFrame({}).height == 0);
+    assert(largestFrame({{0, 0}, {-640, 480}, {640, 0}}).width == 0);
+    assert(largestFrame({{640, 480}}).width == 640);
+    FrameSize best = largestFrame({{640, 480}, {1920, 1080}, {1280, 720}, {1920, 1080}});
+    assert(best.width == 1920 && best.height == 1080);
+    // Portrait wins on pixel count, not width alone.
+    best = largestFrame({{1080, 1920}, {2560, 720}});
+    assert(best.width == 1080 && best.height == 1920);
+    // Equal pixel count breaks toward the wider frame.
+    best = largestFrame({{1000, 1200}, {1200, 1000}});
+    assert(best.width == 1200 && best.height == 1000);
+}
+
 static void testNaming() {
     SYSTEMTIME when{};
     when.wYear = 2026;
@@ -172,6 +186,7 @@ int main() {
     assert(SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED)));
     testFrames();
     testAspectFit();
+    testFrameSelection();
     testNaming();
     testErrors();
     testSettings();
