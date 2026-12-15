@@ -97,6 +97,8 @@ cl %FLAGS% /Fe:build\dictation_test.exe tests\dictation_test.cpp || exit /b 1
 build\dictation_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\ui_test.exe tests\ui_test.cpp || exit /b 1
 build\ui_test.exe || exit /b 1
+cl %FLAGS% /Fe:build\gridtile_test.exe tests\gridtile_test.cpp || exit /b 1
+build\gridtile_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\sync_test.exe tests\sync_test.cpp || exit /b 1
 build\sync_test.exe || exit /b 1
 rc /nologo /fo build\tinycast.res res\tinycast.rc || exit /b 1
