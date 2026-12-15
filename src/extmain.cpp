@@ -2,6 +2,7 @@
 // JSON on stdin/stdout. AGPL-3.0, as Tinycast; QuickJS is MIT (third_party/quickjs).
 #include <windows.h>
 #include <winhttp.h>
+#include <bcrypt.h>
 #include <cstdint>
 #include <cstring>
 #include <deque>
@@ -15,9 +16,13 @@
 #include "extensionsruntime.h"
 
 #pragma comment(lib, "winhttp")
+#pragma comment(lib, "bcrypt")
 
 static HANDLE g_stdout = nullptr;
 static std::wstring g_storagePath;
+static std::wstring g_cachePath;
+static std::wstring g_extensionDir;
+static std::wstring g_supportDir;
 
 static void writeAll(HANDLE handle, const char* data, size_t size) {
     size_t offset = 0;
@@ -67,9 +72,9 @@ static void createDirectories(const std::wstring& path) {
     CreateDirectoryW(path.c_str(), nullptr);
 }
 
-static std::string readStorage() {
-    if (g_storagePath.empty()) return {};
-    HANDLE file = CreateFileW(g_storagePath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+static std::string readStateFile(const std::wstring& path) {
+    if (path.empty()) return {};
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return {};
     LARGE_INTEGER size{};
@@ -85,11 +90,11 @@ static std::string readStorage() {
     return text;
 }
 
-static bool writeStorage(const std::string& text) {
-    if (g_storagePath.empty()) return false;
-    size_t slash = g_storagePath.find_last_of(L"\\/");
-    if (slash != std::wstring::npos) createDirectories(g_storagePath.substr(0, slash));
-    HANDLE file = CreateFileW(g_storagePath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
+static bool writeStateFile(const std::wstring& path, const std::string& text) {
+    if (path.empty()) return false;
+    size_t slash = path.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) createDirectories(path.substr(0, slash));
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
                               FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) return false;
     DWORD written = 0;
@@ -113,14 +118,86 @@ static JSValue nativeLog(JSContext* ctx, JSValueConst, int argc, JSValueConst* a
 }
 
 static JSValue nativeStorageLoad(JSContext* ctx, JSValueConst, int, JSValueConst*) {
-    std::string text = readStorage();
+    std::string text = readStateFile(g_storagePath);
     return JS_NewStringLen(ctx, text.data(), text.size());
 }
 
 static JSValue nativeStorageSave(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
     bool ok = false;
-    if (argc > 0) ok = writeStorage(jsString(ctx, argv[0]));
+    if (argc > 0) ok = writeStateFile(g_storagePath, jsString(ctx, argv[0]));
     return JS_NewBool(ctx, ok);
+}
+
+static JSValue nativeCacheLoad(JSContext* ctx, JSValueConst, int, JSValueConst*) {
+    std::string text = readStateFile(g_cachePath);
+    return JS_NewStringLen(ctx, text.data(), text.size());
+}
+
+static JSValue nativeCacheSave(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    bool ok = false;
+    if (argc > 0) ok = writeStateFile(g_cachePath, jsString(ctx, argv[0]));
+    return JS_NewBool(ctx, ok);
+}
+
+// CSPRNG for node:crypto/crypto.getRandomValues. Returns lowercase hex, or "" on failure.
+static JSValue nativeRandomBytes(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    int32_t count = 0;
+    if (argc < 1 || JS_ToInt32(ctx, &count, argv[0]) != 0 || count < 0 || count > 65536) return JS_NewString(ctx, "");
+    std::string bytes((size_t)count, '\0');
+    if (count > 0 && BCryptGenRandom(nullptr, (PUCHAR)bytes.data(), (ULONG)count, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0)
+        return JS_NewString(ctx, "");
+    static const char hex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve((size_t)count * 2);
+    for (unsigned char c : bytes) {
+        out += hex[c >> 4];
+        out += hex[c & 15];
+    }
+    return JS_NewStringLen(ctx, out.data(), out.size());
+}
+
+static bool normalizePath(const std::wstring& input, std::wstring& out) {
+    if (input.empty()) return false;
+    std::wstring mutableCopy = input;
+    DWORD needed = GetFullPathNameW(mutableCopy.c_str(), 0, nullptr, nullptr);
+    if (!needed) return false;
+    out.resize(needed);
+    DWORD written = GetFullPathNameW(mutableCopy.c_str(), needed, out.data(), nullptr);
+    if (!written || written >= needed) return false;
+    out.resize(written);
+    return true;
+}
+
+static bool pathInside(const std::wstring& path, const std::wstring& root) {
+    if (root.empty()) return false;
+    std::wstring fullPath, fullRoot;
+    if (!normalizePath(path, fullPath) || !normalizePath(root, fullRoot)) return false;
+    if (fullPath.size() < fullRoot.size()) return false;
+    if (_wcsnicmp(fullPath.c_str(), fullRoot.c_str(), fullRoot.size()) != 0) return false;
+    return fullPath.size() == fullRoot.size() ||
+           (fullPath.size() > fullRoot.size() && fullPath[fullRoot.size()] == L'\\');
+}
+
+static bool allowedFilePath(const std::wstring& path) {
+    return pathInside(path, g_extensionDir) || pathInside(path, g_supportDir);
+}
+
+// Read-only access for extension assets and support files (readFileSync/existsSync).
+static JSValue nativeReadFile(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 1) return JS_NULL;
+    std::wstring path = raycastimport::toWide(jsString(ctx, argv[0]));
+    if (!allowedFilePath(path)) return JS_NULL;
+    std::string text;
+    if (!extensions::readTextFileUtf8(path, text, 16u << 20)) return JS_NULL;
+    return JS_NewStringLen(ctx, text.data(), text.size());
+}
+
+static JSValue nativeFileExists(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 1) return JS_NewBool(ctx, 0);
+    std::wstring path = raycastimport::toWide(jsString(ctx, argv[0]));
+    if (!allowedFilePath(path)) return JS_NewBool(ctx, 0);
+    DWORD attrs = GetFileAttributesW(path.c_str());
+    return JS_NewBool(ctx, attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY));
 }
 
 namespace {
@@ -437,7 +514,10 @@ int wmain(int argc, wchar_t** argv) {
     std::wstring extensionDir = argv[1];
     std::wstring commandName = argv[2];
     std::wstring supportDir = argv[3];
+    g_extensionDir = extensionDir;
+    g_supportDir = supportDir;
     g_storagePath = supportDir + L"\\storage.json";
+    g_cachePath = supportDir + L"\\cache.json";
 
     auto manifest = extensions::loadManifest(extensionDir);
     if (!manifest) {
@@ -492,7 +572,9 @@ int wmain(int argc, wchar_t** argv) {
         emitError("Could not create the JavaScript runtime.");
         return 1;
     }
-    JS_SetMemoryLimit(rt, 64u << 20);
+    // Some store bundles embed large tables (Password Generator's word list is ~6 MB of JS), so
+    // give the per-command helper headroom while keeping its hard cap bounded.
+    JS_SetMemoryLimit(rt, 128u << 20);
     JS_SetMaxStackSize(rt, 1u << 20);
     JSContext* ctx = JS_NewContext(rt);
     if (!ctx) {
@@ -506,6 +588,11 @@ int wmain(int argc, wchar_t** argv) {
     JS_SetPropertyStr(ctx, native, "log", JS_NewCFunction(ctx, nativeLog, "log", 2));
     JS_SetPropertyStr(ctx, native, "storageLoad", JS_NewCFunction(ctx, nativeStorageLoad, "storageLoad", 0));
     JS_SetPropertyStr(ctx, native, "storageSave", JS_NewCFunction(ctx, nativeStorageSave, "storageSave", 1));
+    JS_SetPropertyStr(ctx, native, "cacheLoad", JS_NewCFunction(ctx, nativeCacheLoad, "cacheLoad", 0));
+    JS_SetPropertyStr(ctx, native, "cacheSave", JS_NewCFunction(ctx, nativeCacheSave, "cacheSave", 1));
+    JS_SetPropertyStr(ctx, native, "randomBytes", JS_NewCFunction(ctx, nativeRandomBytes, "randomBytes", 1));
+    JS_SetPropertyStr(ctx, native, "readFile", JS_NewCFunction(ctx, nativeReadFile, "readFile", 1));
+    JS_SetPropertyStr(ctx, native, "fileExists", JS_NewCFunction(ctx, nativeFileExists, "fileExists", 1));
     JS_SetPropertyStr(ctx, native, "fetch", JS_NewCFunction(ctx, nativeFetch, "fetch", 6));
     JS_SetPropertyStr(ctx, global, "__native", native);
     JS_FreeValue(ctx, global);
