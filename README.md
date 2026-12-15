@@ -59,7 +59,7 @@ NanoCast for Windows is an independent, unofficial Windows port of [Tinycast](ht
 
 ### Automation and extensibility
 
-- **Raycast extensions** via an on-demand `nanocast-ext.exe` helper (quickjs-ng, one process per command): List, Detail (Markdown), Form (with multi-line `TextArea`), Grid (tiles with 2D arrow keys, `aspectRatio`/`fit`/`inset` props, images, emoji icons), ActionPanel, navigation, toast, clipboard, LocalStorage, stored preferences, `fetch`, timers, PNG/JPEG icons.
+- **Raycast extensions** via an on-demand `nanocast-ext.exe` helper (quickjs-ng, one process per command): List, Detail (Markdown), Form (with multi-line `TextArea`), Grid (tiles with 2D arrow keys, `aspectRatio`/`fit`/`inset` props, images, emoji icons), ActionPanel, navigation, toast, clipboard, LocalStorage, stored preferences, `fetch`, timers, PNG/JPEG icons. A headless compatibility pass covers real store extensions (Lorem Ipsum, UUID Generator, Password Generator, Emoji Search, Hacker News, Unsplash, Search npm) with Node/Web shims, `Cache`, dropdowns, `EmptyView`, `Action.Push` and React class components and hooks; OAuth sign-in, confirmation dialogs, launch arguments, remote image icons and native macOS actions fail cleanly for now.
 - **Quicklinks** (`{query}`, `{clipboard}`, `{date}` placeholders), **custom commands** (`!` captures stdout/stderr into the palette), and a `scripts` folder.
 - **Deeplinks** (`nanocast://commands/...`, `open?query=`, `apps/...`), app uninstall from Ctrl+K, and `.rayconfig` import (quicklinks, snippets, aliases, hotkeys, clipboard).
 - **Backup / export** in upstream's `.tinycast` format, with automatic snapshots before a restore, and **Sync** through OneDrive/Dropbox-style folders with per-machine files and deletion tombstones.
