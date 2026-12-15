@@ -31,7 +31,7 @@ inline constexpr wchar_t kPlaceholder = 0xE8B9;  // Picture, same code point in 
 
 // The palette's own fonts: subFont, smallFont and emptyIconFont, so a paint creates no font.
 struct Fonts {
-    HFONT title, subtitle, glyph;
+    HFONT title, subtitle, glyph, lead = nullptr;
 };
 
 inline int px(int v, int dpi) { return MulDiv(v, dpi, 96); }
@@ -49,7 +49,8 @@ inline SIZE tileSize(int paletteWidth, int columns, int dpi, bool subtitles = fa
 
 // `tile` is the whole tile from tileSize(); the cell is its top square. Draws over the palette background.
 inline void paintGridTile(HDC dc, const RECT& tile, HBITMAP image, const wchar_t* title, const wchar_t* subtitle,
-                          bool selected, bool hover, int dpi, const Fonts& fonts) {
+                          bool selected, bool hover, int dpi, const Fonts& fonts,
+                          const wchar_t* lead = nullptr /* text icon (often an emoji) drawn instead of the placeholder */) {
     int w = tile.right - tile.left;
     if (w <= 0) return;
     RECT cell{tile.left, tile.top, tile.right, tile.top + w};
@@ -83,10 +84,11 @@ inline void paintGridTile(HDC dc, const RECT& tile, HBITMAP image, const wchar_t
             SelectObject(mem, old);
             DeleteDC(mem);
         } else {
-            HGDIOBJ of = SelectObject(c.dc, fonts.glyph);
-            SetTextColor(c.dc, theme::kFaint);
+            bool text = lead && *lead && fonts.lead;
+            HGDIOBJ of = SelectObject(c.dc, text ? fonts.lead : fonts.glyph);
+            SetTextColor(c.dc, text ? theme::kText : theme::kFaint);
             RECT g = cell;
-            DrawTextW(c.dc, &kPlaceholder, 1, &g, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+            DrawTextW(c.dc, text ? lead : &kPlaceholder, text ? -1 : 1, &g, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
             SelectObject(c.dc, of);
         }
     }

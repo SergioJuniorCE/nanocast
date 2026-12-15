@@ -48,6 +48,7 @@
 #include "dictationui.h"
 #include "hotkey.h"
 #include "gridview.h"
+#include "gridtile.h"
 #include "listview.h"
 #include "listeditorsui.h"
 #include "match.h"
@@ -136,7 +137,7 @@ constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2, WM_FILES_DONE
 constexpr ULONG_PTR kLinkCopyData = 0x544C4E4B;  // "TLNK"
 constexpr int kWidth = 680, kBar = 60, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24, kHeader = 28, kFooter = 40,
               kEmpty = 112, kMaxAppRows = 50;  // kEmpty: the "No results" panel's height
-constexpr int kScrollRows = 3, kHomeRecent = 5, kHomeSuggestions = 4, kGridPage = 4, kGridImage = 96, kGridGap = 10;
+constexpr int kScrollRows = 3, kHomeRecent = 5, kHomeSuggestions = 4, kGridPage = 3;
 constexpr COLORREF kBg = theme::kBg, kSel = theme::kSel, kText = theme::kText, kSub = theme::kSub;
 
 static void appsCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
@@ -529,17 +530,27 @@ static bool gridActive() {
            g_ext.view.kind == extensions::RenderView::Kind::Grid;
 }
 
-static int gridColumns() { return g_ext.view.columns < 1 ? 1 : g_ext.view.columns; }
-
-static int gridCellWidth() {
-    int gap = S(kGridGap), columns = gridColumns();
-    int available = S(kWidth) - S(40) - gap * (columns - 1);
-    return (std::max)(S(16), available / columns);
+static int gridColumns() {
+    int c = g_ext.view.columns;
+    return c < 1 ? gridtile::kDefaultColumns : (std::min)(c, gridtile::kMaxColumns);
 }
 
-static int gridImageSize() { return (std::min)(gridCellWidth(), S(kGridImage)); }
+static bool gridSubtitles() {
+    for (const auto& item : g_ext.view.rows)
+        if (!item.header && !item.subtitle.empty()) return true;
+    return false;
+}
 
-static int gridTileHeight() { return S(8) + gridImageSize() + S(4) + S(22) + S(4); }
+static SIZE gridTile() { return gridtile::tileSize(S(kWidth), gridColumns(), g_dpi, gridSubtitles()); }
+static int gridCellWidth() { return gridTile().cx; }
+static int gridImageSize() { return gridCellWidth(); }
+static int gridTileHeight() { return gridTile().cy + S(gridtile::kGap); }
+
+// Rows are centred: leftover pixels from the column division go to both edges.
+static int gridTileLeft(int column) {
+    int w = gridCellWidth(), gap = S(gridtile::kGap), cols = gridColumns();
+    return (S(kWidth) - (cols * w + (cols - 1) * gap)) / 2 + column * (w + gap);
+}
 
 static int editAreaHeight() { return g_editHeight * 4 + S(8); }
 static int barHeight() { return g_editArea ? S(kPad) * 2 + editAreaHeight() : S(kBar); }
@@ -942,10 +953,10 @@ static int gridHitRow(int x, int y) {
     listview::Slot slots[2 * kMaxRows];
     int height = 0;
     int count = makeSlots(slots, barHeight() + S(kPad), height);
-    int cellWidth = gridCellWidth(), gap = S(kGridGap);
+    int cellWidth = gridCellWidth(), gap = S(gridtile::kGap);
     for (int i = 0; i < count; ++i) {
         if (slots[i].header || y < slots[i].top || y >= slots[i].top + slots[i].height) continue;
-        int relative = x - S(20);
+        int relative = x - gridTileLeft(0);
         if (relative < 0) return -1;
         int column = relative / (cellWidth + gap);
         if (relative - column * (cellWidth + gap) >= cellWidth) return -1;
@@ -1033,7 +1044,7 @@ static void refilter() {
     g_gridActive = gridActive();
     g_gridLayout = gridview::Layout{};
     if (g_gridActive && !g_rows.empty()) {
-        g_gridLayout = gridview::build((int)g_rows.size(), g_ext.view.columns, [](int i) {
+        g_gridLayout = gridview::build((int)g_rows.size(), gridColumns(), [](int i) {
             const Row& row = g_rows[(size_t)i];
             return row.kind == Row::Kind::Extension && row.index >= 0 &&
                    row.index < (int)g_ext.view.rows.size() && g_ext.view.rows[(size_t)row.index].header;
@@ -3835,16 +3846,12 @@ static void paint(HDC dc, const RECT& rc) {
                 int visual = g_gridLayout.rowOf[(size_t)slot.row];
                 if (visual < 0) continue;
                 const gridview::VisualRow& tileRow = g_gridLayout.rows[(size_t)visual];
-                int cellWidth = gridCellWidth(), gap = S(kGridGap), imageSize = gridImageSize();
-                int tileHeight = gridTileHeight(), imageTop = slot.top + S(8);
+                SIZE tile = gridTile();
+                gridtile::Fonts fonts{g_subFont, g_smallFont, g_emptyIconFont, g_barFont};
                 for (int c = 0; c < tileRow.count; ++c) {
                     int row = tileRow.first + c;
                     if (row < 0 || row >= (int)g_rows.size()) continue;
-                    int left = S(20) + c * (cellWidth + gap), right = left + cellWidth;
-                    if (row == g_sel || row == g_hover)
-                        theme::roundRect(dc, {left + S(2), slot.top + S(2), right - S(2), slot.top + tileHeight - S(2)},
-                                         S(12), row == g_sel ? kSel : theme::kHover,
-                                         row == g_sel ? kSel : theme::kHover);
+                    int left = gridTileLeft(c);
                     view.title.clear();
                     view.detail.clear();
                     view.sub.clear();
@@ -3853,31 +3860,9 @@ static void paint(HDC dc, const RECT& rc) {
                     view.runs = nullptr;
                     view.mdStyle = extensions::MarkdownLine::Style::Paragraph;
                     g_screens.back()->describe(g_rows[(size_t)row], view);
-                    int imageLeft = left + (cellWidth - imageSize) / 2;
-                    RECT imageRect{imageLeft, imageTop, imageLeft + imageSize, imageTop + imageSize};
-                    if (view.icon && g_iconDc) {
-                        BITMAP bm;
-                        GetObjectW(view.icon, sizeof bm, &bm);
-                        HGDIOBJ old = SelectObject(g_iconDc, view.icon);
-                        BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-                        AlphaBlend(dc, imageLeft, imageTop, imageSize, imageSize, g_iconDc, 0, 0, bm.bmWidth,
-                                   bm.bmHeight, blend);
-                        SelectObject(g_iconDc, old);
-                    } else if (view.lead) {
-                        theme::roundRect(dc, imageRect, S(12), theme::kFieldBg, theme::kFieldBg);
-                        SelectObject(dc, g_barFont);
-                        SetTextColor(dc, kText);
-                        DrawTextW(dc, view.lead, -1, &imageRect,
-                                  DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
-                    } else {
-                        Glyph glyph = rowGlyph(g_rows[(size_t)row]);
-                        theme::tile(dc, imageRect, glyph.code, glyph.tint, g_emptyIconFont, S(12));
-                    }
-                    SelectObject(dc, g_rowFont);
-                    SetTextColor(dc, kText);
-                    RECT titleRect{left + S(4), imageTop + imageSize + S(4), right - S(4), slot.top + tileHeight - S(4)};
-                    DrawTextW(dc, view.title.c_str(), (int)view.title.size(), &titleRect,
-                              DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+                    gridtile::paintGridTile(dc, {left, slot.top, left + tile.cx, slot.top + tile.cy}, view.icon,
+                                            view.title.c_str(), view.sub.c_str(), row == g_sel, row == g_hover,
+                                            g_dpi, fonts, view.lead);
                 }
                 continue;
             }
