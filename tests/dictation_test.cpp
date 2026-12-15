@@ -4,7 +4,8 @@
 #include <cstdio>
 #include <string>
 #include "../src/dictation.h"
-#include "../src/dictationsource.h"  // compile check: the raw WinRT header must stay warning-free
+#include "../src/dictationsource.h"  // compile check: the palette-side helper client must stay warning-free
+#include "../src/dictationworker.h"  // compile check: the raw WinRT header must stay warning-free
 #include "../src/dictationui.h"      // compile check: the GDI indicator header must stay warning-free
 
 using namespace dictation;
@@ -223,6 +224,73 @@ static void errorMapping() {
     assert(message(Error::LanguageNotInstalled).find(L"language") != std::wstring::npos);
 }
 
+static void framingParsing() {
+    using namespace dictationpipe;
+
+    const std::wstring spoken = L"Hello \u2014 world\nsecond line";
+    const std::string textFrame = encodeText(Type::Hypothesis, spoken);
+    Parser p;
+    p.append(textFrame.data(), textFrame.size());
+    Frame f;
+    assert(p.next(f) == 1);
+    assert(f.type == Type::Hypothesis && wide(f.payload) == spoken);
+    assert(p.next(f) == 0);
+
+    const std::string emptyFrame = encode(Type::Started, "");
+    Parser pe;
+    pe.append(emptyFrame.data(), emptyFrame.size());
+    assert(pe.next(f) == 1);
+    assert(f.type == Type::Started && f.payload.empty());
+
+    const std::string intFrame = encodeInt(Type::Completed, 0xC00DABE0u);
+    Parser pi;
+    pi.append(intFrame.data(), intFrame.size());
+    assert(pi.next(f) == 1);
+    assert(f.type == Type::Completed);
+    uint32_t value = 0;
+    assert(payloadInt(f, value) && value == 0xC00DABE0u);
+    Frame wrongSize;
+    wrongSize.payload = "abc";
+    assert(!payloadInt(wrongSize, value));
+
+    // Concatenated frames fed one byte at a time must decode in order.
+    const std::string stream = encode(Type::Start, "") + encodeText(Type::Hypothesis, L"a\nb") +
+                               encodeInt(Type::Result, 123) + encodeText(Type::Result, L"done");
+    Parser ps;
+    size_t decoded = 0;
+    for (char c : stream) {
+        ps.append(&c, 1);
+        while (ps.next(f) == 1) ++decoded;
+    }
+    assert(decoded == 4);
+    Parser ps2;
+    ps2.append(stream.data(), stream.size());
+    assert(ps2.next(f) == 1 && f.type == Type::Start);
+    assert(ps2.next(f) == 1 && f.type == Type::Hypothesis && wide(f.payload) == L"a\nb");
+    assert(ps2.next(f) == 1 && f.type == Type::Result);
+    assert(payloadInt(f, value) && value == 123);
+    assert(ps2.next(f) == 1 && f.type == Type::Result && wide(f.payload) == L"done");
+    assert(ps2.next(f) == 0);
+
+    // Unknown type and oversized length are protocol errors and stay failed.
+    std::string unknown = encode(Type::Started, "");
+    unknown[0] = 0;
+    Parser pu;
+    pu.append(unknown.data(), unknown.size());
+    assert(pu.next(f) == -1 && pu.failed() && pu.next(f) == -1);
+    std::string oversized = encode(Type::Started, "");
+    oversized[1] = 0x01;
+    oversized[2] = 0x00;
+    oversized[3] = 0x40;
+    oversized[4] = 0x00;
+    Parser po;
+    po.append(oversized.data(), oversized.size());
+    assert(po.next(f) == -1 && po.failed());
+
+    assert(utf8(L"").empty());
+    assert(wide("").empty());
+}
+
 int main() {
     formatting();
     echo();
@@ -230,6 +298,7 @@ int main() {
     transcript();
     finishDuringStartAndCancel();
     errorMapping();
+    framingParsing();
     std::puts("dictation_test: all passed");
     return 0;
 }
