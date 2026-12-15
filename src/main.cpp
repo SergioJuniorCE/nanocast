@@ -4735,7 +4735,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
             });
         g_aiKeysPath = dir + L"\\ai-keys.bin";
         g_aiChatsDir = dir + L"\\chats";
-        aiui::configure(g_aiChatsDir, g_aiKeysPath);
+        aiui::configure(g_aiChatsDir, g_aiKeysPath, g_settingsPath, dir + L"\\mcp.json");
         settingsui::configure(
             g_settingsPath, g_dataDir,
             {[] { return startsAtLogin(); }, [](bool on) { setStartAtLogin(on); }, [] { applySettings(); },
@@ -4830,8 +4830,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
                   "\n"
                   "; MCP servers: %APPDATA%\\Tinycast\\mcp.json (Claude Desktop's mcpServers format).\n"
                   "; 1 turns on the MCP Servers command (off by default). Servers run only when you connect one.\n"
+                  "; AI chat can offer a server's tools when you enable it with MCP Tools in the chat window or\n"
+                  "; add tools.<server-slug>=1 here (off by default per server). Servers start only when needed.\n"
                   "[MCP]\n"
                   "; enabled=1\n"
+                  "; tools.everything=1\n"
                   "\n"
                   "; Dictation uses Windows speech recognition (online). Off by default; 1 turns it on.\n"
                   "[Dictation]\n"

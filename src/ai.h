@@ -269,13 +269,6 @@ inline bool saveApiKey(const std::wstring& path, const std::wstring& key) {
 
 // ---- Request bodies ------------------------------------------------------
 
-struct Message {
-    std::wstring role;  // "user", "assistant" or "system"
-    std::wstring text;
-};
-
-// shortcut: tool calling is not implemented in this branch. MCP and other callers can fill these types
-// later; Request carries text only and no "tools" field is sent yet.
 struct Tool {
     std::wstring name;
     std::wstring description;
@@ -288,10 +281,19 @@ struct ToolCall {
     std::string argumentsJson;
 };
 
+struct Message {
+    std::wstring role;  // "user", "assistant", "system" or "tool"
+    std::wstring text;
+    std::vector<ToolCall> toolCalls;  // assistant tool calls
+    std::wstring toolCallId;          // tool result: id of the call it answers
+    bool toolError = false;           // tool result: MCP isError
+};
+
 struct Request {
     std::wstring system;
     std::vector<Message> messages;
     std::wstring model;  // empty uses the configured model
+    std::vector<Tool> tools;
 };
 
 inline void appendJsonString(std::string& out, const std::string& s) {
@@ -318,6 +320,52 @@ inline void appendJsonString(std::string& out, const std::string& s) {
     out += '"';
 }
 
+inline std::string trimmedAscii(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (unsigned char)s[a] <= ' ') ++a;
+    while (b > a && (unsigned char)s[b - 1] <= ' ') --b;
+    return s.substr(a, b - a);
+}
+
+// Embeds untrusted JSON (schemas, tool arguments) only after checking it is an object.
+inline std::string jsonObjectOr(const std::string& raw, const char* fallback) {
+    std::string trimmed = trimmedAscii(raw);
+    if (trimmed.empty()) return fallback;
+    auto parsed = backup::parseJson(trimmed);
+    if (!parsed || parsed->kind != backup::Json::Kind::Object) return fallback;
+    return trimmed;
+}
+
+inline void appendTools(std::string& out, Provider provider, const std::vector<Tool>& tools) {
+    out += ",\"tools\":[";
+    for (size_t i = 0; i < tools.size(); ++i) {
+        if (i) out += ',';
+        const Tool& tool = tools[i];
+        if (provider == Provider::Anthropic) {
+            out += "{\"name\":";
+            appendJsonString(out, toUtf8(tool.name));
+            if (!blank(tool.description)) {
+                out += ",\"description\":";
+                appendJsonString(out, toUtf8(tool.description));
+            }
+            out += ",\"input_schema\":";
+            out += jsonObjectOr(tool.parametersJson, "{\"type\":\"object\"}");
+            out += '}';
+        } else {
+            out += "{\"type\":\"function\",\"function\":{\"name\":";
+            appendJsonString(out, toUtf8(tool.name));
+            if (!blank(tool.description)) {
+                out += ",\"description\":";
+                appendJsonString(out, toUtf8(tool.description));
+            }
+            out += ",\"parameters\":";
+            out += jsonObjectOr(tool.parametersJson, "{\"type\":\"object\"}");
+            out += "}}";
+        }
+    }
+    out += ']';
+}
+
 inline std::string requestBody(Provider provider, const Request& request) {
     std::string out;
     std::wstring model = trim(request.model);
@@ -340,40 +388,150 @@ inline std::string requestBody(Provider provider, const Request& request) {
             out += ",\"system\":";
             appendJsonString(out, toUtf8(system));
         }
-        out += ",\"messages\":[";
-        bool first = true;
+        if (!request.tools.empty()) appendTools(out, provider, request.tools);
+        struct AnthropicMessage {
+            std::wstring role;
+            std::wstring text;
+            bool blocks = false;
+            bool toolResults = false;
+            std::vector<std::string> parts;
+        };
+        std::vector<AnthropicMessage> messages;
         for (const auto& m : request.messages) {
             std::wstring role = lower(m.role);
-            if (role == L"system" || blank(m.text)) continue;
+            if (role == L"system") continue;
+            if (role == L"tool") {
+                if (messages.empty() || messages.back().role != L"user" || !messages.back().blocks ||
+                    !messages.back().toolResults) {
+                    AnthropicMessage group;
+                    group.role = L"user";
+                    group.blocks = true;
+                    group.toolResults = true;
+                    messages.push_back(std::move(group));
+                }
+                std::string block = "{\"type\":\"tool_result\",\"tool_use_id\":";
+                appendJsonString(block, toUtf8(m.toolCallId));
+                block += ",\"content\":";
+                appendJsonString(block, toUtf8(m.text));
+                if (m.toolError) block += ",\"is_error\":true";
+                block += '}';
+                messages.back().parts.push_back(std::move(block));
+                continue;
+            }
+            if (role == L"assistant" && !m.toolCalls.empty()) {
+                AnthropicMessage entry;
+                entry.role = L"assistant";
+                entry.blocks = true;
+                if (!blank(m.text)) {
+                    std::string part = "{\"type\":\"text\",\"text\":";
+                    appendJsonString(part, toUtf8(m.text));
+                    part += '}';
+                    entry.parts.push_back(std::move(part));
+                }
+                for (const auto& call : m.toolCalls) {
+                    std::string part = "{\"type\":\"tool_use\",\"id\":";
+                    appendJsonString(part, toUtf8(call.id));
+                    part += ",\"name\":";
+                    appendJsonString(part, toUtf8(call.name));
+                    part += ",\"input\":";
+                    part += jsonObjectOr(call.argumentsJson, "{}");
+                    part += '}';
+                    entry.parts.push_back(std::move(part));
+                }
+                messages.push_back(std::move(entry));
+                continue;
+            }
+            if (blank(m.text)) continue;
             if (role != L"assistant") role = L"user";
-            if (!first) out += ',';
-            first = false;
+            AnthropicMessage entry;
+            entry.role = role;
+            entry.text = m.text;
+            messages.push_back(std::move(entry));
+        }
+        out += ",\"messages\":[";
+        for (size_t i = 0; i < messages.size(); ++i) {
+            if (i) out += ',';
             out += "{\"role\":";
-            appendJsonString(out, toUtf8(role));
+            appendJsonString(out, toUtf8(messages[i].role));
             out += ",\"content\":";
-            appendJsonString(out, toUtf8(m.text));
+            if (messages[i].blocks) {
+                out += '[';
+                for (size_t k = 0; k < messages[i].parts.size(); ++k) {
+                    if (k) out += ',';
+                    out += messages[i].parts[k];
+                }
+                out += ']';
+            } else {
+                appendJsonString(out, toUtf8(messages[i].text));
+            }
             out += '}';
         }
         out += "]}";
         return out;
     }
-    std::vector<std::pair<std::wstring, std::wstring>> messages;
-    if (!blank(request.system)) messages.push_back({L"system", request.system});
-    for (const auto& m : request.messages) {
-        std::wstring role = lower(m.role);
-        if (role != L"user" && role != L"assistant" && role != L"system") role = L"user";
-        if (blank(m.text)) continue;
-        messages.push_back({role, m.text});
-    }
     out += "{\"model\":";
     appendJsonString(out, toUtf8(model));
-    out += ",\"stream\":true,\"messages\":[";
-    for (size_t i = 0; i < messages.size(); ++i) {
-        if (i) out += ',';
+    out += ",\"stream\":true";
+    if (!request.tools.empty()) appendTools(out, provider, request.tools);
+    out += ",\"messages\":[";
+    bool first = true;
+    auto next = [&]() {
+        if (!first) out += ',';
+        first = false;
+    };
+    if (!blank(request.system)) {
+        next();
+        out += "{\"role\":\"system\",\"content\":";
+        appendJsonString(out, toUtf8(request.system));
+        out += '}';
+    }
+    for (const auto& m : request.messages) {
+        std::wstring role = lower(m.role);
+        if (role == L"tool") {
+            next();
+            out += "{\"role\":\"tool\",\"tool_call_id\":";
+            appendJsonString(out, toUtf8(m.toolCallId));
+            out += ",\"content\":";
+            appendJsonString(out, toUtf8(m.text));
+            out += '}';
+            continue;
+        }
+        if (role == L"assistant") {
+            bool hasText = !blank(m.text), hasCalls = !m.toolCalls.empty();
+            if (!hasText && !hasCalls) continue;
+            next();
+            out += "{\"role\":\"assistant\"";
+            if (hasText) {
+                out += ",\"content\":";
+                appendJsonString(out, toUtf8(m.text));
+            } else {
+                out += ",\"content\":null";
+            }
+            if (hasCalls) {
+                out += ",\"tool_calls\":[";
+                for (size_t k = 0; k < m.toolCalls.size(); ++k) {
+                    if (k) out += ',';
+                    const auto& call = m.toolCalls[k];
+                    out += "{\"id\":";
+                    appendJsonString(out, toUtf8(call.id));
+                    out += ",\"type\":\"function\",\"function\":{\"name\":";
+                    appendJsonString(out, toUtf8(call.name));
+                    out += ",\"arguments\":";
+                    appendJsonString(out, call.argumentsJson);
+                    out += "}}";
+                }
+                out += ']';
+            }
+            out += '}';
+            continue;
+        }
+        if (role != L"system" && role != L"user") role = L"user";
+        if (blank(m.text)) continue;
+        next();
         out += "{\"role\":";
-        appendJsonString(out, toUtf8(messages[i].first));
+        appendJsonString(out, toUtf8(role));
         out += ",\"content\":";
-        appendJsonString(out, toUtf8(messages[i].second));
+        appendJsonString(out, toUtf8(m.text));
         out += '}';
     }
     out += "]}";
@@ -634,6 +792,14 @@ public:
 
     bool isTerminal() const { return terminal_; }
 
+    // Tool calls assembled so far, ordered by the stream's tool/block index.
+    std::vector<ToolCall> toolCalls() const {
+        std::vector<ToolCall> out;
+        out.reserve(toolCalls_.size());
+        for (const auto& [index, call] : toolCalls_) out.push_back(call);
+        return out;
+    }
+
 private:
     bool fail(std::wstring message, std::wstring& error) {
         terminal_ = true;
@@ -668,6 +834,26 @@ private:
                 const backup::Json* content = delta->get("content");
                 if (content && content->kind == backup::Json::Kind::String && !content->string.empty())
                     deltas.push_back(toWide(content->string));
+                const backup::Json* calls = delta->get("tool_calls");
+                if (calls && calls->kind == backup::Json::Kind::Array) {
+                    for (const auto& entry : calls->array) {
+                        if (entry.kind != backup::Json::Kind::Object) continue;
+                        const backup::Json* indexNode = entry.get("index");
+                        int index = indexNode && indexNode->kind == backup::Json::Kind::Number
+                                        ? (int)indexNode->i()
+                                        : (int)toolCalls_.size();
+                        ToolCall& call = toolCalls_[index];
+                        if (const auto* id = entry.get("id"); id && id->str() && !id->string.empty())
+                            call.id = toWide(id->string);
+                        const backup::Json* fn = entry.get("function");
+                        if (fn && fn->kind == backup::Json::Kind::Object) {
+                            const auto* name = fn->get("name");
+                            if (name && name->str()) call.name += toWide(*name->str());
+                            const auto* args = fn->get("arguments");
+                            if (args && args->str()) call.argumentsJson += *args->str();
+                        }
+                    }
+                }
             }
         }
         return true;
@@ -695,10 +881,37 @@ private:
             if (said.empty()) said = L"The provider stopped the response with an error.";
             return fail(said, error);
         }
+        if (type == "content_block_start") {
+            const backup::Json* block = parsed->get("content_block");
+            const backup::Json* typeNode2 = block ? block->get("type") : nullptr;
+            if (block && typeNode2 && typeNode2->str() && *typeNode2->str() == "tool_use") {
+                const backup::Json* indexNode = parsed->get("index");
+                int index = indexNode && indexNode->kind == backup::Json::Kind::Number
+                                ? (int)indexNode->i()
+                                : (int)toolCalls_.size();
+                ToolCall& call = toolCalls_[index];
+                if (const auto* id = block->get("id"); id && id->str()) call.id = toWide(*id->str());
+                if (const auto* name = block->get("name"); name && name->str()) call.name = toWide(*name->str());
+                if (const auto* input = block->get("input");
+                    input && input->kind == backup::Json::Kind::Object && !input->object.empty())
+                    call.argumentsJson = backup::dumpJson(*input, false);
+            }
+        }
         if (type == "content_block_delta") {
             const backup::Json* delta = parsed->get("delta");
             if (delta) {
                 const backup::Json* dt = delta->get("type");
+                if (dt && dt->str() && *dt->str() == "input_json_delta") {
+                    const backup::Json* partial = delta->get("partial_json");
+                    if (partial && partial->str() && !partial->string.empty()) {
+                        const backup::Json* indexNode = parsed->get("index");
+                        int index = indexNode && indexNode->kind == backup::Json::Kind::Number
+                                        ? (int)indexNode->i()
+                                        : 0;
+                        toolCalls_[index].argumentsJson += *partial->str();
+                    }
+                    return true;
+                }
                 const backup::Json* text = delta->get("text");
                 if (dt && dt->str() && *dt->str() == "text_delta" && text && text->str() && !text->string.empty())
                     deltas.push_back(toWide(text->string));
@@ -711,12 +924,15 @@ private:
     std::wstring secret_;
     SSEParser parser_;
     bool terminal_ = false;
+    std::map<int, ToolCall> toolCalls_;
 };
 
 // ---- Streaming over WinHTTP ----------------------------------------------
 
 struct Stream {
     std::atomic_bool cancelled{false};
+    std::mutex mutex;
+    std::vector<ToolCall> toolCalls;
 };
 
 using StreamHandle = std::shared_ptr<Stream>;
@@ -725,6 +941,12 @@ using DoneFn = std::function<void(const std::wstring&)>;  // error; empty means 
 
 inline void cancel(const StreamHandle& stream) {
     if (stream) stream->cancelled.store(true);
+}
+
+inline std::vector<ToolCall> collectedToolCalls(const StreamHandle& stream) {
+    if (!stream) return {};
+    std::lock_guard<std::mutex> lock(stream->mutex);
+    return stream->toolCalls;
 }
 
 // Starts the request on a detached worker thread. Callbacks run on that worker thread; onDone is called
@@ -866,6 +1088,11 @@ inline StreamHandle stream(const Request& request, DeltaFn onDelta, DoneFn onDon
                     errorText = L"The connection closed before the response completed.";
                 }
             }
+        }
+        if (!failed && !handle->cancelled.load()) {
+            auto calls = decoder.toolCalls();
+            std::lock_guard<std::mutex> lock(handle->mutex);
+            handle->toolCalls = std::move(calls);
         }
         WinHttpCloseHandle(handleReq);
         WinHttpCloseHandle(connect);
