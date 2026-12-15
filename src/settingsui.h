@@ -1,5 +1,6 @@
-// Settings window: a dark Win32 tabbed dialog that edits settings.ini in place through settings.h.
-// Created on first use and destroyed on close, like Notes and AI Chat. AGPL-3.0, as Tinycast.
+// Settings window: sidebar pages of grouped rows (label and description left, control right) that edit
+// settings.ini in place through settings.h. Created on first use and destroyed on close, like Notes and
+// AI Chat. AGPL-3.0, as Tinycast.
 #pragma once
 #include <windows.h>
 #include <uxtheme.h>
@@ -17,6 +18,7 @@
 #include <vector>
 #include "settings.h"
 #include "theme.h"
+#include "ui.h"
 #pragma comment(lib, "user32")
 #pragma comment(lib, "gdi32")
 #pragma comment(lib, "shell32")
@@ -29,13 +31,10 @@
 
 namespace settingsui {
 
-inline constexpr COLORREF kBg = theme::kBg, kText = theme::kText, kSub = theme::kSub,
-                          kFieldBg = theme::kFieldBg, kError = RGB(255, 140, 120);
 inline constexpr const wchar_t* kWindowClass = L"TinycastSettings";
 
 enum : int {
-    kTabId = 100,
-    kPageBg = 99,
+    kSidebarId = 100,
     kStartLogin = 101,
     kHotkeyLabel = 102,
     kHotkeyEdit = 103,
@@ -63,7 +62,6 @@ enum : int {
     kAiBaseUrlLabel = 127,
     kAiBaseUrl = 128,
     kSetApiKey = 129,
-    kAiBaseUrlCue = 130,
     kMcpEnabled = 131,
     kOpenMcp = 132,
     kDictation = 133,
@@ -79,7 +77,10 @@ enum : int {
     kErrAiBaseUrl = 143,
     kEditAliases = 144,
     kEditQuicklinks = 145,
+    kSyncFolderLabel = 146,
 };
+
+enum Page : int { kPageGeneral, kPageHotkeys, kPageFeatures, kPageAi, kPageAdvanced, kPageCount };
 
 struct Hooks {
     std::function<bool()> startsAtLogin;
@@ -89,8 +90,31 @@ struct Hooks {
     std::function<bool(const std::wstring&)> hotkeyFree;
 };
 
+// One line of a card. A toggle fills its row and draws its own title and description; the other kinds
+// put a title (label static, or painted text for a button row) and a description left, the control right.
+enum class Kind { Toggle, Field, Keycap, Combo, Button };
+struct Row {
+    Kind kind = Kind::Toggle;
+    HWND ctl = nullptr, label = nullptr, extra = nullptr, err = nullptr;
+    const wchar_t* title = nullptr;
+    const wchar_t* desc = nullptr;
+    int ctlW = 0, extraW = 0;  // DIPs
+    RECT rc{}, titleRc{}, descRc{};
+};
+struct Section {
+    const wchar_t* title = nullptr;
+    std::vector<Row> rows;
+    RECT card{}, header{};
+};
+struct PageView {
+    const wchar_t* name = nullptr;
+    const wchar_t* icon = nullptr;  // Segoe MDL2 Assets glyph
+    std::vector<Section> sections;
+    HWND note = nullptr;
+};
+
 struct State {
-    HWND hwnd = nullptr, tab = nullptr, pageBg = nullptr;
+    HWND hwnd = nullptr, sidebar = nullptr;
     HWND startLogin = nullptr, hotkeyLabel = nullptr, hotkey = nullptr, hotkeyClear = nullptr;
     HWND clipHotkeyLabel = nullptr, clipHotkey = nullptr, clipHotkeyClear = nullptr;
     HWND uninstallLabel = nullptr, uninstallKey = nullptr, uninstallClear = nullptr;
@@ -99,16 +123,17 @@ struct State {
     HWND extensions = nullptr, quickActions = nullptr, aiEnabled = nullptr, providerLabel = nullptr;
     HWND aiProvider = nullptr, modelLabel = nullptr, aiModel = nullptr, baseUrlLabel = nullptr, aiBaseUrl = nullptr,
          setApiKey = nullptr, errAiBaseUrl = nullptr, mcpEnabled = nullptr, openMcp = nullptr, dictation = nullptr,
-         languageLabel = nullptr,
-         dictationLanguage = nullptr, camera = nullptr, syncEnabled = nullptr, syncFolder = nullptr, syncBrowse = nullptr;
-    HWND openIni = nullptr, openData = nullptr, editAliases = nullptr, editQuicklinks = nullptr, note = nullptr, ok = nullptr, cancel = nullptr;
-    HBRUSH bgBrush = nullptr, fieldBrush = nullptr;
-    HFONT font = nullptr;
+         languageLabel = nullptr, dictationLanguage = nullptr, camera = nullptr, syncEnabled = nullptr,
+         syncFolderLabel = nullptr, syncFolder = nullptr, syncBrowse = nullptr;
+    HWND openIni = nullptr, openData = nullptr, editAliases = nullptr, editQuicklinks = nullptr, note = nullptr,
+         ok = nullptr, cancel = nullptr;
+    HFONT font = nullptr, smallFont = nullptr, titleFont = nullptr, headerFont = nullptr, iconFont = nullptr;
     UINT dpi = 96;
     int tabIndex = 0;
     bool startAtLogin = false;
     settings::Values loaded;
-    std::vector<HWND> general, features, advanced, all;
+    std::vector<PageView> pages;
+    std::vector<HWND> all;
 };
 
 inline State* g = nullptr;
@@ -124,6 +149,10 @@ inline void configure(const std::wstring& settingsPath, const std::wstring& data
 
 inline int S(int v) { return MulDiv(v, (int)(g ? g->dpi : 96), 96); }
 
+// Window size in DIPs: the tallest page (AI) fits without scrolling.
+// shortcut: pages do not scroll; add scrolling if a page outgrows kClientH.
+inline constexpr int kClientW = 820, kClientH = 668, kSidebarW = 212, kRowH = 60, kFooterH = 64;
+
 inline std::wstring windowText(HWND h) {
     if (!h) return L"";
     int len = GetWindowTextLengthW(h);
@@ -137,10 +166,6 @@ inline std::wstring windowText(HWND h) {
 inline bool checked(HWND h) { return h && SendMessageW(h, BM_GETCHECK, 0, 0) == BST_CHECKED; }
 inline void setChecked(HWND h, bool on) {
     if (h) SendMessageW(h, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
-}
-
-inline bool isErrorId(int id) {
-    return id == kErrHotkey || id == kErrClipHotkey || id == kErrUninstall || id == kErrAiBaseUrl;
 }
 
 inline bool isCaptureEdit(HWND h) {
@@ -219,107 +244,115 @@ inline settings::Values collectControls() {
 inline void showPage(int index) {
     if (!g) return;
     g->tabIndex = index;
-    for (int i = 0; i < 3; ++i) {
-        const auto& page = i == 0 ? g->general : i == 1 ? g->features : g->advanced;
-        for (HWND child : page)
-            if (child) ShowWindow(child, i == index ? SW_SHOW : SW_HIDE);
+    for (int i = 0; i < (int)g->pages.size(); ++i) {
+        int show = i == index ? SW_SHOW : SW_HIDE;
+        for (const Section& section : g->pages[(size_t)i].sections)
+            for (const Row& row : section.rows) {
+                for (HWND h : {row.ctl, row.label, row.extra})
+                    if (h) ShowWindow(h, show);
+                // An error line replaces the row's description only while it has something to say.
+                if (row.err) ShowWindow(row.err, i == index && GetWindowTextLengthW(row.err) > 0 ? SW_SHOW : SW_HIDE);
+            }
+        if (g->pages[(size_t)i].note) ShowWindow(g->pages[(size_t)i].note, show);
     }
+    InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
 inline void selectTab(int index) {
     if (!g) return;
-    SendMessageW(g->tab, TCM_SETCURSEL, index, 0);
+    SendMessageW(g->sidebar, LB_SETCURSEL, (WPARAM)index, 0);
     showPage(index);
 }
 
+inline int textHeight(HFONT font) {
+    HDC dc = GetDC(g->hwnd);
+    HGDIOBJ old = SelectObject(dc, font);
+    TEXTMETRICW tm{};
+    GetTextMetricsW(dc, &tm);
+    SelectObject(dc, old);
+    ReleaseDC(g->hwnd, dc);
+    return tm.tmHeight;
+}
+
 inline void layout() {
-    if (!g || !g->hwnd || !g->tab || !g->ok || !g->cancel) return;
+    if (!g || !g->hwnd || !g->sidebar || !g->ok || !g->cancel) return;
     RECT rc{};
     GetClientRect(g->hwnd, &rc);
-    int margin = S(12), bottom = S(52), buttonH = S(28), buttonW = S(88), gap = S(8);
-    MoveWindow(g->tab, margin, margin, (std::max)(0, (int)rc.right - margin * 2),
-               (std::max)(0, (int)rc.bottom - margin - bottom), TRUE);
+    int side = S(kSidebarW);
+    MoveWindow(g->sidebar, S(10), S(14), side - S(20), (std::max)(0, (int)rc.bottom - S(28)), TRUE);
+    SendMessageW(g->sidebar, LB_SETITEMHEIGHT, 0, S(36));
 
-    int cancelX = (int)rc.right - margin - buttonW;
-    int okX = cancelX - gap - buttonW;
-    int buttonY = (int)rc.bottom - S(16) - buttonH;
-    MoveWindow(g->ok, okX, buttonY, buttonW, buttonH, TRUE);
-    MoveWindow(g->cancel, cancelX, buttonY, buttonW, buttonH, TRUE);
+    int footerTop = (int)rc.bottom - S(kFooterH);
+    int buttonW = S(96), buttonH = S(32), right = (int)rc.right - S(32);
+    int buttonY = footerTop + (S(kFooterH) - buttonH) / 2;
+    MoveWindow(g->cancel, right - buttonW, buttonY, buttonW, buttonH, TRUE);
+    MoveWindow(g->ok, right - buttonW * 2 - S(8), buttonY, buttonW, buttonH, TRUE);
 
-    RECT tabRect{};
-    GetWindowRect(g->tab, &tabRect);
-    MapWindowPoints(nullptr, g->hwnd, (POINT*)&tabRect, 2);
-    RECT page = tabRect;
-    SendMessageW(g->tab, TCM_ADJUSTRECT, FALSE, (LPARAM)&page);
-    if (g->pageBg)
-        MoveWindow(g->pageBg, page.left, page.top, page.right - page.left, page.bottom - page.top, TRUE);
-    int left = page.left + S(16), top = page.top + S(14);
-    int pageW = (std::max)(S(200), (int)(page.right - page.left) - S(32));  // pixels
-    auto place = [&](HWND h, int x, int y, int w, int hgt) {
-        if (h) MoveWindow(h, left + S(x), top + S(y), S(w), S(hgt), TRUE);
-    };
-
-    // General page.
-    place(g->startLogin, 0, 0, 360, 24);
-    place(g->hotkeyLabel, 0, 38, 192, 20);
-    place(g->hotkey, 196, 34, 250, 24);
-    place(g->hotkeyClear, 454, 34, 64, 24);
-    place(g->errHotkey, 196, 60, 380, 16);
-    place(g->clipHotkeyLabel, 0, 86, 192, 20);
-    place(g->clipHotkey, 196, 82, 250, 24);
-    place(g->clipHotkeyClear, 454, 82, 64, 24);
-    place(g->errClipHotkey, 196, 108, 380, 16);
-    place(g->uninstallLabel, 0, 134, 192, 20);
-    place(g->uninstallKey, 196, 130, 250, 24);
-    place(g->uninstallClear, 454, 130, 64, 24);
-    place(g->errUninstall, 196, 156, 380, 16);
-    place(g->checkUpdates, 0, 186, 420, 22);
-    place(g->confirmSystem, 0, 216, 460, 22);
-    place(g->snippetKeywords, 0, 246, 460, 22);
-    place(g->clipboardHistory, 0, 276, 460, 22);
-
-    // Features page.
-    place(g->extensions, 0, 0, 460, 22);
-    place(g->quickActions, 0, 28, 460, 22);
-    place(g->aiEnabled, 0, 56, 460, 22);
-    place(g->providerLabel, 20, 90, 100, 20);
-    place(g->aiProvider, 126, 86, 230, 120);
-    place(g->modelLabel, 20, 122, 100, 20);
-    place(g->aiModel, 126, 118, 320, 24);
-    place(g->baseUrlLabel, 20, 154, 100, 20);
-    place(g->aiBaseUrl, 126, 150, 340, 24);
-    place(g->setApiKey, 126, 180, 128, 26);
-    place(g->errAiBaseUrl, 126, 208, 360, 16);
-    place(g->mcpEnabled, 0, 238, 232, 22);
-    place(g->openMcp, 244, 234, 124, 26);
-    place(g->dictation, 0, 272, 460, 22);
-    place(g->languageLabel, 20, 306, 100, 20);
-    place(g->dictationLanguage, 126, 302, 180, 24);
-    place(g->camera, 0, 338, 460, 22);
-    place(g->syncEnabled, 0, 368, 460, 22);
-    {
-        int folderX = left + S(20), folderY = top + S(398);
-        int browseW = S(108);
-        int folderW = (std::max)(S(160), (int)(page.right - page.left) - S(32) - S(20) - S(8) - browseW);
-        MoveWindow(g->syncFolder, folderX, folderY, folderW, S(24), TRUE);
-        MoveWindow(g->syncBrowse, folderX + folderW + S(8), folderY, browseW, S(24), TRUE);
+    int lh = textHeight(g->font), dh = textHeight(g->smallFont);
+    int left = side + S(32), width = (std::max)(S(300), (int)rc.right - left - S(32));
+    int fieldH = S(32), inner = S(16);
+    for (PageView& page : g->pages) {
+        int y = S(68);
+        for (Section& section : page.sections) {
+            section.header = RECT{left + S(2), y, left + width, y + S(30)};
+            y += S(30);
+            int top = y;
+            for (Row& row : section.rows) {
+                row.rc = RECT{left, y, left + width, y + S(kRowH)};
+                int cy = y + S(kRowH) / 2;
+                if (row.kind == Kind::Toggle) {
+                    MoveWindow(row.ctl, left + inner, y + S(4), width - inner * 2, S(kRowH) - S(8), TRUE);
+                    y += S(kRowH);
+                    continue;
+                }
+                int edge = left + width - inner;
+                RECT f{};
+                if (row.extra) {
+                    int ew = S(row.extraW);
+                    MoveWindow(row.extra, edge - ew, cy - fieldH / 2, ew, fieldH, TRUE);
+                    edge -= ew + S(8);
+                }
+                f = RECT{edge - S(row.ctlW), cy - fieldH / 2, edge, cy - fieldH / 2 + fieldH};
+                switch (row.kind) {
+                case Kind::Keycap: ui::placeKeycap(row.ctl, f, g->dpi); break;
+                case Kind::Combo: ui::placeCombo(row.ctl, f, g->dpi, S(120)); break;
+                case Kind::Field: ui::placeField(row.ctl, f, S(10)); break;
+                default: MoveWindow(row.ctl, f.left, f.top, f.right - f.left, f.bottom - f.top, TRUE); break;
+                }
+                int textW = (std::max)(0, (int)f.left - S(20) - (left + inner));
+                int textTop = cy - (lh + S(3) + dh) / 2;
+                row.titleRc = RECT{left + inner, textTop, left + inner + textW, textTop + lh};
+                row.descRc = RECT{left + inner, textTop + lh + S(3), left + inner + textW, textTop + lh + S(3) + dh};
+                if (row.label) MoveWindow(row.label, row.titleRc.left, row.titleRc.top, textW, lh, TRUE);
+                if (row.err) MoveWindow(row.err, row.descRc.left, row.descRc.top, textW, dh, TRUE);
+                y += S(kRowH);
+            }
+            section.card = RECT{left, top, left + width, y};
+            y += S(20);
+        }
+        if (page.note) MoveWindow(page.note, left + S(2), y - S(8), width, S(40), TRUE);
     }
-
-    // Advanced page.
-    place(g->openIni, 0, 0, 180, 28);
-    place(g->openData, 0, 38, 180, 28);
-    place(g->editAliases, 0, 76, 180, 28);
-    place(g->editQuicklinks, 0, 114, 180, 28);
-    MoveWindow(g->note, left, top + S(160), (std::max)(S(260), pageW), S(60), TRUE);
+    InvalidateRect(g->hwnd, nullptr, FALSE);
 }
 
 inline void applyFont() {
     if (!g) return;
-    if (g->font) DeleteObject(g->font);
-    g->font = CreateFontW(-MulDiv(9, (int)g->dpi, 72), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
-                          CLEARTYPE_QUALITY, 0, theme::uiFace());
+    for (HFONT f : {g->font, g->smallFont, g->titleFont, g->headerFont, g->iconFont})
+        if (f) DeleteObject(f);
+    g->font = theme::font(S(14));
+    g->smallFont = theme::font(S(12));
+    g->titleFont = theme::font(S(22), true, FW_SEMIBOLD);
+    g->headerFont = theme::font(S(12), false, FW_SEMIBOLD);
+    g->iconFont = CreateFontW(-S(16), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
+                              L"Segoe MDL2 Assets");
     for (HWND child : g->all)
         if (child) SendMessageW(child, WM_SETFONT, (WPARAM)g->font, FALSE);
+    for (const PageView& page : g->pages) {
+        for (const Section& section : page.sections)
+            for (const Row& row : section.rows)
+                if (row.err) SendMessageW(row.err, WM_SETFONT, (WPARAM)g->smallFont, FALSE);
+        if (page.note) SendMessageW(page.note, WM_SETFONT, (WPARAM)g->smallFont, FALSE);
+    }
 }
 
 inline LRESULT CALLBACK captureProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
@@ -357,8 +390,12 @@ inline LRESULT CALLBACK captureProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR
 }
 
 inline void setError(HWND label, const std::wstring& text) {
-    if (!label) return;
+    if (!label || !g) return;
     SetWindowTextW(label, text.c_str());
+    bool onPage = false;
+    for (const Section& section : g->pages[(size_t)g->tabIndex].sections)
+        for (const Row& row : section.rows) onPage = onPage || row.err == label;
+    ShowWindow(label, onPage && !text.empty() ? SW_SHOW : SW_HIDE);
 }
 
 inline bool commitSettings() {
@@ -372,24 +409,21 @@ inline bool commitSettings() {
             !g_hooks.hotkeyFree(draft.clipboardHotkey))
             issues.clipboardHotkey = L"That hotkey is taken by another app.";
     }
+    if (!issues.ok()) {
+        if (!issues.hotkey.empty() || !issues.clipboardHotkey.empty() || !issues.uninstallKey.empty())
+            selectTab(kPageHotkeys);
+        else
+            selectTab(kPageAi);
+    }
     setError(g->errHotkey, issues.hotkey);
     setError(g->errClipHotkey, issues.clipboardHotkey);
     setError(g->errUninstall, issues.uninstallKey);
     setError(g->errAiBaseUrl, issues.aiBaseUrl);
     if (!issues.ok()) {
-        if (!issues.hotkey.empty()) {
-            selectTab(0);
-            SetFocus(g->hotkey);
-        } else if (!issues.clipboardHotkey.empty()) {
-            selectTab(0);
-            SetFocus(g->clipHotkey);
-        } else if (!issues.uninstallKey.empty()) {
-            selectTab(0);
-            SetFocus(g->uninstallKey);
-        } else {
-            selectTab(1);
-            SetFocus(g->aiBaseUrl);
-        }
+        if (!issues.hotkey.empty()) SetFocus(g->hotkey);
+        else if (!issues.clipboardHotkey.empty()) SetFocus(g->clipHotkey);
+        else if (!issues.uninstallKey.empty()) SetFocus(g->uninstallKey);
+        else SetFocus(g->aiBaseUrl);
         return false;
     }
 
@@ -416,6 +450,39 @@ inline bool commitSettings() {
 
 inline std::optional<std::wstring> chooseFolder(HWND owner);
 
+inline void paint(HDC dc, const RECT& clip) {
+    RECT rc{};
+    GetClientRect(g->hwnd, &rc);
+    ui::Canvas c(dc, clip, ui::kBg);
+    int side = S(kSidebarW);
+    c.fill(RECT{0, 0, side, rc.bottom}, ui::kSidebar);
+    c.fill(RECT{side - 1, 0, side, rc.bottom}, theme::kDivider);
+    int footerTop = (int)rc.bottom - S(kFooterH);
+    c.fill(RECT{side, footerTop, rc.right, footerTop + 1}, theme::kDivider);
+    if (g->tabIndex < 0 || g->tabIndex >= (int)g->pages.size()) return;
+    const PageView& page = g->pages[(size_t)g->tabIndex];
+    int left = side + S(32);
+    RECT title{left, S(18), rc.right - S(32), S(58)};
+    c.text(page.name, -1, title, ui::kText, g->titleFont, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    for (const Section& section : page.sections) {
+        RECT h = section.header;
+        h.bottom -= S(8);
+        c.text(section.title, -1, h, ui::kSub, g->headerFont, DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_NOPREFIX);
+        c.shape(section.card, S(10), ui::kCard, ui::kCardEdge, (std::max)(1, S(1)));
+        for (size_t i = 0; i < section.rows.size(); ++i) {
+            const Row& row = section.rows[i];
+            if (i > 0) c.fill(RECT{row.rc.left + S(16), row.rc.top, row.rc.right - S(16), row.rc.top + 1}, ui::kCardEdge);
+            if (row.kind == Kind::Toggle) continue;
+            if (row.title)
+                c.text(row.title, -1, row.titleRc, ui::kText, g->font, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            if (row.desc)
+                c.text(row.desc, -1, row.descRc, ui::kSub, g->smallFont,
+                       DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        }
+    }
+    ui::paintFields(c, g->hwnd, g->dpi);
+}
+
 inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_SIZE:
@@ -423,8 +490,10 @@ inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_GETMINMAXINFO: {
         auto* info = (MINMAXINFO*)l;
-        info->ptMinTrackSize.x = S(660);
-        info->ptMinTrackSize.y = S(620);
+        RECT r{0, 0, S(kClientW) - S(80), S(kClientH)};
+        AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_APPWINDOW, g ? g->dpi : 96);
+        info->ptMinTrackSize.x = r.right - r.left;
+        info->ptMinTrackSize.y = r.bottom - r.top;
         return 0;
     }
     case WM_DPICHANGED: {
@@ -439,6 +508,13 @@ inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         layout();
         return 0;
     }
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        HDC dc = BeginPaint(h, &ps);
+        if (g) paint(dc, ps.rcPaint);
+        EndPaint(h, &ps);
+        return 0;
+    }
     case WM_COMMAND: {
         int id = LOWORD(w);
         if (id == IDOK) {
@@ -450,6 +526,11 @@ inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         if (!g) return 0;
+        if (id == kSidebarId && HIWORD(w) == LBN_SELCHANGE) {
+            int index = (int)SendMessageW(g->sidebar, LB_GETCURSEL, 0, 0);
+            if (index >= 0 && index < kPageCount) showPage(index);
+            return 0;
+        }
         if (HIWORD(w) == BN_CLICKED) {
             switch (id) {
             case kHotkeyClear:
@@ -501,40 +582,34 @@ inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     }
-    case WM_NOTIFY: {
-        auto* hdr = (NMHDR*)l;
-        if (g && hdr && hdr->idFrom == kTabId && hdr->code == TCN_SELCHANGE) {
-            int index = (int)SendMessageW(g->tab, TCM_GETCURSEL, 0, 0);
-            if (index >= 0 && index < 3) showPage(index);
+    case WM_NOTIFY:
+        if (g) {
+            HWND from = ((NMHDR*)l)->hwndFrom;
+            LRESULT r = ui::customDraw(l, from == g->ok || from == g->cancel ? ui::kBg : ui::kCard, g->dpi);
+            if (r != -1) return r;
         }
         return 0;
-    }
-    case WM_CTLCOLORSTATIC: {
-        HDC dc = (HDC)w;
-        if (g) {
-            int id = GetDlgCtrlID((HWND)l);
-            SetTextColor(dc, isErrorId(id) ? kError : (id == kAdvancedNote ? kSub : kText));
-            SetBkColor(dc, kBg);
-            return (LRESULT)g->bgBrush;
+    case WM_DRAWITEM: {
+        auto* di = (DRAWITEMSTRUCT*)l;
+        if (g && di && di->hwndItem == g->sidebar) {
+            const wchar_t* icon = di->itemID < g->pages.size() ? g->pages[di->itemID].icon : nullptr;
+            ui::paintListItem(di, ui::kSidebar, g->dpi, g->iconFont, icon);
+            return TRUE;
         }
         break;
     }
-    case WM_CTLCOLOREDIT:
-    case WM_CTLCOLORLISTBOX: {
-        HDC dc = (HDC)w;
-        if (g) {
-            SetTextColor(dc, kText);
-            SetBkColor(dc, kFieldBg);
-            return (LRESULT)g->fieldBrush;
+    case WM_CTLCOLORLISTBOX:
+        if (g && (HWND)l == g->sidebar) {
+            SetDCBrushColor((HDC)w, ui::kSidebar);
+            return (LRESULT)GetStockObject(DC_BRUSH);
         }
         break;
-    }
-    case WM_CTLCOLORBTN:
-        if (g) {
-            HDC dc = (HDC)w;
-            SetTextColor(dc, kText);
-            SetBkColor(dc, kBg);
-            return (LRESULT)g->bgBrush;
+    case WM_CTLCOLORSTATIC:
+        if (g && (HWND)l == g->note) {
+            SetTextColor((HDC)w, ui::kSub);
+            SetBkColor((HDC)w, ui::kBg);
+            SetDCBrushColor((HDC)w, ui::kBg);
+            return (LRESULT)GetStockObject(DC_BRUSH);
         }
         break;
     case WM_CLOSE:
@@ -544,152 +619,201 @@ inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (!g) return 0;
         State* state = g;
         g = nullptr;
-        if (state->font) DeleteObject(state->font);
-        if (state->bgBrush) DeleteObject(state->bgBrush);
-        if (state->fieldBrush) DeleteObject(state->fieldBrush);
+        for (HFONT f : {state->font, state->smallFont, state->titleFont, state->headerFont, state->iconFont})
+            if (f) DeleteObject(f);
         delete state;
         return 0;
     }
     default:
         break;
     }
+    if (LRESULT out = 0; g && ui::handle(h, m, w, l, out, g->dpi, ui::kCard)) return out;
     return DefWindowProcW(h, m, w, l);
 }
 
-inline HWND addControl(State* state, const wchar_t* cls, const wchar_t* text, DWORD style, DWORD exStyle, int id,
-                       std::vector<HWND>& page) {
-    HWND child = CreateWindowExW(exStyle, cls, text, WS_CHILD | WS_VISIBLE | style, 0, 0, 10, 10, state->hwnd,
-                                 (HMENU)(INT_PTR)id, GetModuleHandleW(nullptr), nullptr);
+inline HWND addControl(State* state, const wchar_t* cls, const wchar_t* text, DWORD style, int id) {
+    HWND child = CreateWindowExW(0, cls, text, WS_CHILD | style, 0, 0, 10, 10, state->hwnd, (HMENU)(INT_PTR)id,
+                                 GetModuleHandleW(nullptr), nullptr);
     if (child) {
         SendMessageW(child, WM_SETFONT, (WPARAM)state->font, FALSE);
-        // Themed checkboxes draw their label in the theme's dark text and ignore WM_CTLCOLORSTATIC.
-        if ((style & BS_TYPEMASK) == BS_AUTOCHECKBOX) SetWindowTheme(child, L"", L"");
-        page.push_back(child);
         state->all.push_back(child);
     }
     return child;
 }
 
 inline void createControls(State* state) {
-    HINSTANCE inst = GetModuleHandleW(nullptr);
-    state->tab = CreateWindowExW(0, WC_TABCONTROLW, L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS, 0, 0, 10,
-                                 10, state->hwnd, (HMENU)(INT_PTR)kTabId, inst, nullptr);
-    int tabIndex = 0;
-    for (const wchar_t* label : {L"General", L"Features", L"Advanced"}) {
-        TCITEMW item{};
-        item.mask = TCIF_TEXT;
-        item.pszText = (LPWSTR)label;
-        SendMessageW(state->tab, TCM_INSERTITEMW, (WPARAM)tabIndex++, (LPARAM)&item);
+    state->sidebar = CreateWindowExW(0, L"LISTBOX", L"Settings pages",
+                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | LBS_NOTIFY | LBS_OWNERDRAWFIXED |
+                                         LBS_HASSTRINGS | LBS_NOINTEGRALHEIGHT,
+                                     0, 0, 10, 10, state->hwnd, (HMENU)(INT_PTR)kSidebarId, GetModuleHandleW(nullptr),
+                                     nullptr);
+    if (state->sidebar) {
+        SendMessageW(state->sidebar, WM_SETFONT, (WPARAM)state->font, FALSE);
+        state->all.push_back(state->sidebar);
     }
-    if (state->tab) {
-        SendMessageW(state->tab, WM_SETFONT, (WPARAM)state->font, FALSE);
-        state->all.push_back(state->tab);
-    }
-    // Covers the tab's light display area with the app background; page controls sit above it.
-    state->pageBg = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 10, 10, state->hwnd,
-                                    (HMENU)(INT_PTR)kPageBg, inst, nullptr);
-    state->all.push_back(state->pageBg);
 
-    const DWORD editStyle = WS_TABSTOP | ES_AUTOHSCROLL;
+    const DWORD tab = WS_TABSTOP;
+    auto page = [&](const wchar_t* name, const wchar_t* icon) {
+        state->pages.push_back(PageView{name, icon, {}, nullptr});
+        if (state->sidebar) SendMessageW(state->sidebar, LB_ADDSTRING, 0, (LPARAM)name);
+    };
+    auto section = [&](const wchar_t* title) { state->pages.back().sections.push_back(Section{title, {}, {}, {}}); };
+    auto row = [&](Row r) { state->pages.back().sections.back().rows.push_back(r); };
+    auto toggle = [&](int id, const wchar_t* text, const wchar_t* desc) {
+        HWND h = addControl(state, L"BUTTON", text, tab | BS_AUTOCHECKBOX, id);
+        ui::setDescription(h, desc);
+        Row r;
+        r.kind = Kind::Toggle;
+        r.ctl = h;
+        row(r);
+        return h;
+    };
+    auto label = [&](int id, const wchar_t* text) { return addControl(state, L"STATIC", text, SS_LEFT, id); };
+    auto edit = [&](int id, const wchar_t* cue) {
+        HWND h = addControl(state, L"EDIT", L"", tab | ES_AUTOHSCROLL, id);
+        if (h && cue) SendMessageW(h, EM_SETCUEBANNER, TRUE, (LPARAM)cue);
+        ui::field(h);
+        return h;
+    };
+    auto button = [&](int id, const wchar_t* text) { return addControl(state, L"BUTTON", text, tab | BS_PUSHBUTTON, id); };
+    auto error = [&](int id) {
+        HWND h = addControl(state, L"STATIC", L"", SS_LEFT | SS_ENDELLIPSIS, id);
+        ui::setTone(h, ui::kToneError);
+        if (h) SendMessageW(h, WM_SETFONT, (WPARAM)state->smallFont, FALSE);
+        return h;
+    };
+    // A labelled control: the label static comes first so its mnemonic and screen-reader name reach the control.
+    auto fieldRow = [&](Kind kind, HWND lbl, HWND ctl, int ctlW, const wchar_t* desc, HWND extra = nullptr,
+                        int extraW = 0, HWND err = nullptr) {
+        Row r;
+        r.kind = kind;
+        r.label = lbl;
+        r.ctl = ctl;
+        r.ctlW = ctlW;
+        r.desc = desc;
+        r.extra = extra;
+        r.extraW = extraW;
+        r.err = err;
+        row(r);
+    };
+    auto buttonRow = [&](const wchar_t* title, const wchar_t* desc, HWND ctl, int ctlW) {
+        Row r;
+        r.kind = Kind::Button;
+        r.title = title;
+        r.desc = desc;
+        r.ctl = ctl;
+        r.ctlW = ctlW;
+        row(r);
+    };
+
+    page(L"General", L"\xE713");
+    section(L"Startup");
+    state->startLogin = toggle(kStartLogin, L"&Start at login", L"Open Tinycast in the background when you sign in.");
+    state->checkUpdates = toggle(kCheckUpdates, L"&Check for updates automatically",
+                                 L"Look for a newer release on GitHub, at most twice a day.");
+    section(L"Behavior");
+    state->confirmSystem = toggle(kConfirmSystem, L"Confirm before &system commands",
+                                  L"Ask before Shut Down, Restart, Sign Out and Empty Recycle Bin.");
+    state->snippetKeywords = toggle(kSnippetKeywords, L"Expand snippet &keywords while typing",
+                                    L"Type a snippet's keyword in any app to paste its text.");
+    state->clipboardHistory = toggle(kClipboardHistory, L"&Record clipboard history",
+                                     L"Keep what you copy so you can search and paste it later.");
+
     // Not ES_READONLY: read-only edits hide the cue banner; captureProc blocks typing instead.
-    const DWORD captureStyle = WS_TABSTOP | ES_AUTOHSCROLL;
-    const DWORD checkStyle = WS_TABSTOP | BS_AUTOCHECKBOX;
-    const DWORD buttonStyle = WS_TABSTOP | BS_PUSHBUTTON;
+    page(L"Hotkeys", L"\xE765");
+    section(L"Shortcuts");
+    state->hotkeyLabel = label(kHotkeyLabel, L"&Launcher hotkey");
+    state->hotkey = addControl(state, L"EDIT", L"", tab | ES_AUTOHSCROLL, kHotkeyEdit);
+    state->hotkeyClear = button(kHotkeyClear, L"Clear");
+    state->errHotkey = error(kErrHotkey);
+    fieldRow(Kind::Keycap, state->hotkeyLabel, state->hotkey, 210, L"Opens Tinycast from anywhere.",
+             state->hotkeyClear, 68, state->errHotkey);
+    state->clipHotkeyLabel = label(kClipHotkeyLabel, L"&Clipboard hotkey");
+    state->clipHotkey = addControl(state, L"EDIT", L"", tab | ES_AUTOHSCROLL, kClipHotkeyEdit);
+    state->clipHotkeyClear = button(kClipHotkeyClear, L"Clear");
+    state->errClipHotkey = error(kErrClipHotkey);
+    fieldRow(Kind::Keycap, state->clipHotkeyLabel, state->clipHotkey, 210, L"Opens Clipboard History directly.",
+             state->clipHotkeyClear, 68, state->errClipHotkey);
+    state->uninstallLabel = label(kUninstallLabel, L"Un&install key");
+    state->uninstallKey = addControl(state, L"EDIT", L"", tab | ES_AUTOHSCROLL, kUninstallEdit);
+    state->uninstallClear = button(kUninstallClear, L"Clear");
+    state->errUninstall = error(kErrUninstall);
+    fieldRow(Kind::Keycap, state->uninstallLabel, state->uninstallKey, 210,
+             L"Uninstalls the selected app (asks first).", state->uninstallClear, 68, state->errUninstall);
 
-    // General page: labels and their fields are created in tab order, then checkboxes.
-    state->startLogin = addControl(state, L"BUTTON", L"&Start at login", checkStyle, 0, kStartLogin, state->general);
-    state->hotkeyLabel = addControl(state, L"STATIC", L"&Launcher hotkey:", SS_LEFT, 0, kHotkeyLabel, state->general);
-    state->hotkey = addControl(state, L"EDIT", L"", captureStyle, WS_EX_CLIENTEDGE, kHotkeyEdit, state->general);
-    state->hotkeyClear = addControl(state, L"BUTTON", L"Clear", buttonStyle, 0, kHotkeyClear, state->general);
-    state->clipHotkeyLabel =
-        addControl(state, L"STATIC", L"&Clipboard hotkey:", SS_LEFT, 0, kClipHotkeyLabel, state->general);
-    state->clipHotkey =
-        addControl(state, L"EDIT", L"", captureStyle, WS_EX_CLIENTEDGE, kClipHotkeyEdit, state->general);
-    state->clipHotkeyClear =
-        addControl(state, L"BUTTON", L"Clear", buttonStyle, 0, kClipHotkeyClear, state->general);
-    state->uninstallLabel =
-        addControl(state, L"STATIC", L"Un&install key:", SS_LEFT, 0, kUninstallLabel, state->general);
-    state->uninstallKey =
-        addControl(state, L"EDIT", L"", captureStyle, WS_EX_CLIENTEDGE, kUninstallEdit, state->general);
-    state->uninstallClear =
-        addControl(state, L"BUTTON", L"Clear", buttonStyle, 0, kUninstallClear, state->general);
-    state->checkUpdates = addControl(state, L"BUTTON", L"&Check for updates automatically", checkStyle, 0, kCheckUpdates,
-                                     state->general);
-    state->confirmSystem = addControl(state, L"BUTTON", L"Confirm before &system commands", checkStyle, 0,
-                                      kConfirmSystem, state->general);
-    state->snippetKeywords = addControl(state, L"BUTTON", L"Expand snippet &keywords while typing", checkStyle, 0,
-                                        kSnippetKeywords, state->general);
-    state->clipboardHistory = addControl(state, L"BUTTON", L"&Record clipboard history", checkStyle, 0,
-                                         kClipboardHistory, state->general);
-    state->errHotkey = addControl(state, L"STATIC", L"", SS_LEFT, 0, kErrHotkey, state->general);
-    state->errClipHotkey = addControl(state, L"STATIC", L"", SS_LEFT, 0, kErrClipHotkey, state->general);
-    state->errUninstall = addControl(state, L"STATIC", L"", SS_LEFT, 0, kErrUninstall, state->general);
+    page(L"Features", L"\xE71D");
+    section(L"Commands");
+    state->extensions = toggle(kExtensions, L"Enable &Extensions", L"Run installed Raycast extensions.");
+    state->quickActions = toggle(kQuickActions, L"Enable &Quick actions",
+                                 L"Act on the text selected in the previous app.");
+    state->camera = toggle(kCamera, L"Enable &Camera", L"Live webcam preview; take a photo to the clipboard.");
+    section(L"Dictation");
+    state->dictation = toggle(kDictation, L"Enable &Dictation", L"Speak to type, with Windows speech recognition.");
+    state->languageLabel = label(kDictationLanguageLabel, L"&Language");
+    state->dictationLanguage = edit(kDictationLanguage, L"e.g. en-US");
+    fieldRow(Kind::Field, state->languageLabel, state->dictationLanguage, 200,
+             L"Empty uses the Windows speech language.");
 
-    // Features page.
-    state->extensions = addControl(state, L"BUTTON", L"Enable &Extensions", checkStyle, 0, kExtensions,
-                                   state->features);
-    state->quickActions = addControl(state, L"BUTTON", L"Enable &Quick actions", checkStyle, 0, kQuickActions,
-                                     state->features);
-    state->aiEnabled = addControl(state, L"BUTTON", L"Enable &AI", checkStyle, 0, kAiEnabled, state->features);
-    state->providerLabel = addControl(state, L"STATIC", L"&Provider:", SS_LEFT, 0, kAiProviderLabel, state->features);
-    state->aiProvider = addControl(state, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, WS_EX_CLIENTEDGE,
-                                   kAiProvider, state->features);
+    page(L"AI", L"\xE8F2");
+    section(L"Model");
+    state->aiEnabled = toggle(kAiEnabled, L"Enable &AI", L"Chat with a model and run AI quick actions.");
+    state->providerLabel = label(kAiProviderLabel, L"&Provider");
+    state->aiProvider = addControl(state, L"COMBOBOX", L"", tab | CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL,
+                                   kAiProvider);
     if (state->aiProvider) {
         SendMessageW(state->aiProvider, CB_ADDSTRING, 0, (LPARAM)L"OpenAI-compatible");
         SendMessageW(state->aiProvider, CB_ADDSTRING, 0, (LPARAM)L"Anthropic");
         SendMessageW(state->aiProvider, CB_SETCURSEL, 0, 0);
+        ui::combo(state->aiProvider, ui::kCard);
     }
-    state->modelLabel = addControl(state, L"STATIC", L"&Model:", SS_LEFT, 0, kAiModelLabel, state->features);
-    state->aiModel = addControl(state, L"EDIT", L"", editStyle, WS_EX_CLIENTEDGE, kAiModel, state->features);
-    if (state->aiModel) SendMessageW(state->aiModel, EM_SETCUEBANNER, TRUE, (LPARAM)L"gpt-4o-mini");
-    state->baseUrlLabel = addControl(state, L"STATIC", L"&Base URL:", SS_LEFT, 0, kAiBaseUrlLabel, state->features);
-    state->aiBaseUrl = addControl(state, L"EDIT", L"", editStyle, WS_EX_CLIENTEDGE, kAiBaseUrl, state->features);
-    state->setApiKey =
-        addControl(state, L"BUTTON", L"Set API &key...", buttonStyle, 0, kSetApiKey, state->features);
-    state->errAiBaseUrl = addControl(state, L"STATIC", L"", SS_LEFT, 0, kErrAiBaseUrl, state->features);
-    state->mcpEnabled =
-        addControl(state, L"BUTTON", L"Enable &MCP servers", checkStyle, 0, kMcpEnabled, state->features);
-    state->openMcp =
-        addControl(state, L"BUTTON", L"Open mcp.&json", buttonStyle, 0, kOpenMcp, state->features);
-    state->dictation = addControl(state, L"BUTTON", L"Enable &Dictation", checkStyle, 0, kDictation, state->features);
-    state->languageLabel =
-        addControl(state, L"STATIC", L"&Language:", SS_LEFT, 0, kDictationLanguageLabel, state->features);
-    state->dictationLanguage = addControl(state, L"EDIT", L"", editStyle, WS_EX_CLIENTEDGE, kDictationLanguage,
-                                          state->features);
-    if (state->dictationLanguage)
-        SendMessageW(state->dictationLanguage, EM_SETCUEBANNER, TRUE, (LPARAM)L"Windows speech language, e.g. en-US");
-    state->camera = addControl(state, L"BUTTON", L"Enable &Camera", checkStyle, 0, kCamera, state->features);
-    state->syncEnabled = addControl(state, L"BUTTON", L"Enable &Sync", checkStyle, 0, kSyncEnabled, state->features);
-    state->syncFolder = addControl(state, L"EDIT", L"", editStyle, WS_EX_CLIENTEDGE, kSyncFolder, state->features);
-    if (state->syncFolder)
-        SendMessageW(state->syncFolder, EM_SETCUEBANNER, TRUE, (LPARAM)L"Choose a synced folder (OneDrive or Dropbox)");
-    state->syncBrowse = addControl(state, L"BUTTON", L"&Browse...", buttonStyle, 0, kSyncBrowse, state->features);
+    fieldRow(Kind::Combo, state->providerLabel, state->aiProvider, 240,
+             L"Anthropic, or any OpenAI-compatible API.");
+    state->modelLabel = label(kAiModelLabel, L"&Model");
+    state->aiModel = edit(kAiModel, L"gpt-4o-mini");
+    fieldRow(Kind::Field, state->modelLabel, state->aiModel, 240, L"The model name your provider expects.");
+    state->baseUrlLabel = label(kAiBaseUrlLabel, L"&Base URL");
+    state->aiBaseUrl = edit(kAiBaseUrl, nullptr);
+    state->errAiBaseUrl = error(kErrAiBaseUrl);
+    fieldRow(Kind::Field, state->baseUrlLabel, state->aiBaseUrl, 300, L"Empty uses the provider's default.", nullptr,
+             0, state->errAiBaseUrl);
+    state->setApiKey = button(kSetApiKey, L"Set API &key...");
+    buttonRow(L"API key", L"Stored encrypted with Windows DPAPI, never in settings.ini.", state->setApiKey, 128);
+    section(L"Tools");
+    state->mcpEnabled = toggle(kMcpEnabled, L"Enable &MCP servers", L"Servers run only when you connect one.");
+    state->openMcp = button(kOpenMcp, L"Open mcp.&json");
+    buttonRow(L"Server list", L"mcp.json, in Claude Desktop's mcpServers format.", state->openMcp, 128);
 
-    // Advanced page.
-    state->openIni =
-        addControl(state, L"BUTTON", L"Open settings.&ini", buttonStyle, 0, kOpenIni, state->advanced);
-    state->openData =
-        addControl(state, L"BUTTON", L"Open &data folder", buttonStyle, 0, kOpenData, state->advanced);
-    state->editAliases =
-        addControl(state, L"BUTTON", L"Edit &aliases...", buttonStyle, 0, kEditAliases, state->advanced);
-    state->editQuicklinks =
-        addControl(state, L"BUTTON", L"Edit &quicklinks...", buttonStyle, 0, kEditQuicklinks, state->advanced);
+    page(L"Advanced", L"\xE90F");
+    section(L"Sync");
+    state->syncEnabled = toggle(kSyncEnabled, L"Enable &Sync", L"Keep PCs in step through a synced folder.");
+    state->syncFolderLabel = label(kSyncFolderLabel, L"Sync &folder");
+    state->syncFolder = edit(kSyncFolder, L"Choose a folder");
+    state->syncBrowse = button(kSyncBrowse, L"&Browse...");
+    fieldRow(Kind::Field, state->syncFolderLabel, state->syncFolder, 200, L"OneDrive, Dropbox or similar.",
+             state->syncBrowse, 92);
+    section(L"Files");
+    state->openIni = button(kOpenIni, L"Open settings.&ini");
+    buttonRow(L"Settings file", L"Every option, with comments that explain it.", state->openIni, 144);
+    state->openData = button(kOpenData, L"Open &data folder");
+    buttonRow(L"Data folder", L"Snippets, notes, chats and extensions.", state->openData, 144);
+    state->editAliases = button(kEditAliases, L"Edit &aliases...");
+    buttonRow(L"Aliases", L"Short names for apps and commands.", state->editAliases, 144);
+    state->editQuicklinks = button(kEditQuicklinks, L"Edit &quicklinks...");
+    buttonRow(L"Quicklinks", L"Links and paths that open from the launcher.", state->editQuicklinks, 144);
     state->note = addControl(state, L"STATIC",
                              L"Favorites, custom commands and per-command hotkeys are edited in settings.ini for now.",
-                             SS_LEFT, 0, kAdvancedNote, state->advanced);
+                             SS_LEFT, kAdvancedNote);
+    state->pages.back().note = state->note;
+    if (state->note) SendMessageW(state->note, WM_SETFONT, (WPARAM)state->smallFont, FALSE);
 
     // Dialog buttons.
-    state->ok = CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 0, 0, 10,
-                                10, state->hwnd, (HMENU)(INT_PTR)IDOK, inst, nullptr);
-    state->cancel = CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0,
-                                    0, 10, 10, state->hwnd, (HMENU)(INT_PTR)IDCANCEL, inst, nullptr);
-    for (HWND child : {state->ok, state->cancel})
-        if (child) {
-            SendMessageW(child, WM_SETFONT, (WPARAM)state->font, FALSE);
-            state->all.push_back(child);
-        }
+    state->ok = addControl(state, L"BUTTON", L"OK", WS_VISIBLE | tab | BS_DEFPUSHBUTTON, IDOK);
+    state->cancel = addControl(state, L"BUTTON", L"Cancel", WS_VISIBLE | tab | BS_PUSHBUTTON, IDCANCEL);
     for (HWND child : {state->hotkey, state->clipHotkey, state->uninstallKey})
-        if (child) SetWindowSubclass(child, captureProc, 0, 0);
+        if (child) {
+            SetWindowSubclass(child, captureProc, 0, 0);
+            ui::keycapField(child, ui::kCard);
+        }
     // What an empty field means, matching applySettings in main.cpp.
     if (state->hotkey)
         SendMessageW(state->hotkey, EM_SETCUEBANNER, TRUE, (LPARAM)L"Alt+Space (or Ctrl+Alt+Space if taken)");
@@ -700,62 +824,53 @@ inline void createControls(State* state) {
 inline bool ensureWindow() {
     if (g) return true;
     auto* state = new State;
-    state->bgBrush = CreateSolidBrush(kBg);
-    state->fieldBrush = CreateSolidBrush(kFieldBg);
-    state->dpi = 96;
     POINT cursor{};
     GetCursorPos(&cursor);
     HMONITOR monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
     UINT dpiX = 96, dpiY = 96;
     GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &dpiX, &dpiY);
     state->dpi = dpiX;
-    auto scale = [&](int v) { return MulDiv(v, (int)state->dpi, 96); };
-    state->font = CreateFontW(-MulDiv(9, (int)state->dpi, 72), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
-                              CLEARTYPE_QUALITY, 0, theme::uiFace());
     HINSTANCE inst = GetModuleHandleW(nullptr);
     if (!g_classRegistered) {
         WNDCLASSEXW wc{sizeof wc};
         wc.lpfnWndProc = wndProc;
         wc.hInstance = inst;
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = state->bgBrush;
         wc.lpszClassName = kWindowClass;
         wc.hIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE);
         wc.hIconSm = wc.hIcon;
         if (!RegisterClassExW(&wc)) {
-            DeleteObject(state->font);
-            DeleteObject(state->bgBrush);
-            DeleteObject(state->fieldBrush);
             delete state;
             return false;
         }
         g_classRegistered = true;
     }
     g = state;
+    applyFont();
     MONITORINFO mi{sizeof mi};
     GetMonitorInfoW(monitor, &mi);
-    int width = scale(720), height = scale(660);
+    RECT size{0, 0, S(kClientW), S(kClientH)};
+    AdjustWindowRectExForDpi(&size, WS_OVERLAPPEDWINDOW, FALSE, WS_EX_APPWINDOW, state->dpi);
+    int width = size.right - size.left, height = size.bottom - size.top;
     int x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - width) / 2;
     int y = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - height) / 2;
-    state->hwnd = CreateWindowExW(WS_EX_APPWINDOW, kWindowClass, L"Tinycast Settings", WS_OVERLAPPEDWINDOW, x, y,
-                                  width, height, nullptr, nullptr, inst, nullptr);
+    state->hwnd = CreateWindowExW(WS_EX_APPWINDOW, kWindowClass, L"Tinycast Settings",
+                                  WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y, width, height, nullptr, nullptr, inst,
+                                  nullptr);
     if (!state->hwnd) {
         g = nullptr;
         if (g_classRegistered) {
             UnregisterClassW(kWindowClass, inst);
             g_classRegistered = false;
         }
-        DeleteObject(state->font);
-        DeleteObject(state->bgBrush);
-        DeleteObject(state->fieldBrush);
+        for (HFONT f : {state->font, state->smallFont, state->titleFont, state->headerFont, state->iconFont})
+            if (f) DeleteObject(f);
         delete state;
         return false;
     }
-    BOOL dark = TRUE;
-    DwmSetWindowAttribute(state->hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof dark);
+    ui::frame(state->hwnd);
     createControls(state);
-    if (!state->tab || !state->pageBg || !state->startLogin || !state->hotkey || !state->clipHotkey ||
-        !state->uninstallKey ||
+    if (!state->sidebar || !state->startLogin || !state->hotkey || !state->clipHotkey || !state->uninstallKey ||
         !state->checkUpdates || !state->confirmSystem || !state->snippetKeywords || !state->clipboardHistory ||
         !state->extensions || !state->quickActions || !state->aiEnabled || !state->aiProvider || !state->aiModel ||
         !state->aiBaseUrl || !state->setApiKey || !state->mcpEnabled || !state->openMcp || !state->dictation ||
@@ -770,8 +885,8 @@ inline bool ensureWindow() {
     std::wstring text = settings::readText(g_settingsPath, exists);
     state->loaded = settings::load(text);
     fillControls(state->loaded);
-    showPage(0);
     layout();
+    selectTab(kPageGeneral);
     return true;
 }
 
@@ -788,7 +903,8 @@ inline void open() {
     SetFocus(g->startLogin);
 }
 
-// Let Tab, Enter, Esc and mnemonics behave like a dialog while our window is open.
+// Let Tab, Enter, Esc and mnemonics behave like a dialog while our window is open; Ctrl+Tab and
+// Ctrl+PgDn/PgUp step through the sidebar pages as they did through the old tabs.
 inline bool handleMessage(MSG* msg) {
     if (!g || !g->hwnd || !msg) return false;
     HWND target = msg->hwnd;
@@ -798,6 +914,13 @@ inline bool handleMessage(MSG* msg) {
         SendMessageW(target, msg->message, msg->wParam, msg->lParam);
         return true;
     }
+    if (msg->message == WM_KEYDOWN && (GetKeyState(VK_CONTROL) & 0x8000) &&
+        (msg->wParam == VK_TAB || msg->wParam == VK_NEXT || msg->wParam == VK_PRIOR)) {
+        bool back = msg->wParam == VK_PRIOR || (msg->wParam == VK_TAB && (GetKeyState(VK_SHIFT) & 0x8000));
+        selectTab((g->tabIndex + (back ? kPageCount - 1 : 1)) % kPageCount);
+        return true;
+    }
+    if (ui::enterPressesFocusedButton(msg)) return true;
     return IsDialogMessageW(g->hwnd, msg) != 0;
 }
 

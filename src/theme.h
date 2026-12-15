@@ -55,8 +55,8 @@ inline const wchar_t* iconFace() {
     return fluent ? L"Segoe Fluent Icons" : L"Segoe MDL2 Assets";
 }
 
-inline HFONT font(int px, bool display = false) {
-    return CreateFontW(-px, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, uiFace(display));
+inline HFONT font(int px, bool display = false, int weight = FW_NORMAL) {
+    return CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, uiFace(display));
 }
 
 inline HFONT iconFont(int px) {

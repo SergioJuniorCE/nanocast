@@ -21,6 +21,7 @@
 #include "camera.h"
 #include "clipimage.h"
 #include "theme.h"
+#include "ui.h"
 #pragma comment(lib, "mf")
 #pragma comment(lib, "mfplat")
 #pragma comment(lib, "mfreadwrite")
@@ -35,7 +36,7 @@ inline constexpr UINT kMsgFrame = WM_APP + 64;
 inline constexpr UINT kMsgError = WM_APP + 65;
 inline constexpr const wchar_t* kWindowClass = L"TinycastCamera";
 inline constexpr COLORREF kBg = theme::kBg, kStage = RGB(0, 0, 0), kText = theme::kText,
-                          kSub = theme::kSub, kSel = theme::kSel, kEdge = theme::kKeyEdge;
+                          kSub = theme::kSub;
 
 struct State {
     HWND hwnd = nullptr;
@@ -420,20 +421,12 @@ inline void fillRect(HDC dc, const RECT& r, COLORREF color) {
     SelectObject(dc, old);
 }
 
-inline void drawButton(HDC dc, const RECT& r, const wchar_t* label, HFONT font, bool primary) {
-    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(DC_BRUSH));
-    HGDIOBJ oldPen = SelectObject(dc, GetStockObject(DC_PEN));
-    SetDCBrushColor(dc, primary ? kSel : kBg);
-    SetDCPenColor(dc, primary ? kSel : kEdge);
-    RoundRect(dc, r.left, r.top, r.right, r.bottom, S(8), S(8));
-    SelectObject(dc, oldBrush);
-    SelectObject(dc, oldPen);
-    HGDIOBJ oldFont = SelectObject(dc, font);
-    SetBkMode(dc, TRANSPARENT);
-    SetTextColor(dc, primary ? kText : kSub);
-    RECT text = r;
-    DrawTextW(dc, label, -1, &text, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-    SelectObject(dc, oldFont);
+// Painted rather than child buttons (the window is one back-buffered surface), in the shared button look.
+inline void drawButton(HDC dc, const RECT& r, const wchar_t* label, HFONT font, bool primary, bool on = false) {
+    ui::Canvas c(dc, r, kBg);
+    COLORREF fill = primary ? ui::kAccent : on ? RGB(62, 62, 70) : ui::kField;
+    c.shape(r, S(6), fill, primary ? fill : ui::kFieldEdge, (std::max)(1, S(1)));
+    c.text(label, -1, r, primary ? ui::kOnAccent : kText, font, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
 }
 
 inline void paint(State* st, HDC dc, const RECT& rc) {
@@ -465,7 +458,7 @@ inline void paint(State* st, HDC dc, const RECT& rc) {
         DrawTextW(dc, label, -1, &text, DT_CENTER | DT_VCENTER | DT_WORDBREAK | DT_NOPREFIX);
         SelectObject(dc, oldFont);
     }
-    if (layout.showMirror) drawButton(dc, layout.mirror, L"Mirror", st->font, st->mirrored);
+    if (layout.showMirror) drawButton(dc, layout.mirror, L"Mirror", st->font, false, st->mirrored);
     if (layout.showSwitch) drawButton(dc, layout.switchCam, L"Switch Camera", st->font, false);
     drawButton(dc, layout.close, L"Close", st->font, false);
     if (layout.showTake) drawButton(dc, layout.take, L"Take Photo", st->font, true);
@@ -776,8 +769,7 @@ inline void open() {
         cleanupFailedOpen(st);
         return;
     }
-    BOOL dark = TRUE;
-    DwmSetWindowAttribute(st->hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof dark);
+    ui::frame(st->hwnd);
     if (st->status == camera::Status::Ok && st->reader) startWorker(st);
     ShowWindow(st->hwnd, SW_SHOWNORMAL);
     SetForegroundWindow(st->hwnd);
