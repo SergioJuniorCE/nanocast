@@ -31,7 +31,9 @@ build\tinycast.exe
 Each `v*` tag publishes a portable zip and a per-user MSI (`tinycast-<tag>-x64.msi`), both with a
 `.sha256` checksum. The MSI installs to `%LOCALAPPDATA%\Programs\Tinycast` without elevation and
 removes the app's "start at login" registry value on uninstall. Tinycast installed from the MSI updates
-through the release MSI; portable copies keep updating themselves from the zip.
+through the release MSI; portable copies keep updating themselves from the zip. A rolling prerelease
+tagged `nightly` is rebuilt from `main` when there are new commits; the updater ignores prereleases,
+so stable installs never receive daily builds.
 
 ### First winget submission
 
