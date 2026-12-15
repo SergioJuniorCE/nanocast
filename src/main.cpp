@@ -452,6 +452,7 @@ static HICON g_logo;  // the app icon at the search bar's size, reloaded per DPI
 static std::vector<std::wstring> g_bindingTargets;  // [Hotkeys] targets; hotkey id = kFirstBindingHotkey + index
 static std::vector<std::wstring> g_bindingKeys;     // the same bindings' hotkey text, shown as keycaps on their rows
 static HBRUSH g_bgBrush;
+static COLORREF g_paletteBg = kBg;  // black under acrylic: DWM adds painted colour on top of the tinted blur
 static HPEN g_divPen, g_borderPen;
 static bool g_drawBorder;
 static HDC g_backDc, g_iconDc;
@@ -5426,6 +5427,13 @@ static void applyBackdrop() {
     using SetAttribute = BOOL(WINAPI*)(HWND, Data*);
     if (auto set = (SetAttribute)GetProcAddress(GetModuleHandleW(L"user32"), "SetWindowCompositionAttribute"))
         set(g_wnd, &data);
+    COLORREF bg = on ? RGB(0, 0, 0) : kBg;
+    if (bg != g_paletteBg || !g_bgBrush) {
+        g_paletteBg = bg;
+        if (g_bgBrush) DeleteObject(g_bgBrush);
+        g_bgBrush = CreateSolidBrush(bg);
+        InvalidateRect(g_wnd, nullptr, FALSE);
+    }
 }
 
 static void applySettings() {
@@ -6353,7 +6361,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_CTLCOLOREDIT:
         SetTextColor((HDC)w, kText);
-        SetBkColor((HDC)w, kBg);
+        SetBkColor((HDC)w, g_paletteBg);
         return (LRESULT)g_bgBrush;
     case WM_ERASEBKGND:
         return 1;
@@ -6643,7 +6651,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
         }
     }
 
-    g_bgBrush = CreateSolidBrush(kBg);
+    g_bgBrush = CreateSolidBrush(g_paletteBg);
     g_divPen = CreatePen(PS_SOLID, 1, theme::kDivider);
     g_borderPen = CreatePen(PS_SOLID, 1, theme::kBorder);
     WNDCLASSW wc{};
