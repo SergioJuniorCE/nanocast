@@ -92,8 +92,8 @@ public:
         hwnd_ = nullptr;
         if (hwnd) DestroyWindow(hwnd);
         destroyResources();
-        status_.clear();
-        text_.clear();
+        std::wstring().swap(status_);
+        std::wstring().swap(text_);
         onFinish_ = nullptr;
         onCancel_ = nullptr;
     }

@@ -945,7 +945,7 @@ static void cancelFiles() {
     g_fileGeneration.fetch_add(1);
     g_fileQuery.clear();
     g_filesPending = false;
-    g_files.clear();
+    std::vector<filesearch::Hit>().swap(g_files);
 }
 
 static void cancelCalendar() {
@@ -994,6 +994,9 @@ static void hide() {
     clearMenuSnapshot();
     std::vector<notes::Summary>().swap(g_noteRows);
     g_noteCache.clear();
+    std::vector<Row>().swap(g_rows);  // an Emoji screen leaves room for 1906 rows
+    std::unordered_map<std::wstring, std::wstring>().swap(g_fileDescCache);
+    std::vector<sync::StatusRow>().swap(g_syncRows);
     if (!g_snippetKeyHook) {  // without keyword expansion, snippets are only needed while the screen is open
         std::vector<snippets::Snippet>().swap(g_snippets);
         std::vector<snippets::KeywordMatcher::Keyword>().swap(g_snippetKeywords.keywords);
@@ -1004,6 +1007,7 @@ static void hide() {
 
 static void enterScreen(const Screen* screen) {
     g_formField = -1;
+    std::vector<Row>().swap(g_rows);  // the previous screen's largest result list should not set the next one's size
     quickai::reset(g_quickAI);
     if (screen != &kFilesScreen) {
         cancelFiles();
@@ -2580,7 +2584,7 @@ static void filesCompute(const std::wstring& trimmed, const match::SearchText&, 
     g_fileGeneration.fetch_add(1);
     g_fileQuery = trimmed;
     if (!filesearch::wantsSearch(trimmed)) {
-        g_files.clear();
+        std::vector<filesearch::Hit>().swap(g_files);
         g_filesPending = false;
         return;
     }

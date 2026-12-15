@@ -1154,12 +1154,12 @@ public:
     void close() {
         host.stop();
         started = loading = failed = false;
-        error.clear();
+        std::wstring().swap(error);
         view = RenderView{};
-        display.clear();
-        lastSearch.clear();
+        std::vector<int>().swap(display);
+        std::wstring().swap(lastSearch);
         sentSearch = false;
-        extensionDir.clear();
+        std::wstring().swap(extensionDir);
     }
 
     bool start(const std::wstring& helperExe, const std::wstring& extensionDirArg, const std::wstring& commandName,
