@@ -43,6 +43,7 @@
 #include "dictionary.h"
 #include "dictation.h"
 #include "dictationsource.h"
+#include "dictationworker.h"
 #include "dictationui.h"
 #include "hotkey.h"
 #include "listview.h"
@@ -4528,10 +4529,14 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 
-int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     if (quitRequested()) {
         quitRunningInstance();
         return 0;
+    }
+    if (cmdLine) {
+        while (*cmdLine == L' ' || *cmdLine == L'\t') ++cmdLine;
+        if (wcscmp(cmdLine, L"--dictation-helper") == 0) return dictationworker::runHelper();
     }
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"TinycastWin.SingleInstance");
     bool alreadyRunning = GetLastError() == ERROR_ALREADY_EXISTS;
