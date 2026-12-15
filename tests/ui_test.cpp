@@ -1,7 +1,7 @@
 #undef NDEBUG
 #include <cassert>
 #include <cstdio>
-#include "../src/ui.h"
+#include "../tinygui/ui.h"
 
 using K = std::vector<std::wstring>;
 

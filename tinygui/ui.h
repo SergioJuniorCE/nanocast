@@ -2,6 +2,7 @@
 // segments, framed fields, keycap hotkey fields, dark combo boxes and list items. Every control stays a
 // standard Win32 control, so Tab order, mnemonics and screen-reader names and states are unchanged.
 // Nothing here allocates while idle: canvases and fonts live only for the paint that needs them.
+// TinyGUI header: part of Tinycast, licensed under the GNU AGPL-3.0 (see LICENSE).
 #pragma once
 #include <windows.h>
 #include <commctrl.h>

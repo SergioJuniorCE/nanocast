@@ -1,5 +1,6 @@
 // Shared dark palette, fonts and small drawing pieces (icon tiles, keycaps) for the
 // palette and secondary windows. Drawing uses the stock DC brush and pen, so it creates no GDI objects.
+// TinyGUI header: part of Tinycast, licensed under the GNU AGPL-3.0 (see LICENSE).
 #pragma once
 #include <windows.h>
 #pragma comment(lib, "user32")

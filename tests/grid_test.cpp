@@ -1,7 +1,7 @@
 #undef NDEBUG
 #include <cassert>
 #include <cstdio>
-#include "../src/gridview.h"
+#include "../tinygui/gridview.h"
 
 using namespace gridview;
 

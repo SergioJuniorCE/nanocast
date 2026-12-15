@@ -17,6 +17,7 @@
 //   sections   a header slot of kHeader (28) above each grid section, as in the list; the first tile row
 //              starts right under it, and a header after a tile row follows that row's gap
 //   empty      the palette's existing empty panel (kEmpty 112, glyph and hint from emptyState())
+// TinyGUI header: part of Tinycast, licensed under the GNU AGPL-3.0 (see LICENSE).
 #pragma once
 #include <windows.h>
 #include <algorithm>
