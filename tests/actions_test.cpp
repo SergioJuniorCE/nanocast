@@ -55,6 +55,12 @@ int main() {
     assert(plain(itemsFor(Kind::Clip, false, false, true)[2].label) == L"Unpin");
 
     // An app's available shell verbs decide which two entries exist; store apps have neither.
+
+    // The owner-drawn menu shows and answers the '&' letter; "&&" is a literal ampersand.
+    assert(theme::mnemonic(L"Open &file location") == L'F');
+    assert(theme::mnemonic(L"Copy && &paste") == L'P');
+    assert(theme::mnemonic(L"Copy && paste") == 0);
+    assert(theme::mnemonic(L"No key") == 0);
     assert(itemsFor(Kind::App).size() == 4);
     assert(itemsFor(Kind::App, true, true).size() == 6);
 

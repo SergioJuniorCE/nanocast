@@ -3,6 +3,8 @@
 #pragma once
 #include <windows.h>
 #include <cwctype>
+#pragma comment(lib, "user32")
+#pragma comment(lib, "gdi32")
 
 namespace theme {
 

@@ -4387,6 +4387,20 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (delta) scrollList(delta > 0 ? -kScrollRows : kScrollRows);
         return 0;
     }
+    case WM_MEASUREITEM: {  // the Ctrl+K menus' owner-drawn items (theme::appendItem)
+        auto* item = (MEASUREITEMSTRUCT*)l;
+        if (item->CtlType != ODT_MENU || !item->itemData) break;
+        theme::measureItem(item, g_subFont, g_dpi);
+        return TRUE;
+    }
+    case WM_DRAWITEM: {
+        auto* item = (DRAWITEMSTRUCT*)l;
+        if (item->CtlType != ODT_MENU || !item->itemData) break;
+        theme::drawItem(item, g_subFont, g_smallFont, g_dpi);
+        return TRUE;
+    }
+    case WM_MENUCHAR:
+        return theme::menuChar((HMENU)l, LOWORD(w));
     case WM_DPICHANGED:
         applyDpi(HIWORD(w));
         return 0;
