@@ -1,57 +1,163 @@
-# tinycast-win
+<div align="center">
 
-An unofficial, low-memory Windows port of [Tinycast](https://github.com/abue-ammar/tinycast), the native macOS launcher.
-Not affiliated with or endorsed by the Tinycast project.
+<img src="docs/icon.png" width="96" alt="Tinycast for Windows">
 
-Plain C++ on Win32 + GDI: no framework, no runtime, a ~170 KB exe that idles at about 5 MB private memory.
+# Tinycast for Windows
 
-## Status
+**A native, low-memory launcher for Windows 10/11 — Raycast's workflow with a plain C++ Win32 + GDI core.**
 
-Early. Works today:
+[![Windows 10 | 11 x64](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078D4?logo=windows11&logoColor=white)](#install)
+[![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)](#build-from-source)
+[![Win32 + GDI](https://img.shields.io/badge/Win32%20%2B%20GDI-no%20runtime-2b2b2b)](#how-it-stays-small)
+[![Idle memory](https://img.shields.io/badge/idle-~5%20MB%20private-3fb950)](#how-it-stays-small)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
+[![Release](https://img.shields.io/badge/release-v0.1.1-brightgreen)](https://github.com/SergioJuniorCE/tinycast-win/releases/tag/v0.1.1)
 
-- Alt+Space palette (falls back to Ctrl+Alt+Space if taken)
-- Every installed app, Win32 and Store, with icons
-- Tinycast's fuzzy matcher (`LauncherMatch`), ported line by line
+</div>
 
-Next: usage-based ranking, start at login, calculator, clipboard history, snippets, window management.
+<p align="center">
+  <img src="docs/screenshot-palette.png" width="680" alt="Tinycast palette searching for settings with blurred desktop behind it">
+</p>
 
-## Build
+Tinycast for Windows is an independent, unofficial Windows port of [Tinycast](https://github.com/abue-ammar/tinycast), the native macOS launcher. It follows upstream's behavior and ports its pure logic, with the interface rewritten in Win32 + GDI. The goal is simple: the speed and workflow of Raycast, at a fraction of the memory.
 
-Needs Visual Studio 2022 with the C++ workload.
+| | |
+|---|---|
+| **~5 MB** private memory at idle | **~9.5 MB** with the palette open and icons loaded |
+| **2.7 MB** main executable | **No** Electron, no .NET, no JS runtime in the launcher process |
+| **46** built-in C++ test programs | **AGPL-3.0**, same license as Tinycast |
 
-```
-build.bat
-build\tinycast.exe
-```
+## Highlights
 
-`build.bat` runs the matcher tests, then builds the app. Quit from the tray icon.
+### Launcher and search
 
-## Install and releases
+- **Alt+Space** opens the palette (falls back to Ctrl+Alt+Space if another app holds it; remap it in settings).
+- Every installed app, Win32 and Store, with real icons, usage-based ranking, aliases, favorites, per-command hotkeys and custom app deeplinks.
+- Tinycast's fuzzy matcher ported line by line (`LauncherMatch`): camel-case humps, alignment scoring and a medium-sensitivity filter.
+- **Calculator** inline: arithmetic, units, dates and durations, time zones, and currency conversion with ECB daily reference rates.
+- **Use "…" with…** fallback rows under results: Ask Quick AI, Search Snippets, Search Files, and argument quicklinks.
 
-Each `v*` tag publishes a portable zip and a per-user MSI (`tinycast-<tag>-x64.msi`), both with a
-`.sha256` checksum. The MSI installs to `%LOCALAPPDATA%\Programs\Tinycast` without elevation and
-removes the app's "start at login" registry value on uninstall. Tinycast installed from the MSI updates
-through the release MSI; portable copies keep updating themselves from the zip. A rolling prerelease
-tagged `nightly` is rebuilt from `main` when there are new commits; the updater ignores prereleases,
-so stable installs never receive daily builds.
+### Built-in tools
 
-### First winget submission
+- **Clipboard History** — text, images, files and pins, with privacy-flag support and pasted straight into the previous app. Long text is stored as encrypted blobs on disk; only a short preview stays in memory.
+- **Snippets** — `snippets.ini` with placeholders (`{clipboard}`, `{date}`, `{time}`, `{uuid}`, `{cursor}`…), optional keyword expansion in other apps that skips password fields.
+- **Notes** — floating RichEdit window with Markdown styled in place, formatting and find bars, saved as `%APPDATA%\Tinycast\notes\*.md`.
+- **Emoji picker**, **Dictionary** (WordNet 3.1, memory-mapped only while open), **Calendar** (My Schedule and Join Next Meeting), **File search** (Windows Search index), **Menu search** (UI Automation walk of the front app's menu bar).
 
-The initial manifests live in `installer/winget/`. Before submitting, replace `PackageVersion`,
-`InstallerUrl` and `InstallerSha256` in those files with the values from the latest release's
-`tinycast-<tag>-x64.msi` and `.sha256`, then run:
+### Raycast-style interface
+
+- Dark acrylic backdrop (`[Appearance] blur=1` by default, opaque fallback where transparency is off or high contrast is on), denser 38 px rows, section headers and rounded selection.
+- Logo, search hint, `Quick AI  Tab` cue, a footer whose action label follows the selected row (`Open Application`, `Copy Answer`…), and keycaps for per-command hotkeys.
+- **Ctrl+K action popover** with the item's name, icons, groups, divider lines, keycaps and a "Search for actions…" box.
+- Two-panel **calculator answer card**, empty/loading states, and a home screen with Favorites, Recent and Suggestions.
+
+### Window management and system
+
+- Snap windows to halves, quarters and thirds; maximize, center, reasonable size, next/previous display, restore.
+- **Window layouts** saved and restored across displays, and **Rooms**: saved sets of windows with Auto, Focus, Stack, Columns, Grid, Custom and As Arranged layouts, plus switching, tidy and restore on quit or next launch.
+- Window switcher with Alt+Tab rules, close/minimize actions, and system commands: lock, sleep, hibernate, shut down, restart, sign out, empty Recycle Bin, show desktop, volume, mute, dark mode, display off.
+
+### Automation and extensibility
+
+- **Raycast extensions** via an on-demand `tinycast-ext.exe` helper (quickjs-ng, one process per command): List, Detail (Markdown), Form (with multi-line `TextArea`), Grid (tiles with 2D arrow keys, images, emoji icons), ActionPanel, navigation, toast, clipboard, LocalStorage, stored preferences, `fetch`, timers, PNG/JPEG icons.
+- **Quicklinks** (`{query}`, `{clipboard}`, `{date}` placeholders), **custom commands** (`!` captures stdout/stderr into the palette), and a `scripts` folder.
+- **Deeplinks** (`tinycast://commands/...`, `open?query=`, `apps/...`), app uninstall from Ctrl+K, and `.rayconfig` import (quicklinks, snippets, aliases, hotkeys, clipboard).
+- **Backup / export** in upstream's `.tinycast` format, with automatic snapshots before a restore, and **Sync** through OneDrive/Dropbox-style folders with per-machine files and deletion tombstones.
+
+### AI, optional and local-first
+
+Each is off by default and behind its own switch:
+
+| Feature | Enable with | What it does |
+|---|---|---|
+| **Quick AI / AI chat** | `[AI] enabled=1` | OpenAI-compatible or Anthropic streaming over WinHTTP; keys encrypted with Windows DPAPI; chat window, tool calling with MCP tools approved per call |
+| **Quick actions** | `[QuickActions] enabled=1` | Fix Grammar, Rewrite, Translate, Summarize through AI; case changes locally; Replace/Copy result panel |
+| **MCP** | `[MCP] enabled=1` | stdio and Streamable HTTP MCP client (`mcp.json`); servers start only when needed |
+| **Dictation** | `[Dictation] enabled=1` | Windows speech recognition in a `--dictation-helper` child process; floating indicator; text pasted into the previous app |
+| **Camera** | `[Camera] enabled=1` | Media Foundation preview; full-resolution photo to clipboard and `Pictures\Tinycast` |
+
+<p align="center">
+  <img src="docs/screenshot-actions.png" width="520" alt="Ctrl+K action popover over the palette">
+  <img src="docs/screenshot-calculator.png" width="520" alt="Two-panel calculator answer card">
+</p>
+
+## Install
+
+Requires **Windows 10 or 11, x64**. Grab the latest release from the [Releases page](https://github.com/SergioJuniorCE/tinycast-win/releases):
+
+| Download | Notes |
+|---|---|
+| [`tinycast-v0.1.1-x64.msi`](https://github.com/SergioJuniorCE/tinycast-win/releases/download/v0.1.1/tinycast-v0.1.1-x64.msi) | **Recommended.** Per-user install to `%LOCALAPPDATA%\Programs\Tinycast`, no elevation. Adds Start Menu entry and cleans up its "start at login" value on uninstall. |
+| [`tinycast-v0.1.1-x64.zip`](https://github.com/SergioJuniorCE/tinycast-win/releases/download/v0.1.1/tinycast-v0.1.1-x64.zip) | Portable. Extract anywhere writable and run `tinycast.exe`. |
+
+Each asset has a matching `.sha256` file. Tinycast lives in the tray: left-click opens the palette, right-click opens its menu (Reload settings, Check for Updates, Open settings.ini, Start at login, Quit). A rolling `nightly` prerelease is rebuilt from `main`; stable installs never receive prereleases.
+
+**Updates.** Pick **Check for Updates** in the tray or the palette at any time. To check automatically, set `checkUpdates=1` in `[General]`: Tinycast checks GitHub Releases at startup and at most twice a day (opt-in, off by default). MSI installs update through the release MSI; portable copies swap themselves from the zip and the new version starts next time.
+
+### winget
+
+Manifests live in `installer/winget/` for the package ID `SergioJuniorCE.Tinycast`. The first submission has not been sent yet. To do it, put the latest release's `PackageVersion`, `InstallerUrl` and `InstallerSha256` for `tinycast-<tag>-x64.msi` into those files and run:
 
 ```
 wingetcreate submit installer/winget/
 ```
 
-After the package is accepted into winget-pkgs, add a `WINGET_TOKEN` repository secret (a GitHub
-token with `public_repo` scope). Future release tags then run `wingetcreate update --submit`; without
-the secret the release workflow skips that step with a notice.
+Once accepted, add a `WINGET_TOKEN` repository secret (a GitHub token with `public_repo` scope); later release tags then run `wingetcreate update --submit` automatically.
 
-## License
+## Configuration
 
-AGPL-3.0, as a derived work of Tinycast.
+Everything lives in `%APPDATA%\Tinycast\`. On first run Tinycast writes a commented `settings.ini` template; edit it from the tray (**Open settings.ini**) or use the **Tinycast Settings** window (General, Hotkeys, Features, AI, Advanced), which preserves comments and unknown keys. **Reload settings** applies changes without restarting.
 
-The dictionary data (`dictionary.bin`) is a subset of WordNet 3.1, Copyright 2006 by Princeton
-University, distributed under the WordNet license (see `res/WORDNET-LICENSE.txt`).
+| Section | Keys | Purpose |
+|---|---|---|
+| `[General]` | `hotkey`, `clipboardHotkey`, `uninstallKey`, `clipboardHistory`, `snippetKeywords`, `confirmSystemCommands`, `checkUpdates`, `windowGap`, `syncEnabled`, `syncFolder` | Launcher hotkeys, clipboard, updates, sync and behavior |
+| `[Appearance]` | `blur` | Acrylic backdrop behind the palette (`1` default, `0` opaque) |
+| `[Calculator]` | `currency` | ECB currency conversion (off with `0`) |
+| `[Extensions]` `[QuickActions]` `[Camera]` `[MCP]` `[Dictation]` | `enabled` (plus `language` for dictation, `tools.<server>=1` for MCP) | Optional features, each off by default |
+| `[AI]` | `enabled`, `provider`, `model`, `baseUrl` | AI provider (keys are stored separately, encrypted with DPAPI) |
+| `[Hotkeys]` `[Aliases]` `[Favorites]` | `hotkey=target`, `alias=target`, `1=App` | Global hotkeys, short names, empty-search order |
+| `[Quicklinks]` `[Commands]` `[Fallbacks]` `[WindowSizes]` | `Name=value` | Links, custom commands/scripts, fallback rows, saved window sizes |
+
+`mcp.json` (Claude Desktop's `mcpServers` format) configures MCP servers, and `snippets.ini` holds snippets.
+
+## How it stays small
+
+Memory is the reason this project exists, so the roadmap sets rules every feature follows:
+
+1. **Idle budget:** at most **8 MB private** with every daily-driver feature enabled (measured today: about 5 MB).
+2. **Nothing heavy stays resident.** Extension JavaScript runs in a throwaway helper process; `dictionary.bin` is memory-mapped only while Define Word is open; `msftedit.dll` loads only while Notes is open; images decode only for the visible view.
+3. **Use what Windows already has:** Windows Search for files, DPAPI for keys, UI Automation for menu search, `shell:AppsFolder` for apps, Media Foundation for the camera, SAPI for dictation.
+4. **Icons, decoded images, COM/WIC libraries, heap blocks, and temporary buffers are released when the palette hides**, so a long session does not grow.
+5. **Long clipboard text** lives in encrypted blobs on disk with only a ~256-character preview in memory.
+6. **Your data stays on your machine.** The network is used only when a feature needs it (currency rates, AI, updates, dictation, sync to your own folder) and optional features stay off until you turn them on.
+
+## Build from source
+
+Needs **Visual Studio 2022** with the *Desktop development with C++* workload. No package manager, UI toolkit, or SDK downloads are required beyond the vendored QuickJS-ng sources in `third_party/quickjs`.
+
+```cmd
+build.bat
+build\tinycast.exe
+```
+
+`build.bat` compiles the extension helper and `tinycast.exe`, then builds and runs all 46 assert-based test programs under `tests/`. It also generates `build\dictionary.bin` once from pinned WordNet 3.1 files (downloaded to `%TEMP%` and SHA-256 verified; see `res\make-dictionary.ps1`). Quit the app from its tray icon.
+
+```
+src/          one header per feature (pure logic + small Win32 layer), main.cpp is the palette
+tests/        an assert-based test program for each feature, run by build.bat
+res/          icons, manifests, generator scripts (icon, emoji table, dictionary, version.h)
+installer/    WiX per-user MSI (installer/Tinycast.wxs, build-msi.ps1) + winget manifests
+third_party/  quickjs-ng (MIT), used only by tinycast-ext.exe
+docs/         README screenshots
+.github/      release.yml (v* tags → zip + MSI + checksums) and daily.yml (nightly prerelease)
+ROADMAP.md    feature parity matrix, rules and what remains
+```
+
+## Credits and license
+
+Tinycast for Windows is an independent fork, **not affiliated with or endorsed by the Tinycast project**. It is licensed under **AGPL-3.0**, the same license as [Tinycast](https://github.com/abue-ammar/tinycast), because features and logic are ported from it.
+
+- Upstream: [abue-ammar/tinycast](https://github.com/abue-ammar/tinycast) — architecture, models and pure logic ports; [Raycast](https://www.raycast.com) for the API and interface this follows.
+- [QuickJS-ng](https://github.com/quickjs-ng/quickjs) (MIT) — JavaScript runtime for the extension helper.
+- WordNet 3.1, © Princeton University — dictionary data under the [WordNet license](res/WORDNET-LICENSE.txt).
+- European Central Bank — daily reference currency rates.
