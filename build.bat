@@ -101,6 +101,8 @@ cl %FLAGS% /Fe:build\mcp_test.exe tests\mcp_test.cpp || exit /b 1
 build\mcp_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\dictation_test.exe tests\dictation_test.cpp || exit /b 1
 build\dictation_test.exe || exit /b 1
+cl %FLAGS% /Fe:build\icon_test.exe tests\icon_test.cpp || exit /b 1
+build\icon_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\ui_test.exe tests\ui_test.cpp || exit /b 1
 build\ui_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\gridtile_test.exe tests\gridtile_test.cpp || exit /b 1
