@@ -1,4 +1,4 @@
-﻿// Minimal React + @raycast/api shim evaluated by nanocast-ext.exe inside QuickJS.
+// Minimal React + @raycast/api shim evaluated by nanocast-ext.exe inside QuickJS.
 // AGPL-3.0, as Tinycast. Renders function components to the JSON tree extensions.h maps to rows.
 #pragma once
 
@@ -2074,8 +2074,8 @@ inline const char* extensionRuntimeJs() {
     existsSync(pathValue) {
       return native.fileExists ? Boolean(native.fileExists(String(pathValue))) : false;
     },
-    unlinkSync() { throw new Error("fs.unlinkSync is not supported in Tinycast extensions."); },
-    writeFileSync() { throw new Error("fs.writeFileSync is not supported in Tinycast extensions."); },
+    unlinkSync() { throw new Error("fs.unlinkSync is not supported in NanoCast extensions."); },
+    writeFileSync() { throw new Error("fs.writeFileSync is not supported in NanoCast extensions."); },
     statSync(pathValue) {
       if (native.fileExists && native.fileExists(String(pathValue))) {
         return { isFile: () => true, isDirectory: () => false, isSymbolicLink: () => false, size: 0, mtimeMs: 0 };
@@ -2086,14 +2086,14 @@ inline const char* extensionRuntimeJs() {
   };
   fsModule.promises = {
     readFile: async (pathValue, options) => fsModule.readFileSync(pathValue, options),
-    access: async () => { throw new Error("EACCES: fs.promises.access is not supported in Tinycast extensions."); },
+    access: async () => { throw new Error("EACCES: fs.promises.access is not supported in NanoCast extensions."); },
   };
   fsModule.default = fsModule;
 
   // ---- child_process stubs (native app launching is not supported) ----
 
   function unsupportedChildProcess() {
-    return new Error("child_process is not supported in Tinycast extensions.");
+    return new Error("child_process is not supported in NanoCast extensions.");
   }
   function childProcessExecFile(command, args, options, callback) {
     if (typeof args === "function") { callback = args; args = []; options = {}; }
@@ -2510,9 +2510,9 @@ inline const char* extensionRuntimeJs() {
       });
     };
   }
-  Action.ShowInFinder = unsupportedAction("Show in Finder", "Show in Finder is not available in Tinycast extensions.");
-  Action.ToggleQuickLook = unsupportedAction("Quick Look", "Quick Look is not available in Tinycast extensions.");
-  Action.OpenWith = unsupportedAction("Open With...", "Open With is not available in Tinycast extensions.");
+  Action.ShowInFinder = unsupportedAction("Show in Finder", "Show in Finder is not available in NanoCast extensions.");
+  Action.ToggleQuickLook = unsupportedAction("Quick Look", "Quick Look is not available in NanoCast extensions.");
+  Action.OpenWith = unsupportedAction("Open With...", "Open With is not available in NanoCast extensions.");
 
   ActionPanel.Item = Action;
 
@@ -2649,10 +2649,10 @@ inline const char* extensionRuntimeJs() {
         await LocalStorage.setItem(this._key, JSON.stringify(record));
       }
       async authorizationRequest() {
-        throw new Error("OAuth sign-in is not supported in Tinycast extensions yet.");
+        throw new Error("OAuth sign-in is not supported in NanoCast extensions yet.");
       }
       async authorize() {
-        throw new Error("OAuth sign-in is not supported in Tinycast extensions yet.");
+        throw new Error("OAuth sign-in is not supported in NanoCast extensions yet.");
       }
     },
   };
@@ -2754,7 +2754,7 @@ inline const char* extensionRuntimeJs() {
 
   const AI = {
     Model: new Proxy({}, { get: (_target, key) => (typeof key === "string" ? key : undefined) }),
-    ask: () => Promise.reject(new Error("AI is not available in Tinycast extensions.")),
+    ask: () => Promise.reject(new Error("AI is not available in NanoCast extensions.")),
   };
 
   function confirmAlert(options) {
@@ -2796,7 +2796,7 @@ inline const char* extensionRuntimeJs() {
     Alert,
     confirmAlert,
     getApplications: () => Promise.resolve([]),
-    getDefaultApplication: () => Promise.reject(new Error("getDefaultApplication is not supported in Tinycast extensions.")),
+    getDefaultApplication: () => Promise.reject(new Error("getDefaultApplication is not supported in NanoCast extensions.")),
     ActionPanelItem: Action,
     ActionPanelSection: ActionPanel.Section,
     CopyToClipboardAction: Action.CopyToClipboard,
@@ -2911,7 +2911,7 @@ inline const char* extensionRuntimeJs() {
     platform: "win32",
     version: "v20.0.0",
     versions: { node: "20.0.0" },
-    argv: ["tinycast-ext", "index.js"],
+    argv: ["nanocast-ext", "index.js"],
     cwd: () => config.environment.supportPath || ".",
     nextTick: (fn, ...args) => { queueMicrotask(() => { try { fn(...args); } catch (error) { fail(error); } }); },
   };
