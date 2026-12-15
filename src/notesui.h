@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <string>
 #include <vector>
+#include "idletrim.h"
 #include "notes.h"
 #include "theme.h"
 #include "ui.h"
@@ -1116,6 +1117,7 @@ inline void closeRequested() {
     HWND h = g->hwnd;
     DestroyWindow(h);
     unregisterIfClosed();
+    idletrim::release();
 }
 
 inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -1270,7 +1272,7 @@ inline bool ensureWindow() {
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         wc.hbrBackground = state->bgBrush;
         wc.lpszClassName = kWindowClass;
-        wc.hIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE);
+        wc.hIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED);
         wc.hIconSm = wc.hIcon;
         if (!RegisterClassExW(&wc)) {
             DeleteObject(state->bgBrush);

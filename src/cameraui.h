@@ -20,6 +20,7 @@
 #include <vector>
 #include "camera.h"
 #include "clipimage.h"
+#include "idletrim.h"
 #include "theme.h"
 #include "ui.h"
 #pragma comment(lib, "mf")
@@ -545,6 +546,7 @@ inline void closeRequested() {
     if (!g || !g->hwnd) return;
     DestroyWindow(g->hwnd);
     unregisterIfClosed();
+    idletrim::release();
 }
 
 inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -664,6 +666,7 @@ inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (device) device->Release();
         st->devices.clear();
         if (st->mfStarted) MFShutdown();
+        CoFreeUnusedLibrariesEx(0, 0);
         if (st->back) DeleteObject(st->back);
         if (st->font) DeleteObject(st->font);
         if (st->bg) DeleteObject(st->bg);
@@ -733,7 +736,7 @@ inline void open() {
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         wc.hbrBackground = st->bg;
         wc.lpszClassName = kWindowClass;
-        wc.hIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE);
+        wc.hIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED);
         wc.hIconSm = wc.hIcon;
         if (!RegisterClassExW(&wc)) {
             cleanupFailedOpen(st);

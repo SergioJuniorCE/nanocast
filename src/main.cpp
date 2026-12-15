@@ -49,6 +49,7 @@
 #include "hotkey.h"
 #include "gridview.h"
 #include "gridtile.h"
+#include "idletrim.h"
 #include "listview.h"
 #include "listeditorsui.h"
 #include "match.h"
@@ -596,6 +597,7 @@ static std::vector<App>* indexApps() {
         }
         folder->Release();
     }
+    CoFreeUnusedLibrariesEx(0, 0);
     CoUninitialize();
     return apps;
 }
@@ -649,7 +651,10 @@ static void iconWorker() {
             delete ready;
         }
     }
-    if (com) CoUninitialize();
+    if (com) {
+        CoFreeUnusedLibrariesEx(0, 0);
+        CoUninitialize();
+    }
 }
 
 static void enqueueIcon(const std::wstring& key, const std::wstring& parsingName, bool isFile) {
@@ -1062,7 +1067,7 @@ static void cancelFiles() {
     g_fileGeneration.fetch_add(1);
     g_fileQuery.clear();
     g_filesPending = false;
-    g_files.clear();
+    std::vector<filesearch::Hit>().swap(g_files);
 }
 
 static void cancelCalendar() {
@@ -1103,7 +1108,7 @@ static void hide() {
     cancelCalendar();
     quickai::reset(g_quickAI);
     clearFileIcons();
-    clearExtensionIcons();
+    clearIcons();  // reload on the next open; app and extension icons must not outlive the palette
     unloadDictionary();
     clearMcp();
     ShowWindow(g_wnd, SW_HIDE);
@@ -1115,16 +1120,22 @@ static void hide() {
     clearMenuSnapshot();
     std::vector<notes::Summary>().swap(g_noteRows);
     g_noteCache.clear();
+    std::vector<Row>().swap(g_rows);  // an Emoji screen leaves room for 1906 rows
+    std::unordered_map<std::wstring, std::wstring>().swap(g_fileDescCache);
+    std::vector<sync::StatusRow>().swap(g_syncRows);
     if (!g_snippetKeyHook) {  // without keyword expansion, snippets are only needed while the screen is open
         std::vector<snippets::Snippet>().swap(g_snippets);
         std::vector<snippets::KeywordMatcher::Keyword>().swap(g_snippetKeywords.keywords);
         g_snippetsDirty = true;
     }
+    CoFreeUnusedLibrariesEx(0, 0);  // WIC and shell handlers stay loaded while their COM objects are cached
+    idletrim::release();
 }
 
 static void enterScreen(const Screen* screen) {
     stopFormEdit();
     g_formField = -1;
+    std::vector<Row>().swap(g_rows);  // the previous screen's largest result list should not set the next one's size
     quickai::reset(g_quickAI);
     if (screen != &kFilesScreen) {
         cancelFiles();
@@ -1398,9 +1409,10 @@ static void captureClipboard() {
     if (imageIsPng) {
         if (!clipimage::pngSize(image.data(), image.size(), width, height)) return;
         png = std::move(image);
-    } else if (!clipimage::dibToPng(image.data(), image.size(), png, width, height)) {
-        return;
     } else {
+        bool converted = clipimage::dibToPng(image.data(), image.size(), png, width, height);
+        CoFreeUnusedLibrariesEx(0, 0);  // WIC ran on the UI apartment, which stays initialized for the process
+        if (!converted) return;
         std::vector<BYTE>().swap(image);  // drop the raw DIB before hashing and writing the PNG
     }
     if (png.empty() || png.size() > clip::kMaxImageBytes) return;
@@ -2700,7 +2712,7 @@ static void filesCompute(const std::wstring& trimmed, const match::SearchText&, 
     g_fileGeneration.fetch_add(1);
     g_fileQuery = trimmed;
     if (!filesearch::wantsSearch(trimmed)) {
-        g_files.clear();
+        std::vector<filesearch::Hit>().swap(g_files);
         g_filesPending = false;
         return;
     }

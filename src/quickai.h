@@ -35,9 +35,9 @@ inline void cancel(State& state) {
 
 inline void reset(State& state) {
     cancel(state);
-    state.question.clear();
-    state.answer.clear();
-    state.error.clear();
+    std::wstring().swap(state.question);
+    std::wstring().swap(state.answer);
+    std::wstring().swap(state.error);
     state.hasResult = false;
 }
 

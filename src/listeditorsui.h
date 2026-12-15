@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <string>
 #include <vector>
+#include "idletrim.h"
 #include "listeditors.h"
 #include "quicklinks.h"
 #include "theme.h"
@@ -463,6 +464,7 @@ inline void closeWindow() {
         UnregisterClassW(kWindowClass, GetModuleHandleW(nullptr));
         g_classRegistered = false;
     }
+    idletrim::release();
 }
 
 inline LRESULT CALLBACK msgHook(int code, WPARAM w, LPARAM l) {
@@ -628,7 +630,7 @@ inline bool ensureWindow(HWND owner, listeditors::Tab tab) {
         wc.hInstance = inst;
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         wc.lpszClassName = kWindowClass;
-        wc.hIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE);
+        wc.hIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED);
         wc.hIconSm = wc.hIcon;
         if (!RegisterClassExW(&wc)) {
             delete st;

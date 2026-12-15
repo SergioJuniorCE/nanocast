@@ -18,6 +18,7 @@
 #include <vector>
 #include "ai.h"
 #include "aichat.h"
+#include "idletrim.h"
 #include "mcp.h"
 #include "theme.h"
 #include "ui.h"
@@ -975,6 +976,7 @@ inline void closeRequested() {
     HWND h = g->hwnd;
     DestroyWindow(h);
     unregisterIfClosed();
+    idletrim::release();
 }
 
 inline void unregisterIfClosed() {
@@ -1263,7 +1265,7 @@ inline bool ensureWindow() {
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         wc.hbrBackground = state->bgBrush;
         wc.lpszClassName = kChatClass;
-        wc.hIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE);
+        wc.hIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED);
         wc.hIconSm = wc.hIcon;
         if (!RegisterClassExW(&wc)) {
             FreeLibrary(state->richLib);
