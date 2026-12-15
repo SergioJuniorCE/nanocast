@@ -161,7 +161,7 @@ ROADMAP.md    feature parity matrix, rules and what remains
 
 ### Headless UI renders
 
-`nanocast.exe` can paint the palette offscreen into a PNG and dump its layout as JSON, with no window, tray icon, or hotkeys — it skips the single-instance mutex, so it works while NanoCast is already running:
+`nanocast.exe` on `main` can paint the palette offscreen into a PNG and dump its layout as JSON, with no window, tray icon, or hotkeys — it skips the single-instance mutex, so it works while NanoCast is already running. (This landed after v0.2.0 and ships in the next release.)
 
 ```cmd
 nanocast.exe --list-scenes
