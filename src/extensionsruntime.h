@@ -24,6 +24,7 @@ inline const char* extensionRuntimeJs() {
   let nextNodeId = 1;
   let nextTimerId = 1;
   const timers = new Map();
+  let formValues = {};
 
   function errorText(error) {
     if (error && typeof error === "object") {
@@ -334,6 +335,24 @@ inline const char* extensionRuntimeJs() {
       out.push({ type: "#text", text: String(inst.text) });
       return;
     }
+    if (inst.type.startsWith("Form.")) {
+      const fieldId = inst.props.id !== undefined ? String(inst.props.id)
+        : inst.props.title !== undefined ? String(inst.props.title) : "";
+      if (inst.type === "Form.Checkbox") {
+        formValues[fieldId] = inst.props.value !== undefined ? Boolean(inst.props.value)
+          : Boolean(inst.props.defaultValue);
+      } else if (inst.type === "Form.Dropdown" || inst.type === "Form.TextField" || inst.type === "Form.TextArea") {
+        if (inst.type !== "Form.Dropdown.Item") {
+          let value = inst.props.value !== undefined ? inst.props.value : inst.props.defaultValue;
+          if (value === undefined && inst.type === "Form.Dropdown") {
+            const item = inst.children.find((child) => child.kind === "host" && child.type === "Form.Dropdown.Item");
+            if (item) value = item.props.value !== undefined ? item.props.value : item.props.title;
+          }
+          if (value === undefined) value = "";
+          formValues[fieldId] = value;
+        }
+      }
+    }
     const props = {};
     const node = { id: inst.id, type: inst.type, props, children: [] };
     if (inst.type === "List" && typeof inst.props.onSearchTextChange === "function")
@@ -375,6 +394,7 @@ inline const char* extensionRuntimeJs() {
   function serializeTree() {
     handlers = new Map();
     searchFn = null;
+    formValues = {};
     const roots = [];
     serializeInto(rootInstance, roots);
     const screens = roots.length ? [{ id: 0, type: "__screen", props: { active: true }, children: roots }] : [];
@@ -502,6 +522,28 @@ inline const char* extensionRuntimeJs() {
   Detail.Metadata.TagList.Item = Section("Detail.Metadata.TagList.Tag");
   Detail.Metadata.Separator = function Separator() {
     return createElement("Detail.Metadata.Separator", {});
+  };
+
+  function Form(props) {
+    return createElement("Form", omit(props, ["children", "actions"]),
+      slot("actions", props.actions),
+      props.children);
+  }
+  function FormField(type) {
+    return function FormFieldComponent(props) {
+      return createElement(type, Object.assign({}, props));
+    };
+  }
+  Form.TextField = FormField("Form.TextField");
+  Form.TextArea = FormField("Form.TextArea");
+  Form.Checkbox = FormField("Form.Checkbox");
+  Form.Dropdown = FormField("Form.Dropdown");
+  Form.Dropdown.Item = FormField("Form.Dropdown.Item");
+  Form.Separator = function FormSeparator() {
+    return createElement("Form.Separator", {});
+  };
+  Form.Description = function FormDescription(props) {
+    return createElement("Form.Description", Object.assign({}, props));
   };
 
   function ActionPanel(props) {
@@ -694,6 +736,20 @@ inline const char* extensionRuntimeJs() {
     });
   };
 
+  Action.SubmitForm = function SubmitForm(props) {
+    const action = async () => {
+      if (typeof props.onSubmit === "function") await props.onSubmit(Object.assign({}, formValues));
+    };
+    return createElement(Action, {
+      title: props.title === undefined ? "Submit" : props.title,
+      icon: props.icon,
+      shortcut: props.shortcut,
+      style: props.style,
+      autoFocus: props.autoFocus,
+      onAction: action,
+    });
+  };
+
   ActionPanel.Item = Action;
 
   function showToast(optionsOrStyle, title, message) {
@@ -778,6 +834,7 @@ inline const char* extensionRuntimeJs() {
   const raycastApi = {
     List,
     Detail,
+    Form,
     ActionPanel,
     Action,
     Toast,

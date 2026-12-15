@@ -450,6 +450,7 @@ static std::wstring g_pendingLink;  // an app deeplink waiting for the first app
 static std::vector<extensions::Command> g_extCommands;
 static std::vector<match::SearchText> g_extCommandText;
 static extensions::Session g_ext;
+static int g_formField = -1;  // Form field currently edited in the search box, -1 when none
 static std::wstring g_extensionsDir, g_extensionDataDir;
 static std::wstring g_updateCheckPath, g_updateDir, g_updateNotified;
 static std::atomic_bool g_updateBusy{false};
@@ -798,6 +799,7 @@ static bool loadDictionary() {
 }
 
 static void hide() {
+    g_formField = -1;
     g_ext.close();
     cancelFiles();
     cancelCalendar();
@@ -820,6 +822,7 @@ static void hide() {
 }
 
 static void enterScreen(const Screen* screen) {
+    g_formField = -1;
     quickai::reset(g_quickAI);
     if (screen != &kFilesScreen) {
         cancelFiles();
@@ -2579,12 +2582,59 @@ static void extensionDescribe(const Row& row, RowView& view) {
     }
 }
 
+static void stopFormEdit() {
+    if (g_formField < 0) return;
+    g_formField = -1;
+    g_switchingScreen = true;
+    SetWindowTextW(g_edit, L"");
+    g_switchingScreen = false;
+}
+
+static void beginFormEdit(int fieldIndex) {
+    if (fieldIndex < 0 || fieldIndex >= (int)g_ext.view.fields.size()) return;
+    g_formField = fieldIndex;
+    const std::wstring& value = g_ext.view.fields[(size_t)fieldIndex].value;
+    g_switchingScreen = true;
+    SetWindowTextW(g_edit, value.c_str());
+    g_switchingScreen = false;
+    SendMessageW(g_edit, EM_SETSEL, (WPARAM)value.size(), (LPARAM)value.size());
+    SetFocus(g_edit);
+}
+
 static void extensionActivate(const Row& row, bool) {
     if (row.kind != Row::Kind::Extension || row.index < 0 || row.index >= (int)g_ext.view.rows.size()) return;
     const extensions::RowItem& item = g_ext.view.rows[(size_t)row.index];
     if (item.header) return;
     if (!item.linkUrl.empty()) {
         ShellExecuteW(nullptr, L"open", item.linkUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    if (g_ext.view.kind == extensions::RenderView::Kind::Form && item.formField >= 0 &&
+        item.formField < (int)g_ext.view.fields.size()) {
+        const extensions::FormField& field = g_ext.view.fields[(size_t)item.formField];
+        if (field.type == L"checkbox") {
+            if (!field.handler.empty())
+                g_ext.host.send(extensions::requestAction(field.handler, field.value == L"true" ? "[false]" : "[true]"));
+            return;
+        }
+        if (field.type == L"dropdown") {
+            if (field.options.empty() || field.handler.empty()) return;
+            std::vector<extensions::Action> choices;
+            for (const auto& option : field.options) {
+                extensions::Action choice;
+                choice.title = option.title;
+                choices.push_back(std::move(choice));
+            }
+            POINT at{S(kWidth) - S(kPad), rowTop(g_sel)};
+            ClientToScreen(g_wnd, &at);
+            int chosen = extensions::showActionMenu(g_wnd, at, choices);
+            if (chosen >= 0 && chosen < (int)field.options.size()) {
+                std::string arg = "[" + extensions::jsonQuote(raycastimport::toUtf8(field.options[(size_t)chosen].value)) + "]";
+                g_ext.host.send(extensions::requestAction(field.handler, arg));
+            }
+            return;
+        }
+        beginFormEdit(item.formField);
         return;
     }
     const extensions::Action* action = extensions::primaryAction(item.actions);
@@ -2890,6 +2940,19 @@ static bool uninstallSelectedApp(HWND edit) {
 }
 
 static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
+    if (m == WM_KEYDOWN && g_formField >= 0) {
+        if (w == VK_RETURN) {
+            stopFormEdit();
+            const extensions::Action* action = extensions::primaryAction(g_ext.view.formActions);
+            if (action && !action->handler.empty()) g_ext.host.send(extensions::requestAction(action->handler));
+            return 0;
+        }
+        if (w == VK_ESCAPE) {
+            stopFormEdit();
+            return 0;
+        }
+        return DefSubclassProc(h, m, w, l);
+    }
     if ((m == WM_KEYDOWN || m == WM_SYSKEYDOWN) && g_uninstallKey.vk && w == g_uninstallKey.vk && uninstallSelectedApp(h))
         return 0;  // SYSKEYDOWN carries Alt combinations
     if (m == WM_KEYDOWN) {
@@ -3979,7 +4042,19 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (LOWORD(w) == WA_INACTIVE) hide();
         return 0;
     case WM_COMMAND:
-        if (HIWORD(w) == EN_CHANGE && !g_switchingScreen) refilter();
+        if (HIWORD(w) == EN_CHANGE && !g_switchingScreen) {
+            if (g_formField >= 0 && g_formField < (int)g_ext.view.fields.size() && !g_screens.empty() &&
+                g_screens.back() == &kExtensionScreen) {
+                wchar_t buf[1024];
+                GetWindowTextW(g_edit, buf, 1024);
+                const extensions::FormField& field = g_ext.view.fields[(size_t)g_formField];
+                if (!field.handler.empty())
+                    g_ext.host.send(extensions::requestAction(
+                        field.handler, "[" + extensions::jsonQuote(raycastimport::toUtf8(std::wstring(buf))) + "]"));
+                return 0;
+            }
+            refilter();
+        }
         if (LOWORD(w) == 2) DestroyWindow(h);  // tray "Quit"
         if (LOWORD(w) == 3) setStartAtLogin(!startsAtLogin());
         if (LOWORD(w) == 4) ShellExecuteW(nullptr, L"open", g_settingsPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -4131,10 +4206,21 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         delete raw;
         if (!parsed) return 0;
         switch (event.type) {
-        case extensions::Event::Type::Render:
+        case extensions::Event::Type::Render: {
+            int prevSel = g_sel;
+            bool keepForm = g_formField >= 0 && g_ext.view.kind == extensions::RenderView::Kind::Form;
             g_ext.onRender(event.tree);
+            if (g_ext.view.kind != extensions::RenderView::Kind::Form ||
+                g_formField >= (int)g_ext.view.fields.size())
+                g_formField = -1;
             if (IsWindowVisible(h) && !g_screens.empty() && g_screens.back() == &kExtensionScreen) refilter();
+            if (keepForm && g_ext.view.kind == extensions::RenderView::Kind::Form && g_sel != prevSel && g_sel == 0 &&
+                prevSel < (int)g_rows.size()) {
+                g_sel = prevSel;
+                layout();
+            }
             break;
+        }
         case extensions::Event::Type::Toast:
             if (!event.title.empty() || !event.message.empty())
                 trayBalloon(event.title.empty() ? L"Extension" : event.title, event.message);
@@ -4162,6 +4248,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             break;
         case extensions::Event::Type::Done:
             g_ext.close();
+            g_formField = -1;
             break;
         case extensions::Event::Type::Log:
         case extensions::Event::Type::Unknown:

@@ -464,6 +464,56 @@ int main() {
         RemoveDirectoryW(support.c_str());
     }
 
+    // Form: fields, change handlers and submit action collecting values.
+    {
+        std::wstring support = testSupportDir();
+        Child child;
+        assert(child.start(commandForExt(L"tests\\fixtures\\raycast-api", L"form", support)));
+        Event event;
+        child.readEvent(event);
+        assert(event.type == Event::Type::Render);
+        RenderView view = mapTree(event.tree);
+        assert(view.valid && view.kind == RenderView::Kind::Form);
+        assert(view.fields.size() == 4);
+        assert(view.fields[0].type == L"textfield" && view.fields[0].title == L"Name" && view.fields[0].value == L"start");
+        assert(!view.fields[0].handler.empty());
+        assert(view.fields[1].type == L"textarea" && view.fields[1].title == L"Bio");
+        assert(view.fields[2].type == L"checkbox" && view.fields[2].value == L"false");
+        assert(view.fields[3].type == L"dropdown" && view.fields[3].value == L"red");
+        assert(view.fields[3].options.size() == 2 && view.fields[3].options[1].value == L"blue" &&
+               view.fields[3].options[1].title == L"Blue");
+        assert(view.formActions.size() == 1 && view.formActions[0].title == L"Save");
+        assert(view.rows.size() == 5);
+        assert(view.rows[0].formField == 0 && view.rows[3].formField == 3);
+        assert(view.rows[4].title == L"Save");
+
+        assert(child.send(requestAction(view.fields[0].handler, "[\"Alice\"]")));
+        child.readEvent(event);
+        assert(event.type == Event::Type::Render);
+        view = mapTree(event.tree);
+        assert(view.fields[0].value == L"Alice" && view.rows[0].subtitle == L"Alice");
+
+        assert(child.send(requestAction(view.fields[2].handler, "[true]")));
+        child.readEvent(event);
+        assert(event.type == Event::Type::Render);
+        view = mapTree(event.tree);
+        assert(view.fields[2].value == L"true" && view.rows[2].subtitle == L"[x]");
+
+        assert(child.send(requestAction(view.fields[3].handler, "[\"blue\"]")));
+        child.readEvent(event);
+        assert(event.type == Event::Type::Render);
+        view = mapTree(event.tree);
+        assert(view.fields[3].value == L"blue" && view.rows[3].subtitle == L"Blue");
+
+        assert(child.send(requestAction(view.formActions[0].handler)));
+        child.readEvent(event);
+        assert(event.type == Event::Type::Toast);
+        assert(event.title == L"Saved");
+        assert(event.message == L"{\"name\":\"Alice\",\"bio\":\"\",\"agree\":true,\"color\":\"blue\"}");
+        child.close();
+        RemoveDirectoryW(support.c_str());
+    }
+
     std::puts("extensions host tests passed");
     return 0;
 }

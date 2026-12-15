@@ -315,6 +315,17 @@ struct RowItem {
     int formField = -1;
 };
 
+struct FormOption {
+    std::wstring title, value;
+};
+
+struct FormField {
+    std::wstring id, type, title, placeholder, error;
+    std::wstring value;  // text value, checkbox as "true"/"false", or dropdown value
+    std::vector<FormOption> options;
+    std::string handler;
+};
+
 struct RenderView {
     enum class Kind { List, Detail, Form, Grid };
     Kind kind = Kind::List;
@@ -326,6 +337,9 @@ struct RenderView {
     std::vector<MarkdownLine> markdown;
     std::vector<MetadataItem> metadata;
     std::vector<Action> detailActions;
+    std::vector<FormField> fields;
+    std::vector<Action> formActions;
+    bool canGoBack = false;
 };
 
 inline std::wstring nodeText(const raycastimport::Json* value) {
@@ -560,6 +574,49 @@ inline void mapListItem(const raycastimport::Json& node, const std::vector<Actio
     out.push_back(std::move(item));
 }
 
+inline void mapGridItem(const raycastimport::Json& node, const std::vector<Action>& listActions,
+                        std::vector<RowItem>& out, const std::wstring& extensionDir) {
+    RowItem item;
+    item.title = nodeText(nodeProp(node, "title"));
+    item.subtitle = nodeText(nodeProp(node, "subtitle"));
+    mapIcon(nodeProp(node, "content"), extensionDir, item);
+    if (item.iconPath.empty() && item.iconText.empty()) mapIcon(nodeProp(node, "icon"), extensionDir, item);
+    if (const auto* accessories = nodeProp(node, "accessories")) item.detail = accessoryText(*accessories);
+    if (const auto* keywords = nodeProp(node, "keywords"); keywords && keywords->type == raycastimport::Json::Type::Array)
+        for (const auto& entry : keywords->array)
+            if (entry.type == raycastimport::Json::Type::String) item.keywords.push_back(raycastimport::toWide(entry.string));
+    if (const auto* actions = nodeProp(node, "actions")) collectActions(*actions, item.actions);
+    if (item.actions.empty()) item.actions = listActions;
+    out.push_back(std::move(item));
+}
+
+inline void mapGridChild(const raycastimport::Json& node, const std::vector<Action>& listActions,
+                         std::vector<RowItem>& out, const std::wstring& extensionDir) {
+    if (node.type != raycastimport::Json::Type::Object) return;
+    const auto* type = node.get("type");
+    if (!type || type->type != raycastimport::Json::Type::String) return;
+    if (type->string == "Grid.Section") {
+        std::wstring title = nodeText(nodeProp(node, "title"));
+        if (!title.empty()) {
+            RowItem header;
+            header.header = true;
+            header.title = title;
+            out.push_back(std::move(header));
+        }
+        if (const auto* children = node.get("children"); children && children->type == raycastimport::Json::Type::Array)
+            for (const auto& child : children->array) mapGridChild(child, listActions, out, extensionDir);
+        return;
+    }
+    if (type->string == "Grid.Item") {
+        mapGridItem(node, listActions, out, extensionDir);
+        return;
+    }
+    if (type->string == "__fragment") {
+        if (const auto* children = node.get("children"); children && children->type == raycastimport::Json::Type::Array)
+            for (const auto& child : children->array) mapGridChild(child, listActions, out, extensionDir);
+    }
+}
+
 inline void mapListChild(const raycastimport::Json& node, const std::vector<Action>& listActions,
                          std::vector<RowItem>& out, const std::wstring& extensionDir = L"") {
     if (node.type != raycastimport::Json::Type::Object) return;
@@ -651,6 +708,12 @@ inline RenderView mapTree(const raycastimport::Json& tree, const std::wstring& e
     const auto* rootType = root->get("type");
     if (!rootType || rootType->type != raycastimport::Json::Type::String) return view;
     view.valid = true;
+    if (const auto* screenProps = active->get("props");
+        screenProps && screenProps->type == raycastimport::Json::Type::Object) {
+        const auto* canGoBack = screenProps->get("canGoBack");
+        if (canGoBack && canGoBack->type == raycastimport::Json::Type::Bool && canGoBack->boolean)
+            view.canGoBack = true;
+    }
     const auto* props = root->get("props");
     const auto* rootProps = props && props->type == raycastimport::Json::Type::Object ? props : nullptr;
     if (rootType->string == "List") {
@@ -667,6 +730,121 @@ inline RenderView mapTree(const raycastimport::Json& tree, const std::wstring& e
             listChildren && listChildren->type == raycastimport::Json::Type::Array)
             for (const auto& child : listChildren->array)
                 mapListChild(child, view.listActions, view.rows, extensionDir);
+        return view;
+    }
+    if (rootType->string == "Grid") {
+        view.kind = RenderView::Kind::Grid;
+        if (rootProps) {
+            const auto* filter = rootProps->get("filtering");
+            if (filter && filter->type == raycastimport::Json::Type::Bool && !filter->boolean) view.searchable = true;
+            const auto* search = rootProps->get("onSearchTextChange");
+            view.searchHandler = handlerId(search);
+            if (!view.searchHandler.empty() || (search && search->type == raycastimport::Json::Type::String))
+                view.searchable = true;
+            if (const auto* actions = rootProps->get("actions")) collectActions(*actions, view.listActions);
+        }
+        if (const auto* gridChildren = root->get("children");
+            gridChildren && gridChildren->type == raycastimport::Json::Type::Array)
+            for (const auto& child : gridChildren->array)
+                mapGridChild(child, view.listActions, view.rows, extensionDir);
+        return view;
+    }
+    if (rootType->string == "Form") {
+        view.kind = RenderView::Kind::Form;
+        if (rootProps) {
+            if (const auto* actions = rootProps->get("actions")) collectActions(*actions, view.formActions);
+        }
+        auto addField = [&](const raycastimport::Json& node, const std::wstring& kindName) {
+            FormField field;
+            field.type = kindName;
+            field.id = nodeText(nodeProp(node, "id"));
+            field.title = nodeText(nodeProp(node, "title"));
+            if (field.id.empty()) field.id = field.title;
+            if (field.title.empty()) field.title = field.id;
+            field.placeholder = nodeText(nodeProp(node, "placeholder"));
+            field.error = nodeText(nodeProp(node, "error"));
+            field.handler = handlerId(nodeProp(node, "onChange"));
+            const auto* value = nodeProp(node, "value");
+            const auto* defaultValue = nodeProp(node, "defaultValue");
+            if (kindName == L"checkbox") {
+                bool on = false;
+                if (value && value->type == raycastimport::Json::Type::Bool) on = value->boolean;
+                else if (value && value->type == raycastimport::Json::Type::String) on = raycastimport::toWide(value->string) == L"true";
+                else if (defaultValue && defaultValue->type == raycastimport::Json::Type::Bool) on = defaultValue->boolean;
+                field.value = on ? L"true" : L"false";
+            } else {
+                if (value) field.value = nodeText(value);
+                else if (defaultValue) field.value = nodeText(defaultValue);
+            }
+            if (kindName == L"dropdown") {
+                if (const auto* children = node.get("children");
+                    children && children->type == raycastimport::Json::Type::Array) {
+                    for (const auto& child : children->array) {
+                        if (child.type != raycastimport::Json::Type::Object) continue;
+                        const auto* childType = child.get("type");
+                        if (!childType || childType->type != raycastimport::Json::Type::String ||
+                            childType->string != "Form.Dropdown.Item")
+                            continue;
+                        FormOption option;
+                        option.title = nodeText(nodeProp(child, "title"));
+                        option.value = nodeText(nodeProp(child, "value"));
+                        if (option.value.empty()) option.value = option.title;
+                        if (option.title.empty()) option.title = option.value;
+                        field.options.push_back(std::move(option));
+                    }
+                }
+                if (field.value.empty() && !field.options.empty()) field.value = field.options[0].value;
+            }
+            view.fields.push_back(std::move(field));
+        };
+        auto walkForm = [&](auto&& self, const raycastimport::Json& node) -> void {
+            if (node.type == raycastimport::Json::Type::Array) {
+                for (const auto& entry : node.array) self(self, entry);
+                return;
+            }
+            if (node.type != raycastimport::Json::Type::Object) return;
+            const auto* type = node.get("type");
+            if (!type || type->type != raycastimport::Json::Type::String) return;
+            if (type->string == "Form.TextField") addField(node, L"textfield");
+            else if (type->string == "Form.TextArea") addField(node, L"textarea");
+            else if (type->string == "Form.Checkbox") addField(node, L"checkbox");
+            else if (type->string == "Form.Dropdown") addField(node, L"dropdown");
+            else if (type->string == "Form.Separator") return;
+            if (const auto* children = node.get("children");
+                children && children->type == raycastimport::Json::Type::Array) {
+                const bool dropdown = type->string == "Form.Dropdown";
+                if (!dropdown)
+                    for (const auto& child : children->array) self(self, child);
+            }
+        };
+        if (const auto* formChildren = root->get("children");
+            formChildren && formChildren->type == raycastimport::Json::Type::Array)
+            for (const auto& child : formChildren->array) walkForm(walkForm, child);
+        for (size_t i = 0; i < view.fields.size(); ++i) {
+            const FormField& field = view.fields[i];
+            RowItem row;
+            row.title = field.title;
+            row.formField = (int)i;
+            row.actions = view.formActions;
+            if (field.type == L"checkbox") row.subtitle = field.value == L"true" ? L"[x]" : L"[ ]";
+            else if (field.type == L"dropdown") {
+                for (const auto& option : field.options)
+                    if (option.value == field.value) {
+                        row.subtitle = option.title;
+                        break;
+                    }
+                if (row.subtitle.empty()) row.subtitle = field.value;
+            } else row.subtitle = field.value;
+            if (!field.error.empty()) row.detail = field.error;
+            view.rows.push_back(std::move(row));
+        }
+        for (const auto& action : view.formActions) {
+            RowItem row;
+            row.title = action.title;
+            row.detail = L"Action";
+            row.actions.push_back(action);
+            view.rows.push_back(std::move(row));
+        }
         return view;
     }
     if (rootType->string == "Detail") {
@@ -736,7 +914,7 @@ inline bool itemMatches(const RowItem& item, const std::wstring& queryLower) {
 // Palette-side filtering: keeps section headers only when one of their items matched.
 inline std::vector<int> filteredRows(const RenderView& view, const std::wstring& query) {
     std::vector<int> out;
-    if (view.searchable) {
+    if (view.searchable || view.kind == RenderView::Kind::Detail || view.kind == RenderView::Kind::Form) {
         for (int i = 0; i < (int)view.rows.size(); ++i) out.push_back(i);
         return out;
     }
@@ -774,9 +952,15 @@ inline std::string requestSearch(const std::string& text) {
     return "{\"type\":\"search\",\"text\":" + jsonQuote(text) + "}";
 }
 
-inline std::string requestAction(const std::string& handler) {
-    return "{\"type\":\"action\",\"handler\":" + jsonQuote(handler) + ",\"args\":[]}";
+inline std::string requestAction(const std::string& handler, const std::string& argsJson) {
+    return "{\"type\":\"action\",\"handler\":" + jsonQuote(handler) + ",\"args\":" + argsJson + "}";
 }
+
+inline std::string requestAction(const std::string& handler) {
+    return requestAction(handler, "[]");
+}
+
+inline std::string requestBack() { return "{\"type\":\"back\"}"; }
 
 inline std::string requestStop() { return "{\"type\":\"stop\"}"; }
 
@@ -1012,6 +1196,11 @@ public:
 
     void update(const std::wstring& trimmed) {
         if (!started) return;
+        if (view.kind == RenderView::Kind::Form || view.kind == RenderView::Kind::Detail) {
+            display.clear();
+            for (int i = 0; i < (int)view.rows.size(); ++i) display.push_back(i);
+            return;
+        }
         if (view.searchable) {
             if (!sentSearch || lastSearch != trimmed) {
                 sentSearch = true;

@@ -188,6 +188,8 @@ int main() {
     assert(jsonQuote(std::string("a\x01", 2)) == "\"a\\u0001\"");
     assert(requestSearch("h\xc3\xa9") == "{\"type\":\"search\",\"text\":\"h\xc3\xa9\"}");
     assert(requestAction("3:onAction") == "{\"type\":\"action\",\"handler\":\"3:onAction\",\"args\":[]}");
+    assert(requestAction("3:onAction", "[\"x\"]") ==
+           "{\"type\":\"action\",\"handler\":\"3:onAction\",\"args\":[\"x\"]}");
     assert(requestStop() == "{\"type\":\"stop\"}");
 
     Event event;
