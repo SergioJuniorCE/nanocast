@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 #include "raycastimport.h"
+#include "theme.h"
 
 namespace extensions {
 
@@ -754,15 +755,16 @@ public:
     }
 };
 
-// Native popup for Ctrl+K over a row's actions. Returns the chosen index or -1.
+// Ctrl+K popup over a row's actions, drawn in the palette's style. Returns the chosen index or -1.
 inline int showActionMenu(HWND owner, POINT at, const std::vector<Action>& actions) {
     if (actions.empty()) return -1;
     HMENU menu = CreatePopupMenu();
     if (!menu) return -1;
     for (size_t i = 0; i < actions.size(); ++i) {
         if (actions[i].title.empty()) continue;
-        AppendMenuW(menu, MF_STRING, (UINT_PTR)(i + 1), actions[i].title.c_str());
+        theme::appendItem(menu, (UINT_PTR)(i + 1), actions[i].title.c_str());
     }
+    theme::styleMenu(menu);
     int cmd = (int)TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, at.x, at.y, owner, nullptr);
     DestroyMenu(menu);
     if (cmd < 1 || cmd > (int)actions.size()) return -1;

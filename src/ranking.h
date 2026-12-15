@@ -51,6 +51,19 @@ inline const std::vector<std::wstring>* recentTerms(const Visit& v, double now) 
     return frecency(v.anchor, now) > 1 && now - v.openedAt < kTermWindow ? &v.terms : nullptr;
 }
 
+// Every opened key, most recently opened first, for the empty-query home view.
+inline std::vector<const std::wstring*> mostRecent(const Table& table) {
+    std::vector<std::pair<double, const std::wstring*>> opened;
+    for (const auto& [key, visit] : table)
+        if (visit.openedAt > 0) opened.push_back({visit.openedAt, &key});
+    std::sort(opened.begin(), opened.end(),
+              [](auto& a, auto& b) { return a.first != b.first ? a.first > b.first : *a.second < *b.second; });
+    std::vector<const std::wstring*> keys;
+    keys.reserve(opened.size());
+    for (auto& entry : opened) keys.push_back(entry.second);
+    return keys;
+}
+
 // One line per entry: anchor, openedAt, key, then its terms, tab-separated. Unreadable lines are dropped.
 inline Table load(const std::wstring& path, double now) {
     Table table;

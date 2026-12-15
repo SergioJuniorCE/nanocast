@@ -94,6 +94,7 @@ struct Row {
     enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji, File, Snippet, Layout, Menu, Calendar, Note, Dictionary, ExtensionCommand, Extension, QuickAI, Mcp, Sync, WindowSize, ScriptOutput } kind;
     int index;
     std::wstring argument;  // quicklink argument typed after its name
+    const wchar_t* section = nullptr;  // overrides the kind's section header, as the home view's Recent does
 };
 
 struct RowView {
@@ -128,9 +129,9 @@ constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2, WM_FILES_DONE
                WM_SYNC_DONE = WM_APP + 15, WM_ICON_READY = WM_APP + 16, WM_CURRENCY_DONE = WM_APP + 17,
                WM_SYNC_WAKE = WM_APP + 18, WM_SCRIPT_DONE = WM_APP + 19;
 constexpr ULONG_PTR kLinkCopyData = 0x544C4E4B;  // "TLNK"
-constexpr int kWidth = 680, kBar = 60, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24, kHeader = 26, kFooter = 38,
-              kMaxAppRows = 50;
-constexpr int kScrollRows = 3;
+constexpr int kWidth = 680, kBar = 60, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24, kHeader = 28, kFooter = 40,
+              kEmpty = 112, kMaxAppRows = 50;  // kEmpty: the "No results" panel's height
+constexpr int kScrollRows = 3, kHomeRecent = 5, kHomeSuggestions = 4;
 constexpr COLORREF kBg = theme::kBg, kSel = theme::kSel, kText = theme::kText, kSub = theme::kSub;
 
 static void appsCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
@@ -179,14 +180,14 @@ static void quickAIDescribe(const Row&, RowView&);
 static void quickAIActivate(const Row&, bool);
 static void startQuickAI(const std::wstring& question);
 
-static const Screen kAppsScreen{L"Search for apps and commands...", appsCompute, appsDescribe, appsActivate};
-static const Screen kClipboardScreen{L"Search clipboard...", clipboardCompute, clipboardDescribe, clipboardActivate};
-static const Screen kFilesScreen{L"Search files...", filesCompute, filesDescribe, filesActivate};
-static const Screen kMenuScreen{L"Search menu items...", menuCompute, menuDescribe, menuActivate};
-static const Screen kCalendarScreen{L"Search calendar...", calendarCompute, calendarDescribe, calendarActivate};
-static const Screen kWindowScreen{L"Search windows...", windowCompute, windowDescribe, windowActivate};
-static const Screen kSaveLayoutScreen{L"Name this layout...", saveLayoutCompute, saveLayoutDescribe, saveLayoutActivate};
-static const Screen kLayoutsScreen{L"Search layouts...", layoutsCompute, layoutsDescribe, layoutsActivate};
+static const Screen kAppsScreen{L"Search for apps and commands\u2026", appsCompute, appsDescribe, appsActivate};
+static const Screen kClipboardScreen{L"Search clipboard\u2026", clipboardCompute, clipboardDescribe, clipboardActivate};
+static const Screen kFilesScreen{L"Search files\u2026", filesCompute, filesDescribe, filesActivate};
+static const Screen kMenuScreen{L"Search menu items\u2026", menuCompute, menuDescribe, menuActivate};
+static const Screen kCalendarScreen{L"Search calendar\u2026", calendarCompute, calendarDescribe, calendarActivate};
+static const Screen kWindowScreen{L"Search windows\u2026", windowCompute, windowDescribe, windowActivate};
+static const Screen kSaveLayoutScreen{L"Name this layout\u2026", saveLayoutCompute, saveLayoutDescribe, saveLayoutActivate};
+static const Screen kLayoutsScreen{L"Search layouts\u2026", layoutsCompute, layoutsDescribe, layoutsActivate};
 static void snippetsCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
 static void snippetsDescribe(const Row&, RowView&);
 static void snippetsActivate(const Row&, bool);
@@ -201,23 +202,23 @@ static void startSyncPass(bool push, bool manual);
 static void scriptCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
 static void scriptDescribe(const Row&, RowView&);
 static void scriptActivate(const Row&, bool);
-static const Screen kEmojiScreen{L"Search emoji...", emojiCompute, emojiDescribe, emojiActivate};
-static const Screen kSnippetsScreen{L"Search snippets...", snippetsCompute, snippetsDescribe, snippetsActivate};
-static const Screen kNotesScreen{L"Search notes...", notesCompute, notesDescribe, notesActivate};
-static const Screen kQuickAIScreen{L"Ask AI...", quickAICompute, quickAIDescribe, quickAIActivate};
+static const Screen kEmojiScreen{L"Search emoji…", emojiCompute, emojiDescribe, emojiActivate};
+static const Screen kSnippetsScreen{L"Search snippets…", snippetsCompute, snippetsDescribe, snippetsActivate};
+static const Screen kNotesScreen{L"Search notes…", notesCompute, notesDescribe, notesActivate};
+static const Screen kQuickAIScreen{L"Ask AI…", quickAICompute, quickAIDescribe, quickAIActivate};
 static void dictionaryCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
 static void dictionaryDescribe(const Row&, RowView&);
 static void dictionaryActivate(const Row&, bool);
-static const Screen kDictionaryScreen{L"Define a word...", dictionaryCompute, dictionaryDescribe, dictionaryActivate};
-static const Screen kExtensionScreen{L"Search...", extensionCompute, extensionDescribe, extensionActivate};
+static const Screen kDictionaryScreen{L"Define a word\u2026", dictionaryCompute, dictionaryDescribe, dictionaryActivate};
+static const Screen kExtensionScreen{L"Search\u2026", extensionCompute, extensionDescribe, extensionActivate};
 static void runQuickAction(quickactions::Id id);
 static void mcpCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
 static void mcpDescribe(const Row&, RowView&);
 static void mcpActivate(const Row&, bool);
 static void clearMcp();
-static const Screen kMcpScreen{L"Search MCP...", mcpCompute, mcpDescribe, mcpActivate};
-static const Screen kSyncScreen{L"Sync", syncCompute, syncDescribe, syncActivate};
-static const Screen kScriptOutputScreen{L"Search script output...", scriptCompute, scriptDescribe, scriptActivate};
+static const Screen kMcpScreen{L"Search MCP…", mcpCompute, mcpDescribe, mcpActivate};
+static const Screen kSyncScreen{L"Sync status", syncCompute, syncDescribe, syncActivate};
+static const Screen kScriptOutputScreen{L"Search script output…", scriptCompute, scriptDescribe, scriptActivate};
 
 static HWND g_wnd, g_edit;
 static std::vector<App> g_apps;
@@ -385,11 +386,12 @@ constexpr UINT_PTR kSaveTimer = 1, kRetryTimer = 2, kFilesTimer = 3, kClipRestor
                    kUpdateTimer = 6, kLayoutTimer = 7, kQuickTimer = 8, kSyncTimer = 9, kSyncWatchTimer = 10,
                    kSyncPushTimer = 11;
 constexpr UINT kSyncFolderDebounceMs = 1500;
-static int g_sel, g_scroll;
+static int g_sel, g_scroll, g_hover = -1;  // g_hover: the row under the mouse, -1 when none
+static bool g_trackingMouse, g_filesPending;  // g_filesPending: a file query is debouncing or running
 static UINT g_dpi;
-static HFONT g_barFont, g_rowFont, g_subFont, g_smallFont;
-static HBRUSH g_bgBrush, g_selBrush, g_keyBrush;
-static HPEN g_divPen, g_keyPen, g_borderPen;
+static HFONT g_barFont, g_rowFont, g_subFont, g_smallFont, g_iconFont, g_keyIconFont, g_emptyIconFont;
+static HBRUSH g_bgBrush;
+static HPEN g_divPen, g_borderPen;
 static bool g_drawBorder;
 static HDC g_backDc, g_iconDc;
 static HBITMAP g_backBmp;
@@ -728,8 +730,9 @@ static void releaseBackBuffer() {
     }
 }
 
-static const wchar_t* groupLabel(Row::Kind kind) {
-    switch (kind) {
+static const wchar_t* groupLabel(const Row& row) {
+    if (row.section) return row.section;
+    switch (row.kind) {
     case Row::Kind::App: return L"Applications";
     case Row::Kind::Command:
     case Row::Kind::Custom:
@@ -757,7 +760,7 @@ static const wchar_t* groupLabel(Row::Kind kind) {
 }
 
 static bool sameGroup(int a, int b) {
-    return lstrcmpW(groupLabel(g_rows[(size_t)a].kind), groupLabel(g_rows[(size_t)b].kind)) == 0;
+    return lstrcmpW(groupLabel(g_rows[(size_t)a]), groupLabel(g_rows[(size_t)b])) == 0;
 }
 
 // Writes the visible header/row slots and the total content height; returns the slot count.
@@ -805,6 +808,8 @@ static void layout() {
         int content = 0;
         makeSlots(slots, 0, content);
         height += S(kPad) * 2 + content;
+    } else if (!g_screens.empty()) {
+        height += S(kEmpty);  // room to say why the list is empty rather than collapsing to the bar
     }
     if (width != g_winWidth || height != g_winHeight) {
         g_winWidth = width;
@@ -817,12 +822,15 @@ static void layout() {
 static void applyDpi(UINT dpi) {
     if (dpi == g_dpi) return;
     g_dpi = dpi;
-    for (HFONT f : {g_barFont, g_rowFont, g_subFont, g_smallFont})
+    for (HFONT f : {g_barFont, g_rowFont, g_subFont, g_smallFont, g_iconFont, g_keyIconFont, g_emptyIconFont})
         if (f) DeleteObject(f);
     g_barFont = theme::font(S(19), true);
     g_rowFont = theme::font(S(16));
     g_subFont = theme::font(S(14));
     g_smallFont = theme::font(S(12));
+    g_iconFont = theme::iconFont(S(15));
+    g_keyIconFont = theme::iconFont(S(11));
+    g_emptyIconFont = theme::iconFont(S(28));
     SendMessageW(g_edit, WM_SETFONT, (WPARAM)g_barFont, FALSE);
     HDC dc = GetDC(g_edit);
     HGDIOBJ old = SelectObject(dc, g_barFont);
@@ -831,7 +839,7 @@ static void applyDpi(UINT dpi) {
     SelectObject(dc, old);
     ReleaseDC(g_edit, dc);
     g_editHeight = tm.tmHeight;
-    MoveWindow(g_edit, S(22), (S(kBar) - g_editHeight) / 2, S(kWidth) - S(44), g_editHeight, TRUE);
+    MoveWindow(g_edit, S(20), (S(kBar) - g_editHeight) / 2, S(kWidth) - S(40), g_editHeight, TRUE);
     g_winWidth = g_winHeight = 0;
     releaseBackBuffer();
     clearIcons();
@@ -850,10 +858,11 @@ static void refilter() {
     g_query = query.units;
     g_rows.clear();
     g_sel = 0;
+    g_hover = -1;
     g_scroll = 0;
     g_screens.back()->compute(trimmed, query, g_rows);
     listview::groupBySection(g_rows, [](const Row& a, const Row& b) {
-        return lstrcmpW(groupLabel(a.kind), groupLabel(b.kind)) == 0;
+        return lstrcmpW(groupLabel(a), groupLabel(b)) == 0;
     });
     layout();
 }
@@ -862,6 +871,7 @@ static void cancelFiles() {
     if (g_wnd) KillTimer(g_wnd, kFilesTimer);
     g_fileGeneration.fetch_add(1);
     g_fileQuery.clear();
+    g_filesPending = false;
     g_files.clear();
 }
 
@@ -1568,11 +1578,11 @@ static void quickAIDescribe(const Row& row, RowView& view) {
     view.title.clear();
     view.detail.clear();
     view.icon = nullptr;
-    view.lead = L">";
+    view.lead = nullptr;
     if (row.kind != Row::Kind::QuickAI) return;
     switch (row.index) {
     case 0:
-        view.title = g_quickAI.answer.empty() ? L"Thinking..." : singleLine(g_quickAI.answer);
+        view.title = g_quickAI.answer.empty() ? L"Thinking\u2026" : singleLine(g_quickAI.answer);
         view.sub = singleLine(g_quickAI.question);
         view.detail = L"Streaming";
         break;
@@ -1773,9 +1783,26 @@ static void appsCompute(const std::wstring& trimmed, const match::SearchText& qu
             if (userlists::matches(g_windowSizes[i], target)) return Row{Row::Kind::WindowSize, i};
         return std::nullopt;
     };
-    if (query.units.empty()) {
-        for (auto& target : g_favorites)
-            if (auto row = resolveRow(target)) out.push_back(*row);
+    if (query.units.empty()) {  // the home view: favorites, then what was opened lately, then a few places to start
+        auto shown = [&](const Row& row) {
+            return std::any_of(out.begin(), out.end(), [&](const Row& r) { return r.kind == row.kind && r.index == row.index; });
+        };
+        auto add = [&](std::optional<Row> row, const wchar_t* section) {
+            if (!row || shown(*row)) return false;
+            row->section = section;
+            out.push_back(*row);
+            return true;
+        };
+        for (auto& target : g_favorites) add(resolveRow(target), L"Favorites");
+        int recent = 0;
+        for (const std::wstring* id : ranking::mostRecent(g_visits)) {
+            if (recent == kHomeRecent) break;
+            if (add(resolveRow(*id), L"Recent")) ++recent;
+        }
+        int suggested = 0;
+        for (const wchar_t* id : {L"tinycast:clipboard", L"tinycast:files", L"tinycast:window", L"tinycast:quick-ai",
+                                  L"tinycast:emoji", L"tinycast:settings"})
+            if (suggested < kHomeSuggestions && add(resolveRow(id), L"Suggestions")) ++suggested;
         return;
     }
     std::unordered_map<const std::wstring*, match::SearchText> aliases;  // keyed by the address of the entry's id string; the first listed wins
@@ -1879,7 +1906,6 @@ static void appsDescribe(const Row& row, RowView& view) {
             view.detail = L"Copy answer";
             view.sub = g_answerNote;
         }
-        view.lead = L"=";
         break;
     case Row::Kind::Command: {
         const Command& command = kCommands[row.index];
@@ -1908,7 +1934,6 @@ static void appsDescribe(const Row& row, RowView& view) {
             view.title = L"Ask Quick AI";
             view.sub = singleLine(row.argument);
             view.detail = L"Quick AI";
-            view.lead = L">";
         }
         break;
     case Row::Kind::App: {
@@ -2412,7 +2437,7 @@ static void startMenuWalk() {
 static void menuCompute(const std::wstring& trimmed, const match::SearchText& query, std::vector<Row>& out) {
     if (!g_menuReading && !g_menuDone) startMenuWalk();
     if (g_menuReading) {
-        out.push_back({Row::Kind::Menu, -1, L"Reading menu..."});
+        out.push_back({Row::Kind::Menu, -1, L"Reading menu\u2026"});
         return;
     }
     if (!g_menuTarget) {
@@ -2476,10 +2501,11 @@ static void filesCompute(const std::wstring& trimmed, const match::SearchText&, 
     g_fileQuery = trimmed;
     if (!filesearch::wantsSearch(trimmed)) {
         g_files.clear();
+        g_filesPending = false;
         return;
     }
     for (int i = 0; i < (int)g_files.size(); ++i) out.push_back({Row::Kind::File, i});
-    if (g_wnd) SetTimer(g_wnd, kFilesTimer, filesearch::kDebounceMs, nullptr);
+    if (g_wnd) g_filesPending = SetTimer(g_wnd, kFilesTimer, filesearch::kDebounceMs, nullptr) != 0;
 }
 
 static void filesDescribe(const Row& row, RowView& view) {
@@ -2516,7 +2542,7 @@ static void calendarCompute(const std::wstring& trimmed, const match::SearchText
     }
     g_calendarRows.clear();
     if (!g_calendarLoaded) {
-        g_calendarRows.push_back({true, L"Loading calendar...", -1});
+        g_calendarRows.push_back({true, L"Loading calendar\u2026", -1});
         out.push_back({Row::Kind::Calendar, 0});
         return;
     }
@@ -3012,7 +3038,7 @@ static void mcpDescribe(const Row& row, RowView& view) {
     if (!server.enabled) {
         view.detail = L"Disabled";
     } else if (row.index == g_mcpSelected) {
-        if (g_mcpConnecting) view.detail = L"Connecting...";
+        if (g_mcpConnecting) view.detail = L"Connecting\u2026";
         else if (g_mcpClient) view.detail = std::to_wstring(g_mcpTools.size()) + L" tools";
         else if (!g_mcpError.empty()) view.detail = L"Failed: " + g_mcpError;
         else view.detail = L"Stopped";
@@ -3063,6 +3089,7 @@ static void movePage(int delta) {
 
 static void scrollList(int delta) {
     g_scroll = listview::scrollBy(g_scroll, delta, (int)g_rows.size(), kMaxRows);
+    g_hover = -1;  // another row slides under the pointer; the next mouse move finds it
     layout();
 }
 
@@ -3286,6 +3313,125 @@ static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
     return DefSubclassProc(h, m, w, l);
 }
 
+struct Glyph {
+    wchar_t code;
+    COLORREF tint;
+};
+
+// Icon-font glyphs for built-in commands, tinted by area: system blue, power red, windows green, AI purple.
+static Glyph commandGlyph(const std::wstring& id) {
+    using namespace theme;
+    static const wchar_t kSparkle = lstrcmpW(iconFace(), L"Segoe Fluent Icons") == 0 ? 0xF4A5 : 0xE945;  // MDL2 has no sparkle
+    static const struct {
+        const wchar_t* id;
+        Glyph glyph;
+    } kTable[] = {
+        {L"clipboard", {0xE77F, kOrange}}, {L"lock-screen", {0xE72E, kBlue}}, {L"sleep", {0xE708, kBlue}},
+        {L"hibernate", {0xE708, kBlue}}, {L"shut-down", {0xE7E8, kRed}}, {L"restart", {0xE777, kRed}},
+        {L"sign-out", {0xE8D4, kRed}}, {L"empty-recycle-bin", {0xE74D, kRed}}, {L"show-desktop", {0xEC4E, kBlue}},
+        {L"toggle-mute", {0xE74F, kBlue}}, {L"volume-up", {0xE995, kBlue}}, {L"volume-down", {0xE993, kBlue}},
+        {L"toggle-dark-mode", {0xE793, kBlue}}, {L"open-windows-settings", {0xE713, kBlue}},
+        {L"turn-off-display", {0xE7F4, kBlue}}, {L"window-left-half", {0xE90C, kGreen}},
+        {L"window-right-half", {0xE90D, kGreen}}, {L"window-top-half", {0xE737, kGreen}},
+        {L"window-bottom-half", {0xE90E, kGreen}}, {L"window-top-left-quarter", {0xE8A9, kGreen}},
+        {L"window-top-right-quarter", {0xE8A9, kGreen}}, {L"window-bottom-left-quarter", {0xE8A9, kGreen}},
+        {L"window-bottom-right-quarter", {0xE8A9, kGreen}}, {L"window-first-third", {0xE80A, kGreen}},
+        {L"window-center-third", {0xE80A, kGreen}}, {L"window-last-third", {0xE80A, kGreen}},
+        {L"window-maximize", {0xE740, kGreen}}, {L"window-almost-maximize", {0xE922, kGreen}},
+        {L"window-center", {0xE73F, kGreen}}, {L"window-reasonable-size", {0xE923, kGreen}},
+        {L"window-next-display", {0xE7F4, kGreen}}, {L"window-previous-display", {0xE7F4, kGreen}},
+        {L"window-restore", {0xE777, kGreen}}, {L"save-window-layout", {0xE78C, kGreen}},
+        {L"restore-layout", {0xE8A1, kGreen}}, {L"window", {0xE7C4, kGreen}}, {L"emoji", {0xE76E, kPink}},
+        {L"files", {0xE8B7, kTeal}}, {L"menu-search", {0xE700, kBlue}}, {L"snippets", {0xE943, kOrange}},
+        {L"check-updates", {0xE896, kBlue}}, {L"raycast-import", {0xE8B5, kBlue}}, {L"calendar", {0xE787, kRed}},
+        {L"join-next-meeting", {0xE714, kRed}}, {L"notes", {0xE70B, kYellow}}, {L"new-note", {0xE70F, kYellow}},
+        {L"search-notes", {0xE70B, kYellow}}, {L"edit-aliases", {0xE8EC, kGrey}}, {L"edit-quicklinks", {0xE71B, kGrey}},
+        {L"settings", {0xE713, kGrey}}, {L"quick-ai", {kSparkle, kPurple}}, {L"ai-chat", {0xE8BD, kPurple}},
+        {L"set-ai-api-key", {0xE8D7, kPurple}}, {L"define-word", {0xE82D, kTeal}}, {L"mcp", {0xE968, kTeal}},
+        {L"dictation", {0xE720, kPink}}, {L"export-backup", {0xE898, kGrey}}, {L"restore-backup", {0xE896, kGrey}},
+        {L"fix-grammar", {0xE8FB, kPurple}}, {L"rewrite", {0xE70F, kPurple}}, {L"translate", {0xE8C1, kPurple}},
+        {L"summarize", {0xE8E4, kPurple}}, {L"uppercase", {0xE8D2, kOrange}}, {L"lowercase", {0xE8D2, kOrange}},
+        {L"title-case", {0xE8D2, kOrange}}, {L"sentence-case", {0xE8D2, kOrange}}, {L"camera", {0xE722, kPink}},
+        {L"set-sync-folder", {0xE8B7, kTeal}}, {L"sync-now", {0xE895, kTeal}}, {L"sync-status", {0xE895, kTeal}},
+    };
+    std::wstring_view key(id);
+    if (key.starts_with(L"tinycast:")) key.remove_prefix(9);
+    for (const auto& entry : kTable)
+        if (key == entry.id) return entry.glyph;
+    return {0xE756, kGrey};
+}
+
+// The glyph for a row with no bitmap icon; content rows stay neutral so commands stand out.
+static Glyph rowGlyph(const Row& row) {
+    using namespace theme;
+    switch (row.kind) {
+    case Row::Kind::App: return {0xE71D, kGrey};  // shown only until the shell icon arrives
+    case Row::Kind::Command: return commandGlyph(kCommands[row.index].id);
+    case Row::Kind::Custom: return {0xE756, kGrey};
+    case Row::Kind::ExtensionCommand: return {0xEA86, kBlue};
+    case Row::Kind::Answer: return {0xE8EF, kOrange};
+    case Row::Kind::Quicklink: return {0xE71B, kBlue};
+    case Row::Kind::QuickAI: return commandGlyph(L"quick-ai");
+    case Row::Kind::Clip:
+        if (row.index >= 0 && row.index < (int)g_clips.entries.size()) {
+            clip::Kind kind = g_clips.entries[(size_t)row.index].kind;
+            if (kind == clip::Kind::Image) return {0xEB9F, kGrey};
+            if (kind == clip::Kind::Files) return {0xE8A5, kGrey};
+        }
+        return {0xE8E4, kGrey};
+    case Row::Kind::Window: return {0xE737, kGrey};
+    case Row::Kind::Emoji: return {0xE76E, kPink};
+    case Row::Kind::File: return {0xE8A5, kGrey};
+    case Row::Kind::Snippet: return {0xE943, kGrey};
+    case Row::Kind::Layout: return row.index < 0 ? Glyph{0xE78C, kGreen} : Glyph{0xE8A1, kGrey};
+    case Row::Kind::Menu: return row.index < 0 ? Glyph{0xE946, kGrey} : Glyph{0xE700, kGrey};
+    case Row::Kind::Calendar:
+        if (row.index >= 0 && row.index < (int)g_calendarRows.size()) {
+            const CalendarDisplayRow& display = g_calendarRows[(size_t)row.index];
+            if (display.header) return {0xE787, kGrey};
+            if (display.event >= 0 && display.event < (int)g_calendarEvents.size() &&
+                g_calendarEvents[(size_t)display.event].link)
+                return {0xE714, kGrey};
+        }
+        return {0xE823, kGrey};
+    case Row::Kind::Note: return {0xE70B, kGrey};
+    case Row::Kind::Dictionary:
+        return row.index == kDictionaryHint ? Glyph{0xE946, kGrey}
+               : row.index < 0              ? Glyph{0xE721, kGrey}
+                                            : Glyph{0xE82D, kGrey};
+    case Row::Kind::Extension: return row.index < 0 ? Glyph{0xE946, kGrey} : Glyph{0xEA86, kGrey};
+    case Row::Kind::Mcp:
+        return row.index < 0 ? Glyph{0xE946, kGrey} : g_mcpToolsView ? Glyph{0xE90F, kGrey} : Glyph{0xE968, kGrey};
+    case Row::Kind::Sync: return {0xE895, kGrey};
+    }
+    return {0xE756, kGrey};
+}
+
+struct EmptyState {
+    wchar_t glyph;
+    const wchar_t* title;
+    std::wstring hint;
+};
+
+// What an empty list says on each screen: still working, nothing matched, or how to fill it.
+static EmptyState emptyState() {
+    const Screen* screen = g_screens.back();
+    if (screen == &kFilesScreen) {
+        if (g_filesPending) return {0xE721, L"Searching…", L"Looking through indexed files"};
+        if (!filesearch::wantsSearch(g_fileQuery))
+            return {0xE8B7, L"Search files", L"Type at least " + std::to_wstring(filesearch::kMinChars) + L" characters"};
+        return {0xE721, L"No files found", L"Only folders Windows Search indexes are searched"};
+    }
+    if (screen == &kSaveLayoutScreen) return {0xE78C, L"Name this layout", L"Type a name, then press Enter"};
+    if (!g_query.empty()) return {0xE721, L"No results", L"Try a different search"};
+    if (screen == &kClipboardScreen) return {0xE77F, L"Clipboard history is empty", L"Copied text, images and files show up here"};
+    if (screen == &kWindowScreen) return {0xE7C4, L"No other windows", L"Open windows show up here"};
+    if (screen == &kSnippetsScreen) return {0xE943, L"No snippets yet", L"Snippets you add show up here"};
+    if (screen == &kNotesScreen) return {0xE70B, L"No notes yet", L"Create one with New Note"};
+    if (screen == &kLayoutsScreen) return {0xE8A1, L"No saved layouts", L"Save one with Save Window Layout"};
+    return {0xE946, L"Nothing here yet", L""};
+}
+
 static void paint(HDC dc, const RECT& rc) {
     FillRect(dc, &rc, g_bgBrush);
     SetBkMode(dc, TRANSPARENT);
@@ -3316,29 +3462,31 @@ static void paint(HDC dc, const RECT& rc) {
             if (slot.header) {
                 SelectObject(dc, g_smallFont);
                 SetTextColor(dc, kSub);
-                RECT header{S(22), slot.top, rc.right - S(22), slot.top + slot.height};
-                DrawTextW(dc, groupLabel(g_rows[(size_t)slot.row].kind), -1, &header,
+                RECT header{S(20), slot.top, rc.right - S(20), slot.top + slot.height};
+                DrawTextW(dc, groupLabel(g_rows[(size_t)slot.row]), -1, &header,
                           DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
                 continue;
             }
             int row = slot.row, top = slot.top;
-            if (row == g_sel) {
-                HGDIOBJ b = SelectObject(dc, g_selBrush);
-                RoundRect(dc, S(kPad), top, rc.right - S(kPad), top + slot.height, S(16), S(16));
-                SelectObject(dc, b);
-            }
+            if (row == g_sel || row == g_hover)
+                theme::roundRect(dc, {S(kPad), top, rc.right - S(kPad), top + slot.height}, S(16),
+                                 row == g_sel ? kSel : theme::kHover, row == g_sel ? kSel : theme::kHover);
             view.title.clear();
             view.detail.clear();
             view.sub.clear();
             view.icon = nullptr;
             view.lead = nullptr;
             g_screens.back()->describe(g_rows[(size_t)row], view);
-            if (view.lead) {
+            RECT gutter{S(20), top + (slot.height - S(kIcon)) / 2, S(20) + S(kIcon), 0};
+            gutter.bottom = gutter.top + S(kIcon);
+            if (view.lead) {  // an emoji or an extension's own icon text
                 SelectObject(dc, g_rowFont);
-                SetTextColor(dc, kSub);
-                RECT lead{S(20), top, S(56), top + slot.height};
-                DrawTextW(dc, view.lead, -1, &lead, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-            } else if (view.icon && g_iconDc) {
+                SetTextColor(dc, kText);
+                DrawTextW(dc, view.lead, -1, &gutter, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+            } else if (!view.icon || !g_iconDc) {
+                Glyph glyph = rowGlyph(g_rows[(size_t)row]);
+                theme::tile(dc, gutter, glyph.code, glyph.tint, g_iconFont, S(6));
+            } else {
                 BITMAP bm;
                 GetObjectW(view.icon, sizeof bm, &bm);
                 HGDIOBJ old = SelectObject(g_iconDc, view.icon);
@@ -3349,14 +3497,14 @@ static void paint(HDC dc, const RECT& rc) {
             }
             // The detail takes the width it needs, up to half the row, so the title keeps the rest.
             SelectObject(dc, g_subFont);
-            int detailLeft = rc.right - S(22);
+            int detailLeft = rc.right - S(20);
             if (!view.detail.empty()) {
                 SIZE ds{};
                 GetTextExtentPoint32W(dc, view.detail.c_str(), (int)view.detail.size(), &ds);
-                detailLeft = (std::max)(rc.right - S(22) - (int)ds.cx, rc.right / 2);
+                detailLeft = (std::max)(rc.right - S(20) - (int)ds.cx, rc.right / 2);
             }
             RECT name{S(56), top, detailLeft - S(12), top + slot.height};
-            RECT kind{detailLeft, top, rc.right - S(22), top + slot.height};
+            RECT kind{detailLeft, top, rc.right - S(20), top + slot.height};
             SelectObject(dc, g_rowFont);
             SetTextColor(dc, kText);
             if (view.sub.empty()) {
@@ -3391,38 +3539,55 @@ static void paint(HDC dc, const RECT& rc) {
                               (view.detail.find(L'\\') != std::wstring::npos ? DT_PATH_ELLIPSIS : DT_END_ELLIPSIS));
             }
         }
+        if ((int)g_rows.size() > kMaxRows) {  // a thin thumb in the right margin shows where the visible slice sits
+            int trackTop = barBottom + S(kPad), trackH = footerTop - S(kPad) - trackTop;
+            int thumbH = (std::max)(S(24), trackH * kMaxRows / (int)g_rows.size());
+            int thumbTop = trackTop + (trackH - thumbH) * g_scroll / ((int)g_rows.size() - kMaxRows);
+            theme::roundRect(dc, {rc.right - S(6), thumbTop, rc.right - S(2), thumbTop + thumbH}, S(4), theme::kThumb,
+                             theme::kThumb);
+        }
+    } else if (!g_screens.empty()) {
+        EmptyState empty = emptyState();
+        int mid = barBottom + (footerTop - barBottom) / 2;
+        RECT icon{0, mid - S(40), rc.right, mid - S(4)};
+        SelectObject(dc, g_emptyIconFont);
+        SetTextColor(dc, theme::kFaint);
+        DrawTextW(dc, &empty.glyph, 1, &icon, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+        SelectObject(dc, g_rowFont);
+        SetTextColor(dc, kText);
+        RECT title{S(20), mid, rc.right - S(20), mid + S(24)};
+        DrawTextW(dc, empty.title, -1, &title, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+        SelectObject(dc, g_subFont);
+        SetTextColor(dc, kSub);
+        RECT hint{S(20), mid + S(24), rc.right - S(20), mid + S(44)};
+        DrawTextW(dc, empty.hint.c_str(), -1, &hint, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
     }
     SelectObject(dc, g_smallFont);
     SetTextColor(dc, kSub);
-    RECT brand{S(22), footerTop, rc.right / 2, rc.bottom};
+    RECT brand{S(20), footerTop, rc.right / 2, rc.bottom};
     DrawTextW(dc, L"Tinycast", -1, &brand, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
-    auto keycap = [&](int right, const wchar_t* text) {
+    auto keycap = [&](int right, const wchar_t* text, HFONT font) {
+        SelectObject(dc, font);
         SIZE sz{};
         GetTextExtentPoint32W(dc, text, lstrlenW(text), &sz);
-        int bw = sz.cx + S(14), bh = S(20);
+        int bw = (std::max)((int)sz.cx + S(12), S(24)), bh = S(20);
         int bx = right - bw, by = footerTop + (S(kFooter) - bh) / 2;
-        HGDIOBJ ob = SelectObject(dc, g_keyBrush);
-        HGDIOBJ op = SelectObject(dc, g_keyPen);
-        RoundRect(dc, bx, by, right, by + bh, S(10), S(10));
-        SelectObject(dc, ob);
-        SelectObject(dc, op);
-        SetTextColor(dc, kText);
-        RECT tr{bx, by, right, by + bh};
-        DrawTextW(dc, text, -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+        theme::keycap(dc, {bx, by, right, by + bh}, text, S(8));
+        SelectObject(dc, g_smallFont);
         return bx;
     };
     auto labelLeftOf = [&](int boxLeft, const wchar_t* label) {
         SetTextColor(dc, kSub);
         SIZE sz{};
         GetTextExtentPoint32W(dc, label, lstrlenW(label), &sz);
-        RECT lr{boxLeft - S(6) - sz.cx, footerTop, boxLeft - S(6), rc.bottom};
+        RECT lr{boxLeft - S(8) - sz.cx, footerTop, boxLeft - S(8), rc.bottom};
         DrawTextW(dc, label, -1, &lr, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
         return lr.left - S(16);
     };
-    int right = rc.right - S(22);
-    int actionsLeft = labelLeftOf(keycap(right, L"Ctrl K"), L"Actions");
+    int right = rc.right - S(20);
+    int actionsLeft = labelLeftOf(keycap(right, L"Ctrl K", g_smallFont), L"Actions");
     if (g_sel >= 0 && g_sel < (int)g_rows.size())
-        labelLeftOf(keycap(actionsLeft, L"\u21B5"), primaryVerb(g_rows[(size_t)g_sel]));
+        labelLeftOf(keycap(actionsLeft, L"\uE751", g_keyIconFont), primaryVerb(g_rows[(size_t)g_sel]));  // Return key glyph
     SelectObject(dc, oldFont);
     SelectObject(dc, oldBrush);
     SelectObject(dc, oldPen);
@@ -4502,6 +4667,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (done->generation == g_fileGeneration.load() && !g_screens.empty() && g_screens.back() == &kFilesScreen) {
             clearFileIcons();
             g_files = std::move(done->hits);
+            g_filesPending = false;
             g_rows.clear();
             for (int i = 0; i < (int)g_files.size(); ++i) g_rows.push_back({Row::Kind::File, i});
             g_sel = 0;
@@ -4819,6 +4985,28 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             DestroyMenu(menu);
         }
         return 0;
+    case WM_MOUSEMOVE: {
+        if (!g_trackingMouse) {
+            TRACKMOUSEEVENT track{sizeof track, TME_LEAVE, h, 0};
+            g_trackingMouse = TrackMouseEvent(&track) != FALSE;
+        }
+        listview::Slot slots[2 * kMaxRows];
+        int content = 0;
+        int count = makeSlots(slots, S(kBar) + S(kPad), content);
+        int row = listview::hitSlot(slots, count, GET_Y_LPARAM(l));
+        if (row != g_hover) {
+            g_hover = row;
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        g_trackingMouse = false;
+        if (g_hover >= 0) {
+            g_hover = -1;
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        return 0;
     case WM_LBUTTONDOWN: {
         listview::Slot slots[2 * kMaxRows];
         int content = 0;
@@ -4832,6 +5020,20 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (delta) scrollList(delta > 0 ? -kScrollRows : kScrollRows);
         return 0;
     }
+    case WM_MEASUREITEM: {  // the Ctrl+K menus' owner-drawn items (theme::appendItem)
+        auto* item = (MEASUREITEMSTRUCT*)l;
+        if (item->CtlType != ODT_MENU || !item->itemData) break;
+        theme::measureItem(item, g_subFont, g_dpi);
+        return TRUE;
+    }
+    case WM_DRAWITEM: {
+        auto* item = (DRAWITEMSTRUCT*)l;
+        if (item->CtlType != ODT_MENU || !item->itemData) break;
+        theme::drawItem(item, g_subFont, g_smallFont, g_dpi);
+        return TRUE;
+    }
+    case WM_MENUCHAR:
+        return theme::menuChar((HMENU)l, LOWORD(w));
     case WM_DPICHANGED:
         applyDpi(HIWORD(w));
         return 0;
@@ -4895,13 +5097,10 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         clearIcons();
         clearClipThumbnails();
         releaseBackBuffer();
-        if (g_selBrush) DeleteObject(g_selBrush);
-        if (g_keyBrush) DeleteObject(g_keyBrush);
         if (g_bgBrush) DeleteObject(g_bgBrush);
         if (g_divPen) DeleteObject(g_divPen);
-        if (g_keyPen) DeleteObject(g_keyPen);
         if (g_borderPen) DeleteObject(g_borderPen);
-        for (HFONT f : {g_barFont, g_rowFont, g_subFont, g_smallFont})
+        for (HFONT f : {g_barFont, g_rowFont, g_subFont, g_smallFont, g_iconFont, g_keyIconFont, g_emptyIconFont})
             if (f) DeleteObject(f);
         trayIcon(NIM_DELETE);
         PostQuitMessage(0);
@@ -5109,10 +5308,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     }
 
     g_bgBrush = CreateSolidBrush(kBg);
-    g_selBrush = CreateSolidBrush(kSel);
-    g_keyBrush = CreateSolidBrush(theme::kKeyBg);
     g_divPen = CreatePen(PS_SOLID, 1, theme::kDivider);
-    g_keyPen = CreatePen(PS_SOLID, 1, theme::kKeyEdge);
     g_borderPen = CreatePen(PS_SOLID, 1, theme::kBorder);
     WNDCLASSW wc{};
     wc.lpfnWndProc = wndProc;

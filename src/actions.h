@@ -8,6 +8,7 @@
 #include <cwchar>
 #include <string>
 #include <vector>
+#include "theme.h"
 #pragma comment(lib, "shell32")
 #pragma comment(lib, "ole32")
 #pragma comment(lib, "uuid")
@@ -321,7 +322,8 @@ inline void show(HWND owner, POINT at, const Target& target, const Handlers& han
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
     for (size_t i = 0; i < items.size(); ++i)
-        AppendMenuW(menu, MF_STRING, (UINT_PTR)(i + 1), items[i].label);
+        theme::appendItem(menu, (UINT_PTR)(i + 1), items[i].label);
+    theme::styleMenu(menu);
     int cmd = (int)TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, at.x, at.y, owner, nullptr);
     DestroyMenu(menu);
     if (cmd < 1 || cmd > (int)items.size()) return;
