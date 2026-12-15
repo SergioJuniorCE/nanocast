@@ -51,7 +51,7 @@ column is the size of the Swift feature folder, as a rough guide to the work.
 | Dictionary | WordNet 3.1 (10.9 MB `dictionary.bin`, all single-word lemmas, plural and verb forms resolve to the lemma, generated at build), memory-mapped only while Define Word is open |
 | Window layouts | Save and restore window arrangements across displays |
 | Rooms | Saved sets of windows with Auto, Focus, Stack, Columns, Grid, Custom and As Arranged layouts; entering moves them to the current display, hides other apps, parks extra windows off-screen with a disk ledger and restores everything on quit or next launch; Switch Room, Create Room, Previous/Tidy commands, Tab cycles layouts, and rooms are launcher entries with hotkeys and aliases |
-| Raycast extensions | quickjs-ng in a separate `tinycast-ext.exe` per command; List, Detail (markdown), Form (multi-line TextArea, Ctrl+Enter submits), Grid (tiles, 2D arrow keys), navigation, ActionPanel, toast, clipboard, LocalStorage, stored preferences, `fetch`, timers, PNG/JPEG icons. `[Extensions] enabled=1` |
+| Raycast extensions | quickjs-ng in a separate `tinycast-ext.exe` per command; List, Detail (markdown), Form (multi-line TextArea, Ctrl+Enter submits), Grid (tiles, 2D arrow keys, `aspectRatio`/`fit`/`inset`), navigation, ActionPanel, toast, clipboard, LocalStorage, stored preferences, `fetch`, timers, PNG/JPEG icons. `[Extensions] enabled=1` |
 | AI chat + Quick AI | OpenAI-compatible and Anthropic streaming over WinHTTP; keys encrypted with DPAPI; chat window; "Ask Quick AI" row; tool calling with MCP tools, approved per call. `[AI] enabled=1` |
 | Fallback commands | `Use "<query>" with...` section after root search results: Ask Quick AI when AI is on, Search Snippets, Search Files and argument quicklinks in fixed order; `[Fallbacks] items=` overrides |
 | Quick actions | Fix Grammar, Rewrite, Translate, Summarize through AI; case changes locally; result in a floating Replace/Copy panel. `[QuickActions] enabled=1` |
@@ -84,7 +84,7 @@ Done (see above), each off by default. Left over:
 
 | Feature | Windows approach | Effort |
 |---|---|---|
-| **Extensions: real store extensions** | Try popular Raycast store extensions; Grid `aspectRatio`/`fit`/`inset` | M |
+| **Extensions: real store extensions** | Try popular Raycast store extensions | M |
 | **Follow-ups** | Quick actions panel and camera on real hardware; dictation helper smoke test | S |
 
 ## Not planned
