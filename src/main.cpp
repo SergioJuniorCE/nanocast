@@ -601,6 +601,61 @@ static void clearFileIcons() {
     g_fileIcons.clear();
 }
 
+struct ClipThumb {
+    std::wstring hash;
+    HBITMAP bmp = nullptr;
+};
+static std::vector<ClipThumb> g_clipThumbs;
+constexpr size_t kMaxClipThumbs = 8;
+
+static void clearClipThumbnails() {
+    for (auto& t : g_clipThumbs)
+        if (t.bmp) DeleteObject(t.bmp);
+    std::vector<ClipThumb>().swap(g_clipThumbs);
+}
+
+// Decodes stored PNGs only for rows paint asks about, caching a few small bitmaps and freeing them on hide.
+static HBITMAP clipThumbnail(const std::wstring& hash) {
+    for (auto& t : g_clipThumbs)
+        if (t.hash == hash) return t.bmp;
+    HBITMAP bmp = nullptr;
+    std::vector<BYTE> png;
+    if (clip::readImage(g_clipsDir, hash, png)) {
+        int box = S(kIcon), tw = 0, th = 0;
+        std::vector<BYTE> pixels;
+        if (box > 0 && clipimage::pngThumbnail(png.data(), png.size(), box, tw, th, pixels)) {
+            BITMAPINFO bi{};
+            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bi.bmiHeader.biWidth = box;
+            bi.bmiHeader.biHeight = -box;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            void* bits = nullptr;
+            HDC screen = GetDC(nullptr);
+            bmp = CreateDIBSection(screen, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+            ReleaseDC(nullptr, screen);
+            if (bmp && bits) {
+                memset(bits, 0, (size_t)box * box * 4);
+                int ox = (box - tw) / 2, oy = (box - th) / 2;
+                for (int y = 0; y < th; ++y)
+                    memcpy((BYTE*)bits + ((size_t)(oy + y) * box + ox) * 4, pixels.data() + (size_t)y * tw * 4,
+                           (size_t)tw * 4);
+            } else if (bmp) {
+                DeleteObject(bmp);
+                bmp = nullptr;
+            }
+        }
+        std::vector<BYTE>().swap(png);
+    }
+    if (g_clipThumbs.size() >= kMaxClipThumbs) {
+        if (g_clipThumbs.front().bmp) DeleteObject(g_clipThumbs.front().bmp);
+        g_clipThumbs.erase(g_clipThumbs.begin());
+    }
+    g_clipThumbs.push_back({hash, bmp});
+    return bmp;
+}
+
 static void clearIcons() {
     g_iconGen.fetch_add(1);
     g_iconsPending.clear();
@@ -734,6 +789,7 @@ static void applyDpi(UINT dpi) {
     g_winWidth = g_winHeight = 0;
     releaseBackBuffer();
     clearIcons();
+    clearClipThumbnails();
     layout();
 }
 
@@ -801,6 +857,7 @@ static void hide() {
     clearMcp();
     ShowWindow(g_wnd, SW_HIDE);
     releaseBackBuffer();
+    clearClipThumbnails();
     clearWindowSnapshot();  // the snapshot lives only while the palette shows
     std::vector<layouts::Entry>().swap(g_layoutDraft.entries);
     clearMenuSnapshot();
@@ -819,6 +876,7 @@ static void enterScreen(const Screen* screen) {
         cancelFiles();
         clearFileIcons();
     }
+    if (screen != &kClipboardScreen) clearClipThumbnails();
     clearMenuSnapshot();
     clearWindowSnapshot();
     if (screen != &kCalendarScreen) cancelCalendar();
@@ -1799,6 +1857,7 @@ static void clipboardDescribe(const Row& row, RowView& view) {
     const clip::Entry& entry = g_clips.entries[row.index];
     view.title = clip::title(entry);
     view.detail = clip::subtitle(entry, now());
+    if (entry.kind == clip::Kind::Image) view.icon = clipThumbnail(entry.hash);
 }
 
 static void clipboardActivate(const Row& row, bool alternate) {
@@ -4338,6 +4397,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         notesui::flush();
         clearMcp();
         clearIcons();
+        clearClipThumbnails();
         releaseBackBuffer();
         if (g_selBrush) DeleteObject(g_selBrush);
         if (g_keyBrush) DeleteObject(g_keyBrush);

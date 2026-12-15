@@ -5,6 +5,8 @@
 #include <objbase.h>
 #include <ole2.h>
 #include <wincodec.h>
+#include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <vector>
@@ -211,6 +213,55 @@ inline bool pngToDib(const void* pngData, size_t pngLen, std::vector<BYTE>& dib,
         ok = true;
     } while (0);
     release(converter);
+    release(frame);
+    release(decoder);
+    release(inStream);
+    release(factory);
+    return ok;
+}
+
+// Decodes a PNG and scales it to fit a box x box square, returning premultiplied BGRA pixels for a transparent DIB.
+inline bool pngThumbnail(const void* pngData, size_t pngLen, int box, int& width, int& height,
+                         std::vector<BYTE>& pixels) {
+    if (!pngData || !pngLen || pngLen > MAXDWORD || box <= 0) return false;
+    std::vector<BYTE> input((const BYTE*)pngData, (const BYTE*)pngData + pngLen);
+    IWICImagingFactory* factory = nullptr;
+    IWICStream* inStream = nullptr;
+    IWICBitmapDecoder* decoder = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    IWICBitmapScaler* scaler = nullptr;
+    IWICFormatConverter* converter = nullptr;
+    bool ok = false;
+    do {
+        if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))))
+            break;
+        if (FAILED(factory->CreateStream(&inStream)) ||
+            FAILED(inStream->InitializeFromMemory(input.data(), (DWORD)input.size())))
+            break;
+        if (FAILED(factory->CreateDecoderFromStream(inStream, nullptr, WICDecodeMetadataCacheOnDemand, &decoder)))
+            break;
+        if (FAILED(decoder->GetFrame(0, &frame))) break;
+        UINT w = 0, h = 0;
+        if (FAILED(frame->GetSize(&w, &h)) || !w || !h || w > 100000 || h > 100000) break;
+        double scale = (std::min)((double)box / w, (double)box / h);
+        UINT tw = (UINT)(std::max)(1L, std::lround(w * scale));
+        UINT th = (UINT)(std::max)(1L, std::lround(h * scale));
+        if (tw > (UINT)box) tw = (UINT)box;
+        if (th > (UINT)box) th = (UINT)box;
+        if (FAILED(factory->CreateBitmapScaler(&scaler))) break;
+        if (FAILED(scaler->Initialize(frame, tw, th, WICBitmapInterpolationModeFant))) break;
+        if (FAILED(factory->CreateFormatConverter(&converter))) break;
+        if (FAILED(converter->Initialize(scaler, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0,
+                                         WICBitmapPaletteTypeCustom)))
+            break;
+        pixels.resize((size_t)tw * th * 4);
+        if (FAILED(converter->CopyPixels(nullptr, tw * 4, (UINT)pixels.size(), pixels.data()))) break;
+        width = (int)tw;
+        height = (int)th;
+        ok = true;
+    } while (0);
+    release(converter);
+    release(scaler);
     release(frame);
     release(decoder);
     release(inStream);
