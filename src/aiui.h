@@ -186,10 +186,10 @@ inline void promptApiKey() {
                                  (L"API key for " + providerLabel(cfg.provider) +
                                   L". Stored encrypted with Windows DPAPI:")
                                      .c_str(),
-                                 WS_CHILD | WS_VISIBLE, S(16), S(14), S(420), S(36), p.hwnd, (HMENU)1, inst, nullptr);
+                                 WS_CHILD | WS_VISIBLE, S(16), S(14), S(420), S(36), p.hwnd, (HMENU)100, inst, nullptr);
     p.edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_PASSWORD | ES_AUTOHSCROLL, S(16), S(58), S(416),
-                             S(24), p.hwnd, (HMENU)2, inst, nullptr);
+                             S(24), p.hwnd, (HMENU)101, inst, nullptr);  // not 1 or 2: the edit's EN_SETFOCUS would read as IDOK/IDCANCEL
     HWND save = CreateWindowExW(0, L"BUTTON", L"Save", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, S(260),
                                 S(98), S(80), S(28), p.hwnd, (HMENU)IDOK, inst, nullptr);
     HWND cancel = CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP, S(350), S(98), S(80),
