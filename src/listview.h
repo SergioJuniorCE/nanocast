@@ -1,8 +1,27 @@
 // Pure scroll arithmetic for a fixed-height list that shows at most `page` rows at a time.
 #pragma once
 #include <algorithm>
+#include <vector>
 
 namespace listview {
+
+// Groups rows by section in the order each section first appears, keeping rank order inside a section,
+// so the best row stays first and a section never shows its header twice.
+template <class T, class Same>
+inline void groupBySection(std::vector<T>& rows, Same same) {
+    std::vector<T> out;
+    out.reserve(rows.size());
+    std::vector<bool> taken(rows.size());
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (taken[i]) continue;
+        for (size_t j = i; j < rows.size(); ++j)
+            if (!taken[j] && same(rows[i], rows[j])) {
+                taken[j] = true;
+                out.push_back(rows[j]);
+            }
+    }
+    rows.swap(out);
+}
 
 inline int visibleCount(int count, int page) {
     return (std::max)(0, (std::min)(count, page));

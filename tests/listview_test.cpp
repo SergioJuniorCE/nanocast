@@ -102,5 +102,10 @@ int main() {
     assert(hitSlot(slots, n, 40) == 0);
     assert(hitSlot(slots, n, 99) == 1);
 
+    {
+        std::vector<int> rows{1, 20, 2, 30, 21, 3};  // section = tens digit
+        groupBySection(rows, [](int a, int b) { return a / 10 == b / 10; });
+        assert((rows == std::vector<int>{1, 2, 3, 20, 21, 30}));
+    }
     std::puts("listview_test: all passed");
 }

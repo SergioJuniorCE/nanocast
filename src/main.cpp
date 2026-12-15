@@ -750,6 +750,9 @@ static void refilter() {
     g_sel = 0;
     g_scroll = 0;
     g_screens.back()->compute(trimmed, query, g_rows);
+    listview::groupBySection(g_rows, [](const Row& a, const Row& b) {
+        return lstrcmpW(groupLabel(a.kind), groupLabel(b.kind)) == 0;
+    });
     layout();
 }
 
