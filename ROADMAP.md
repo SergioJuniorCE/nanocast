@@ -97,7 +97,7 @@ Done (see above), each off by default. Left over:
 ## Suggested next
 
 1. Try everything on a real desktop: paste targets, keyword expansion, Ctrl+K menus, notes, menu search, calendar, backup, AI with a real key and MCP tools, dictation, camera, sync between two PCs, the MSI install/upgrade/uninstall.
-2. First winget submission after `v0.1.0`, then code signing (SmartScreen warns on unsigned downloads).
+2. [v0.1.0](https://github.com/SergioJuniorCE/tinycast-win/releases/tag/v0.1.0) is out (zip + MSI). Next: the first winget submission, then code signing (SmartScreen warns on unsigned downloads).
 3. The rest of the Raycast extension API, tested against popular store extensions (in progress).
 4. Notes and dictionary follow-ups (in progress).
 5. Find why a real session sits near 12 MB private with the palette open (8 MB budget).
