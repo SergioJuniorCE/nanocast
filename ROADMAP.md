@@ -44,7 +44,7 @@ column is the size of the Swift feature folder, as a rough guide to the work.
 | Uninstall app | Ctrl+K: the app's uninstaller, or Settings for Store apps |
 | Notes | Floating RichEdit window with Markdown styled in place; `%APPDATA%\Tinycast\notes\*.md`; `msftedit.dll` loaded only while open; formatting bar, find bar (Ctrl+F), rename (Ctrl+Shift+R), drawn bullets and checkboxes |
 | Raycast import | `.rayconfig` (scrypt + AES-256-GCM via BCrypt): quicklinks, snippets, aliases, hotkeys, clipboard |
-| Backup / export | Upstream `.tinycast` format; current files copied to `backups\<timestamp>` before a restore |
+| Backup / export | Upstream `.tinycast` format, audited against upstream Swift coders (quicklink dates as reference-date numbers, ISO-8601 manifest/clipboard/learning, lowercase `.md` notes, `MTM` `S` and `T` timespecs); current files copied to `backups\<timestamp>` before a restore |
 | Updates | Opt-in hands-off updates: check GitHub Releases (twice a day), SHA-256 verified, staged in the background, installed on quit (MSI) or next launch (portable) |
 | Menu search | UI Automation walk of the front app's menu bar |
 | Calendar | My Schedule and Join Next Meeting; Windows appointment store, Outlook COM fallback |
@@ -76,7 +76,7 @@ Done (see above). Left over:
 
 | Feature | Windows approach | Effort |
 |---|---|---|
-| **Follow-ups** | Backup: confirm a Mac Tinycast reads a Windows export. | S |
+| **Follow-ups** | Confirm on a real Mac that Tinycast reads a Windows `.tinycast` export (format audited against upstream Swift and covered by tests). | S |
 
 ## Phase 3: heavy features, each behind its own switch
 
