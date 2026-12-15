@@ -47,6 +47,8 @@
 #include "dictationworker.h"
 #include "dictationui.h"
 #include "hotkey.h"
+#include "iconsource.h"
+#include "iconworker.h"
 #include "fallbacks.h"
 #include "gridview.h"
 #include "gridtile.h"
@@ -478,6 +480,7 @@ static std::atomic<uint64_t> g_iconGen{1}, g_fileIconGen{1};
 static std::mutex g_iconMu;
 static std::deque<IconRequest> g_iconQueue;
 static bool g_iconWorkerRunning = false;
+static iconsource::Client g_iconClient;  // guarded by g_iconMu for start/close/terminate
 static std::atomic_bool g_indexing;
 static ULONGLONG g_lastIndexedMs;
 static std::mutex g_clipSaveMu;
@@ -692,24 +695,42 @@ static void startIndexing(bool force = false) {
     }).detach();
 }
 
-static HBITMAP iconForParsingName(const std::wstring& parsingName, int size) {
-    HBITMAP bmp = nullptr;
-    IShellItemImageFactory* factory = nullptr;
-    if (SUCCEEDED(SHCreateItemFromParsingName(parsingName.c_str(), nullptr, IID_PPV_ARGS(&factory)))) {
-        factory->GetImage({size, size}, SIIGBF_ICONONLY, &bmp);
-        factory->Release();
+static HBITMAP bitmapFromPixels(uint32_t width, uint32_t height, const std::string& pixels) {
+    if (width == 0 || height == 0 || width > iconpipe::kMaxDim || height > iconpipe::kMaxDim) return nullptr;
+    if (pixels.size() != (size_t)width * (size_t)height * 4) return nullptr;
+    BITMAPINFO info{};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = (LONG)width;
+    info.bmiHeader.biHeight = -(LONG)height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HDC screen = GetDC(nullptr);
+    HBITMAP bmp = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(nullptr, screen);
+    if (bmp && bits) {
+        memcpy(bits, pixels.data(), pixels.size());
+        return bmp;
     }
-    return bmp;
+    if (bmp) DeleteObject(bmp);
+    return nullptr;
 }
 
-// Loads shell/file icons on a short-lived worker thread (exits when idle for zero idle memory) so typing never blocks on shell I/O.
+static void stopIconHelperLocked() {  // caller holds g_iconMu
+    if (g_iconClient.running()) g_iconClient.terminate();
+}
+
+// Loads shell/file icons through `tinycast.exe --icon-helper` on a short-lived worker thread (exits when idle
+// for zero idle memory) so typing never blocks on shell I/O and shell DLLs stay out of the launcher process.
 static void iconWorker() {
-    bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
+    bool helperFailed = false;
     for (;;) {
         IconRequest req;
         {
             std::lock_guard<std::mutex> lock(g_iconMu);
             if (g_iconQueue.empty()) {
+                g_iconClient.close();
                 g_iconWorkerRunning = false;
                 break;
             }
@@ -718,7 +739,33 @@ static void iconWorker() {
         }
         uint64_t curGen = req.isFile ? g_fileIconGen.load() : g_iconGen.load();
         if (req.generation != curGen) continue;
-        HBITMAP bmp = com ? iconForParsingName(req.parsingName, req.size) : nullptr;
+        HBITMAP bmp = nullptr;
+        if (!helperFailed) {
+            bool started = false, stale = false;
+            {
+                std::lock_guard<std::mutex> lock(g_iconMu);
+                if (g_iconClient.running()) {
+                    started = true;
+                } else {
+                    const uint64_t nowGen = req.isFile ? g_fileIconGen.load() : g_iconGen.load();
+                    if (req.generation != nowGen) stale = true;
+                    else if (g_iconClient.start()) started = true;
+                }
+            }
+            if (stale) continue;
+            if (!started) {
+                helperFailed = true;
+            } else {
+                iconsource::Reply reply;
+                if (!g_iconClient.request(req.parsingName, req.size, reply)) {
+                    std::lock_guard<std::mutex> lock(g_iconMu);
+                    g_iconClient.close();
+                    helperFailed = true;
+                } else if (reply.icon) {
+                    bmp = bitmapFromPixels(reply.width, reply.height, reply.pixels);
+                }
+            }
+        }
         curGen = req.isFile ? g_fileIconGen.load() : g_iconGen.load();
         if (req.generation != curGen) {
             if (bmp) DeleteObject(bmp);
@@ -729,10 +776,6 @@ static void iconWorker() {
             if (ready->bmp) DeleteObject(ready->bmp);
             delete ready;
         }
-    }
-    if (com) {
-        CoFreeUnusedLibrariesEx(0, 0);
-        CoUninitialize();
     }
 }
 
@@ -935,6 +978,7 @@ static void clearIcons() {
     g_iconsPending.clear();
     {
         std::lock_guard<std::mutex> lock(g_iconMu);
+        stopIconHelperLocked();
         std::erase_if(g_iconQueue, [](const IconRequest& r) { return !r.isFile; });
     }
     for (auto& [id, bmp] : g_icons) if (bmp) DeleteObject(bmp);
@@ -6547,6 +6591,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     if (cmdLine) {
         while (*cmdLine == L' ' || *cmdLine == L'\t') ++cmdLine;
         if (wcscmp(cmdLine, L"--dictation-helper") == 0) return dictationworker::runHelper();
+        if (wcscmp(cmdLine, L"--icon-helper") == 0) return iconworker::runHelper();
     }
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"TinycastWin.SingleInstance");
     bool alreadyRunning = GetLastError() == ERROR_ALREADY_EXISTS;
