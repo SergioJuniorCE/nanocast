@@ -7,9 +7,12 @@
 #include <bcrypt.h>
 #include <algorithm>
 #include <cstdint>
+#include <atomic>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 #include "backup.h"
@@ -17,9 +20,12 @@
 namespace sync {
 
 constexpr double kDebounceSeconds = 60;
+constexpr double kTombstoneDays = 90;
+constexpr double kTombstoneSeconds = kTombstoneDays * 86400;
 constexpr wchar_t kSubfolder[] = L"Tinycast";
 constexpr wchar_t kIdentityFile[] = L"sync-device.json";
 constexpr wchar_t kStateFile[] = L"sync-state.json";
+constexpr char kTombstonesEntry[] = "sync-tombstones.json";
 
 inline std::wstring fold(const std::wstring& s) {
     std::wstring out = s;
@@ -104,11 +110,29 @@ struct PeerState {
     double lastSeen = 0;
 };
 
+struct Tombstone {
+    double at = 0;
+    std::wstring by;  // machine id of the PC that deleted the item
+};
+
+inline bool tombstoneNewer(const Tombstone& a, const Tombstone& b) {
+    if (a.at != b.at) return a.at > b.at;
+    return a.by > b.by;
+}
+
+// Last-writer-wins for a deletion vs an item: timestamp first, then PC id. Larger PC id wins ties.
+inline bool tombstoneBeats(const Tombstone& t, double itemTime, const std::wstring& itemBy) {
+    if (t.at != itemTime) return t.at > itemTime;
+    return t.by > itemBy;
+}
+
 struct State {
     std::string lastPushHash;
     double lastPushAt = 0, lastPullAt = 0;
     std::wstring lastError;
     std::map<std::wstring, PeerState> peers;
+    std::map<std::wstring, Tombstone> tombstones;
+    std::set<std::wstring> known;  // item keys present at the last local scan/push, to spot local deletions
 };
 
 inline std::wstring statePath(const std::wstring& dataDir) { return dataDir + L"\\" + kStateFile; }
@@ -137,6 +161,20 @@ inline std::optional<State> parseState(const std::string& text) {
             state.peers[backup::wide(key)] = std::move(p);
         }
     }
+    if (const backup::Json* tombs = json->get("tombstones"); tombs && tombs->kind == backup::Json::Kind::Object) {
+        for (auto& [key, value] : tombs->object) {
+            if (value.kind != backup::Json::Kind::Object) continue;
+            Tombstone t;
+            if (const backup::Json* a = value.get("at"); a && a->kind == backup::Json::Kind::Number)
+                t.at = a->isInteger ? (double)a->integer : a->number;
+            if (auto by = backup::jsonWide(&value, "by")) t.by = *by;
+            if (t.at > 0 && !key.empty()) state.tombstones[backup::wide(key)] = std::move(t);
+        }
+    }
+    if (const backup::Json* known = json->get("known"); known && known->kind == backup::Json::Kind::Array)
+        for (auto& item : known->array)
+            if (item.kind == backup::Json::Kind::String && !item.string.empty())
+                state.known.insert(backup::wide(item.string));
     return state;
 }
 
@@ -156,6 +194,17 @@ inline bool saveState(const std::wstring& dataDir, const State& state) {
         peers.object[backup::utf8(id)] = std::move(o);
     }
     j.object["peers"] = std::move(peers);
+    backup::Json tombs = backup::Json::objectValue();
+    for (auto& [key, t] : state.tombstones) {
+        backup::Json o = backup::Json::objectValue();
+        o.object["at"] = backup::Json::intValue((long long)t.at);
+        o.object["by"] = backup::wideJson(t.by);
+        tombs.object[backup::utf8(key)] = std::move(o);
+    }
+    j.object["tombstones"] = std::move(tombs);
+    backup::Json known = backup::Json::arrayValue();
+    for (auto& key : state.known) known.array.push_back(backup::wideJson(key));
+    j.object["known"] = std::move(known);
     return backup::writeFileTextAtomic(statePath(dataDir), backup::wide(backup::dumpJson(j, true)), false);
 }
 
@@ -208,10 +257,10 @@ inline long long fileMtimeSeconds(const std::wstring& path) {
     return (long long)backup::fileTimeToUnix(fad.ftLastWriteTime);
 }
 
-// Only the slices upstream syncs; ranking and custom commands stay local, clipboard sync is opt-in upstream (off).
+// Synced slices; ranking and custom commands stay local, and only pinned clips are shared from clipboard history.
 inline LocalState scanLocal(const std::wstring& dataDir) {
     LocalState state;
-    for (auto* name : {L"settings.ini", L"snippets.ini"})
+    for (auto* name : {L"settings.ini", L"snippets.ini", L"clipboard.bin"})
         state.files[name] = fileSig(dataDir + L"\\" + name);
     std::wstring notesDir = dataDir + L"\\notes";
     for (auto& name : backup::listDirectoryFiles(notesDir, L"*.md"))
@@ -221,6 +270,81 @@ inline LocalState scanLocal(const std::wstring& dataDir) {
 
 inline std::wstring ownFilePath(const std::wstring& folder, const std::wstring& machineId) {
     return folder + L"\\" + kSubfolder + L"\\" + machineId + L".tinycast";
+}
+
+// Item keys for tombstones. Names are folded the same way as merge comparisons (case-insensitive on Windows).
+inline std::wstring generalKey(const wchar_t* name) { return std::wstring(L"general:") + name; }
+inline std::wstring hotkeyKey(const std::wstring& target) { return L"hotkey:" + fold(target); }
+inline std::wstring aliasKey(const std::wstring& name) { return L"alias:" + fold(name); }
+inline std::wstring favoriteKey(const std::wstring& target) { return L"favorite:" + fold(target); }
+inline std::wstring quicklinkKey(const std::wstring& name) { return L"quicklink:" + fold(name); }
+inline std::wstring snippetKey(const std::wstring& name) { return L"snippet:" + fold(name); }
+inline std::wstring noteKey(const std::wstring& name) { return L"note:" + fold(name); }
+
+inline std::wstring clipKey(const clip::Entry& e) {
+    std::wstring material;
+    if (e.kind == clip::Kind::Text) {
+        material = L"text\n" + e.text;
+    } else if (e.kind == clip::Kind::Files) {
+        material = L"files\n";
+        for (auto& path : e.paths) {
+            material += path;
+            material += L'\n';
+        }
+    } else {
+        material = L"image\n" + e.hash;
+    }
+    std::string bytes = backup::utf8(material);
+    return L"clip:" + clip::hashBytes(bytes.data(), bytes.size());
+}
+
+inline std::map<std::wstring, double> itemTimes(const backup::Model& local, const std::wstring& dataDir) {
+    std::map<std::wstring, double> times;
+    double settingsTime = (double)fileMtimeSeconds(dataDir + L"\\settings.ini");
+    double snippetsTime = (double)fileMtimeSeconds(dataDir + L"\\snippets.ini");
+    if (!local.hotkey.empty()) times[generalKey(L"hotkey")] = settingsTime;
+    if (!local.clipboardHotkey.empty()) times[generalKey(L"clipboardHotkey")] = settingsTime;
+    for (auto& [key, target] : local.hotkeys) times[hotkeyKey(target)] = settingsTime;
+    for (auto& a : local.aliases) times[aliasKey(a.name)] = settingsTime;
+    for (auto& fav : local.favorites) times[favoriteKey(fav)] = settingsTime;
+    for (auto& [name, target] : local.quicklinks) times[quicklinkKey(name)] = settingsTime;
+    for (auto& snippet : local.snippets) times[snippetKey(snippet.name)] = snippetsTime;
+    for (auto& note : local.notes)
+        times[noteKey(note.name)] = note.mtime > 0 ? (double)note.mtime : settingsTime;
+    for (auto& entry : local.clips.entries)
+        if (entry.isPinned()) times[clipKey(entry)] = entry.pinnedAt;
+    return times;
+}
+
+inline void pruneTombstones(std::map<std::wstring, Tombstone>& tombstones, double now) {
+    for (auto it = tombstones.begin(); it != tombstones.end();) {
+        if (now - it->second.at > kTombstoneSeconds) it = tombstones.erase(it);
+        else ++it;
+    }
+}
+
+inline void setKnown(State& state, const std::map<std::wstring, double>& times) {
+    state.known.clear();
+    for (auto& [key, time] : times) state.known.insert(key);
+}
+
+// A key present at the last sync and gone now was deleted locally: record a tombstone, expired after 90 days.
+inline void detectLocalDeletions(const backup::Model& local, const std::wstring& dataDir, double now,
+                                 const Identity& identity, State& state) {
+    pruneTombstones(state.tombstones, now);
+    auto times = itemTimes(local, dataDir);
+    for (auto& key : state.known) {
+        if (times.count(key)) continue;
+        Tombstone t{now, identity.id};
+        auto it = state.tombstones.find(key);
+        if (it == state.tombstones.end() || tombstoneNewer(t, it->second)) state.tombstones[key] = t;
+    }
+    for (auto& [key, time] : times) {
+        auto it = state.tombstones.find(key);
+        if (it != state.tombstones.end() && !tombstoneBeats(it->second, time, identity.id))
+            state.tombstones.erase(it);
+    }
+    setKnown(state, times);
 }
 
 inline std::wstring manifestDevice(const backup::Bundle& bundle) {
@@ -250,12 +374,18 @@ inline bool push(const std::wstring& dataDir, const std::wstring& folder, const 
         out.error = error;
         return false;
     }
-    // Excluded upstream: custom commands (they run code), ranking, copied files, and clipboard by default.
-    model.clips = clip::History{};
+    // Excluded: custom commands (they run code), ranking, and clipboard history; only pinned clips travel.
+    std::erase_if(model.clips.entries, [](const clip::Entry& e) { return !e.isPinned(); });
     model.images.clear();
+    for (auto& entry : model.clips.entries)
+        if (entry.kind == clip::Kind::Image) {
+            std::vector<BYTE> png;
+            if (clip::readImage(dataDir + L"\\clips", entry.hash, png)) model.images[entry.hash] = std::move(png);
+        }
     model.commands.clear();
     model.ranking.clear();
     model.clipboardHistory = true;
+    detectLocalDeletions(model, dataDir, now, identity, state);
     backup::Bundle bundle;
     backup::ExportSummary summary;
     if (!backup::buildBundle(model, version, now, bundle, summary)) {
@@ -268,6 +398,20 @@ inline bool push(const std::wstring& dataDir, const std::wstring& folder, const 
             json->object["device"] = backup::wideJson(identity.name);
             it->second.data = backup::dumpJson(*json, true) + "\n";
         }
+    }
+    // Older Tinycast versions ignore this extra bundle entry, so bundles without it still merge as before.
+    if (!state.tombstones.empty()) {
+        backup::Json j = backup::Json::objectValue();
+        j.object["version"] = backup::Json::intValue(1);
+        backup::Json tombs = backup::Json::objectValue();
+        for (auto& [key, t] : state.tombstones) {
+            backup::Json o = backup::Json::objectValue();
+            o.object["at"] = backup::Json::intValue((long long)t.at);
+            o.object["by"] = backup::wideJson(t.by);
+            tombs.object[backup::utf8(key)] = std::move(o);
+        }
+        j.object["tombstones"] = std::move(tombs);
+        bundle[kTombstonesEntry] = backup::BundleFile{backup::dumpJson(j, true) + "\n", 0};
     }
     std::vector<uint8_t> bytes;
     std::string packError;
@@ -304,138 +448,234 @@ struct MergePlan {
     backup::ModelPatch patch;
     std::vector<snippets::Snippet> replaceSnippets;
     std::vector<backup::NoteFile> updateNotes;
+    std::vector<std::wstring> deleteNotes, deleteSnippets, removeHotkeyTargets, deleteClipKeys;
+    std::vector<backup::ClipImport> upsertClips;
     int changes = 0;
 };
 
-inline bool peerWins(double peerTime, const std::wstring& peerValue, double localTime, const std::wstring& localValue) {
+// Last-writer-wins: timestamp first, then the writer's PC id so every PC picks the same winner on ties.
+inline bool peerWins(double peerTime, const std::wstring& peerId, double localTime, const std::wstring& localId) {
     if (peerTime != localTime) return peerTime > localTime;
-    return peerValue > localValue;
-}
-
-inline std::wstring joinList(const std::vector<std::wstring>& items) {
-    std::wstring out;
-    for (auto& item : items) {
-        out += item;
-        out += L'\n';
-    }
-    return out;
+    return peerId > localId;
 }
 
 // Upstream syncs per-item last-writer-wins for settings, quicklinks, snippets and notes, and the whole
-// favorites list as one record; only synced slices are merged here.
-// shortcut: .tinycast snapshot files carry no tombstones, so deletions/clears on a peer are not propagated;
-// move to per-item sync records if deletion sync matters.
+// favorites list as one record; only synced slices are merged here. Tombstones delete items unless a newer
+// edit (or equal timestamp with a larger PC id) resurrects them.
 inline void planMerge(const backup::Model& local, const backup::PreparedRestore& peer, const std::wstring& dataDir,
-                      double peerTime, MergePlan& plan) {
+                      double peerTime, const std::wstring& localId, const std::wstring& peerId,
+                      std::map<std::wstring, Tombstone>& tombstones, MergePlan& plan) {
     const backup::ModelPatch& incoming = peer.patch;
     double localSettingsTime = (double)fileMtimeSeconds(dataDir + L"\\settings.ini");
     double localSnippetsTime = (double)fileMtimeSeconds(dataDir + L"\\snippets.ini");
 
-    auto addHotkey = [&](const std::optional<std::wstring>& value, const std::wstring& localValue,
-                         std::optional<std::wstring>& patchValue) {
-        if (!value || *value == localValue) return;
-        if (localValue.empty() || peerWins(peerTime, *value, localSettingsTime, localValue)) {
-            patchValue = *value;
+    // Peer items and local items are checked against the merged tombstone map; a winning item clears the tombstone.
+    auto incomingAllowed = [&](const std::wstring& key, double time) {
+        auto it = tombstones.find(key);
+        if (it == tombstones.end()) return true;
+        if (tombstoneBeats(it->second, time, peerId)) return false;
+        tombstones.erase(it);
+        return true;
+    };
+    auto localDeleted = [&](const std::wstring& key, double time) {
+        auto it = tombstones.find(key);
+        if (it == tombstones.end()) return false;
+        if (tombstoneBeats(it->second, time, localId)) return true;
+        tombstones.erase(it);
+        return false;
+    };
+
+    std::wstring effectiveHotkey = local.hotkey, effectiveClipHotkey = local.clipboardHotkey;
+    bool hotkeyChanged = false, clipHotkeyChanged = false;
+    auto applyGeneralDeletion = [&](const wchar_t* name, std::wstring& effective, bool& changed) {
+        if (effective.empty()) return;
+        if (localDeleted(generalKey(name), localSettingsTime)) {
+            effective.clear();
+            changed = true;
             ++plan.changes;
         }
     };
-    addHotkey(incoming.hotkey, local.hotkey, plan.patch.hotkey);
-    addHotkey(incoming.clipboardHotkey, local.clipboardHotkey, plan.patch.clipboardHotkey);
-
-    if (incoming.hotkeyLines && !incoming.hotkeyLines->empty()) {
-        std::map<std::wstring, std::pair<std::wstring, std::wstring>> byTarget;
-        for (auto& [key, target] : local.hotkeys) byTarget[fold(target)] = {key, target};
-        std::vector<std::pair<std::wstring, std::wstring>> apply;
-        for (auto& [key, target] : *incoming.hotkeyLines) {
-            auto it = byTarget.find(fold(target));
-            if (it == byTarget.end()) {
-                apply.push_back({key, target});
-                byTarget[fold(target)] = {key, target};
-            } else if (it->second.first != key &&
-                       peerWins(peerTime, key, localSettingsTime, it->second.first)) {
-                apply.push_back({key, target});
-                it->second = {key, target};
-            }
-        }
-        if (!apply.empty()) {
-            plan.patch.hotkeyLines = std::move(apply);
+    applyGeneralDeletion(L"hotkey", effectiveHotkey, hotkeyChanged);
+    applyGeneralDeletion(L"clipboardHotkey", effectiveClipHotkey, clipHotkeyChanged);
+    auto mergeGeneral = [&](const std::optional<std::wstring>& value, const wchar_t* name, std::wstring& effective,
+                            bool& changed) {
+        if (!value || *value == effective) return;
+        if (!incomingAllowed(generalKey(name), peerTime)) return;
+        if (effective.empty() || peerWins(peerTime, peerId, localSettingsTime, localId)) {
+            effective = *value;
+            changed = true;
             ++plan.changes;
         }
+    };
+    mergeGeneral(incoming.hotkey, L"hotkey", effectiveHotkey, hotkeyChanged);
+    mergeGeneral(incoming.clipboardHotkey, L"clipboardHotkey", effectiveClipHotkey, clipHotkeyChanged);
+    if (hotkeyChanged) plan.patch.hotkey = effectiveHotkey;
+    if (clipHotkeyChanged) plan.patch.clipboardHotkey = effectiveClipHotkey;
+
+    {
+        std::map<std::wstring, std::pair<std::wstring, std::wstring>> byTarget;  // folded target -> binding, target
+        std::set<std::wstring> removedTargets;
+        for (auto& [binding, target] : local.hotkeys) {
+            std::wstring tf = fold(target);
+            if (localDeleted(hotkeyKey(target), localSettingsTime)) {
+                removedTargets.insert(tf);
+                ++plan.changes;
+            } else {
+                byTarget[tf] = {binding, target};
+            }
+        }
+        std::vector<std::pair<std::wstring, std::wstring>> apply;
+        if (incoming.hotkeyLines) {
+            for (auto& [binding, target] : *incoming.hotkeyLines) {
+                std::wstring tf = fold(target);
+                auto it = byTarget.find(tf);
+                if (!incomingAllowed(hotkeyKey(target), peerTime)) continue;
+                if (it == byTarget.end()) {
+                    apply.push_back({binding, target});
+                    byTarget[tf] = {binding, target};
+                    removedTargets.erase(tf);
+                    ++plan.changes;
+                } else if (it->second.first != binding &&
+                           peerWins(peerTime, peerId, localSettingsTime, localId)) {
+                    apply.push_back({binding, target});
+                    it->second = {binding, target};
+                    removedTargets.erase(tf);
+                    ++plan.changes;
+                }
+            }
+        }
+        if (!apply.empty()) plan.patch.hotkeyLines = std::move(apply);
+        for (auto& tf : removedTargets) plan.removeHotkeyTargets.push_back(tf);
     }
 
-    if (incoming.aliases && !incoming.aliases->empty()) {
-        auto merged = local.aliases;
+    {
+        std::vector<userlists::Alias> merged;
+        bool changed = false;
+        for (auto& a : local.aliases) {
+            if (localDeleted(aliasKey(a.name), localSettingsTime)) {
+                changed = true;
+                ++plan.changes;
+                continue;
+            }
+            merged.push_back(a);
+        }
         std::map<std::wstring, size_t> byName;
         for (size_t i = 0; i < merged.size(); ++i) byName[fold(merged[i].name)] = i;
-        bool changed = false;
-        for (auto& a : *incoming.aliases) {
-            auto it = byName.find(fold(a.name));
-            if (it == byName.end()) {
-                byName[fold(a.name)] = merged.size();
-                merged.push_back(a);
-                changed = true;
-            } else if (merged[it->second].target != a.target &&
-                       peerWins(peerTime, a.target, localSettingsTime, merged[it->second].target)) {
-                merged[it->second].target = a.target;
-                changed = true;
+        if (incoming.aliases) {
+            for (auto& a : *incoming.aliases) {
+                std::wstring nameKey = fold(a.name);
+                auto it = byName.find(nameKey);
+                if (it == byName.end()) {
+                    if (!incomingAllowed(aliasKey(a.name), peerTime)) continue;
+                    byName[nameKey] = merged.size();
+                    merged.push_back(a);
+                    changed = true;
+                    ++plan.changes;
+                } else if (merged[it->second].target != a.target) {
+                    if (incomingAllowed(aliasKey(a.name), peerTime) &&
+                        peerWins(peerTime, peerId, localSettingsTime, localId)) {
+                        merged[it->second].target = a.target;
+                        changed = true;
+                        ++plan.changes;
+                    }
+                }
             }
         }
-        if (changed) {
-            plan.patch.aliases = std::move(merged);
-            ++plan.changes;
-        }
+        if (changed) plan.patch.aliases = std::move(merged);
     }
 
-    if (incoming.favorites && !incoming.favorites->empty() && *incoming.favorites != local.favorites) {
-        if (local.favorites.empty() || peerWins(peerTime, joinList(*incoming.favorites), localSettingsTime,
-                                                joinList(local.favorites))) {
-            plan.patch.favorites = *incoming.favorites;
-            ++plan.changes;
+    {
+        std::vector<std::wstring> merged;
+        bool changed = false;
+        for (auto& fav : local.favorites) {
+            if (localDeleted(favoriteKey(fav), localSettingsTime)) {
+                changed = true;
+                ++plan.changes;
+                continue;
+            }
+            merged.push_back(fav);
         }
+        if (incoming.favorites) {
+            std::vector<std::wstring> candidate;
+            for (auto& fav : *incoming.favorites) {
+                if (!incomingAllowed(favoriteKey(fav), peerTime)) continue;
+                if (std::find(candidate.begin(), candidate.end(), fav) == candidate.end()) candidate.push_back(fav);
+            }
+            if (candidate != merged &&
+                (merged.empty() || peerWins(peerTime, peerId, localSettingsTime, localId))) {
+                merged = std::move(candidate);
+                changed = true;
+                ++plan.changes;
+            }
+        }
+        if (changed) plan.patch.favorites = std::move(merged);
     }
 
-    if (incoming.quicklinks && !incoming.quicklinks->empty()) {
-        auto merged = local.quicklinks;
+    {
+        std::vector<std::pair<std::wstring, std::wstring>> merged;
+        bool changed = false;
+        for (auto& [name, target] : local.quicklinks) {
+            if (localDeleted(quicklinkKey(name), localSettingsTime)) {
+                changed = true;
+                ++plan.changes;
+                continue;
+            }
+            merged.push_back({name, target});
+        }
         std::map<std::wstring, size_t> byName;
         for (size_t i = 0; i < merged.size(); ++i) byName[fold(merged[i].first)] = i;
-        bool changed = false;
-        for (auto& [name, target] : *incoming.quicklinks) {
-            auto it = byName.find(fold(name));
-            if (it == byName.end()) {
-                byName[fold(name)] = merged.size();
-                merged.push_back({name, target});
-                changed = true;
-            } else if (merged[it->second].second != target &&
-                       peerWins(peerTime, target, localSettingsTime, merged[it->second].second)) {
-                merged[it->second].second = target;
-                changed = true;
+        if (incoming.quicklinks) {
+            for (auto& [name, target] : *incoming.quicklinks) {
+                std::wstring nameKey = fold(name);
+                auto it = byName.find(nameKey);
+                if (it == byName.end()) {
+                    if (!incomingAllowed(quicklinkKey(name), peerTime)) continue;
+                    byName[nameKey] = merged.size();
+                    merged.push_back({name, target});
+                    changed = true;
+                    ++plan.changes;
+                } else if (merged[it->second].second != target) {
+                    if (incomingAllowed(quicklinkKey(name), peerTime) &&
+                        peerWins(peerTime, peerId, localSettingsTime, localId)) {
+                        merged[it->second].second = target;
+                        changed = true;
+                        ++plan.changes;
+                    }
+                }
             }
         }
-        if (changed) {
-            plan.patch.quicklinks = std::move(merged);
-            ++plan.changes;
-        }
+        if (changed) plan.patch.quicklinks = std::move(merged);
     }
 
-    if (!incoming.snippets.empty()) {
+    {
+        std::vector<snippets::Snippet> effective;
+        for (auto& snippet : local.snippets) {
+            if (localDeleted(snippetKey(snippet.name), localSnippetsTime)) {
+                plan.deleteSnippets.push_back(snippet.name);
+                ++plan.changes;
+                continue;
+            }
+            effective.push_back(snippet);
+        }
         std::map<std::wstring, size_t> localByName;
-        for (size_t i = 0; i < local.snippets.size(); ++i) localByName[fold(local.snippets[i].name)] = i;
+        for (size_t i = 0; i < effective.size(); ++i) localByName[fold(effective[i].name)] = i;
         std::map<std::wstring, size_t> placed;
         for (auto& snippet : incoming.snippets) {
             std::wstring key = fold(snippet.name);
             if (placed.count(key)) continue;  // duplicate in the peer file: first one wins
             auto it = localByName.find(key);
             if (it == localByName.end()) {
+                if (!incomingAllowed(snippetKey(snippet.name), peerTime)) continue;
+                std::erase_if(plan.deleteSnippets, [&](const std::wstring& name) { return fold(name) == key; });
                 plan.patch.snippets.push_back(snippet);
                 placed[key] = 0;
                 ++plan.changes;
                 continue;
             }
-            const auto& current = local.snippets[it->second];
+            const auto& current = effective[it->second];
             if (current.keyword == snippet.keyword && current.text == snippet.text) continue;
-            std::wstring peerValue = snippet.keyword + L"\n" + snippet.text;
-            std::wstring localValue = current.keyword + L"\n" + current.text;
-            if (peerWins(peerTime, peerValue, localSnippetsTime, localValue)) {
+            if (!incomingAllowed(snippetKey(snippet.name), peerTime)) continue;
+            if (peerWins(peerTime, peerId, localSnippetsTime, localId)) {
                 plan.replaceSnippets.push_back(snippet);
                 placed[key] = 0;
                 ++plan.changes;
@@ -443,24 +683,67 @@ inline void planMerge(const backup::Model& local, const backup::PreparedRestore&
         }
     }
 
-    if (!incoming.notes.empty()) {
+    {
+        std::vector<backup::NoteFile> effective;
+        for (auto& note : local.notes) {
+            double noteTime = note.mtime > 0 ? (double)note.mtime : localSettingsTime;
+            if (localDeleted(noteKey(note.name), noteTime)) {
+                plan.deleteNotes.push_back(note.name);
+                ++plan.changes;
+                continue;
+            }
+            effective.push_back(note);
+        }
         std::map<std::wstring, size_t> localByName;
-        for (size_t i = 0; i < local.notes.size(); ++i) localByName[fold(local.notes[i].name)] = i;
+        for (size_t i = 0; i < effective.size(); ++i) localByName[fold(effective[i].name)] = i;
         for (auto& note : incoming.notes) {
-            auto it = localByName.find(fold(note.name));
+            std::wstring key = fold(note.name);
+            auto it = localByName.find(key);
+            double peerNoteTime = note.mtime > 0 ? (double)note.mtime : peerTime;
             if (it == localByName.end()) {
+                if (!incomingAllowed(noteKey(note.name), peerNoteTime)) continue;
+                std::erase_if(plan.deleteNotes, [&](const std::wstring& name) { return fold(name) == key; });
                 plan.patch.notes.push_back(note);
                 ++plan.changes;
                 continue;
             }
-            const auto& current = local.notes[it->second];
+            const auto& current = effective[it->second];
             if (current.data == note.data) continue;
-            double peerNoteTime = note.mtime > 0 ? (double)note.mtime : peerTime;
             double localNoteTime = current.mtime > 0 ? (double)current.mtime : localSettingsTime;
-            if (peerWins(peerNoteTime, backup::wide(note.data), localNoteTime, backup::wide(current.data))) {
+            if (!incomingAllowed(noteKey(note.name), peerNoteTime)) continue;
+            if (peerWins(peerNoteTime, peerId, localNoteTime, localId)) {
                 plan.updateNotes.push_back(note);
                 ++plan.changes;
             }
+        }
+    }
+
+    {
+        for (auto& entry : local.clips.entries) {
+            if (!entry.isPinned()) continue;
+            std::wstring key = clipKey(entry);
+            if (localDeleted(key, entry.pinnedAt)) {
+                plan.deleteClipKeys.push_back(key);
+                ++plan.changes;
+            }
+        }
+        std::set<std::wstring> placed;
+        for (auto& imp : incoming.clips) {
+            if (imp.entry.pinnedAt <= 0) continue;
+            std::wstring key = clipKey(imp.entry);
+            if (placed.count(key)) continue;
+            if (!incomingAllowed(key, imp.entry.pinnedAt)) continue;
+            bool localNewer = false;
+            for (auto& e : local.clips.entries) {
+                if (!e.isPinned() || clipKey(e) != key) continue;
+                if (!peerWins(imp.entry.pinnedAt, peerId, e.pinnedAt, localId)) localNewer = true;
+                break;
+            }
+            if (localNewer) continue;
+            std::erase(plan.deleteClipKeys, key);
+            plan.upsertClips.push_back(imp);
+            placed.insert(key);
+            ++plan.changes;
         }
     }
 }
@@ -527,6 +810,96 @@ inline bool replaceSnippetSection(const std::wstring& snippetsPath, const snippe
     return backup::writeFileTextAtomic(snippetsPath, backup::joinIniLines(lines), false);
 }
 
+inline bool removeSnippetSection(const std::wstring& snippetsPath, const std::wstring& name) {
+    if (GetFileAttributesW(snippetsPath.c_str()) == INVALID_FILE_ATTRIBUTES) return true;
+    std::vector<BYTE> bytes;
+    if (!backup::readFileAll(snippetsPath, bytes, 4u << 20)) return false;
+    std::wstring text = backup::decodeText(bytes);
+    std::vector<std::wstring> lines = backup::splitIniLines(text);
+    std::wstring header = L"[" + name + L"]";
+    size_t start = (size_t)-1;
+    for (size_t i = 0; i < lines.size(); ++i) {
+        if (_wcsicmp(userlists::trim(lines[i]).c_str(), header.c_str()) == 0) {
+            start = i;
+            break;
+        }
+    }
+    if (start == (size_t)-1) return true;
+    size_t end = start + 1;
+    for (; end < lines.size(); ++end) {
+        std::wstring t = userlists::trim(lines[end]);
+        if (t == L"===") {
+            ++end;
+            break;
+        }
+        if (!t.empty() && t.front() == L'[' && t.back() == L']') break;
+    }
+    lines.erase(lines.begin() + (ptrdiff_t)start, lines.begin() + (ptrdiff_t)end);
+    return backup::writeFileTextAtomic(snippetsPath, backup::joinIniLines(lines), false);
+}
+
+inline bool removeHotkeyTargets(const std::wstring& settingsPath, const std::vector<std::wstring>& targets) {
+    if (targets.empty() || GetFileAttributesW(settingsPath.c_str()) == INVALID_FILE_ATTRIBUTES) return true;
+    std::vector<BYTE> bytes;
+    if (!backup::readFileAll(settingsPath, bytes, 16u << 20)) return false;
+    std::vector<std::wstring> lines = backup::splitIniLines(backup::decodeText(bytes));
+    std::set<std::wstring> drop(targets.begin(), targets.end());
+    std::vector<std::wstring> kept;
+    bool inHotkeys = false;
+    for (auto& line : lines) {
+        std::wstring section;
+        if (backup::iniSectionHeader(line, section)) {
+            inHotkeys = _wcsicmp(section.c_str(), L"Hotkeys") == 0;
+            kept.push_back(line);
+            continue;
+        }
+        std::wstring key, value;
+        if (inHotkeys && backup::iniKeyValue(line, key, value) && drop.count(fold(value))) continue;
+        kept.push_back(line);
+    }
+    return backup::writeFileTextAtomic(settingsPath, backup::joinIniLines(kept), true);
+}
+
+inline bool applyClipChanges(const std::wstring& dataDir, const MergePlan& plan, std::wstring& error) {
+    if (plan.deleteClipKeys.empty() && plan.upsertClips.empty()) return true;
+    std::wstring clipsPath = dataDir + L"\\clipboard.bin";
+    std::wstring clipsDir = dataDir + L"\\clips";
+    clip::History history;
+    if (GetFileAttributesW(clipsPath.c_str()) != INVALID_FILE_ATTRIBUTES) history = clip::load(clipsPath);
+    history.dir = clipsDir;
+    if (!plan.deleteClipKeys.empty()) {
+        std::set<std::wstring> drop(plan.deleteClipKeys.begin(), plan.deleteClipKeys.end());
+        for (size_t i = history.entries.size(); i-- > 0;)
+            if (drop.count(clipKey(history.entries[i]))) history.eraseAt(i);
+    }
+    for (auto& imp : plan.upsertClips) {
+        if (imp.entry.kind == clip::Kind::Image && !imp.png.empty())
+            if (!clip::writeImage(clipsDir, imp.entry.hash, imp.png)) {
+                error = L"Couldn't write synced clipboard images.";
+                return false;
+            }
+        std::wstring key = clipKey(imp.entry);
+        bool found = false;
+        for (auto& e : history.entries) {
+            if (clipKey(e) != key) continue;
+            e.pinnedAt = imp.entry.pinnedAt;
+            if (e.kind == clip::Kind::Image) {
+                e.width = imp.entry.width;
+                e.height = imp.entry.height;
+                e.bytes = imp.entry.bytes;
+            }
+            found = true;
+            break;
+        }
+        if (!found) history.entries.insert(history.entries.begin(), imp.entry);
+    }
+    if (!clip::save(history, clipsPath)) {
+        error = L"Couldn't save synced clipboard pins.";
+        return false;
+    }
+    return true;
+}
+
 inline bool writeNoteUpdate(const std::wstring& dataDir, const backup::NoteFile& note, std::wstring& error) {
     if (!backup::safeWindowsFileName(note.name)) return true;
     std::wstring notesDir = dataDir + L"\\notes";
@@ -558,17 +931,59 @@ inline bool applyPlan(const std::wstring& dataDir, const MergePlan& plan, double
     if (!backup::applyRestoreDisk(dataDir, apply, summary, now, backupDir, error)) return false;
     for (auto& note : plan.updateNotes)
         if (!writeNoteUpdate(dataDir, note, error)) return false;
+    std::wstring notesDir = dataDir + L"\\notes";
+    for (auto& name : plan.deleteNotes) {
+        if (!backup::safeWindowsFileName(name)) continue;
+        std::wstring path = notesDir + L"\\" + name;
+        if (!DeleteFileW(path.c_str())) {
+            DWORD err = GetLastError();
+            if (err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND) {
+                error = L"Couldn't delete synced notes.";
+                return false;
+            }
+        }
+    }
     std::wstring snippetsPath = dataDir + L"\\snippets.ini";
+    for (auto& name : plan.deleteSnippets)
+        if (!removeSnippetSection(snippetsPath, name)) {
+            error = L"Couldn't write synced snippets.";
+            return false;
+        }
     for (auto& snippet : plan.replaceSnippets)
         if (!replaceSnippetSection(snippetsPath, snippet)) {
             error = L"Couldn't write synced snippets.";
             return false;
         }
-    return true;
+    if (!removeHotkeyTargets(dataDir + L"\\settings.ini", plan.removeHotkeyTargets)) {
+        error = L"Couldn't write synced hotkeys.";
+        return false;
+    }
+    return applyClipChanges(dataDir, plan, error);
+}
+
+inline void parseTombstones(const std::string& text, const std::wstring& peerId,
+                            std::map<std::wstring, Tombstone>& tombstones) {
+    auto json = backup::parseJson(text);
+    if (!json || json->kind != backup::Json::Kind::Object) return;
+    const backup::Json* tombs = json->get("tombstones");
+    if (!tombs || tombs->kind != backup::Json::Kind::Object) return;
+    for (auto& [key, value] : tombs->object) {
+        if (value.kind != backup::Json::Kind::Object) continue;
+        std::wstring wideKey = backup::wide(key);
+        if (wideKey.empty() || wideKey.size() > 512) continue;
+        Tombstone t;
+        if (const backup::Json* at = value.get("at"); at && at->kind == backup::Json::Kind::Number)
+            t.at = at->isInteger ? (double)at->integer : at->number;
+        if (t.at <= 0) continue;
+        if (auto by = backup::jsonWide(&value, "by"); by && !by->empty()) t.by = *by;
+        else t.by = peerId;
+        auto it = tombstones.find(wideKey);
+        if (it == tombstones.end() || tombstoneNewer(t, it->second)) tombstones[wideKey] = std::move(t);
+    }
 }
 
 struct PullResult {
-    bool changed = false;
+    bool changed = false, clipsChanged = false;
     int peersApplied = 0, peersSkipped = 0;
     int mergedItems = 0;
     std::wstring backupDir, error;
@@ -581,6 +996,13 @@ inline bool pull(const std::wstring& dataDir, const std::wstring& folder, double
         out.error = L"Sync folder isn't set.";
         return false;
     }
+    backup::Model startLocal;
+    std::wstring error;
+    if (!backup::gatherFromDisk(dataDir, now, false, startLocal, error)) {
+        out.error = error;
+        return false;
+    }
+    detectLocalDeletions(startLocal, dataDir, now, identity, state);
     std::wstring dir = folder + L"\\" + kSubfolder;
     if (GetFileAttributesW(dir.c_str()) == INVALID_FILE_ATTRIBUTES) {
         state.lastPullAt = now;
@@ -589,7 +1011,6 @@ inline bool pull(const std::wstring& dataDir, const std::wstring& folder, double
         return true;
     }
     auto names = backup::listDirectoryFiles(dir, L"*.tinycast");
-    bool stateDirty = false;
     for (auto& name : names) {
         if (name.size() <= 9 || _wcsicmp(name.c_str() + name.size() - 9, L".tinycast") != 0) continue;
         std::wstring peerId = name.substr(0, name.size() - 9);
@@ -612,16 +1033,17 @@ inline bool pull(const std::wstring& dataDir, const std::wstring& folder, double
             if (seen->second.mtime != mtime || seen->second.lastSeen != now) {
                 seen->second.mtime = mtime;
                 seen->second.lastSeen = now;
-                stateDirty = true;
             }
             continue;
         }
         backup::PreparedRestore prepared;
-        std::wstring error;
         if (!backup::prepareRestoreFile(path, prepared, error)) {
             ++out.peersSkipped;  // partial or damaged: don't record the hash, so it is retried
             continue;
         }
+        if (auto it = prepared.bundle.find(kTombstonesEntry); it != prepared.bundle.end())
+            parseTombstones(it->second.data, peerId, state.tombstones);
+        pruneTombstones(state.tombstones, now);
         double peerTime = prepared.manifest.createdAt > 0 ? prepared.manifest.createdAt : (double)mtime;
         backup::Model local;
         if (!backup::gatherFromDisk(dataDir, now, false, local, error)) {
@@ -629,17 +1051,21 @@ inline bool pull(const std::wstring& dataDir, const std::wstring& folder, double
             return false;
         }
         MergePlan plan;
-        planMerge(local, prepared, dataDir, peerTime, plan);
+        planMerge(local, prepared, dataDir, peerTime, identity.id, peerId, state.tombstones, plan);
         if (plan.changes > 0) {
             backup::ImportSummary summary;
             std::wstring backupDir;
+            bool clips = !plan.upsertClips.empty() || !plan.deleteClipKeys.empty();
             if (!applyPlan(dataDir, plan, now, summary, backupDir, error)) {
                 out.error = error;
                 return false;
             }
             out.changed = true;
+            out.clipsChanged = out.clipsChanged || clips;
             out.mergedItems += plan.changes;
             if (!backupDir.empty()) out.backupDir = backupDir;
+            backup::Model after;
+            if (backup::gatherFromDisk(dataDir, now, false, after, error)) setKnown(state, itemTimes(after, dataDir));
         }
         PeerState entry;
         entry.hash = hash;
@@ -649,11 +1075,9 @@ inline bool pull(const std::wstring& dataDir, const std::wstring& folder, double
         entry.lastSeen = now;
         state.peers[peerId] = std::move(entry);
         ++out.peersApplied;
-        stateDirty = true;
     }
     state.lastPullAt = now;
     state.lastError = out.error;
-    stateDirty = true;
     saveState(dataDir, state);
     return out.error.empty();
 }
@@ -691,5 +1115,85 @@ inline std::wstring statusText(const State& state, const Identity& identity, con
     }
     return out;
 }
+
+constexpr UINT kFallbackPollMs = 10 * 60 * 1000;
+
+// One lightweight wait thread for the sync folder and the local data folder; posts `message` to `notify`
+// with wParam 0 for a sync-folder change and 1 for a local-file change. Cloud clients sometimes write
+// without notifications, so main.cpp keeps a slow fallback poll.
+class FolderWatcher {
+public:
+    ~FolderWatcher() { stop(); }
+
+    void stop() {
+        if (stop_) SetEvent(stop_);
+        if (thread_.joinable()) thread_.join();
+        if (changeSync_ != INVALID_HANDLE_VALUE) {
+            FindCloseChangeNotification(changeSync_);
+            changeSync_ = INVALID_HANDLE_VALUE;
+        }
+        if (changeLocal_ != INVALID_HANDLE_VALUE) {
+            FindCloseChangeNotification(changeLocal_);
+            changeLocal_ = INVALID_HANDLE_VALUE;
+        }
+        if (stop_) {
+            CloseHandle(stop_);
+            stop_ = nullptr;
+        }
+    }
+
+    bool start(const std::wstring& syncDir, const std::wstring& localDir, HWND notify, UINT message) {
+        stop();
+        if (!notify) return false;
+        stop_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!stop_) return false;
+        const DWORD flags = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE |
+                            FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_CREATION;
+        if (!syncDir.empty()) changeSync_ = FindFirstChangeNotificationW(syncDir.c_str(), FALSE, flags);
+        if (!localDir.empty()) changeLocal_ = FindFirstChangeNotificationW(localDir.c_str(), TRUE, flags);
+        if (changeSync_ == INVALID_HANDLE_VALUE && changeLocal_ == INVALID_HANDLE_VALUE) {
+            stop();
+            return false;
+        }
+        HANDLE stopEvent = stop_, syncH = changeSync_, localH = changeLocal_;
+        try {
+            thread_ = std::thread([stopEvent, syncH, localH, notify, message] {
+                HANDLE handles[3];
+                int sources[3];
+                while (true) {
+                    DWORD n = 0;
+                    handles[n] = stopEvent;
+                    sources[n++] = -1;
+                    if (syncH != INVALID_HANDLE_VALUE) {
+                        handles[n] = syncH;
+                        sources[n++] = 0;
+                    }
+                    if (localH != INVALID_HANDLE_VALUE) {
+                        handles[n] = localH;
+                        sources[n++] = 1;
+                    }
+                    DWORD r = WaitForMultipleObjects(n, handles, FALSE, INFINITE);
+                    if (r == WAIT_OBJECT_0 || r >= WAIT_OBJECT_0 + n) break;
+                    DWORD idx = r - WAIT_OBJECT_0;
+                    int source = sources[idx];
+                    if (source == 0) {
+                        if (!FindNextChangeNotification(syncH)) break;
+                    } else if (source == 1) {
+                        if (!FindNextChangeNotification(localH)) break;
+                    }
+                    if (!PostMessageW(notify, message, (WPARAM)source, 0)) break;
+                }
+            });
+        } catch (...) {
+            stop();
+            return false;
+        }
+        return true;
+    }
+
+private:
+    HANDLE stop_ = nullptr, changeSync_ = INVALID_HANDLE_VALUE, changeLocal_ = INVALID_HANDLE_VALUE;
+    std::thread thread_;
+};
 
 }  // namespace sync

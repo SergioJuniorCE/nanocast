@@ -118,6 +118,8 @@ int main() {
         s.lastPullAt = 222;
         s.lastError = L"none";
         s.peers[L"peer-one"] = {"hash1", 123456789, L"Laptop", 333};
+        s.tombstones[L"note:gone.md"] = {444, L"pc-one"};
+        s.known.insert(L"note:kept.md");
         assert(sync::saveState(dir, s));
         sync::State loaded;
         assert(sync::loadState(dir, loaded));
@@ -128,6 +130,9 @@ int main() {
         assert(loaded.peers[L"peer-one"].hash == "hash1");
         assert(loaded.peers[L"peer-one"].mtime == 123456789);
         assert(loaded.peers[L"peer-one"].name == L"Laptop");
+        assert(loaded.tombstones.size() == 1 && loaded.tombstones[L"note:gone.md"].at == 444 &&
+               loaded.tombstones[L"note:gone.md"].by == L"pc-one");
+        assert(loaded.known.size() == 1 && loaded.known.count(L"note:kept.md"));
         assert(!sync::parseState("{not json"));
         assert(writeText(sync::statePath(dir), L"{broken"));
         assert(!sync::loadState(dir, loaded));
@@ -359,6 +364,151 @@ int main() {
         assert(!(s1 == s2));
         assert(writeText(dataK + L"launcher-ranking.tsv", L"1\t2\tid\r\n"));
         assert(sync::scanLocal(dataK) == s2);
+    }
+
+    // Tombstones: deletions propagate, and stale peer copies do not bring deleted items back.
+    {
+        const double T = 4000000000.0;
+        std::wstring dataDelA = machine(L"delA", L"QA=https://qa.example", L"[SigA]\r\n---\r\nhello A\r\n===\r\n");
+        std::wstring dataDelB = machine(L"delB", L"QB=https://qb.example", L"[SigB]\r\n---\r\nhello B\r\n===\r\n");
+        assert(writeText(dataDelA + L"\\settings.ini",
+                         L"[General]\r\nhotkey=Alt+Space\r\n\r\n[Quicklinks]\r\nQA=https://qa.example\r\n\r\n"
+                         L"[Aliases]\r\nal=alpha\r\n\r\n[Favorites]\r\n1=AppOne\r\n"));
+        clip::History clipsDelA;
+        clipsDelA.add(L"pinned secret", T - 1000);
+        clipsDelA.togglePin(0, T - 500);
+        assert(clip::save(clipsDelA, dataDelA + L"\\clipboard.bin"));
+        sync::Identity idDelA = sync::loadOrCreateIdentity(dataDelA);
+        sync::Identity idDelB = sync::loadOrCreateIdentity(dataDelB);
+        sync::State stateDelA, stateDelB;
+        std::wstring shared = root + L"\\shared_del";
+        ensureDir(shared);
+        sync::PushResult pushDelA, pushDelB;
+        assert(sync::push(dataDelA, shared, "test", T, idDelA, stateDelA, pushDelA));
+        assert(sync::pull(dataDelB, shared, T + 100, idDelB, stateDelB, pull));
+        assert(contains(readText(dataDelB + L"\\settings.ini"), L"al=alpha"));
+        assert(contains(readText(dataDelB + L"\\settings.ini"), L"1=AppOne"));
+        assert(snippets::load(dataDelB + L"\\snippets.ini").size() == 2);
+        auto clipsDelB = clip::load(dataDelB + L"\\clipboard.bin");
+        assert(clipsDelB.entries.size() == 1 && clipsDelB.entries[0].isPinned() &&
+               clipsDelB.entries[0].text == L"pinned secret");
+        assert(sync::push(dataDelB, shared, "test", T + 200, idDelB, stateDelB, pushDelB));
+        assert(sync::pull(dataDelA, shared, T + 300, idDelA, stateDelA, pull));
+        // Keep a stale peer copy from before the delete, as an older client would have written.
+        std::vector<BYTE> staleBytes;
+        assert(backup::readFileAll(sync::ownFilePath(shared, idDelB.id), staleBytes));
+        assert(backup::writeFileBytesAtomic(shared + L"\\Tinycast\\oldpc.tinycast", staleBytes.data(),
+                                            staleBytes.size()));
+
+        // Delete note, snippet, quicklink, alias, favorite and pinned clip on A.
+        assert(DeleteFileW((dataDelA + L"\\notes\\delA.md").c_str()));
+        assert(writeText(dataDelA + L"\\snippets.ini", L"[SigB]\r\n---\r\nhello B\r\n===\r\n"));
+        assert(writeText(dataDelA + L"\\settings.ini",
+                         L"[General]\r\nhotkey=Alt+Space\r\n\r\n[Quicklinks]\r\nQB=https://qb.example\r\n"));
+        clip::History clipsDelA2 = clip::load(dataDelA + L"\\clipboard.bin");
+        assert(clipsDelA2.entries.size() == 1);
+        clipsDelA2.remove(0);
+        assert(clip::save(clipsDelA2, dataDelA + L"\\clipboard.bin"));
+        assert(sync::push(dataDelA, shared, "test", T + 400, idDelA, stateDelA, pushDelA));
+        assert(stateDelA.tombstones.size() >= 6);
+
+        // B pulls A's tombstones and the stale copy in the same pass: deleted items stay gone.
+        assert(sync::pull(dataDelB, shared, T + 500, idDelB, stateDelB, pull));
+        std::wstring settingsNowB = readText(dataDelB + L"\\settings.ini");
+        assert(!contains(settingsNowB, L"QA="));
+        assert(!contains(settingsNowB, L"al=alpha"));
+        assert(!contains(settingsNowB, L"AppOne"));
+        assert(contains(settingsNowB, L"QB=https://qb.example"));
+        auto snippetsNowB = snippets::load(dataDelB + L"\\snippets.ini");
+        assert(snippetsNowB.size() == 1 && snippetsNowB[0].name == L"SigB");
+        assert(GetFileAttributesW((dataDelB + L"\\notes\\delA.md").c_str()) == INVALID_FILE_ATTRIBUTES);
+        assert(GetFileAttributesW((dataDelB + L"\\notes\\delB.md").c_str()) != INVALID_FILE_ATTRIBUTES);
+        auto clipsNowB = clip::load(dataDelB + L"\\clipboard.bin");
+        assert(clipsNowB.entries.empty());
+        assert(stateDelB.tombstones.count(sync::snippetKey(L"SigA")) == 1);
+
+        // Deleted items on A are not brought back by old peer files either.
+        assert(sync::pull(dataDelA, shared, T + 600, idDelA, stateDelA, pull));
+        assert(GetFileAttributesW((dataDelA + L"\\notes\\delA.md").c_str()) == INVALID_FILE_ATTRIBUTES);
+        assert(!contains(readText(dataDelA + L"\\settings.ini"), L"QA="));
+        assert(!contains(readText(dataDelA + L"\\settings.ini"), L"al=alpha"));
+
+        // A newer recreation beats the tombstone on both sides.
+        assert(writeText(dataDelB + L"\\snippets.ini",
+                         L"[SigB]\r\n---\r\nhello B\r\n===\r\n\r\n[SigA]\r\n---\r\nreborn\r\n===\r\n"));
+        setMtime(dataDelB + L"\\snippets.ini", (long long)(T + 1000));
+        assert(sync::push(dataDelB, shared, "test", T + 1100, idDelB, stateDelB, pushDelB));
+        assert(stateDelB.tombstones.count(sync::snippetKey(L"SigA")) == 0);
+        assert(sync::pull(dataDelA, shared, T + 1200, idDelA, stateDelA, pull));
+        auto snippetsNowA = snippets::load(dataDelA + L"\\snippets.ini");
+        bool reborn = false;
+        for (auto& s : snippetsNowA)
+            if (s.name == L"SigA" && s.text == L"reborn") reborn = true;
+        assert(reborn);
+        assert(stateDelA.tombstones.count(sync::snippetKey(L"SigA")) == 0);
+    }
+
+    // Equal timestamps break ties by PC id, so both machines pick the same winner.
+    {
+        const double T = 4000000000.0;
+        std::wstring shared = root + L"\\shared_tie";
+        ensureDir(shared);
+        std::wstring dataLocal = machine(L"tieA", L"Conflict=fromLocal", L"");
+        std::wstring dataPeer = machine(L"tieB", L"Conflict=fromPeer", L"");
+        setMtime(dataLocal + L"\\settings.ini", (long long)T);
+        setMtime(dataPeer + L"\\settings.ini", (long long)T);
+        sync::Identity localId{L"pc1", L"PC1"}, peerId{L"pc2", L"PC2"};
+        sync::State sl, sp;
+        sync::PushResult pp;
+        assert(sync::push(dataPeer, shared, "test", T, peerId, sp, pp));
+        assert(sync::pull(dataLocal, shared, T + 1, localId, sl, pull));
+        assert(contains(readText(dataLocal + L"\\settings.ini"), L"Conflict=fromPeer"));
+        // With the larger PC id locally, the same timestamp keeps the local value.
+        std::wstring dataLocal2 = machine(L"tieC", L"Conflict=fromLocalZ", L"");
+        setMtime(dataLocal2 + L"\\settings.ini", (long long)T);
+        sync::Identity localZ{L"pc3", L"PC3"};
+        sync::State sz;
+        assert(sync::pull(dataLocal2, shared, T + 2, localZ, sz, pull));
+        assert(contains(readText(dataLocal2 + L"\\settings.ini"), L"Conflict=fromLocalZ"));
+    }
+
+    // FolderWatcher posts a message when a file changes in the watched folder.
+    {
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = DefWindowProcW;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.lpszClassName = L"TinycastSyncTestWatcher";
+        RegisterClassW(&wc);
+        HWND wnd = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance,
+                                   nullptr);
+        assert(wnd);
+        std::wstring watchDir = root + L"\\watch", localDir = root + L"\\watch_local";
+        ensureDir(watchDir);
+        ensureDir(localDir);
+        sync::FolderWatcher watcher;
+        assert(watcher.start(watchDir, localDir, wnd, WM_APP + 1));
+        Sleep(100);
+        assert(writeText(watchDir + L"\\arrived.tinycast", L"x"));
+        bool got = false;
+        DWORD started = GetTickCount();
+        MSG msg{};
+        while (!got && GetTickCount() - started < 3000) {
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE))
+                if (msg.message == WM_APP + 1 && msg.wParam == 0) got = true;
+            if (!got) Sleep(20);
+        }
+        assert(got);
+        watcher.stop();
+        DestroyWindow(wnd);
+    }
+
+    // Tombstones expire after about 90 days.
+    {
+        std::map<std::wstring, sync::Tombstone> tombs;
+        tombs[L"note:old.md"] = {1000, L"pc"};
+        tombs[L"note:recent.md"] = {1000 + (long long)sync::kTombstoneSeconds, L"pc"};
+        sync::pruneTombstones(tombs, 1000 + sync::kTombstoneSeconds + 1);
+        assert(tombs.size() == 1 && tombs.count(L"note:recent.md"));
     }
 
     removeTree(root);
