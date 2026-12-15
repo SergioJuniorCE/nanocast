@@ -112,5 +112,35 @@ int main() {
     RemoveDirectoryW((dir + L"\\sub.exe").c_str());
     RemoveDirectoryW(dir.c_str());
 
+    // Script output parsing: tail clipping keeps valid UTF-8, decoding normalises line breaks, lines are capped.
+    assert(tailBytes("abcdef", 4) == "cdef");
+    assert(tailBytes("abc", 10) == "abc");
+    assert(tailBytes("", 4).empty());
+    const std::string utf8 = "\xE4\xBD\xA0\xE5\xA5\xBD";  // two 3-byte characters
+    assert(tailBytes(utf8, 3) == utf8.substr(3));
+    assert(tailBytes(utf8, 4) == utf8.substr(3));  // cut inside the first character drops its tail bytes
+    assert(tailBytes(utf8, 6) == utf8);
+    auto outLines = prepareOutput("one\r\ntwo\n\nthree\n");
+    assert(outLines.size() == 4 && outLines[0] == L"one" && outLines[1] == L"two" && outLines[2].empty() &&
+           outLines[3] == L"three");
+    assert(prepareOutput("").empty());
+    assert(prepareOutput("\n").size() == 1 && prepareOutput("\n")[0].empty());
+    assert(prepareOutput("\n\n").size() == 2 && prepareOutput("\n\n")[1].empty());
+    auto clippedOut = prepareOutput("0123456789", 4);
+    assert(clippedOut.size() == 1 && clippedOut[0] == L"6789");
+    auto capped = prepareOutput("a\nb\nc\n", 100, 2);
+    assert(capped.size() == 2 && capped[0] == L"b" && capped[1] == L"c");
+    auto unicodeOut = prepareOutput(utf8 + "\n");
+    assert(unicodeOut.size() == 1 && unicodeOut[0] == L"\u4F60\u597D");
+
+    // Capturing a real hidden process: stdout is read, failures are reported, timeout terminates.
+    auto captured = captureOutput(L"cmd.exe /d /c echo hello", L"", 4096, 5000);
+    assert(captured.started && !captured.timedOut && captured.exitCode == 0);
+    assert(captured.lines.size() == 1 && captured.lines[0] == L"hello");
+    auto failedRun = captureOutput(L"Z:\\no\\such\\tinycast-missing.exe", L"", 4096, 1000);
+    assert(!failedRun.started && !failedRun.error.empty());
+    auto timedOut = captureOutput(L"ping.exe -n 10 127.0.0.1", L"", 4096, 150);
+    assert(timedOut.started && timedOut.timedOut);
+
     std::puts("customcommands_test: all passed");
 }

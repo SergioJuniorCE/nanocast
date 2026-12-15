@@ -88,7 +88,7 @@ struct App {
 };
 
 struct Row {
-    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji, File, Snippet, Layout, Menu, Calendar, Note, Dictionary, ExtensionCommand, Extension, QuickAI, Mcp, Sync, WindowSize } kind;
+    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji, File, Snippet, Layout, Menu, Calendar, Note, Dictionary, ExtensionCommand, Extension, QuickAI, Mcp, Sync, WindowSize, ScriptOutput } kind;
     int index;
     std::wstring argument;  // quicklink argument typed after its name
 };
@@ -122,7 +122,7 @@ constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2, WM_FILES_DONE
                WM_MENU_DONE = WM_APP + 6, WM_CALENDAR_DONE = WM_APP + 7, WM_EXT_EVENT = WM_APP + 8,
                WM_QUICK_DONE = WM_APP + 9, WM_AI_DELTA = WM_APP + 10, WM_AI_DONE = WM_APP + 11,
                WM_MCP_DONE = WM_APP + 12, WM_DICTATION_UPDATE = WM_APP + 13, WM_DICTATION_DONE = WM_APP + 14,
-               WM_SYNC_DONE = WM_APP + 15, WM_ICON_READY = WM_APP + 16;
+               WM_SYNC_DONE = WM_APP + 15, WM_ICON_READY = WM_APP + 16, WM_SCRIPT_DONE = WM_APP + 17;
 constexpr ULONG_PTR kLinkCopyData = 0x544C4E4B;  // "TLNK"
 constexpr int kWidth = 680, kBar = 60, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24, kHeader = 26, kFooter = 38,
               kMaxAppRows = 50;
@@ -194,6 +194,9 @@ static void syncCompute(const std::wstring&, const match::SearchText&, std::vect
 static void syncDescribe(const Row&, RowView&);
 static void syncActivate(const Row&, bool);
 static void startSyncPass(bool push, bool manual);
+static void scriptCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
+static void scriptDescribe(const Row&, RowView&);
+static void scriptActivate(const Row&, bool);
 static const Screen kEmojiScreen{L"Search emoji...", emojiCompute, emojiDescribe, emojiActivate};
 static const Screen kSnippetsScreen{L"Search snippets...", snippetsCompute, snippetsDescribe, snippetsActivate};
 static const Screen kNotesScreen{L"Search notes...", notesCompute, notesDescribe, notesActivate};
@@ -210,6 +213,7 @@ static void mcpActivate(const Row&, bool);
 static void clearMcp();
 static const Screen kMcpScreen{L"Search MCP...", mcpCompute, mcpDescribe, mcpActivate};
 static const Screen kSyncScreen{L"Sync", syncCompute, syncDescribe, syncActivate};
+static const Screen kScriptOutputScreen{L"Search script output...", scriptCompute, scriptDescribe, scriptActivate};
 
 static HWND g_wnd, g_edit;
 static std::vector<App> g_apps;
@@ -448,6 +452,14 @@ static std::vector<customcommands::Entry> g_custom;  // [Commands] and %APPDATA%
 static std::vector<match::SearchText> g_customText;
 static std::vector<windowsizes::Preset> g_windowSizes;  // [WindowSizes]
 static std::vector<match::SearchText> g_windowSizeText;
+static std::vector<std::wstring> g_scriptLines;
+static std::wstring g_scriptTitle;
+static std::atomic<uint64_t> g_scriptGen{0};
+struct ScriptDone {
+    uint64_t generation = 0;
+    std::wstring title;
+    std::vector<std::wstring> lines;
+};
 static std::wstring g_rankingPath, g_settingsPath, g_query, g_scriptsDir, g_layoutsPath, g_dataDir;  // g_query: the current query, folded
 static std::wstring g_pendingLink;  // an app deeplink waiting for the first app index
 static std::vector<extensions::Command> g_extCommands;
@@ -481,6 +493,11 @@ static int S(int v) { return MulDiv(v, g_dpi, 96); }
 
 static double now() {
     return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+static void clearScriptOutput() {
+    std::vector<std::wstring>().swap(g_scriptLines);
+    g_scriptTitle.clear();
 }
 
 // Every installed app, Win32 and Store alike, the way Start lists them.
@@ -713,6 +730,7 @@ static const wchar_t* groupLabel(Row::Kind kind) {
     case Row::Kind::Mcp: return L"MCP";
     case Row::Kind::Sync: return L"Sync";
     case Row::Kind::WindowSize: return L"Commands";
+    case Row::Kind::ScriptOutput: return L"Script Output";
     }
     return L"";
 }
@@ -736,7 +754,8 @@ static const wchar_t* primaryVerb(const Row& row) {
     case Row::Kind::Answer:
     case Row::Kind::Clip:
     case Row::Kind::Emoji:
-    case Row::Kind::Dictionary: return L"Copy";
+    case Row::Kind::Dictionary:
+    case Row::Kind::ScriptOutput: return L"Copy";
     case Row::Kind::Snippet: return L"Paste";
     case Row::Kind::QuickAI: return L"Ask";
     case Row::Kind::Mcp: return L"Connect";
@@ -865,6 +884,7 @@ static void hide() {
     releaseBackBuffer();
     clearClipThumbnails();
     clearWindowSnapshot();  // the snapshot lives only while the palette shows
+    clearScriptOutput();
     std::vector<layouts::Entry>().swap(g_layoutDraft.entries);
     clearMenuSnapshot();
     std::vector<notes::Summary>().swap(g_noteRows);
@@ -883,6 +903,7 @@ static void enterScreen(const Screen* screen) {
         clearFileIcons();
     }
     if (screen != &kClipboardScreen) clearClipThumbnails();
+    if (screen != &kScriptOutputScreen) clearScriptOutput();
     clearMenuSnapshot();
     clearWindowSnapshot();
     if (screen != &kCalendarScreen) cancelCalendar();
@@ -896,7 +917,12 @@ static void enterScreen(const Screen* screen) {
         g_mcpServers = mcp::loadServers();
     } else clearMcp();
     g_switchingScreen = true;
-    SendMessageW(g_edit, EM_SETCUEBANNER, TRUE, (LPARAM)screen->cue);
+    if (screen == &kScriptOutputScreen && !g_scriptTitle.empty()) {
+        std::wstring cue = g_scriptTitle + L" output...";
+        SendMessageW(g_edit, EM_SETCUEBANNER, TRUE, (LPARAM)cue.c_str());
+    } else {
+        SendMessageW(g_edit, EM_SETCUEBANNER, TRUE, (LPARAM)screen->cue);
+    }
     SetWindowTextW(g_edit, L"");
     g_switchingScreen = false;
     refilter();
@@ -1725,6 +1751,7 @@ static void appsDescribe(const Row& row, RowView& view) {
     case Row::Kind::Extension:
     case Row::Kind::Mcp:
     case Row::Kind::Sync:
+    case Row::Kind::ScriptOutput:
         break;
     }
 }
@@ -1768,8 +1795,8 @@ static void runCustom(const customcommands::Entry& entry, const std::wstring& ar
     GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH);
     STARTUPINFOW si{sizeof si};
     PROCESS_INFORMATION pi{};
-    DWORD flags = customcommands::showsOutput(entry.line) ? CREATE_NEW_CONSOLE : CREATE_NO_WINDOW;
-    if (CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, flags, nullptr, *profile ? profile : nullptr, &si, &pi)) {
+    if (CreateProcessW(nullptr, line.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                       *profile ? profile : nullptr, &si, &pi)) {
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
         return;
@@ -1788,13 +1815,42 @@ static void runCustom(const customcommands::Entry& entry, const std::wstring& ar
     MessageBoxW(nullptr, text.c_str(), L"Tinycast", MB_ICONERROR);
 }
 
+static void startScriptOutput(const customcommands::Entry& entry, const std::wstring& arg) {
+    std::wstring line = customcommands::expand(entry.line, arg);
+    if (line.empty()) return;
+    wchar_t profile[MAX_PATH] = L"";
+    GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH);
+    std::wstring cwd = profile;
+    uint64_t generation = g_scriptGen.fetch_add(1) + 1;
+    std::wstring title = entry.name;
+    HWND wnd = g_wnd;
+    std::thread([line = std::move(line), cwd = std::move(cwd), title = std::move(title), generation, wnd] {
+        auto* done = new ScriptDone;
+        done->generation = generation;
+        done->title = title;
+        auto result = customcommands::captureOutput(line, cwd);
+        if (!result.started) {
+            done->lines.push_back(result.error.empty() ? L"The command could not start." : result.error);
+        } else {
+            done->lines = std::move(result.lines);
+            if (result.timedOut)
+                done->lines.push_back(L"[timed out after " +
+                                      std::to_wstring(customcommands::kOutputTimeoutMs / 1000) + L" s]");
+            else if (result.exitCode != 0)
+                done->lines.push_back(L"[exit code " + std::to_wstring(result.exitCode) + L"]");
+        }
+        if (!PostMessageW(wnd, WM_SCRIPT_DONE, 0, (LPARAM)done)) delete done;
+    }).detach();
+}
+
 static void launchCustom(int index, const std::wstring& arg) {
     if (index < 0 || index >= (int)g_custom.size()) return;
     if (IsWindowVisible(g_wnd)) {
         if (IsWindow(g_previous)) SetForegroundWindow(g_previous);
         hide();
     }
-    runCustom(g_custom[index], arg);
+    if (customcommands::showsOutput(g_custom[index].line)) startScriptOutput(g_custom[index], arg);
+    else runCustom(g_custom[index], arg);
 }
 
 static void appsActivate(const Row& row, bool) {
@@ -1839,6 +1895,7 @@ static void appsActivate(const Row& row, bool) {
     case Row::Kind::Note:
     case Row::Kind::Dictionary:
     case Row::Kind::Extension:
+    case Row::Kind::ScriptOutput:
         break;
     case Row::Kind::QuickAI:
         if (row.index == -1) {
@@ -1881,6 +1938,34 @@ static void clipboardDescribe(const Row& row, RowView& view) {
 
 static void clipboardActivate(const Row& row, bool alternate) {
     if (row.kind == Row::Kind::Clip) useClip(row.index, alternate);
+}
+
+static void scriptCompute(const std::wstring& trimmed, const match::SearchText&, std::vector<Row>& out) {
+    if (g_scriptLines.empty()) {
+        out.push_back({Row::Kind::ScriptOutput, -1, L"No output"});
+        return;
+    }
+    for (int i = 0; i < (int)g_scriptLines.size(); ++i)
+        if (trimmed.empty() || clip::contains(g_scriptLines[i], trimmed)) out.push_back({Row::Kind::ScriptOutput, i});
+    if (out.empty()) out.push_back({Row::Kind::ScriptOutput, -1, L"No matching output"});
+}
+
+static void scriptDescribe(const Row& row, RowView& view) {
+    view.title.clear();
+    view.detail.clear();
+    view.icon = nullptr;
+    view.lead = nullptr;
+    if (row.kind != Row::Kind::ScriptOutput) return;
+    if (row.index >= 0 && row.index < (int)g_scriptLines.size())
+        view.title = g_scriptLines[row.index];
+    else
+        view.title = row.argument;
+}
+
+static void scriptActivate(const Row& row, bool) {
+    if (row.kind != Row::Kind::ScriptOutput || row.index < 0 || row.index >= (int)g_scriptLines.size()) return;
+    copyText(g_scriptLines[row.index]);
+    hide();
 }
 
 static std::wstring exeStem(const std::wstring& path) {
@@ -2861,6 +2946,7 @@ static void actionsMenu() {
     case Row::Kind::Extension: return;
     case Row::Kind::QuickAI: return;
     case Row::Kind::Sync: return;
+    case Row::Kind::ScriptOutput: return;
     case Row::Kind::Calendar: {
         if (row.index < 0 || row.index >= (int)g_calendarRows.size()) return;
         const CalendarDisplayRow& display = g_calendarRows[row.index];
@@ -4288,6 +4374,16 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         delete done;
         return 0;
     }
+    case WM_SCRIPT_DONE: {
+        auto* done = (ScriptDone*)l;
+        if (done->generation == g_scriptGen.load()) {
+            g_scriptLines = std::move(done->lines);
+            g_scriptTitle = std::move(done->title);
+            show(&kScriptOutputScreen, true);
+        }
+        delete done;
+        return 0;
+    }
     case WM_SYNC_DONE: {
         auto* done = (SyncDone*)l;
         g_syncBusy.store(false);
@@ -4595,7 +4691,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                   "; enabled=1\n"
                   "\n"
                   "; Custom commands: Name=command line. {query} becomes the text typed after the name, as one\n"
-                  "; quoted argument. A leading ! opens a console window to show output; otherwise it runs hidden.\n"
+                  "; quoted argument. A leading ! captures stdout/stderr (last 64 KB, 15 s timeout) and shows it\n"
+                  "; in the palette; otherwise the command runs hidden.\n"
                   "; Scripts in %APPDATA%\\Tinycast\\scripts (*.cmd, *.bat, *.ps1, *.exe, *.lnk) are commands too.\n"
                   "[Commands]\n"
                   "; Say=cmd.exe /d /c echo {query}\n"

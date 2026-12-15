@@ -4,6 +4,7 @@
 #pragma once
 #include <windows.h>
 #include <algorithm>
+#include <climits>
 #include <cwctype>
 #include <string>
 #include <vector>
@@ -48,6 +49,154 @@ inline std::vector<Entry> parseSection(const std::wstring& section) {
 inline bool showsOutput(const std::wstring& line) {
     std::wstring text = trim(line);
     return !text.empty() && text[0] == L'!';
+}
+
+// Script output screen limits: keep the last 64 KB of stdout/stderr and wait at most 15 seconds.
+constexpr size_t kOutputBytes = 64 * 1024;
+constexpr size_t kOutputLines = 500;
+constexpr DWORD kOutputTimeoutMs = 15000;
+
+// Keeps the last maxBytes, dropping any partial UTF-8 sequence at the cut.
+inline std::string tailBytes(const std::string& raw, size_t maxBytes) {
+    if (raw.size() <= maxBytes) return raw;
+    size_t start = raw.size() - maxBytes;
+    while (start < raw.size() && ((unsigned char)raw[start] & 0xC0) == 0x80) ++start;
+    return raw.substr(start);
+}
+
+inline std::wstring decodeOutput(const std::string& raw) {
+    if (raw.empty() || raw.size() > (size_t)INT_MAX) return L"";
+    const int len = (int)raw.size();
+    std::wstring text;
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw.data(), len, nullptr, 0);
+    if (n > 0) {
+        text.resize((size_t)n);
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, raw.data(), len, text.data(), n);
+    } else {
+        for (UINT cp : {CP_OEMCP, CP_ACP}) {
+            n = MultiByteToWideChar(cp, 0, raw.data(), len, nullptr, 0);
+            if (n <= 0) continue;
+            text.resize((size_t)n);
+            MultiByteToWideChar(cp, 0, raw.data(), len, text.data(), n);
+            break;
+        }
+    }
+    if (text.empty()) return L"";
+    if (text[0] == 0xFEFF) text.erase(text.begin());
+    std::wstring out;
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == L'\0') continue;
+        if (text[i] == L'\r') {
+            if (i + 1 < text.size() && text[i + 1] == L'\n') ++i;
+            out += L'\n';
+        } else {
+            out += text[i];
+        }
+    }
+    return out;
+}
+
+// Last maxBytes decoded and split into lines; a final line break is not an extra blank line and at most
+// maxLines newest lines are kept.
+inline std::vector<std::wstring> prepareOutput(const std::string& raw, size_t maxBytes = kOutputBytes,
+                                               size_t maxLines = kOutputLines) {
+    std::wstring text = decodeOutput(tailBytes(raw, maxBytes));
+    std::vector<std::wstring> lines;
+    size_t start = 0;
+    while (start <= text.size()) {
+        size_t nl = text.find(L'\n', start);
+        if (nl == std::wstring::npos) nl = text.size();
+        lines.push_back(text.substr(start, nl - start));
+        if (nl == text.size()) break;
+        start = nl + 1;
+    }
+    if (!lines.empty() && lines.back().empty()) lines.pop_back();
+    if (lines.size() > maxLines) lines.erase(lines.begin(), lines.end() - (ptrdiff_t)maxLines);
+    return lines;
+}
+
+struct OutputResult {
+    bool started = false, timedOut = false;
+    DWORD exitCode = 0;
+    std::wstring error;
+    std::vector<std::wstring> lines;
+};
+
+// Runs commandLine hidden with stdout and stderr captured through a pipe. Blocks until exit or timeout;
+// callers run it on a worker thread. Output is kept bounded while reading, so a noisy script cannot grow memory.
+inline OutputResult captureOutput(const std::wstring& commandLine, const std::wstring& workingDir,
+                                  size_t maxBytes = kOutputBytes, DWORD timeoutMs = kOutputTimeoutMs) {
+    OutputResult result;
+    if (commandLine.empty()) {
+        result.error = L"The command is empty.";
+        return result;
+    }
+    SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+    HANDLE readPipe = nullptr, writePipe = nullptr;
+    if (!CreatePipe(&readPipe, &writePipe, &sa, 0)) {
+        result.error = L"Could not create a pipe for the script output.";
+        return result;
+    }
+    SetHandleInformation(readPipe, HANDLE_FLAG_INHERIT, 0);
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    STARTUPINFOW si{sizeof si};
+    si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput = nul != INVALID_HANDLE_VALUE ? nul : nullptr;
+    si.hStdOutput = writePipe;
+    si.hStdError = writePipe;
+    PROCESS_INFORMATION pi{};
+    std::wstring command = commandLine;  // CreateProcessW may edit the buffer
+    BOOL ok = CreateProcessW(nullptr, command.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr,
+                             workingDir.empty() ? nullptr : workingDir.c_str(), &si, &pi);
+    DWORD createError = ok ? 0 : GetLastError();
+    CloseHandle(writePipe);
+    if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    if (!ok) {
+        CloseHandle(readPipe);
+        result.error = L"Could not run the command (error " + std::to_wstring(createError) + L").";
+        return result;
+    }
+    result.started = true;
+    CloseHandle(pi.hThread);
+    std::string raw;
+    raw.reserve((std::min)(maxBytes, (size_t)8192));
+    auto drain = [&] {
+        for (;;) {
+            DWORD avail = 0;
+            if (!PeekNamedPipe(readPipe, nullptr, 0, nullptr, &avail, nullptr) || avail == 0) break;
+            char buf[4096];
+            DWORD want = (std::min)(avail, (DWORD)sizeof buf), got = 0;
+            if (!ReadFile(readPipe, buf, want, &got, nullptr) || got == 0) break;
+            raw.append(buf, got);
+            if (raw.size() > maxBytes) raw.erase(0, raw.size() - maxBytes);
+        }
+    };
+    ULONGLONG deadline = GetTickCount64() + timeoutMs;
+    for (;;) {
+        drain();
+        if (WaitForSingleObject(pi.hProcess, 0) == WAIT_OBJECT_0) {
+            drain();
+            DWORD code = 0;
+            if (GetExitCodeProcess(pi.hProcess, &code)) result.exitCode = code;
+            break;
+        }
+        ULONGLONG nowMs = GetTickCount64();
+        if (nowMs >= deadline) {
+            result.timedOut = true;
+            TerminateProcess(pi.hProcess, 1);
+            WaitForSingleObject(pi.hProcess, 1000);
+            drain();
+            break;
+        }
+        DWORD pause = (DWORD)(std::min)((ULONGLONG)20, deadline - nowMs);
+        Sleep(pause ? pause : 1);
+    }
+    CloseHandle(readPipe);
+    CloseHandle(pi.hProcess);
+    result.lines = prepareOutput(raw, maxBytes, kOutputLines);
+    return result;
 }
 
 inline std::wstring commandText(const std::wstring& line) {
