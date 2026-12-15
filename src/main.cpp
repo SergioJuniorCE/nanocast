@@ -27,6 +27,7 @@
 #include "sync.h"
 #include "bindings.h"
 #include "calc.h"
+#include "currency.h"
 #include "calendar.h"
 #include "calendarsource.h"
 #include "camera.h"
@@ -121,7 +122,7 @@ constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2, WM_FILES_DONE
                WM_MENU_DONE = WM_APP + 6, WM_CALENDAR_DONE = WM_APP + 7, WM_EXT_EVENT = WM_APP + 8,
                WM_QUICK_DONE = WM_APP + 9, WM_AI_DELTA = WM_APP + 10, WM_AI_DONE = WM_APP + 11,
                WM_MCP_DONE = WM_APP + 12, WM_DICTATION_UPDATE = WM_APP + 13, WM_DICTATION_DONE = WM_APP + 14,
-               WM_SYNC_DONE = WM_APP + 15, WM_ICON_READY = WM_APP + 16;
+               WM_SYNC_DONE = WM_APP + 15, WM_ICON_READY = WM_APP + 16, WM_CURRENCY_DONE = WM_APP + 17;
 constexpr ULONG_PTR kLinkCopyData = 0x544C4E4B;  // "TLNK"
 constexpr int kWidth = 680, kBar = 60, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24, kHeader = 26, kFooter = 38,
               kMaxAppRows = 50;
@@ -301,6 +302,7 @@ static const Command kCommands[] = {
     {L"Sync Status", L"tinycast:sync-status", match::text(L"Sync Status"), &kSyncScreen, nullptr, always},
 };
 static std::optional<calc::Result> g_answer;
+static std::wstring g_answerNote;
 struct WindowRow : windowlist::Item {
     HWND hwnd = nullptr;
     HBITMAP icon = nullptr;
@@ -453,6 +455,15 @@ static std::wstring g_updateCheckPath, g_updateDir, g_updateNotified;
 static std::atomic_bool g_updateBusy{false};
 static bool g_checkUpdates, g_restartAfterExit;
 static std::wstring g_pendingMsiPath;
+static std::wstring g_currencyPath, g_localCurrency;
+static bool g_currencyOn = true, g_currencyLoaded, g_currencyOffline;
+static currency::Rates g_currencyRates;
+static std::atomic_bool g_currencyBusy{false};
+struct CurrencyFetchDone {
+    bool ok = false;
+    long long now = 0;
+    currency::Rates rates;
+};
 static hotkey::Hotkey g_uninstallKey{0, VK_DELETE};  // [General] uninstallKey; vk 0 turns it off
 static std::wstring g_dictationLanguage;
 static std::shared_ptr<dictationsource::Session> g_dictationSession;
@@ -1490,9 +1501,111 @@ static void toggleDictation() {
     g_dictationSession = dictationsource::start(g_wnd, WM_DICTATION_UPDATE, WM_DICTATION_DONE, g_dictationLanguage);
 }
 
+static const std::wstring& localCurrency() {
+    if (!g_localCurrency.empty()) return g_localCurrency;
+    wchar_t code[16] = L"";
+    if (GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_SINTLSYMBOL, code, 16) > 0) {
+        for (wchar_t* p = code; *p; ++p) {
+            if (*p >= L'a' && *p <= L'z') *p = (wchar_t)(*p - L'a' + L'A');
+            if (*p < L'A' || *p > L'Z') {
+                g_localCurrency.clear();
+                return g_localCurrency;
+            }
+            g_localCurrency += *p;
+        }
+        if (g_localCurrency.size() != 3) g_localCurrency.clear();
+    }
+    return g_localCurrency;
+}
+
+static std::wstring todayIso() {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t buf[16];
+    swprintf(buf, 16, L"%04d-%02d-%02d", st.wYear, st.wMonth, st.wDay);
+    return buf;
+}
+
+static currency::Rates readCurrencyCache(const std::wstring& path) {
+    if (path.empty()) return {};
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return {};
+    std::string text;
+    char buf[4096];
+    DWORD got = 0;
+    bool ok = true;
+    while (text.size() < 64u * 1024) {
+        if (!ReadFile(f, buf, (DWORD)sizeof buf, &got, nullptr)) {
+            ok = false;
+            break;
+        }
+        if (!got) break;
+        text.append(buf, got);
+    }
+    CloseHandle(f);
+    if (!ok) return {};
+    return currency::parseCache(text).value_or(currency::Rates{});
+}
+
+static void writeCurrencyCache(const std::wstring& path, const currency::Rates& rates) {
+    if (path.empty()) return;
+    const std::string text = currency::serializeRates(rates);
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    WriteFile(f, text.data(), (DWORD)text.size(), &written, nullptr);
+    CloseHandle(f);
+}
+
+static void startCurrencyFetch() {
+    std::thread([] {
+        auto* done = new CurrencyFetchDone;
+        std::string body;
+        if (updates::httpFetch(currency::kEcbUrl, nullptr, &body, L"")) {
+            if (auto parsed = currency::parseEcbXml(body)) {
+                done->ok = true;
+                done->rates = std::move(*parsed);
+            }
+        }
+        done->now = (long long)time(nullptr);
+        if (!PostMessageW(g_wnd, WM_CURRENCY_DONE, 0, (LPARAM)done)) {
+            delete done;
+            g_currencyBusy = false;
+        }
+    }).detach();
+}
+
+static std::optional<calc::Result> answerCurrency(const currency::Query& query, std::wstring& note) {
+    if (!g_currencyLoaded) {
+        g_currencyLoaded = true;
+        g_currencyRates = readCurrencyCache(g_currencyPath);
+        if (!g_currencyRates.usable() && g_currencyRates.checked > 0) g_currencyOffline = true;
+    }
+    if (currency::fetchDue(g_currencyRates.checked, (long long)time(nullptr)) && !g_currencyBusy.exchange(true))
+        startCurrencyFetch();
+    if (!g_currencyRates.usable()) {
+        note = L"Currency";
+        if (g_currencyBusy) return calc::Result{L"Fetching rates...", L""};
+        return calc::Result{L"Exchange rates unavailable \u2014 check your connection.", L""};
+    }
+    auto output = g_currencyRates.convert(query.amount, query.from, query.to);
+    if (!output) {
+        const std::wstring& missing = !g_currencyRates.rateFor(query.from) ? query.from : query.to;
+        note = L"Currency";
+        return calc::Result{L"No exchange rate for " + missing + L".", L""};
+    }
+    note = currency::rateNote(g_currencyRates.date, g_currencyOffline, todayIso());
+    return currency::moneyResult(*output, query.to);
+}
+
 static void appsCompute(const std::wstring& trimmed, const match::SearchText& query, std::vector<Row>& out) {
+    g_answerNote.clear();
     g_answer = dates::evaluate(trimmed);
     if (!g_answer) g_answer = calc::evaluate(trimmed);
+    if (!g_answer && g_currencyOn) {
+        if (auto money = currency::parse(trimmed, localCurrency())) g_answer = answerCurrency(*money, g_answerNote);
+    }
     if (g_answer) out.push_back({Row::Kind::Answer, 0});  // an answer leads, as in Tinycast
     // Aliases and favorites name an app or command; resolved every pass, since g_apps is replaced in the background.
     auto resolveRow = [](const std::wstring& target) -> std::optional<Row> {
@@ -1604,7 +1717,12 @@ static void appsDescribe(const Row& row, RowView& view) {
     switch (row.kind) {
     case Row::Kind::Answer:
         view.title = g_answer->display;
-        view.detail = L"Copy answer";
+        if (g_answer->copy.empty()) {
+            view.detail = g_answerNote;
+        } else {
+            view.detail = L"Copy answer";
+            view.sub = g_answerNote;
+        }
         view.lead = L"=";
         break;
     case Row::Kind::Command: {
@@ -1728,6 +1846,7 @@ static void launchCustom(int index, const std::wstring& arg) {
 static void appsActivate(const Row& row, bool) {
     switch (row.kind) {
     case Row::Kind::Answer:  // the answer: copied ungrouped, so it pastes back as a number
+        if (g_answer->copy.empty()) break;
         copyText(g_answer->copy);
         hide();
         break;
@@ -3573,6 +3692,12 @@ static void applySettings() {
     g_favorites = userlists::parseFavorites(settingSection(L"Favorites"));
     sys::setConfirm(sys::confirmEnabled(setting(L"confirmSystemCommands")));
     g_checkUpdates = updates::settingEnabled(setting(L"checkUpdates"));
+    g_currencyOn = currency::settingEnabled(sectionSetting(L"Calculator", L"currency"));
+    if (!g_currencyOn) {
+        g_currencyRates = {};
+        g_currencyLoaded = false;
+        g_currencyOffline = false;
+    }
     ai::Config aiConfig;
     ai::parseSettings(settingSection(L"AI"), aiConfig);
     ai::configure(aiConfig);
@@ -4039,6 +4164,24 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         delete done;
         return 0;
     }
+    case WM_CURRENCY_DONE: {
+        auto* done = (CurrencyFetchDone*)l;
+        g_currencyBusy = false;
+        if (g_currencyOn) {
+            if (done->ok) {
+                g_currencyRates = std::move(done->rates);
+                g_currencyRates.checked = done->now;
+                g_currencyOffline = false;
+            } else {
+                g_currencyRates.checked = done->now;
+                g_currencyOffline = true;
+            }
+            writeCurrencyCache(g_currencyPath, g_currencyRates);
+            if (IsWindowVisible(h) && !g_screens.empty() && g_screens.back() == &kAppsScreen) refilter();
+        }
+        delete done;
+        return 0;
+    }
     case WM_UPDATE_CHECKED: {
         auto* done = (UpdateCheckDone*)l;
         g_updateBusy = false;
@@ -4421,6 +4564,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         if (GetFileAttributesW(g_layoutsPath.c_str()) == INVALID_FILE_ATTRIBUTES) layouts::save({}, g_layoutsPath);
         g_settingsPath = dir + L"\\settings.ini";
         g_updateCheckPath = dir + L"\\" + updates::kCheckFileName;
+        g_currencyPath = dir + L"\\currency-rates.txt";
         if (wchar_t local[MAX_PATH]; GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH) - 1u < MAX_PATH - 1u)
             g_updateDir = std::wstring(local) + L"\\Tinycast\\update";
         g_scriptsDir = dir + L"\\scripts";
@@ -4479,6 +4623,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                   "; syncEnabled=1\n"
                   "; The synced folder. Each PC writes Tinycast\\<machine-id>.tinycast inside it.\n"
                   "; syncFolder=C:\\Users\\me\\OneDrive\n"
+                  "\n"
+                  "; Calculator currency: 100 usd to eur, \u20AC20 to $, and a bare 100 usd in your regional\n"
+                  "; currency. Rates are ECB daily reference rates, fetched at most once a day and cached in\n"
+                  "; currency-rates.txt beside this file; offline uses the cache. 0 turns currency off.\n"
+                  "[Calculator]\n"
+                  "; currency=1\n"
                   "\n"
                   "; 1 turns on installed Raycast extensions in %APPDATA%\\Tinycast\\extensions (off by default).\n"
                   "[Extensions]\n"

@@ -30,7 +30,7 @@ column is the size of the Swift feature folder, as a rough guide to the work.
 | Usage ranking | `LauncherRankingStore` + `LauncherOrder` port |
 | Start at login | HKCU Run key; respects the Startup page in Settings |
 | Settings file + hotkey | `settings.ini`, reloaded from the tray menu |
-| Calculator | Arithmetic, units, dates, durations and time zones (Windows time zone data); currency not yet ported |
+| Calculator | Arithmetic, units, dates, durations, time zones (Windows time zone data) and currency (ECB daily rates over WinHTTP, cached) |
 | Clipboard history | Text, images (encrypted PNG on disk), files and pins; honors privacy flags; pastes into the previous app |
 | Phase 0 | Screens, scrolling list, command registry, Ctrl+K actions, per-command hotkeys, aliases, favorites, icon, release workflow |
 | Window management | Halves, quarters, thirds, maximize, center, reasonable size, next/previous display, restore |
@@ -60,11 +60,10 @@ column is the size of the Swift feature folder, as a rough guide to the work.
 
 ## Phase 1: daily-driver parity
 
-Everything but currency is done (see Done above). Left over:
+Everything is done (see Done above). Left over:
 
 | Feature | Upstream | Windows approach | Memory note | Effort |
 |---|---|---|---|---|
-| **Calculator: currency** | 0.6k | Daily rates over WinHTTP, cached on disk; off until a currency is typed | One HTTP fetch a day | S |
 | **Follow-ups** | | Color emoji (DirectWrite), clipboard thumbnails, Ctrl+1–0 for pins, UI Automation password check for snippet keywords, custom window sizes, script output screen | | M |
 
 ## Phase 2: the rest of Tinycast's everyday set
@@ -100,4 +99,3 @@ Done (see above), each off by default. Left over:
 1. Try Phases 1 to 3 on a real desktop: paste targets, keyword expansion, Ctrl+K menus, notes, menu search, calendar, backup, AI with a real key, dictation, camera, sync between two PCs.
 2. AI tool calling with MCP tools in chat.
 3. The rest of the Raycast extension API, tested against popular store extensions.
-4. Calculator currency (Phase 1 leftover).
