@@ -79,8 +79,8 @@ foreach ($part in @('noun', 'verb', 'adj', 'adv')) {
 Write-Host "read $($synsets.Count) synsets"
 
 # WordNet has no lemma frequency table besides the SemCor sense counts in cntlist. Keep every
-# lemma seen there, plus every single-word lemma with more than one sense. Rare single-sense
-# words stay out for now; see the Phase 2 follow-up.
+# lemma seen there, plus every single-word lemma (including rare single-sense words); multiword
+# phrases that never appear in cntlist stay out. The compact v2 records keep the file under 11 MB.
 $freq = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
 foreach ($line in [IO.File]::ReadLines((Join-Path $Dict 'cntlist'))) {
     $sp = $line.IndexOf(' ')
@@ -125,7 +125,7 @@ foreach ($part in @('noun', 'verb', 'adj', 'adv')) {
 $kept = New-Object System.Collections.Generic.List[object]
 foreach ($kv in $byLower.GetEnumerator()) {
     $e = $kv.Value
-    if ($freq.Contains($kv.Key) -or ($e.Senses -ge 2 -and $e.Key.IndexOf(' ') -lt 0)) {
+    if ($freq.Contains($kv.Key) -or $e.Key.IndexOf(' ') -lt 0) {
         $kept.Add([pscustomobject]@{ Key = $e.Key; Offsets = $e.Offsets })
     }
 }
