@@ -371,7 +371,7 @@ constexpr UINT_PTR kSaveTimer = 1, kRetryTimer = 2, kFilesTimer = 3, kClipRestor
                    kUpdateTimer = 6, kLayoutTimer = 7, kQuickTimer = 8, kSyncTimer = 9;
 static int g_sel, g_scroll;
 static UINT g_dpi;
-static HFONT g_barFont, g_rowFont, g_subFont, g_smallFont;
+static HFONT g_barFont, g_rowFont, g_subFont, g_smallFont, g_iconFont, g_keyIconFont;
 static HBRUSH g_bgBrush, g_selBrush, g_keyBrush;
 static HPEN g_divPen, g_keyPen, g_borderPen;
 static bool g_drawBorder;
@@ -716,12 +716,14 @@ static void layout() {
 static void applyDpi(UINT dpi) {
     if (dpi == g_dpi) return;
     g_dpi = dpi;
-    for (HFONT f : {g_barFont, g_rowFont, g_subFont, g_smallFont})
+    for (HFONT f : {g_barFont, g_rowFont, g_subFont, g_smallFont, g_iconFont, g_keyIconFont})
         if (f) DeleteObject(f);
     g_barFont = theme::font(S(19), true);
     g_rowFont = theme::font(S(16));
     g_subFont = theme::font(S(14));
     g_smallFont = theme::font(S(12));
+    g_iconFont = theme::iconFont(S(15));
+    g_keyIconFont = theme::iconFont(S(11));
     SendMessageW(g_edit, WM_SETFONT, (WPARAM)g_barFont, FALSE);
     HDC dc = GetDC(g_edit);
     HGDIOBJ old = SelectObject(dc, g_barFont);
@@ -1405,7 +1407,7 @@ static void quickAIDescribe(const Row& row, RowView& view) {
     view.title.clear();
     view.detail.clear();
     view.icon = nullptr;
-    view.lead = L">";
+    view.lead = nullptr;
     if (row.kind != Row::Kind::QuickAI) return;
     switch (row.index) {
     case 0:
@@ -1604,7 +1606,6 @@ static void appsDescribe(const Row& row, RowView& view) {
     case Row::Kind::Answer:
         view.title = g_answer->display;
         view.detail = L"Copy answer";
-        view.lead = L"=";
         break;
     case Row::Kind::Command: {
         const Command& command = kCommands[row.index];
@@ -1629,7 +1630,6 @@ static void appsDescribe(const Row& row, RowView& view) {
             view.title = L"Ask Quick AI";
             view.sub = singleLine(row.argument);
             view.detail = L"Quick AI";
-            view.lead = L">";
         }
         break;
     case Row::Kind::App: {
@@ -2913,6 +2913,100 @@ static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
     return DefSubclassProc(h, m, w, l);
 }
 
+struct Glyph {
+    wchar_t code;
+    COLORREF tint;
+};
+
+// Icon-font glyphs for built-in commands, tinted by area: system blue, power red, windows green, AI purple.
+static Glyph commandGlyph(const std::wstring& id) {
+    using namespace theme;
+    static const wchar_t kSparkle = lstrcmpW(iconFace(), L"Segoe Fluent Icons") == 0 ? 0xF4A5 : 0xE945;  // MDL2 has no sparkle
+    static const struct {
+        const wchar_t* id;
+        Glyph glyph;
+    } kTable[] = {
+        {L"clipboard", {0xE77F, kOrange}}, {L"lock-screen", {0xE72E, kBlue}}, {L"sleep", {0xE708, kBlue}},
+        {L"hibernate", {0xE708, kBlue}}, {L"shut-down", {0xE7E8, kRed}}, {L"restart", {0xE777, kRed}},
+        {L"sign-out", {0xE8D4, kRed}}, {L"empty-recycle-bin", {0xE74D, kRed}}, {L"show-desktop", {0xEC4E, kBlue}},
+        {L"toggle-mute", {0xE74F, kBlue}}, {L"volume-up", {0xE995, kBlue}}, {L"volume-down", {0xE993, kBlue}},
+        {L"toggle-dark-mode", {0xE793, kBlue}}, {L"open-windows-settings", {0xE713, kBlue}},
+        {L"turn-off-display", {0xE7F4, kBlue}}, {L"window-left-half", {0xE90C, kGreen}},
+        {L"window-right-half", {0xE90D, kGreen}}, {L"window-top-half", {0xE737, kGreen}},
+        {L"window-bottom-half", {0xE90E, kGreen}}, {L"window-top-left-quarter", {0xE8A9, kGreen}},
+        {L"window-top-right-quarter", {0xE8A9, kGreen}}, {L"window-bottom-left-quarter", {0xE8A9, kGreen}},
+        {L"window-bottom-right-quarter", {0xE8A9, kGreen}}, {L"window-first-third", {0xE80A, kGreen}},
+        {L"window-center-third", {0xE80A, kGreen}}, {L"window-last-third", {0xE80A, kGreen}},
+        {L"window-maximize", {0xE740, kGreen}}, {L"window-almost-maximize", {0xE922, kGreen}},
+        {L"window-center", {0xE73F, kGreen}}, {L"window-reasonable-size", {0xE923, kGreen}},
+        {L"window-next-display", {0xE7F4, kGreen}}, {L"window-previous-display", {0xE7F4, kGreen}},
+        {L"window-restore", {0xE777, kGreen}}, {L"save-window-layout", {0xE78C, kGreen}},
+        {L"restore-layout", {0xE8A1, kGreen}}, {L"window", {0xE7C4, kGreen}}, {L"emoji", {0xE76E, kPink}},
+        {L"files", {0xE8B7, kTeal}}, {L"menu-search", {0xE700, kBlue}}, {L"snippets", {0xE943, kOrange}},
+        {L"check-updates", {0xE896, kBlue}}, {L"raycast-import", {0xE8B5, kBlue}}, {L"calendar", {0xE787, kRed}},
+        {L"join-next-meeting", {0xE714, kRed}}, {L"notes", {0xE70B, kYellow}}, {L"new-note", {0xE70F, kYellow}},
+        {L"search-notes", {0xE70B, kYellow}}, {L"edit-aliases", {0xE8EC, kGrey}}, {L"edit-quicklinks", {0xE71B, kGrey}},
+        {L"settings", {0xE713, kGrey}}, {L"quick-ai", {kSparkle, kPurple}}, {L"ai-chat", {0xE8BD, kPurple}},
+        {L"set-ai-api-key", {0xE8D7, kPurple}}, {L"define-word", {0xE82D, kTeal}}, {L"mcp", {0xE968, kTeal}},
+        {L"dictation", {0xE720, kPink}}, {L"export-backup", {0xE898, kGrey}}, {L"restore-backup", {0xE896, kGrey}},
+        {L"fix-grammar", {0xE8FB, kPurple}}, {L"rewrite", {0xE70F, kPurple}}, {L"translate", {0xE8C1, kPurple}},
+        {L"summarize", {0xE8E4, kPurple}}, {L"uppercase", {0xE8D2, kOrange}}, {L"lowercase", {0xE8D2, kOrange}},
+        {L"title-case", {0xE8D2, kOrange}}, {L"sentence-case", {0xE8D2, kOrange}}, {L"camera", {0xE722, kPink}},
+        {L"set-sync-folder", {0xE8B7, kTeal}}, {L"sync-now", {0xE895, kTeal}}, {L"sync-status", {0xE895, kTeal}},
+    };
+    std::wstring_view key(id);
+    if (key.starts_with(L"tinycast:")) key.remove_prefix(9);
+    for (const auto& entry : kTable)
+        if (key == entry.id) return entry.glyph;
+    return {0xE756, kGrey};
+}
+
+// The glyph for a row with no bitmap icon; content rows stay neutral so commands stand out.
+static Glyph rowGlyph(const Row& row) {
+    using namespace theme;
+    switch (row.kind) {
+    case Row::Kind::App: return {0xE71D, kGrey};  // shown only until the shell icon arrives
+    case Row::Kind::Command: return commandGlyph(kCommands[row.index].id);
+    case Row::Kind::Custom: return {0xE756, kGrey};
+    case Row::Kind::ExtensionCommand: return {0xEA86, kBlue};
+    case Row::Kind::Answer: return {0xE8EF, kOrange};
+    case Row::Kind::Quicklink: return {0xE71B, kBlue};
+    case Row::Kind::QuickAI: return commandGlyph(L"quick-ai");
+    case Row::Kind::Clip:
+        if (row.index >= 0 && row.index < (int)g_clips.entries.size()) {
+            clip::Kind kind = g_clips.entries[(size_t)row.index].kind;
+            if (kind == clip::Kind::Image) return {0xEB9F, kGrey};
+            if (kind == clip::Kind::Files) return {0xE8A5, kGrey};
+        }
+        return {0xE8E4, kGrey};
+    case Row::Kind::Window: return {0xE737, kGrey};
+    case Row::Kind::Emoji: return {0xE76E, kPink};
+    case Row::Kind::File: return {0xE8A5, kGrey};
+    case Row::Kind::Snippet: return {0xE943, kGrey};
+    case Row::Kind::Layout: return row.index < 0 ? Glyph{0xE78C, kGreen} : Glyph{0xE8A1, kGrey};
+    case Row::Kind::Menu: return row.index < 0 ? Glyph{0xE946, kGrey} : Glyph{0xE700, kGrey};
+    case Row::Kind::Calendar:
+        if (row.index >= 0 && row.index < (int)g_calendarRows.size()) {
+            const CalendarDisplayRow& display = g_calendarRows[(size_t)row.index];
+            if (display.header) return {0xE787, kGrey};
+            if (display.event >= 0 && display.event < (int)g_calendarEvents.size() &&
+                g_calendarEvents[(size_t)display.event].link)
+                return {0xE714, kGrey};
+        }
+        return {0xE823, kGrey};
+    case Row::Kind::Note: return {0xE70B, kGrey};
+    case Row::Kind::Dictionary:
+        return row.index == kDictionaryHint ? Glyph{0xE946, kGrey}
+               : row.index < 0              ? Glyph{0xE721, kGrey}
+                                            : Glyph{0xE82D, kGrey};
+    case Row::Kind::Extension: return row.index < 0 ? Glyph{0xE946, kGrey} : Glyph{0xEA86, kGrey};
+    case Row::Kind::Mcp:
+        return row.index < 0 ? Glyph{0xE946, kGrey} : g_mcpToolsView ? Glyph{0xE90F, kGrey} : Glyph{0xE968, kGrey};
+    case Row::Kind::Sync: return {0xE895, kGrey};
+    }
+    return {0xE756, kGrey};
+}
+
 static void paint(HDC dc, const RECT& rc) {
     FillRect(dc, &rc, g_bgBrush);
     SetBkMode(dc, TRANSPARENT);
@@ -2960,12 +3054,16 @@ static void paint(HDC dc, const RECT& rc) {
             view.icon = nullptr;
             view.lead = nullptr;
             g_screens.back()->describe(g_rows[(size_t)row], view);
-            if (view.lead) {
+            RECT gutter{S(20), top + (slot.height - S(kIcon)) / 2, S(20) + S(kIcon), 0};
+            gutter.bottom = gutter.top + S(kIcon);
+            if (view.lead) {  // an emoji or an extension's own icon text
                 SelectObject(dc, g_rowFont);
-                SetTextColor(dc, kSub);
-                RECT lead{S(20), top, S(56), top + slot.height};
-                DrawTextW(dc, view.lead, -1, &lead, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-            } else if (view.icon && g_iconDc) {
+                SetTextColor(dc, kText);
+                DrawTextW(dc, view.lead, -1, &gutter, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
+            } else if (!view.icon || !g_iconDc) {
+                Glyph glyph = rowGlyph(g_rows[(size_t)row]);
+                theme::tile(dc, gutter, glyph.code, glyph.tint, g_iconFont, S(6));
+            } else {
                 BITMAP bm;
                 GetObjectW(view.icon, sizeof bm, &bm);
                 HGDIOBJ old = SelectObject(g_iconDc, view.icon);
@@ -4337,7 +4435,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (g_divPen) DeleteObject(g_divPen);
         if (g_keyPen) DeleteObject(g_keyPen);
         if (g_borderPen) DeleteObject(g_borderPen);
-        for (HFONT f : {g_barFont, g_rowFont, g_subFont, g_smallFont})
+        for (HFONT f : {g_barFont, g_rowFont, g_subFont, g_smallFont, g_iconFont, g_keyIconFont})
             if (f) DeleteObject(f);
         trayIcon(NIM_DELETE);
         PostQuitMessage(0);
