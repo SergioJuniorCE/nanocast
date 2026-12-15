@@ -602,6 +602,9 @@ int wmain(int argc, wchar_t** argv) {
                 callTinycast(ctx, "search", 1, &arg);
                 JS_FreeValue(ctx, arg);
                 pump(ctx, rt);
+            } else if (type == "back") {
+                callTinycast(ctx, "back", 0, nullptr);
+                pump(ctx, rt);
             } else if (type == "action") {
                 std::string handler = extensions::stringField(message, "handler");
                 const auto* args = message.get("args");

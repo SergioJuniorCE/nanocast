@@ -514,6 +514,45 @@ int main() {
         RemoveDirectoryW(support.c_str());
     }
 
+    // Navigation: push, back, pop via useNavigation, and root state after pop.
+    {
+        std::wstring support = testSupportDir();
+        Child child;
+        assert(child.start(commandForExt(L"tests\\fixtures\\raycast-api", L"nav", support)));
+        Event event;
+        child.readEvent(event);
+        assert(event.type == Event::Type::Render);
+        RenderView view = mapTree(event.tree);
+        assert(view.valid && view.kind == RenderView::Kind::List && !view.canGoBack);
+        assert(view.rows.size() == 1 && view.rows[0].title == L"Home");
+        assert(view.rows[0].actions.size() == 1 && !view.rows[0].actions[0].handler.empty());
+
+        assert(child.send(requestAction(view.rows[0].actions[0].handler)));
+        child.readEvent(event);
+        assert(event.type == Event::Type::Render);
+        view = mapTree(event.tree);
+        assert(view.canGoBack && view.rows.size() == 2);
+        assert(view.rows[0].title == L"Second pushed");
+        assert(view.rows[1].title == L"Pop via hook");
+
+        assert(child.send(requestBack()));
+        child.readEvent(event);
+        assert(event.type == Event::Type::Render);
+        view = mapTree(event.tree);
+        assert(!view.canGoBack && view.rows.size() == 1 && view.rows[0].title == L"Home");
+
+        assert(child.send(requestAction(view.rows[0].actions[0].handler)));
+        child.readEvent(event);
+        view = mapTree(event.tree);
+        assert(view.canGoBack && view.rows.size() == 2 && view.rows[1].actions.size() == 1);
+        assert(child.send(requestAction(view.rows[1].actions[0].handler)));
+        child.readEvent(event);
+        view = mapTree(event.tree);
+        assert(!view.canGoBack && view.rows.size() == 1 && view.rows[0].title == L"Home");
+        child.close();
+        RemoveDirectoryW(support.c_str());
+    }
+
     std::puts("extensions host tests passed");
     return 0;
 }

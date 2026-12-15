@@ -17,6 +17,7 @@ inline const char* extensionRuntimeJs() {
   let handlers = new Map();
   let rootElement = null;
   let rootInstance = null;
+  const navigationStack = [];
   let currentInstance = null;
   let hookIndex = 0;
   let dirty = false;
@@ -397,7 +398,9 @@ inline const char* extensionRuntimeJs() {
     formValues = {};
     const roots = [];
     serializeInto(rootInstance, roots);
-    const screens = roots.length ? [{ id: 0, type: "__screen", props: { active: true }, children: roots }] : [];
+    const screens = roots.length
+      ? [{ id: 0, type: "__screen", props: { active: true, canGoBack: navigationStack.length > 1 }, children: roots }]
+      : [];
     return { children: screens };
   }
 
@@ -407,6 +410,11 @@ inline const char* extensionRuntimeJs() {
     rendering = true;
     try {
       rootInstance = reconcile(rootInstance, rootElement, null);
+      const top = navigationStack[navigationStack.length - 1];
+      if (top) {
+        top.element = rootElement;
+        top.instance = rootInstance;
+      }
       // Effects run before the render event leaves the process, so side effects such as storage
       // writes are on disk by the time the palette (or a test) sees the render.
       runEffects(rootInstance);
@@ -470,6 +478,44 @@ inline const char* extensionRuntimeJs() {
   globalThis.clearTimeout = clearTimeout;
   globalThis.clearInterval = clearInterval;
 
+  // ---- navigation ----
+
+  function pushScreen(element) {
+    const top = navigationStack[navigationStack.length - 1];
+    if (top) top.instance = rootInstance;
+    navigationStack.push({ element, instance: null });
+    rootElement = element;
+    rootInstance = null;
+    dirty = true;
+  }
+
+  function popScreen() {
+    if (navigationStack.length <= 1) return;
+    const removed = navigationStack.pop();
+    if (removed && removed.instance) unmount(removed.instance);
+    const prev = navigationStack[navigationStack.length - 1];
+    rootElement = prev.element;
+    rootInstance = prev.instance;
+    dirty = true;
+  }
+
+  const navigation = {
+    push(component, props) {
+      if (component && component.__el) pushScreen(component);
+      else if (typeof component === "function") pushScreen(createElement(component, props || {}));
+    },
+    pop() {
+      popScreen();
+    },
+    popToRoot() {
+      while (navigationStack.length > 1) popScreen();
+    },
+  };
+
+  function useNavigation() {
+    return navigation;
+  }
+
   // ---- @raycast/api components ----
 
   function omit(props, keys) {
@@ -508,6 +554,23 @@ inline const char* extensionRuntimeJs() {
   List.Item = ListItem;
   List.Section = Section("List.Section");
   List.EmptyView = Section("List.EmptyView");
+
+  function Grid(props) {
+    const rest = omit(props, ["children", "actions", "searchBarAccessory"]);
+    if (rest.filtering === undefined) rest.filtering = props.onSearchTextChange === undefined;
+    return createElement("Grid", rest,
+      slot("actions", props.actions),
+      slot("searchBarAccessory", props.searchBarAccessory),
+      props.children);
+  }
+  function GridItem(props) {
+    return createElement("Grid.Item", omit(props, ["children", "actions"]),
+      slot("actions", props.actions),
+      props.children);
+  }
+  Grid.Item = GridItem;
+  Grid.Section = Section("Grid.Section");
+  Grid.EmptyView = Section("Grid.EmptyView");
 
   function Detail(props) {
     return createElement("Detail", omit(props, ["children", "actions", "metadata"]),
@@ -833,8 +896,10 @@ inline const char* extensionRuntimeJs() {
 
   const raycastApi = {
     List,
+    Grid,
     Detail,
     Form,
+    useNavigation,
     ActionPanel,
     Action,
     Toast,
@@ -936,7 +1001,9 @@ inline const char* extensionRuntimeJs() {
           return "ok";
         }
         if (typeof entry !== "function") throw new Error("A view command must default-export a React component.");
+        navigationStack.length = 0;
         rootElement = createElement(entry, config.launchProps);
+        navigationStack.push({ element: rootElement, instance: null });
         dirty = true;
       } catch (error) {
         fail(error);
@@ -963,6 +1030,11 @@ inline const char* extensionRuntimeJs() {
         return "0";
       }
       return "1";
+    },
+
+    back() {
+      popScreen();
+      return "ok";
     },
 
     flushRender() {

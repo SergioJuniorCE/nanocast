@@ -2770,6 +2770,10 @@ static void scrollList(int delta) {
 }
 
 static void goBack() {  // back out of a pushed screen, unless its own hotkey opened it or it is the root
+    if (!g_screens.empty() && g_screens.back() == &kExtensionScreen && g_ext.view.canGoBack) {
+        g_ext.host.send(extensions::requestBack());
+        return;
+    }
     if (g_direct || g_screens.size() <= 1) {
         hide();
         return;

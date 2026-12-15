@@ -190,6 +190,7 @@ int main() {
     assert(requestAction("3:onAction") == "{\"type\":\"action\",\"handler\":\"3:onAction\",\"args\":[]}");
     assert(requestAction("3:onAction", "[\"x\"]") ==
            "{\"type\":\"action\",\"handler\":\"3:onAction\",\"args\":[\"x\"]}");
+    assert(requestBack() == "{\"type\":\"back\"}");
     assert(requestStop() == "{\"type\":\"stop\"}");
 
     Event event;

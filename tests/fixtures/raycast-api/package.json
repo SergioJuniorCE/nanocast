@@ -7,7 +7,8 @@
     { "name": "timers", "title": "Fixture Timers", "mode": "view" },
     { "name": "prefs", "title": "Fixture Preferences", "mode": "view" },
     { "name": "detail", "title": "Fixture Detail", "mode": "view" },
-    { "name": "form", "title": "Fixture Form", "mode": "view" }
+    { "name": "form", "title": "Fixture Form", "mode": "view" },
+    { "name": "nav", "title": "Fixture Navigation", "mode": "view" }
   ],
   "preferences": [
     { "name": "saved", "type": "textfield", "default": "fallback" },
