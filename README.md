@@ -92,7 +92,7 @@ Requires **Windows 10 or 11, x64**. Grab the latest release from the [Releases p
 
 Each asset has a matching `.sha256` file. Tinycast lives in the tray: left-click opens the palette, right-click opens its menu (Reload settings, Check for Updates, Open settings.ini, Start at login, Quit). A rolling `nightly` prerelease is rebuilt from `main`; stable installs never receive prereleases.
 
-**Updates.** Pick **Check for Updates** in the tray or the palette at any time. To check automatically, set `checkUpdates=1` in `[General]`: Tinycast checks GitHub Releases at startup and at most twice a day (opt-in, off by default). MSI installs update through the release MSI; portable copies swap themselves from the zip and the new version starts next time.
+**Updates.** Pick **Check for Updates** in the tray or the palette at any time. For hands-off updates, set `checkUpdates=1` in `[General]` (opt-in, off by default): Tinycast checks GitHub Releases at startup and at most twice a day, downloads and SHA-256-verifies a newer stable release in the background, and installs it when Tinycast quits (MSI) or on next launch (portable zip), with a tray notification when it is ready.
 
 ### winget
 
