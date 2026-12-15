@@ -287,6 +287,25 @@ static void framingParsing() {
     po.append(oversized.data(), oversized.size());
     assert(po.next(f) == -1 && po.failed());
 
+    // Partial frames left at EOF are distinguishable from an empty stream.
+    Parser pp;
+    assert(!pp.pending());
+    pp.append(stream.data(), 3);
+    assert(pp.pending());
+    assert(pp.next(f) == 0);
+    Parser ppHeader;
+    ppHeader.append(stream.data(), stream.size());
+    while (ppHeader.next(f) == 1) {
+    }
+    assert(!ppHeader.pending());
+    const std::string partialPayload = encodeText(Type::Hypothesis, L"abc");
+    Parser ppPayload;
+    ppPayload.append(partialPayload.data(), 6);
+    assert(ppPayload.pending() && ppPayload.next(f) == 0);
+    ppPayload.append(partialPayload.data() + 6, partialPayload.size() - 6);
+    assert(ppPayload.next(f) == 1 && f.type == Type::Hypothesis && wide(f.payload) == L"abc");
+    assert(!ppPayload.pending());
+
     assert(utf8(L"").empty());
     assert(wide("").empty());
 }
