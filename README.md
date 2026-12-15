@@ -96,13 +96,17 @@ Each asset has a matching `.sha256` file. Tinycast lives in the tray: left-click
 
 ### winget
 
-Manifests live in `installer/winget/` for the package ID `SergioJuniorCE.Tinycast`. The first submission has not been sent yet. To do it, put the latest release's `PackageVersion`, `InstallerUrl` and `InstallerSha256` for `tinycast-<tag>-x64.msi` into those files and run:
+Manifests live in `installer/winget/` for the package ID `SergioJuniorCE.Tinycast`, already updated to v0.1.1 with the release URL and SHA-256. The first submission has not been sent yet — run:
 
 ```
 wingetcreate submit installer/winget/
 ```
 
 Once accepted, add a `WINGET_TOKEN` repository secret (a GitHub token with `public_repo` scope); later release tags then run `wingetcreate update --submit` automatically.
+
+### Code signing
+
+Release binaries are unsigned unless the repository secrets `SIGN_PFX_BASE64` (base64 of a `.pfx`) and `SIGN_PFX_PASSWORD` are set; the release workflow then signs `tinycast.exe`, `tinycast-ext.exe` and the MSI with Authenticode before publishing (`installer/sign.ps1`). Without a certificate, Windows SmartScreen may warn on first download.
 
 ## Configuration
 
