@@ -1,5 +1,5 @@
 // Secondary actions for the selected palette row (Ctrl+K), through the shell's own context menu.
-// AGPL-3.0, as Tinycast. No UI beyond a tracked popup menu; state lives in main.cpp.
+// AGPL-3.0, as Tinycast. Shown in the actionmenu popover; state lives in main.cpp.
 #pragma once
 #include <windows.h>
 #include <shellapi.h>
@@ -8,7 +8,7 @@
 #include <cwchar>
 #include <string>
 #include <vector>
-#include "theme.h"
+#include "actionmenu.h"
 #pragma comment(lib, "shell32")
 #pragma comment(lib, "ole32")
 #pragma comment(lib, "uuid")
@@ -33,6 +33,7 @@ struct Target {
     Kind kind = Kind::App;
     int row = 0;  // selected row in the palette, passed back to the handlers
     bool pinned = false;  // Clip: whether the entry is pinned, so the menu offers Unpin instead of Pin
+    const wchar_t* title = nullptr;  // the row's name, atop the menu
     const std::wstring* appName = nullptr;
     const std::wstring* appId = nullptr;
     const std::wstring* answerCopy = nullptr;
@@ -126,6 +127,66 @@ inline std::vector<Item> itemsFor(Kind kind, bool runAsAdministrator = false, bo
         break;
     }
     return out;
+}
+
+inline wchar_t glyph(Id id) {
+    switch (id) {
+    case Id::Open:
+    case Id::EnterRoom: return 0xE8A7;  // OpenInNewWindow
+    case Id::RunAsAdmin: return 0xEA18;  // Shield
+    case Id::OpenFileLocation: return 0xE838;  // FolderOpen
+    case Id::Paste: return 0xE77F;
+    case Id::TogglePin: return 0xE718;
+    case Id::CloseWindow: return 0xE711;  // Cancel
+    case Id::MinimizeWindow: return 0xE921;  // ChromeMinimize
+    case Id::NextLayout: return 0xE8AB;  // Switch
+    case Id::RememberArrangement: return 0xE74E;  // Save
+    case Id::ChooseWindows: return 0xE762;  // MultiSelect
+    case Id::JoinMeeting: return 0xE714;  // Video
+    case Id::CopyMeetingLink: return 0xE71B;  // Link
+    case Id::Uninstall:
+    case Id::DeleteEntry:
+    case Id::DeleteLayout:
+    case Id::DeleteRoom:
+    case Id::DeleteNote: return 0xE74D;  // Delete
+    default: return 0xE8C8;  // Copy: every remaining action copies something
+    }
+}
+
+// Run, copy, manage, then destructive last, as Raycast groups them.
+inline int group(Id id) {
+    switch (id) {
+    case Id::Open:
+    case Id::Paste:
+    case Id::RunAsAdmin:
+    case Id::OpenFileLocation:
+    case Id::EnterRoom:
+    case Id::JoinMeeting: return 0;
+    case Id::TogglePin:
+    case Id::MinimizeWindow:
+    case Id::NextLayout:
+    case Id::RememberArrangement:
+    case Id::ChooseWindows: return 2;
+    case Id::Uninstall:
+    case Id::DeleteEntry:
+    case Id::DeleteLayout:
+    case Id::DeleteRoom:
+    case Id::DeleteNote:
+    case Id::CloseWindow: return 3;
+    default: return 1;
+    }
+}
+
+// Only what the palette's Enter and Ctrl+Enter run (handlers.run), so the keycaps never promise more.
+inline const wchar_t* keys(Id id) {
+    switch (id) {
+    case Id::Open:
+    case Id::Paste:
+    case Id::JoinMeeting: return L"\uE751";  // Return key glyph
+    case Id::Copy:
+    case Id::CopyMeetingLink: return L"Ctrl \uE751";
+    default: return nullptr;
+    }
 }
 
 struct ShellVerbs {
@@ -321,22 +382,20 @@ inline void uninstallApp(HWND owner, const std::wstring& name, const std::wstrin
         ShellExecuteW(owner, L"open", L"ms-settings:appsfeatures", nullptr, nullptr, SW_SHOWNORMAL);
 }
 
+// `at` is the menu's bottom-right corner, in screen pixels.
 inline void show(HWND owner, POINT at, const Target& target, const Handlers& handlers) {
     ShellVerbs verbs;
     if (target.kind == Kind::App && target.appId) verbs = queryVerbs(*target.appId);
     auto items = itemsFor(target.kind, verbs.runAs, verbs.location, target.pinned, target.calendarLink != nullptr);
     if (items.empty()) return;
 
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return;
-    for (size_t i = 0; i < items.size(); ++i)
-        theme::appendItem(menu, (UINT_PTR)(i + 1), items[i].label);
-    theme::styleMenu(menu);
-    int cmd = (int)TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, at.x, at.y, owner, nullptr);
-    DestroyMenu(menu);
-    if (cmd < 1 || cmd > (int)items.size()) return;
+    std::vector<actionmenu::Entry> entries;
+    for (const Item& item : items) entries.push_back({glyph(item.id), item.label, keys(item.id), group(item.id)});
+    int chosen = actionmenu::show(owner, at, target.title, entries);
+    if (chosen < 0) return;
+    Id id = items[(size_t)chosen].id;
 
-    switch (items[cmd - 1].id) {
+    switch (id) {
     case Id::Open:
     case Id::Paste: handlers.run(handlers.ctx, target.row, false); break;
     case Id::Copy: handlers.run(handlers.ctx, target.row, true); break;
@@ -380,7 +439,7 @@ inline void show(HWND owner, POINT at, const Target& target, const Handlers& han
         break;
     case Id::CloseWindow:
     case Id::MinimizeWindow:
-        if (handlers.windowAction) handlers.windowAction(handlers.ctx, target.row, items[cmd - 1].id);
+        if (handlers.windowAction) handlers.windowAction(handlers.ctx, target.row, id);
         break;
     case Id::DeleteLayout:
         if (handlers.deleteLayout) handlers.deleteLayout(handlers.ctx, target.row);
@@ -390,7 +449,7 @@ inline void show(HWND owner, POINT at, const Target& target, const Handlers& han
     case Id::RememberArrangement:
     case Id::ChooseWindows:
     case Id::DeleteRoom:
-        if (handlers.roomAction) handlers.roomAction(handlers.ctx, target.row, items[cmd - 1].id);
+        if (handlers.roomAction) handlers.roomAction(handlers.ctx, target.row, id);
         break;
     case Id::JoinMeeting:
         handlers.run(handlers.ctx, target.row, false);
