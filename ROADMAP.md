@@ -52,7 +52,7 @@ column is the size of the Swift feature folder, as a rough guide to the work.
 | Dictionary | WordNet 3.1 (10.9 MB `dictionary.bin`, all single-word lemmas, plural and verb forms resolve to the lemma, generated at build), memory-mapped only while Define Word is open |
 | Window layouts | Save and restore window arrangements across displays |
 | Rooms | Saved sets of windows with Auto, Focus, Stack, Columns, Grid, Custom and As Arranged layouts; entering moves them to the current display, hides other apps, parks extra windows off-screen with a disk ledger and restores everything on quit or next launch; Switch Room, Create Room, Previous/Tidy commands, Tab cycles layouts, and rooms are launcher entries with hotkeys and aliases |
-| Raycast extensions | quickjs-ng in a separate `nanocast-ext.exe` per command; List, Detail (markdown), Form (multi-line TextArea, Ctrl+Enter submits), Grid (tiles, 2D arrow keys, `aspectRatio`/`fit`/`inset`), navigation, ActionPanel, toast, clipboard, LocalStorage, stored preferences, `fetch`, timers, PNG/JPEG icons. `[Extensions] enabled=1` |
+| Raycast extensions | quickjs-ng in a separate `nanocast-ext.exe` per command; List, Detail (markdown), Form (multi-line TextArea, Ctrl+Enter submits), Grid (tiles, 2D arrow keys, `aspectRatio`/`fit`/`inset`), navigation, ActionPanel, toast, clipboard, LocalStorage, stored preferences, `fetch`, timers, PNG/JPEG icons. Real store-extension headless pass against Lorem Ipsum, UUID Generator, Password Generator, Emoji Search, Hacker News, Unsplash and Search npm: React hooks/context/class components/jsx-runtime, Node/Web shims (`URL`, `Buffer`, `crypto` via BCrypt, `path`, `os`, `util`, `events`, `stream`, read-only `fs` restricted to extension/support folders, `http`/`https` over WinHTTP), `Cache`, `List`/`Grid.Dropdown`, `EmptyView`, `Action.Push`, `OAuth.PKCEClient` token stubs, uncontrolled Form fields; helper memory cap 128 MB. `[Extensions] enabled=1` |
 | AI chat + Quick AI | OpenAI-compatible and Anthropic streaming over WinHTTP; keys encrypted with DPAPI; chat window; "Ask Quick AI" row; tool calling with MCP tools, approved per call. `[AI] enabled=1` |
 | Fallback commands | `Use "<query>" with...` section after root search results: Ask Quick AI when AI is on, Search Snippets, Search Files and argument quicklinks in fixed order; `[Fallbacks] items=` overrides |
 | Quick actions | Fix Grammar, Rewrite, Translate, Summarize through AI; case changes locally; result in a floating Replace/Copy panel. `[QuickActions] enabled=1` |
@@ -87,7 +87,7 @@ Done (see above), each off by default. Left over:
 
 | Feature | Windows approach | Effort |
 |---|---|---|
-| **Extensions: real store extensions** | Try popular Raycast store extensions | M |
+| **Extensions follow-ups** | OAuth browser sign-in, `confirmAlert` modal dialogs, launch arguments, remote SVG/data image icons, binary/streaming `http`, native macOS actions (fail cleanly today); on-screen check of real store extensions | M |
 | **Follow-ups** | Quick actions panel and camera on real hardware; live dictation with a microphone and speech recognition enabled | S |
 
 ## Not planned
@@ -103,5 +103,5 @@ Done (see above), each off by default. Left over:
 
 1. Try everything on a real desktop: paste targets, keyword expansion, Ctrl+K menus, notes, menu search, calendar, backup, AI with a real key and MCP tools, dictation, camera, sync between two PCs, the MSI install/upgrade/uninstall.
 2. v0.2.0 renames the project to NanoCast and renames the app data, deeplink scheme, installer and winget package accordingly; `installer/winget/` targets `SergioJuniorCE.NanoCast`. Next is the first winget submission, then adding a code-signing certificate through the optional `SIGN_PFX_BASE64` / `SIGN_PFX_PASSWORD` secrets in `release.yml` (SmartScreen warns on unsigned downloads).
-3. Try popular Raycast store extensions against the new API (fetch, timers, Detail, Form, navigation, Grid).
+3. See real store extensions on screen: install Lorem Ipsum, UUID Generator, Password Generator, Emoji Search, Hacker News, Unsplash or Search npm into `%APPDATA%\NanoCast\extensions` (all render and act headlessly; visuals, toasts and dropdowns still need eyes).
 4. Re-run `tools/memory-soak.ps1` when the PC is idle to confirm 25 cycles after the icon-helper split (a single-cycle check already showed 5.36 MB private with the palette open, 5.34 MB after hiding, and no helper left running; the soak itself shows on screen).
