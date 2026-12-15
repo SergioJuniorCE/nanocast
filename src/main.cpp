@@ -598,9 +598,27 @@ static bool gridSubtitles() {
     return false;
 }
 
-static SIZE gridTile() { return gridtile::tileSize(S(kWidth), gridColumns(), g_dpi, gridSubtitles()); }
+static gridtile::Fit gridFit() {
+    return g_ext.view.fit == extensions::GridFit::Fill ? gridtile::Fit::Fill : gridtile::Fit::Contain;
+}
+
+static gridtile::Inset gridInset() {
+    switch (g_ext.view.inset) {
+    case extensions::GridInset::Small: return gridtile::Inset::Small;
+    case extensions::GridInset::Medium: return gridtile::Inset::Medium;
+    case extensions::GridInset::Large: return gridtile::Inset::Large;
+    default: return gridtile::Inset::Zero;
+    }
+}
+
+static SIZE gridTile() {
+    return gridtile::tileSize(S(kWidth), gridColumns(), g_dpi, gridSubtitles(), g_ext.view.aspectRatio);
+}
 static int gridCellWidth() { return gridTile().cx; }
-static int gridImageSize() { return gridCellWidth(); }
+static SIZE gridContentSize() {
+    SIZE tile = gridTile();
+    return gridtile::contentSize(tile.cx, gridtile::cellHeight(tile.cx, g_ext.view.aspectRatio), gridInset());
+}
 static int gridTileHeight() { return gridTile().cy + S(gridtile::kGap); }
 
 // Rows are centred: leftover pixels from the column division go to both edges.
@@ -823,9 +841,11 @@ static void clearExtensionIcons() {
     g_extIcons.clear();
 }
 
-// Decodes an extension PNG/JPEG asset scaled to fit a square premultiplied 32bpp bitmap for AlphaBlend.
-static HBITMAP decodeExtensionIcon(const std::wstring& path, int size) {
-    if (size <= 0) return nullptr;
+// Decodes an extension PNG/JPEG asset into a premultiplied 32bpp bitmap for AlphaBlend. pad keeps the
+// square letterboxed list icon; grid tiles decode to the content box (aspect kept, cover-scaled for
+// fit=fill), capped at twice the box so extreme aspects cannot allocate a huge bitmap.
+static HBITMAP decodeExtensionIcon(const std::wstring& path, int width, int height, bool cover, bool pad) {
+    if (width <= 0 || height <= 0) return nullptr;
     IWICImagingFactory* factory = nullptr;
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))))
         return nullptr;
@@ -842,18 +862,27 @@ static HBITMAP decodeExtensionIcon(const std::wstring& path, int size) {
         SUCCEEDED(factory->CreateBitmapScaler(&scaler))) {
         UINT sourceW = 0, sourceH = 0;
         if (SUCCEEDED(frame->GetSize(&sourceW, &sourceH)) && sourceW > 0 && sourceH > 0) {
-            double scale = (std::min)((double)size / sourceW, (double)size / sourceH);
+            double scale = (std::min)((double)width / sourceW, (double)height / sourceH);
+            if (cover && !pad) {
+                scale = (std::max)((double)width / sourceW, (double)height / sourceH);
+                double longest = (std::max)((double)sourceW, (double)sourceH) * scale;
+                double limit = 2.0 * (std::max)(width, height);
+                if (longest > limit && longest > 0) scale *= limit / longest;
+            }
             UINT targetW = (std::max)(1u, (UINT)(sourceW * scale + 0.5));
             UINT targetH = (std::max)(1u, (UINT)(sourceH * scale + 0.5));
-            targetW = (std::min)(targetW, (UINT)size);
-            targetH = (std::min)(targetH, (UINT)size);
+            if (pad || !cover) {
+                targetW = (std::min)(targetW, (UINT)width);
+                targetH = (std::min)(targetH, (UINT)height);
+            }
+            UINT outW = pad ? (UINT)width : targetW, outH = pad ? (UINT)height : targetH;
             if (SUCCEEDED(scaler->Initialize(converter, targetW, targetH, WICBitmapInterpolationModeHighQualityCubic))) {
                 std::vector<BYTE> pixels((size_t)targetW * targetH * 4);
                 if (SUCCEEDED(scaler->CopyPixels(nullptr, targetW * 4, (UINT)pixels.size(), pixels.data()))) {
                     BITMAPINFO info{};
                     info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-                    info.bmiHeader.biWidth = size;
-                    info.bmiHeader.biHeight = -size;
+                    info.bmiHeader.biWidth = (LONG)outW;
+                    info.bmiHeader.biHeight = -(LONG)outH;
                     info.bmiHeader.biPlanes = 1;
                     info.bmiHeader.biBitCount = 32;
                     info.bmiHeader.biCompression = BI_RGB;
@@ -862,12 +891,18 @@ static HBITMAP decodeExtensionIcon(const std::wstring& path, int size) {
                     HBITMAP bmp = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
                     ReleaseDC(nullptr, screen);
                     if (bmp && bits) {
-                        memset(bits, 0, (size_t)size * size * 4);
-                        int offsetX = ((int)size - (int)targetW) / 2;
-                        int offsetY = ((int)size - (int)targetH) / 2;
-                        for (UINT y = 0; y < targetH; ++y)
-                            memcpy((BYTE*)bits + ((size_t)(offsetY + (int)y) * size + offsetX) * 4,
-                                   pixels.data() + (size_t)y * targetW * 4, (size_t)targetW * 4);
+                        if (pad) {
+                            memset(bits, 0, (size_t)outW * outH * 4);
+                            int offsetX = ((int)outW - (int)targetW) / 2;
+                            int offsetY = ((int)outH - (int)targetH) / 2;
+                            for (UINT y = 0; y < targetH; ++y)
+                                memcpy((BYTE*)bits + ((size_t)(offsetY + (int)y) * outW + offsetX) * 4,
+                                       pixels.data() + (size_t)y * targetW * 4, (size_t)targetW * 4);
+                        } else {
+                            for (UINT y = 0; y < targetH; ++y)
+                                memcpy((BYTE*)bits + (size_t)y * outW * 4, pixels.data() + (size_t)y * targetW * 4,
+                                       (size_t)targetW * 4);
+                        }
                         result = bmp;
                     } else if (bmp) {
                         DeleteObject(bmp);
@@ -884,11 +919,12 @@ static HBITMAP decodeExtensionIcon(const std::wstring& path, int size) {
     return result;
 }
 
-static HBITMAP extensionIconFor(const std::wstring& path, int size) {
-    std::wstring key = path + L"|" + std::to_wstring(size);
+static HBITMAP extensionIconFor(const std::wstring& path, int width, int height, bool cover, bool pad) {
+    std::wstring key = path + L"|" + std::to_wstring(width) + L"x" + std::to_wstring(height) +
+                       (pad ? L"p" : cover ? L"f" : L"c");
     if (auto it = g_extIcons.find(key); it != g_extIcons.end()) return it->second;
     if (g_extIcons.size() >= 64) clearExtensionIcons();
-    HBITMAP bmp = decodeExtensionIcon(path, size);
+    HBITMAP bmp = decodeExtensionIcon(path, width, height, cover, pad);
     g_extIcons[key] = bmp;
     return bmp;
 }
@@ -3813,8 +3849,12 @@ static void extensionDescribe(const Row& row, RowView& view) {
     view.sub = item.subtitle;
     view.detail = item.detail;
     if (!item.iconPath.empty()) {
-        int size = g_ext.view.kind == extensions::RenderView::Kind::Grid ? gridImageSize() : S(kIcon);
-        view.icon = extensionIconFor(item.iconPath, size);
+        if (g_ext.view.kind == extensions::RenderView::Kind::Grid) {
+            SIZE content = gridContentSize();
+            view.icon = extensionIconFor(item.iconPath, content.cx, content.cy, gridFit() == gridtile::Fit::Fill, false);
+        } else {
+            view.icon = extensionIconFor(item.iconPath, S(kIcon), S(kIcon), false, true);
+        }
     } else if (!item.iconText.empty()) {
         view.lead = item.iconText.c_str();
     }
@@ -4665,7 +4705,7 @@ static void paint(HDC dc, const RECT& rc) {
                     g_screens.back()->describe(g_rows[(size_t)row], view);
                     gridtile::paintGridTile(dc, {left, slot.top, left + tile.cx, slot.top + tile.cy}, view.icon,
                                             view.title.c_str(), view.sub.c_str(), row == g_sel, row == g_hover,
-                                            g_dpi, fonts, view.lead);
+                                            g_dpi, fonts, view.lead, g_ext.view.aspectRatio, gridFit(), gridInset());
                 }
                 continue;
             }
