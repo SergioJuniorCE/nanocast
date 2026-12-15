@@ -9,10 +9,16 @@
 #include <richedit.h>
 #include <shellscalingapi.h>
 #include <algorithm>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
 #include <string>
+#include <thread>
 #include <vector>
 #include "ai.h"
 #include "aichat.h"
+#include "mcp.h"
 #include "theme.h"
 #pragma comment(lib, "user32")
 #pragma comment(lib, "gdi32")
@@ -27,16 +33,22 @@ inline constexpr COLORREF kBg = theme::kBg, kText = theme::kText, kSub = theme::
                           kCodeBg = theme::kFieldBg;
 inline constexpr const wchar_t* kChatClass = L"TinycastAIChat";
 inline constexpr const wchar_t* kKeyClass = L"TinycastAIKey";
-inline constexpr UINT kChatDeltaMsg = WM_APP + 1, kChatDoneMsg = WM_APP + 2;  // chat window only
+inline constexpr UINT kChatDeltaMsg = WM_APP + 1, kChatDoneMsg = WM_APP + 2, kChatToolsReadyMsg = WM_APP + 3,
+                      kChatToolDoneMsg = WM_APP + 4;  // chat window only
 inline constexpr UINT_PTR kRenderTimer = 1;
 inline constexpr int kListId = 100, kNewId = 101, kDeleteId = 102, kTranscriptId = 103, kComposerId = 104,
-                     kSendId = 105;
+                     kSendId = 105, kToolsId = 106, kApprovalLabelId = 107, kAllowOnceId = 108,
+                     kAlwaysAllowId = 109, kDenyId = 110;
+inline constexpr int kMaxToolRounds = 8;
 
-inline std::wstring g_chatsDir, g_keysPath;
+inline std::wstring g_chatsDir, g_keysPath, g_settingsPath, g_mcpConfigPath;
 
-inline void configure(const std::wstring& chatsDir, const std::wstring& keysPath) {
+inline void configure(const std::wstring& chatsDir, const std::wstring& keysPath,
+                      const std::wstring& settingsPath = L"", const std::wstring& mcpConfigPath = L"") {
     g_chatsDir = chatsDir;
     g_keysPath = keysPath;
+    g_settingsPath = settingsPath;
+    g_mcpConfigPath = mcpConfigPath;
 }
 
 // ---- Text helpers --------------------------------------------------------
@@ -217,9 +229,109 @@ inline void promptApiKey() {
 
 struct Turn {
     int labelStart = 0, labelEnd = 0, textStart = 0, textEnd = 0;
-    bool assistant = false;
+    bool assistant = false, plain = false, mono = false;
     std::wstring normalized;
 };
+
+struct ToolBinding {
+    std::wstring aiName;
+    std::string mcpName;
+    size_t serverIndex = 0;
+    std::wstring serverName;
+};
+
+struct McpToolSession {
+    std::mutex mutex;
+    std::vector<mcp::Server> servers;
+    std::unique_ptr<mcp::Manager> manager;
+
+    explicit McpToolSession(std::vector<mcp::Server> list) : servers(std::move(list)) {}
+    ~McpToolSession() {
+        if (manager) manager->disconnectAll();
+    }
+
+    void connectAndList(const std::vector<size_t>& indices, std::vector<ai::Tool>& tools,
+                        std::vector<ToolBinding>& bindings, std::wstring& warning) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!manager) manager = std::make_unique<mcp::Manager>(servers);
+        std::set<std::string> used;
+        for (size_t index : indices) {
+            if (index >= servers.size()) continue;
+            std::wstring error;
+            if (!manager->connect(index, error)) {
+                if (!warning.empty()) warning += L'\n';
+                warning += L"Could not use MCP server \"" + ai::toWide(servers[index].name) + L"\": " + error;
+                continue;
+            }
+            auto list = manager->listTools(index, error);
+            if (!error.empty()) {
+                if (!warning.empty()) warning += L'\n';
+                warning += L"Could not list tools of \"" + ai::toWide(servers[index].name) + L"\": " + error;
+                continue;
+            }
+            std::string prefix = "mcp__" + servers[index].slug + "__";
+            for (auto& tool : list) {
+                std::string base = prefix;
+                for (unsigned char c : tool.name) {
+                    bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                              c == '_' || c == '-';
+                    base += ok ? (char)c : '_';
+                }
+                if (base.size() > 64) base.resize(64);
+                std::string name = base;
+                for (int suffix = 2; used.contains(name); ++suffix) {
+                    std::string tail = "_" + std::to_string(suffix);
+                    name = base.substr(0, (std::min)(base.size(), (size_t)64 - tail.size())) + tail;
+                }
+                used.insert(name);
+                ai::Tool definition;
+                definition.name = ai::toWide(name);
+                definition.description = ai::toWide(tool.description);
+                definition.parametersJson = tool.inputSchema;
+                tools.push_back(std::move(definition));
+                bindings.push_back({ai::toWide(name), tool.name, index, ai::toWide(servers[index].name)});
+            }
+        }
+    }
+
+    bool call(const ToolBinding& binding, const std::string& args, mcp::ToolOutput& out,
+              std::wstring& error) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!manager) {
+            error = L"The tool server is not running.";
+            return false;
+        }
+        return manager->callTool(binding.serverIndex, binding.mcpName, args, out, error);
+    }
+};
+
+inline std::wstring readSettingsText() {
+    if (g_settingsPath.empty()) return L"";
+    std::vector<BYTE> bytes;
+    if (!backup::readFileAll(g_settingsPath, bytes, 16u << 20)) return L"";
+    return backup::decodeText(bytes);
+}
+
+inline bool chatServerEnabled(const std::string& slug) {
+    if (g_settingsPath.empty()) return false;
+    std::wstring text = readSettingsText();
+    std::wstring key = mcp::toolsSettingKey(slug);
+    return mcp::settingEnabled(backup::iniValue(text, L"MCP", key.c_str()));
+}
+
+inline void setChatServerEnabled(const std::string& slug, bool on) {
+    if (g_settingsPath.empty()) return;
+    std::wstring text = readSettingsText();
+    auto lines = backup::splitIniLines(text);
+    std::wstring key = mcp::toolsSettingKey(slug);
+    backup::iniSetSectionKey(lines, L"MCP", key.c_str(), on ? L"1" : L"0");
+    aichat::writeFileAtomic(g_settingsPath, aichat::toUtf8(backup::joinIniLines(lines)));
+}
+
+inline std::vector<mcp::Server> loadMcpServersForChat() {
+    if (!g_mcpConfigPath.empty()) return mcp::loadConfigFile(g_mcpConfigPath);
+    return mcp::loadServers();
+}
 
 struct ChatDeltaMsg {
     uint64_t generation = 0;
@@ -231,9 +343,24 @@ struct ChatDoneMsg {
     std::wstring error;
 };
 
+struct ToolsReadyMsg {
+    uint64_t generation = 0;
+    std::vector<ai::Tool> tools;
+    std::vector<ToolBinding> bindings;
+    std::wstring warning;
+};
+
+struct ToolDoneMsg {
+    uint64_t generation = 0;
+    ai::ToolCall call;
+    std::wstring content;
+    bool isError = false;
+};
+
 struct ChatState {
     HWND hwnd = nullptr, list = nullptr, transcript = nullptr, composer = nullptr;
-    HWND newBtn = nullptr, deleteBtn = nullptr, sendBtn = nullptr;
+    HWND newBtn = nullptr, deleteBtn = nullptr, sendBtn = nullptr, toolsBtn = nullptr;
+    HWND approvalLabel = nullptr, allowOnceBtn = nullptr, alwaysAllowBtn = nullptr, denyBtn = nullptr;
     HMODULE richLib = nullptr;
     HBRUSH bgBrush = nullptr, fieldBrush = nullptr;
     HFONT font = nullptr;
@@ -244,6 +371,17 @@ struct ChatState {
     ai::StreamHandle stream;
     uint64_t generation = 0;
     bool loading = false, renderDirty = false;
+    // MCP tool calling.
+    std::vector<mcp::Server> mcpServers;
+    std::shared_ptr<McpToolSession> toolSession;
+    std::vector<ai::Tool> aiTools;
+    std::vector<ToolBinding> toolBindings;
+    std::vector<ai::ToolCall> pendingCalls;
+    size_t pendingIndex = 0;
+    int toolRound = 0;
+    bool preparing = false, awaitingApproval = false, toolRunning = false, approvalVisible = false;
+    ai::ToolCall approvalCall;
+    std::map<std::wstring, std::set<std::wstring>> alwaysAllowed;  // conversation id -> tool names
 };
 
 inline ChatState* g = nullptr;
@@ -289,20 +427,42 @@ inline void renderTranscript() {
     if (!g || !g->transcript) return;
     std::wstring source;
     std::vector<Turn> turns;
-    for (size_t i = 0; i < g->current.messages.size(); ++i) {
-        const auto& m = g->current.messages[i];
+    auto addTurn = [&](const std::wstring& label, const std::wstring& body, bool assistant, bool plain, bool mono) {
         if (!source.empty()) source += L"\n\n";
         Turn turn;
         turn.labelStart = (int)source.size();
-        source += m.role == L"user" ? L"You" : L"AI";
+        source += label;
         turn.labelEnd = (int)source.size();
         source += L'\n';
         turn.textStart = (int)source.size();
-        turn.normalized = normalizeNewlines(m.text);
+        turn.normalized = normalizeNewlines(body);
         source += turn.normalized;
         turn.textEnd = (int)source.size();
-        turn.assistant = m.role == L"assistant";
+        turn.assistant = assistant;
+        turn.plain = plain;
+        turn.mono = mono;
         turns.push_back(std::move(turn));
+    };
+    for (const auto& m : g->current.messages) {
+        if (m.role == L"tool") {
+            std::wstring body = m.text.empty() ? L"(empty result)" : aichat::compactPreview(m.text, 400);
+            addTurn(m.toolError ? L"Tool error" : L"Tool result", body, false, true, true);
+            continue;
+        }
+        if (m.role == L"assistant") {
+            std::wstring body = m.text;
+            if (!m.toolCalls.empty()) {
+                if (!body.empty()) body += L'\n';
+                for (size_t i = 0; i < m.toolCalls.size(); ++i) {
+                    if (i) body += L'\n';
+                    body += L"[Tool] " + m.toolCalls[i].name + L"(" +
+                            aichat::compactPreview(m.toolCalls[i].arguments, 160) + L")";
+                }
+            }
+            addTurn(L"AI", body, true, !m.toolCalls.empty(), false);
+            continue;
+        }
+        addTurn(L"You", m.text, false, true, false);
     }
     if (source.empty()) source = L"Start a conversation. Type a message below and press Enter.";
     std::wstring editText = toEditText(source);
@@ -323,7 +483,12 @@ inline void renderTranscript() {
         Style labelStyle;
         labelStyle.bold = true;
         applyCharFormat(turn.labelStart, turn.labelEnd, labelStyle);
-        if (!turn.assistant || turn.textEnd <= turn.textStart) continue;
+        if (turn.mono && turn.textEnd > turn.textStart) {
+            Style mono;
+            mono.mono = true;
+            applyCharFormat(turn.textStart, turn.textEnd, mono);
+        }
+        if (!turn.assistant || turn.plain || turn.textEnd <= turn.textStart) continue;
         auto spans = aichat::markdownSpans(turn.normalized);
         std::vector<Style> styles((size_t)(turn.textEnd - turn.textStart));
         struct ListLine {
@@ -374,18 +539,30 @@ inline void layoutChat() {
     RECT rc{};
     GetClientRect(g->hwnd, &rc);
     int w = (int)(rc.right - rc.left), h = (int)(rc.bottom - rc.top);
-    int pad = S(8), side = S(200), btnH = S(30), compH = S(30);
-    int listH = (std::max)(S(40), h - pad * 3 - btnH);
+    int pad = S(8), side = S(200), btnH = S(30), compH = S(30), gap = S(6);
+    int listH = (std::max)(S(40), h - pad * 3 - btnH * 2 - gap);
     MoveWindow(g->list, pad, pad, side - pad, listH, TRUE);
     int half = (side - pad * 2) / 2;
     MoveWindow(g->newBtn, pad, pad + listH + pad, half, btnH, TRUE);
     MoveWindow(g->deleteBtn, pad + half + pad, pad + listH + pad, half, btnH, TRUE);
+    if (g->toolsBtn)
+        MoveWindow(g->toolsBtn, pad, pad + listH + pad + btnH + gap, (std::max)(S(60), side - pad * 2), btnH, TRUE);
     int mainX = side + pad;
     int mainW = (std::max)(S(100), w - mainX - pad);
-    int transcriptH = (std::max)(S(100), h - pad * 3 - compH);
-    MoveWindow(g->transcript, mainX, pad, mainW, transcriptH, TRUE);
     int sendW = S(64);
-    int compY = pad + transcriptH + pad;
+    int compY = h - pad - compH;
+    int panelH = g->approvalVisible ? S(58) : 0;
+    int panelY = compY - pad - panelH;
+    int transcriptH = (std::max)(S(80), (g->approvalVisible ? panelY - gap : compY - pad) - pad);
+    MoveWindow(g->transcript, mainX, pad, mainW, transcriptH, TRUE);
+    if (g->approvalLabel) {
+        MoveWindow(g->approvalLabel, mainX, panelY, mainW, S(22), TRUE);
+        int bx = mainX, by = panelY + S(26), bh = S(28);
+        int w1 = S(92), w2 = S(164), w3 = S(68);
+        MoveWindow(g->allowOnceBtn, bx, by, w1, bh, TRUE);
+        MoveWindow(g->alwaysAllowBtn, bx + w1 + gap, by, w2, bh, TRUE);
+        MoveWindow(g->denyBtn, bx + w1 + w2 + gap * 2, by, w3, bh, TRUE);
+    }
     MoveWindow(g->composer, mainX, compY, (std::max)(S(60), mainW - sendW - pad), compH, TRUE);
     MoveWindow(g->sendBtn, mainX + mainW - sendW, compY, sendW, compH, TRUE);
 }
@@ -402,6 +579,26 @@ inline void rebuildList() {
     g->loading = false;
 }
 
+inline void hideApprovalPanel() {
+    if (!g) return;
+    g->awaitingApproval = false;
+    if (!g->approvalVisible) return;
+    g->approvalVisible = false;
+    for (HWND control : {g->approvalLabel, g->allowOnceBtn, g->alwaysAllowBtn, g->denyBtn})
+        if (control) ShowWindow(control, SW_HIDE);
+    if (g->hwnd) layoutChat();
+}
+
+inline void clearToolFlow() {
+    if (!g) return;
+    g->preparing = false;
+    g->toolRunning = false;
+    g->pendingCalls.clear();
+    g->pendingIndex = 0;
+    g->toolRound = 0;
+    hideApprovalPanel();
+}
+
 inline void cancelStream() {
     if (!g) return;
     if (g->stream) ai::cancel(g->stream);
@@ -414,12 +611,27 @@ inline void cancelStream() {
 }
 
 inline void interruptCurrent() {
+    if (!g) return;
     cancelStream();
-    if (g && !g->current.messages.empty() && g->current.messages.back().state == L"streaming") {
+    if (!g->current.messages.empty() && g->current.messages.back().state == L"streaming") {
         auto& m = g->current.messages.back();
         m.state = L"failed";
         if (m.text.empty()) m.text = L"Response interrupted.";
     }
+    // Leave a valid history: every tool call needs a result once it was shown to the model.
+    if (!g->pendingCalls.empty()) {
+        for (size_t i = g->pendingIndex; i < g->pendingCalls.size(); ++i) {
+            aichat::Message m;
+            m.role = L"tool";
+            m.text = L"Cancelled by the user.";
+            m.state = L"complete";
+            m.toolCallId = g->pendingCalls[i].id;
+            m.toolName = g->pendingCalls[i].name;
+            m.toolError = true;
+            g->current.messages.push_back(std::move(m));
+        }
+    }
+    clearToolFlow();
 }
 
 inline void syncCurrentIntoChats() {
@@ -474,8 +686,140 @@ inline void startStream(const ai::Request& request) {
         });
 }
 
+inline ai::Request buildRequest() {
+    ai::Request request;
+    request.tools = g->aiTools;
+    for (const auto& m : g->current.messages) {
+        if (m.role == L"user") {
+            if (m.text.empty()) continue;
+            ai::Message out;
+            out.role = L"user";
+            out.text = m.text;
+            request.messages.push_back(std::move(out));
+        } else if (m.role == L"assistant") {
+            if (m.state != L"complete") continue;
+            if (m.text.empty() && m.toolCalls.empty()) continue;
+            ai::Message out;
+            out.role = L"assistant";
+            out.text = m.text;
+            for (const auto& call : m.toolCalls)
+                out.toolCalls.push_back({call.id, call.name, aichat::toUtf8(call.arguments)});
+            request.messages.push_back(std::move(out));
+        } else if (m.role == L"tool") {
+            if (m.state != L"complete" || m.toolCallId.empty()) continue;
+            ai::Message out;
+            out.role = L"tool";
+            out.text = m.text;
+            out.toolCallId = m.toolCallId;
+            out.toolError = m.toolError;
+            request.messages.push_back(std::move(out));
+        }
+    }
+    return request;
+}
+
+inline const ToolBinding* findBinding(const std::wstring& aiName) {
+    if (!g) return nullptr;
+    for (const auto& binding : g->toolBindings)
+        if (binding.aiName == aiName) return &binding;
+    return nullptr;
+}
+
+inline void appendToolMessage(const ai::ToolCall& call, const std::wstring& content, bool isError) {
+    aichat::Message m;
+    m.role = L"tool";
+    m.text = content;
+    m.state = L"complete";
+    m.toolCallId = call.id;
+    m.toolName = call.name;
+    m.toolError = isError;
+    g->current.messages.push_back(std::move(m));
+}
+
+inline void appendToolResult(const ai::ToolCall& call, const std::wstring& content, bool isError) {
+    appendToolMessage(call, content, isError);
+    ++g->pendingIndex;
+    saveCurrent();
+    rebuildList();
+    renderTranscript();
+}
+
+inline void showApproval(const ai::ToolCall& call, const ToolBinding& binding) {
+    if (!g) return;
+    g->awaitingApproval = true;
+    g->approvalCall = call;
+    if (!g->approvalLabel || !g->allowOnceBtn || !g->alwaysAllowBtn || !g->denyBtn) return;
+    std::wstring text = L"Allow tool " + ai::toWide(binding.mcpName) + L" (" + binding.serverName + L")? " +
+                        aichat::compactPreview(ai::toWide(call.argumentsJson), 120);
+    SetWindowTextW(g->approvalLabel, text.c_str());
+    for (HWND control : {g->approvalLabel, g->allowOnceBtn, g->alwaysAllowBtn, g->denyBtn})
+        ShowWindow(control, SW_SHOW);
+    g->approvalVisible = true;
+    layoutChat();
+    SetFocus(g->denyBtn);  // Enter on the just-sent message must not approve a tool by accident
+}
+
+inline void executeTool(const ai::ToolCall& call, const ToolBinding& binding) {
+    if (!g) return;
+    hideApprovalPanel();
+    g->toolRunning = true;
+    auto session = g->toolSession;
+    uint64_t gen = g->generation;
+    HWND hwnd = g->hwnd;
+    std::string args = call.argumentsJson;
+    std::thread([session, binding, call, args, gen, hwnd]() {
+        auto* msg = new ToolDoneMsg;
+        msg->generation = gen;
+        msg->call = call;
+        mcp::ToolOutput out;
+        std::wstring error;
+        if (!session || !session->call(binding, args, out, error)) {
+            msg->content = error.empty() ? L"The tool failed." : error;
+            msg->isError = true;
+        } else {
+            msg->content = ai::toWide(out.content);
+            msg->isError = out.isError;
+        }
+        if (!hwnd || !PostMessageW(hwnd, kChatToolDoneMsg, 0, (LPARAM)msg)) delete msg;
+    }).detach();
+}
+
+inline void startNextRequest() {
+    if (!g) return;
+    aichat::Message placeholder;
+    placeholder.role = L"assistant";
+    placeholder.state = L"streaming";
+    g->current.messages.push_back(std::move(placeholder));
+    saveCurrent();
+    rebuildList();
+    renderTranscript();
+    startStream(buildRequest());
+}
+
+inline void advanceToolCalls() {
+    if (!g) return;
+    while (g->pendingIndex < g->pendingCalls.size()) {
+        ai::ToolCall call = g->pendingCalls[g->pendingIndex];
+        const ToolBinding* binding = findBinding(call.name);
+        if (!binding) {
+            appendToolResult(call, L"Unknown tool: " + call.name, true);
+            continue;
+        }
+        auto& allowed = g->alwaysAllowed[g->current.id];
+        if (allowed.contains(call.name)) {
+            executeTool(call, *binding);
+            return;
+        }
+        showApproval(call, *binding);
+        return;
+    }
+    g->pendingCalls.clear();
+    g->pendingIndex = 0;
+    startNextRequest();
+}
+
 inline void sendMessage() {
-    if (!g || g->stream) return;
+    if (!g || g->stream || g->preparing || g->awaitingApproval || g->toolRunning) return;
     std::wstring text = ai::trim(windowText(g->composer));
     if (text.empty()) return;
     if (g->current.id.empty()) {
@@ -484,20 +828,43 @@ inline void sendMessage() {
         g->current.created = g->current.updated = aichat::nowSeconds();
     }
     if (g->current.title.empty()) g->current.title = aichat::titleFrom(text);
-    g->current.messages.push_back({L"user", text, L"complete"});
-    g->current.messages.push_back({L"assistant", L"", L"streaming"});
+    aichat::Message user;
+    user.role = L"user";
+    user.text = text;
+    user.state = L"complete";
+    g->current.messages.push_back(std::move(user));
+    aichat::Message placeholder;
+    placeholder.role = L"assistant";
+    placeholder.state = L"streaming";
+    g->current.messages.push_back(std::move(placeholder));
+    g->pendingCalls.clear();
+    g->pendingIndex = 0;
+    g->toolRound = 0;
+    g->aiTools.clear();
+    g->toolBindings.clear();
     saveCurrent();
     SetWindowTextW(g->composer, L"");
     rebuildList();
     renderTranscript();
-    ai::Request request;
-    for (size_t i = 0; i + 1 < g->current.messages.size(); ++i) {
-        const auto& m = g->current.messages[i];
-        if (m.text.empty()) continue;
-        if (m.role == L"user" || m.state == L"complete")
-            request.messages.push_back({m.role, m.text});
+    std::vector<size_t> enabled;
+    for (size_t i = 0; i < g->mcpServers.size(); ++i)
+        if (g->mcpServers[i].enabled && chatServerEnabled(g->mcpServers[i].slug)) enabled.push_back(i);
+    if (!enabled.empty()) {
+        if (!g->toolSession) g->toolSession = std::make_shared<McpToolSession>(g->mcpServers);
+        g->preparing = true;
+        auto session = g->toolSession;
+        uint64_t gen = g->generation;
+        HWND hwnd = g->hwnd;
+        std::thread([session, enabled = std::move(enabled), gen, hwnd]() mutable {
+            auto* msg = new ToolsReadyMsg;
+            msg->generation = gen;
+            session->connectAndList(enabled, msg->tools, msg->bindings, msg->warning);
+            if (!hwnd || !PostMessageW(hwnd, kChatToolsReadyMsg, 0, (LPARAM)msg)) delete msg;
+        }).detach();
+    } else {
+        g->toolSession.reset();
+        startStream(buildRequest());
     }
-    startStream(request);
     SetFocus(g->composer);
 }
 
@@ -545,6 +912,7 @@ inline void deleteChat() {
         interruptCurrent();
     }
     aichat::deleteConversation(g_chatsDir, targetId);
+    g->alwaysAllowed.erase(targetId);
     g->chats.erase(g->chats.begin() + g->active);
     if (wasCurrent) {
         g->current = aichat::Conversation{};
@@ -603,8 +971,67 @@ inline void applyFont() {
     if (g->font) DeleteObject(g->font);
     g->font = CreateFontW(-S(14), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
                           theme::uiFace());
-    for (HWND control : {g->list, g->composer, g->newBtn, g->deleteBtn, g->sendBtn})
+    for (HWND control : {g->list, g->composer, g->newBtn, g->deleteBtn, g->sendBtn, g->toolsBtn, g->approvalLabel,
+                         g->allowOnceBtn, g->alwaysAllowBtn, g->denyBtn})
         if (control) SendMessageW(control, WM_SETFONT, (WPARAM)g->font, FALSE);
+}
+
+inline void updateToolsButton() {
+    if (!g || !g->toolsBtn) return;
+    int enabled = 0;
+    for (const auto& server : g->mcpServers)
+        if (server.enabled && chatServerEnabled(server.slug)) ++enabled;
+    std::wstring label = enabled > 0 ? L"MCP Tools (" + std::to_wstring(enabled) + L")" : L"MCP Tools";
+    SetWindowTextW(g->toolsBtn, label.c_str());
+}
+
+inline void showToolsMenu() {
+    if (!g || !g->toolsBtn) return;
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    int items = 0;
+    for (size_t i = 0; i < g->mcpServers.size(); ++i) {
+        if (!g->mcpServers[i].enabled) continue;
+        bool on = chatServerEnabled(g->mcpServers[i].slug);
+        std::wstring name = mcp::toWide(g->mcpServers[i].name);
+        AppendMenuW(menu, MF_STRING | (on ? MF_CHECKED : MF_UNCHECKED), (UINT_PTR)(i + 1), name.c_str());
+        ++items;
+    }
+    if (!items) AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, L"No MCP servers in mcp.json");
+    POINT pt{};
+    RECT rc{};
+    GetWindowRect(g->toolsBtn, &rc);
+    pt.x = rc.left;
+    pt.y = rc.bottom;
+    SetForegroundWindow(g->hwnd);
+    UINT cmd = (UINT)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RIGHTBUTTON, pt.x, pt.y, 0,
+                                    g->hwnd, nullptr);
+    PostMessageW(g->hwnd, WM_NULL, 0, 0);
+    DestroyMenu(menu);
+    if (cmd >= 1 && cmd <= g->mcpServers.size()) {
+        auto& server = g->mcpServers[cmd - 1];
+        setChatServerEnabled(server.slug, !chatServerEnabled(server.slug));
+        updateToolsButton();
+    }
+}
+
+inline void respondApproval(int action) {  // 0 allow once, 1 always in this chat, 2 deny
+    if (!g || !g->awaitingApproval || g->pendingIndex >= g->pendingCalls.size()) return;
+    ai::ToolCall call = g->pendingCalls[g->pendingIndex];
+    hideApprovalPanel();
+    if (action == 2) {
+        appendToolResult(call, L"Denied by the user.", true);
+        advanceToolCalls();
+        return;
+    }
+    if (action == 1) g->alwaysAllowed[g->current.id].insert(call.name);
+    const ToolBinding* binding = findBinding(call.name);
+    if (!binding) {
+        appendToolResult(call, L"Unknown tool: " + call.name, true);
+        advanceToolCalls();
+        return;
+    }
+    executeTool(call, *binding);
 }
 
 inline LRESULT CALLBACK chatWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -649,6 +1076,14 @@ inline LRESULT CALLBACK chatWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             deleteChat();
         } else if (id == kSendId && code == BN_CLICKED) {
             sendMessage();
+        } else if (id == kToolsId && code == BN_CLICKED) {
+            showToolsMenu();
+        } else if (id == kAllowOnceId && code == BN_CLICKED) {
+            respondApproval(0);
+        } else if (id == kAlwaysAllowId && code == BN_CLICKED) {
+            respondApproval(1);
+        } else if (id == kDenyId && code == BN_CLICKED) {
+            respondApproval(2);
         }
         return 0;
     }
@@ -668,11 +1103,24 @@ inline LRESULT CALLBACK chatWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case kChatDoneMsg: {
         auto* msg = (ChatDoneMsg*)l;
         if (g && msg && msg->generation == g->generation && g->stream) {
+            auto calls = ai::collectedToolCalls(g->stream);
             g->stream.reset();
+            bool continueWithTools = false;
             if (!g->current.messages.empty() && g->current.messages.back().state == L"streaming") {
                 auto& reply = g->current.messages.back();
                 if (msg->error.empty()) {
-                    reply.state = L"complete";
+                    if (!calls.empty() && g->toolRound < kMaxToolRounds) {
+                        reply.state = L"complete";
+                        for (const auto& call : calls)
+                            reply.toolCalls.push_back({call.id, call.name, ai::toWide(call.argumentsJson)});
+                        continueWithTools = true;
+                    } else if (!calls.empty()) {
+                        reply.state = L"failed";
+                        reply.text += (reply.text.empty() ? L"" : L"\n\n") + std::wstring(L"Stopped after ") +
+                                      std::to_wstring(kMaxToolRounds) + L" tool rounds.";
+                    } else {
+                        reply.state = L"complete";
+                    }
                 } else if (msg->error == ai::kCancelled) {
                     reply.state = L"failed";
                     if (reply.text.empty()) reply.text = L"Response interrupted.";
@@ -688,6 +1136,47 @@ inline LRESULT CALLBACK chatWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             saveCurrent();
             rebuildList();
             renderTranscript();
+            if (continueWithTools) {
+                ++g->toolRound;
+                g->pendingCalls = std::move(calls);
+                g->pendingIndex = 0;
+                advanceToolCalls();
+            }
+        }
+        delete msg;
+        return 0;
+    }
+    case kChatToolsReadyMsg: {
+        auto* msg = (ToolsReadyMsg*)l;
+        if (g && msg && msg->generation == g->generation && g->preparing) {
+            g->preparing = false;
+            g->aiTools = std::move(msg->tools);
+            g->toolBindings = std::move(msg->bindings);
+            if (!msg->warning.empty()) {
+                aichat::Message notice;
+                notice.role = L"tool";
+                notice.text = msg->warning;
+                notice.state = L"failed";
+                notice.toolName = L"MCP";
+                notice.toolError = true;
+                auto at = g->current.messages.end();
+                if (!g->current.messages.empty() && g->current.messages.back().state == L"streaming") --at;
+                g->current.messages.insert(at, std::move(notice));
+                saveCurrent();
+                rebuildList();
+                renderTranscript();
+            }
+            startStream(buildRequest());
+        }
+        delete msg;
+        return 0;
+    }
+    case kChatToolDoneMsg: {
+        auto* msg = (ToolDoneMsg*)l;
+        if (g && msg && msg->generation == g->generation && g->toolRunning) {
+            g->toolRunning = false;
+            appendToolResult(msg->call, msg->content, msg->isError);
+            advanceToolCalls();
         }
         delete msg;
         return 0;
@@ -721,7 +1210,8 @@ inline LRESULT CALLBACK chatWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         ChatState* state = g;
         g = nullptr;
         for (HWND child : {state->transcript, state->list, state->composer, state->newBtn, state->deleteBtn,
-                           state->sendBtn})
+                           state->sendBtn, state->toolsBtn, state->approvalLabel, state->allowOnceBtn,
+                           state->alwaysAllowBtn, state->denyBtn})
             if (child && IsWindow(child)) DestroyWindow(child);
         if (state->richLib) FreeLibrary(state->richLib);
         if (state->font) DeleteObject(state->font);
@@ -804,6 +1294,8 @@ inline bool ensureWindow() {
                                     state->hwnd, (HMENU)(INT_PTR)kNewId, inst, nullptr);
     state->deleteBtn = CreateWindowExW(0, L"BUTTON", L"Delete", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 10, 10,
                                        state->hwnd, (HMENU)(INT_PTR)kDeleteId, inst, nullptr);
+    state->toolsBtn = CreateWindowExW(0, L"BUTTON", L"MCP Tools", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 10, 10,
+                                      state->hwnd, (HMENU)(INT_PTR)kToolsId, inst, nullptr);
     state->transcript = CreateWindowExW(WS_EX_CLIENTEDGE, MSFTEDIT_CLASS, L"",
                                         WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_NOHIDESEL |
                                             ES_AUTOVSCROLL,
@@ -813,8 +1305,17 @@ inline bool ensureWindow() {
                                       (HMENU)(INT_PTR)kComposerId, inst, nullptr);
     state->sendBtn = CreateWindowExW(0, L"BUTTON", L"Send", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 0, 0, 10, 10,
                                      state->hwnd, (HMENU)(INT_PTR)kSendId, inst, nullptr);
+    state->approvalLabel = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_LEFT | SS_CENTERIMAGE, 0, 0, 10, 10,
+                                           state->hwnd, (HMENU)(INT_PTR)kApprovalLabelId, inst, nullptr);
+    state->allowOnceBtn = CreateWindowExW(0, L"BUTTON", L"Allow once", WS_CHILD | WS_TABSTOP, 0, 0, 10, 10,
+                                          state->hwnd, (HMENU)(INT_PTR)kAllowOnceId, inst, nullptr);
+    state->alwaysAllowBtn = CreateWindowExW(0, L"BUTTON", L"Always allow in chat", WS_CHILD | WS_TABSTOP, 0, 0, 10,
+                                            10, state->hwnd, (HMENU)(INT_PTR)kAlwaysAllowId, inst, nullptr);
+    state->denyBtn = CreateWindowExW(0, L"BUTTON", L"Deny", WS_CHILD | WS_TABSTOP, 0, 0, 10, 10, state->hwnd,
+                                     (HMENU)(INT_PTR)kDenyId, inst, nullptr);
     if (!state->list || !state->transcript || !state->composer || !state->newBtn || !state->deleteBtn ||
-        !state->sendBtn) {
+        !state->sendBtn || !state->toolsBtn || !state->approvalLabel || !state->allowOnceBtn ||
+        !state->alwaysAllowBtn || !state->denyBtn) {
         DestroyWindow(state->hwnd);
         if (g_chatClassRegistered) {
             UnregisterClassW(kChatClass, inst);
@@ -849,6 +1350,8 @@ inline void open() {
         return;
     }
     if (!ensureWindow()) return;
+    g->mcpServers = loadMcpServersForChat();
+    updateToolsButton();
     g->chats = aichat::listConversations(g_chatsDir);
     if (!g->chats.empty()) {
         g->current = g->chats[0];
