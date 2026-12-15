@@ -385,10 +385,12 @@ inline const char* extensionRuntimeJs() {
     rendering = true;
     try {
       rootInstance = reconcile(rootInstance, rootElement, null);
+      // Effects run before the render event leaves the process, so side effects such as storage
+      // writes are on disk by the time the palette (or a test) sees the render.
+      runEffects(rootInstance);
       rendering = false;
       const tree = serializeTree();
       native.emit(JSON.stringify({ type: "render", tree }));
-      runEffects(rootInstance);
     } catch (error) {
       rendering = false;
       fail(error);
