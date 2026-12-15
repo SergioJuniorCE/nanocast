@@ -2866,7 +2866,7 @@ static void dictionaryCompute(const std::wstring& trimmed, const match::SearchTe
         return;
     }
     uint32_t entry = 0;
-    if (dict.find(trimmed, entry)) {
+    if (dict.resolve(trimmed, entry)) {
         std::string_view key;
         if (dict.key(entry, key)) g_dictionaryWord = dictionary::utf8ToWide(key);
         g_dictionaryEntry = entry;

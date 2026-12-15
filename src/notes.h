@@ -1070,6 +1070,23 @@ inline std::optional<Document> createNote(const std::wstring& dir, const std::ws
     return std::nullopt;
 }
 
+inline std::optional<std::wstring> renameNote(const std::wstring& dir, const std::wstring& oldId,
+                                              const std::wstring& rawTitle) {
+    if (!validNoteId(oldId)) return std::nullopt;
+    auto base = validatedTitle(rawTitle);
+    if (!base) return std::nullopt;
+    std::wstring oldPath = joinPath(dir, oldId);
+    if (GetFileAttributesW(oldPath.c_str()) == INVALID_FILE_ATTRIBUTES) return std::nullopt;
+    auto existing = list(dir);
+    std::vector<std::wstring> ids;
+    ids.reserve(existing.size());
+    for (auto& s : existing) ids.push_back(s.id);
+    std::wstring candidate = chooseUniqueName(*base, ids, oldId);
+    if (candidate == oldId) return oldId;
+    if (!MoveFileExW(oldPath.c_str(), joinPath(dir, candidate).c_str(), MOVEFILE_WRITE_THROUGH)) return std::nullopt;
+    return candidate;
+}
+
 inline bool trashNote(const std::wstring& dir, const std::wstring& id) {
     if (!validNoteId(id)) return false;
     std::wstring full = joinPath(dir, id);
@@ -1284,6 +1301,40 @@ inline std::vector<Summary> searchCached(const std::wstring& dir, SearchCache& c
     out.reserve(hits.size());
     for (const auto& h : hits) out.push_back(cache.notes[h.index].summary);
     return out;
+}
+
+// ---- Find in note --------------------------------------------------------
+
+inline std::vector<Range> findMatches(const std::wstring& source, const std::wstring& query) {
+    std::vector<Range> out;
+    if (query.empty() || query.size() > source.size()) return out;
+    std::wstring foldedQuery;
+    foldedQuery.reserve(query.size());
+    for (wchar_t c : query) foldedQuery += (wchar_t)towlower(c);
+    std::wstring foldedSource;
+    foldedSource.reserve(source.size());
+    for (wchar_t c : source) foldedSource += (wchar_t)towlower(c);
+    size_t from = 0;
+    while (from + foldedQuery.size() <= foldedSource.size()) {
+        size_t at = foldedSource.find(foldedQuery, from);
+        if (at == std::wstring::npos) break;
+        out.push_back(rangeOf((int)at, (int)(at + foldedQuery.size())));
+        from = at + foldedQuery.size();
+    }
+    return out;
+}
+
+// Index of the first match starting at or after `from`; earlier matches are accepted when `backward`.
+inline int findNextIndex(const std::vector<Range>& matches, int from, bool backward) {
+    if (matches.empty()) return -1;
+    if (!backward) {
+        for (int i = 0; i < (int)matches.size(); ++i)
+            if (matches[i].location >= from) return i;
+        return 0;
+    }
+    for (int i = (int)matches.size() - 1; i >= 0; --i)
+        if (matches[i].location <= from) return i;
+    return (int)matches.size() - 1;
 }
 
 inline std::vector<SearchResult> search(const std::wstring& dir, const std::wstring& rawQuery, size_t limit = 200) {

@@ -31,14 +31,34 @@ inline constexpr const wchar_t* kWindowClass = L"TinycastNotes";
 inline constexpr UINT_PTR kSaveTimer = 1;
 inline constexpr UINT kDebounceMs = 300;
 
+inline constexpr int kFmtBold = 101, kFmtItalic = 102, kFmtHeading = 103, kFmtList = 104,
+                     kFmtChecklist = 105, kFmtCode = 106, kFmtLink = 107;
+inline constexpr int kFmtCount = 7;
+inline constexpr int kFmtIds[kFmtCount] = {kFmtBold, kFmtItalic, kFmtHeading, kFmtList,
+                                           kFmtChecklist, kFmtCode, kFmtLink};
+inline constexpr const wchar_t* kFmtLabels[kFmtCount] = {L"B", L"I", L"H", L"List", L"Checklist",
+                                                         L"Code", L"Link"};
+inline constexpr int kFmtWidths[kFmtCount] = {28, 28, 28, 46, 74, 50, 44};
+inline constexpr int kFindEdit = 108, kFindPrev = 109, kFindNext = 110, kFindClose = 111, kFindLabel = 112;
+inline constexpr int kRenameEdit = 113, kRenameOk = 114, kRenameCancel = 115;
+
 struct State {
     HWND hwnd = nullptr, edit = nullptr;
+    HWND fmt[kFmtCount]{};
+    HWND findEdit = nullptr, findPrev = nullptr, findNext = nullptr, findClose = nullptr, findLabel = nullptr;
+    HWND renameEdit = nullptr, renameOk = nullptr, renameCancel = nullptr;
     HMODULE richLib = nullptr;
-    HBRUSH bgBrush = nullptr;
+    HBRUSH bgBrush = nullptr, fieldBrush = nullptr, markerBrush = nullptr;
+    HPEN markerPen = nullptr, checkPen = nullptr;
+    HFONT uiFont = nullptr;
     UINT dpi = 96;
     std::wstring id, source, styledSource;
     notes::Markdown md;
     std::vector<char> revealed;
+    std::wstring findQuery;
+    std::vector<notes::Range> findMatches;
+    int findIndex = -1;
+    bool findVisible = false, renameVisible = false;
     bool dirty = false, loading = false, styling = false, suppress = false, swallowChar = false;
 };
 
@@ -202,11 +222,15 @@ inline void styleLine(int index) {
     case notes::LineKind::Type::Bullet:
     case notes::LineKind::Type::Ordered:
     case notes::LineKind::Type::Task:
-        // shortcut: RichEdit has no block decoration pass, so list markers stay visible in a dim colour;
-        // hide them and draw bullets/checkboxes if the editor grows its own paint pass.
         if (line.markerRange) {
             TextStyle ms = base;
-            ms.color = kSub;
+            if (line.kind.type == notes::LineKind::Type::Ordered) {
+                ms.color = kSub;
+            } else {
+                // Keep the Markdown marker in place for layout, but paint the decoration over it.
+                ms.color = kBg;
+                ms.back = kBg;
+            }
             runs.push_back({*line.markerRange, ms});
         }
         if (line.kind.type == notes::LineKind::Type::Task && line.kind.checked) {
@@ -312,6 +336,80 @@ inline void styleLines(const std::vector<char>& dirty) {
 
 inline std::vector<char> fullDirty() {
     return std::vector<char>(g ? g->md.lines.size() : 0, 1);
+}
+
+// ---- List decoration -----------------------------------------------------
+
+inline int charPosX(int index) {
+    LRESULT pos = SendMessageW(g->edit, EM_POSFROMCHAR, (WPARAM)index, 0);
+    return (short)LOWORD(pos);
+}
+
+inline int charPosY(int index) {
+    LRESULT pos = SendMessageW(g->edit, EM_POSFROMCHAR, (WPARAM)index, 0);
+    return (short)HIWORD(pos);
+}
+
+inline bool checkboxRect(const notes::Line& line, RECT& out) {
+    if (!g || !g->edit || !line.checkboxRange) return false;
+    int x = charPosX(line.checkboxRange->location);
+    int y = charPosY(line.range.location);
+    int box = S(13), lineH = S(20);
+    out = {x, y + (lineH - box) / 2, x + box, y + (lineH + box) / 2};
+    return true;
+}
+
+inline void paintDecorations(HWND h) {
+    if (!g || !g->edit || h != g->edit || g->styling || g->md.lines.empty()) return;
+    RECT rc{};
+    GetClientRect(h, &rc);
+    if (rc.right <= rc.left || rc.bottom <= rc.top) return;
+    POINTL top{0, 0}, bottom{rc.right - 1, rc.bottom - 1};
+    int firstChar = (int)SendMessageW(h, EM_CHARFROMPOS, 0, (LPARAM)&top);
+    int lastChar = (int)SendMessageW(h, EM_CHARFROMPOS, 0, (LPARAM)&bottom);
+    auto first = g->md.lineIndex(firstChar);
+    auto last = g->md.lineIndex(lastChar);
+    if (!first || !last) return;
+    HDC dc = GetDC(h);
+    if (!dc) return;
+    int saved = SaveDC(dc);
+    SetBkMode(dc, TRANSPARENT);
+    int lineH = S(20);
+    for (int i = *first; i <= *last && i < (int)g->md.lines.size(); ++i) {
+        const notes::Line& line = g->md.lines[(size_t)i];
+        if (line.kind.type == notes::LineKind::Type::Bullet) {
+            int y = charPosY(line.range.location);
+            int indent = line.range.location;
+            while (indent < line.contentRange.location && notes::isSpaceOrTab(g->source[(size_t)indent])) ++indent;
+            int x = charPosX(indent) + S(3);
+            int radius = (std::max)(2, S(2));
+            int cy = y + lineH / 2;
+            HBRUSH oldBrush = (HBRUSH)SelectObject(dc, g->markerBrush);
+            HPEN oldPen = (HPEN)SelectObject(dc, GetStockObject(NULL_PEN));
+            Ellipse(dc, x - radius, cy - radius, x + radius + 1, cy + radius + 1);
+            SelectObject(dc, oldPen);
+            SelectObject(dc, oldBrush);
+        } else if (line.kind.type == notes::LineKind::Type::Task) {
+            RECT box{};
+            if (!checkboxRect(line, box)) continue;
+            HBRUSH oldBrush = (HBRUSH)SelectObject(dc, line.kind.checked ? g->markerBrush : g->bgBrush);
+            HPEN oldPen = (HPEN)SelectObject(dc, g->markerPen);
+            RoundRect(dc, box.left, box.top, box.right, box.bottom, S(3), S(3));
+            if (line.kind.checked) {
+                SelectObject(dc, g->checkPen);
+                POINT points[3] = {
+                    {box.left + (box.right - box.left) / 4, box.top + (box.bottom - box.top) * 5 / 10},
+                    {box.left + (box.right - box.left) * 4 / 10, box.top + (box.bottom - box.top) * 7 / 10},
+                    {box.left + (box.right - box.left) * 3 / 4, box.top + (box.bottom - box.top) / 3},
+                };
+                Polyline(dc, points, 3);
+            }
+            SelectObject(dc, oldPen);
+            SelectObject(dc, oldBrush);
+        }
+    }
+    RestoreDC(dc, saved);
+    ReleaseDC(h, dc);
 }
 
 // The edited lines and one on each side, widened over later lines whose kind or depth changed.
@@ -548,6 +646,189 @@ inline bool applyPlan(const notes::EditPlan& plan) {
     return true;
 }
 
+inline void runFormatCommand(int id) {
+    if (!g || !g->edit) return;
+    SetFocus(g->edit);
+    notes::Range sel = currentSelection();
+    switch (id) {
+    case kFmtBold: applyPlan(notes::planToggleInline(g->source, sel, notes::InlineStyle::Bold)); break;
+    case kFmtItalic: applyPlan(notes::planToggleInline(g->source, sel, notes::InlineStyle::Italic)); break;
+    case kFmtHeading: applyPlan(notes::planSetHeading(g->source, sel, 1)); break;
+    case kFmtList: applyPlan(notes::planToggleList(g->source, sel, notes::ListStyle::Bullet)); break;
+    case kFmtChecklist: applyPlan(notes::planToggleList(g->source, sel, notes::ListStyle::Task)); break;
+    case kFmtCode: applyPlan(notes::planToggleInline(g->source, sel, notes::InlineStyle::Code)); break;
+    case kFmtLink: applyPlan(notes::planToggleLink(g->source, sel)); break;
+    default: break;
+    }
+}
+
+// ---- Find bar ------------------------------------------------------------
+
+inline void layoutEdit();
+inline void cancelRename();
+
+inline std::wstring controlText(HWND control) {
+    if (!control) return L"";
+    int n = GetWindowTextLengthW(control);
+    if (n <= 0) return L"";
+    std::wstring text((size_t)n + 1, L'\0');
+    int got = GetWindowTextW(control, text.data(), n + 1);
+    text.resize(got > 0 ? (size_t)got : 0);
+    return text;
+}
+
+inline void updateFindLabel() {
+    if (!g || !g->findLabel) return;
+    std::wstring label;
+    if (!g->findQuery.empty()) {
+        size_t total = g->findMatches.size();
+        if (total > 0 && g->findIndex >= 0 && g->findIndex < (int)total)
+            label = std::to_wstring(g->findIndex + 1) + L"/" + std::to_wstring(total);
+        else
+            label = L"0/" + std::to_wstring(total);
+    }
+    SetWindowTextW(g->findLabel, label.c_str());
+}
+
+inline void selectFindMatch() {
+    if (!g || g->findIndex < 0 || g->findIndex >= (int)g->findMatches.size()) return;
+    notes::Range r = g->findMatches[(size_t)g->findIndex];
+    selectRange(r.location, r.end());
+    SendMessageW(g->edit, EM_SCROLLCARET, 0, 0);
+    updateFindLabel();
+}
+
+inline void onFindChanged() {
+    if (!g || !g->findEdit) return;
+    g->findQuery = controlText(g->findEdit);
+    g->findMatches = notes::findMatches(g->source, g->findQuery);
+    if (g->findMatches.empty()) {
+        g->findIndex = -1;
+        updateFindLabel();
+        return;
+    }
+    g->findIndex = notes::findNextIndex(g->findMatches, currentSelection().location, false);
+    selectFindMatch();
+}
+
+inline void stepFind(bool backward) {
+    if (!g || !g->findEdit) return;
+    g->findQuery = controlText(g->findEdit);
+    g->findMatches = notes::findMatches(g->source, g->findQuery);
+    if (g->findMatches.empty()) {
+        g->findIndex = -1;
+        updateFindLabel();
+        return;
+    }
+    int count = (int)g->findMatches.size();
+    if (g->findIndex >= 0 && g->findIndex < count) {
+        g->findIndex = backward ? (g->findIndex + count - 1) % count : (g->findIndex + 1) % count;
+    } else {
+        g->findIndex = notes::findNextIndex(g->findMatches, currentSelection().location, backward);
+    }
+    selectFindMatch();
+}
+
+inline void openFind() {
+    if (!g || !g->findEdit) return;
+    if (g->renameVisible) cancelRename();
+    if (!g->findVisible) {
+        g->findVisible = true;
+        ShowWindow(g->findEdit, SW_SHOW);
+        ShowWindow(g->findLabel, SW_SHOW);
+        ShowWindow(g->findPrev, SW_SHOW);
+        ShowWindow(g->findNext, SW_SHOW);
+        ShowWindow(g->findClose, SW_SHOW);
+        notes::Range sel = currentSelection();
+        if (sel.length > 0 && sel.length <= 100) {
+            std::wstring picked = g->source.substr((size_t)sel.location, (size_t)sel.length);
+            if (picked.find(L'\n') == std::wstring::npos) SetWindowTextW(g->findEdit, picked.c_str());
+        } else if (!g->findQuery.empty()) {
+            SetWindowTextW(g->findEdit, g->findQuery.c_str());
+        }
+        layoutEdit();
+    }
+    SetFocus(g->findEdit);
+    SendMessageW(g->findEdit, EM_SETSEL, 0, -1);
+    onFindChanged();
+}
+
+inline void closeFind() {
+    if (!g || !g->findVisible) return;
+    g->findVisible = false;
+    ShowWindow(g->findEdit, SW_HIDE);
+    ShowWindow(g->findLabel, SW_HIDE);
+    ShowWindow(g->findPrev, SW_HIDE);
+    ShowWindow(g->findNext, SW_HIDE);
+    ShowWindow(g->findClose, SW_HIDE);
+    SetFocus(g->edit);
+    layoutEdit();
+}
+
+// ---- Rename bar ----------------------------------------------------------
+
+inline void confirmRename();
+inline void cancelRename();
+
+inline void openRename() {
+    if (!g || !g->renameEdit) return;
+    if (g->findVisible) closeFind();
+    if (!g->renameVisible) {
+        g->renameVisible = true;
+        ShowWindow(g->renameEdit, SW_SHOW);
+        ShowWindow(g->renameOk, SW_SHOW);
+        ShowWindow(g->renameCancel, SW_SHOW);
+        std::wstring title = g->id.size() > 3 ? g->id.substr(0, g->id.size() - 3) : g->id;
+        SetWindowTextW(g->renameEdit, title.c_str());
+        layoutEdit();
+    }
+    SetFocus(g->renameEdit);
+    SendMessageW(g->renameEdit, EM_SETSEL, 0, -1);
+}
+
+inline void cancelRename() {
+    if (!g || !g->renameVisible) return;
+    g->renameVisible = false;
+    ShowWindow(g->renameEdit, SW_HIDE);
+    ShowWindow(g->renameOk, SW_HIDE);
+    ShowWindow(g->renameCancel, SW_HIDE);
+    SetFocus(g->edit);
+    layoutEdit();
+}
+
+inline void confirmRename() {
+    if (!g || !g->renameVisible) return;
+    auto renamed = notes::renameNote(g_dir, g->id, controlText(g->renameEdit));
+    if (!renamed) {
+        MessageBoxW(g->hwnd, L"That title cannot be used, or the note could not be renamed.", L"Tinycast Notes",
+                    MB_ICONWARNING | MB_OK);
+        return;
+    }
+    if (*renamed != g->id) {
+        g->id = *renamed;
+        saveLastId(g->id);
+        updateTitle();
+    }
+    cancelRename();
+}
+
+inline LRESULT CALLBACK renameProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
+    if (!g) return DefSubclassProc(h, m, w, l);
+    if (m == WM_KEYDOWN) {
+        if (w == VK_RETURN) {
+            confirmRename();
+            return 0;
+        }
+        if (w == VK_ESCAPE) {
+            cancelRename();
+            return 0;
+        }
+    } else if (m == WM_CHAR) {
+        if (w == VK_RETURN || w == VK_ESCAPE) return 0;
+    }
+    return DefSubclassProc(h, m, w, l);
+}
+
 inline void pastePlainText() {
     if (!g || !g->edit) return;
     std::wstring text;
@@ -582,6 +863,24 @@ inline void openNotesFolder() {
 inline void closeRequested();
 inline void newNote();
 
+inline LRESULT CALLBACK findProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
+    if (!g) return DefSubclassProc(h, m, w, l);
+    if (m == WM_KEYDOWN) {
+        bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        if (w == VK_RETURN || w == VK_F3) {
+            stepFind(shift);
+            return 0;
+        }
+        if (w == VK_ESCAPE) {
+            closeFind();
+            return 0;
+        }
+    } else if (m == WM_CHAR) {
+        if (w == VK_RETURN || w == VK_ESCAPE) return 0;
+    }
+    return DefSubclassProc(h, m, w, l);
+}
+
 inline LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
     if (!g) return DefSubclassProc(h, m, w, l);
     switch (m) {
@@ -606,6 +905,11 @@ inline LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
             }
         }
         return DefSubclassProc(h, m, w, l);
+    case WM_PAINT: {
+        LRESULT result = DefSubclassProc(h, m, w, l);
+        paintDecorations(h);
+        return result;
+    }
     case WM_PASTE:
         pastePlainText();
         return 0;
@@ -613,7 +917,14 @@ inline LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
         POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
         POINTL ptl{pt.x, pt.y};
         int index = (int)SendMessageW(h, EM_CHARFROMPOS, 0, (LPARAM)&ptl);
-        if (index >= 0) {
+        if (index >= 0 && g) {
+            auto lineIndex = g->md.lineIndex(index);
+            if (lineIndex && g->md.lines[(size_t)*lineIndex].kind.type == notes::LineKind::Type::Task) {
+                RECT box{};
+                if (checkboxRect(g->md.lines[(size_t)*lineIndex], box) && PtInRect(&box, pt) &&
+                    toggleTaskAt(g->md.lines[(size_t)*lineIndex].checkboxRange->location))
+                    return 0;
+            }
             if (toggleTaskAt(index)) return 0;
             if (openLinkAt(index)) return 0;
         }
@@ -629,6 +940,9 @@ inline LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
             switch (vk) {
             case 'N':
                 newNote();
+                return 0;
+            case 'F':
+                openFind();
                 return 0;
             case 'P':
                 if (g_searchHook) g_searchHook();
@@ -663,6 +977,9 @@ inline LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
             }
         } else if (ctrl && shift && !alt) {
             switch (vk) {
+            case 'R':
+                openRename();
+                return 0;
             case 'Z':
                 SendMessageW(h, EM_REDO, 0, 0);
                 syncFromEdit();
@@ -695,7 +1012,12 @@ inline LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
             }
         }
         if (vk == VK_ESCAPE && !ctrl && !alt) {
-            closeRequested();
+            if (g->findVisible) closeFind();
+            else closeRequested();
+            return 0;
+        }
+        if (vk == VK_F3 && !ctrl && !alt && g->findVisible) {
+            stepFind(shift);
             return 0;
         }
         if (vk == VK_TAB && !ctrl && !alt) {
@@ -738,10 +1060,43 @@ inline void layoutEdit() {
     if (!g || !g->hwnd || !g->edit) return;
     RECT rc{};
     GetClientRect(g->hwnd, &rc);
-    int mx = S(16), my = S(10), mb = S(14);
+    int mx = S(16), my = S(8), mb = S(14), barH = S(24), gap = S(4);
+    int x = mx;
+    for (int i = 0; i < kFmtCount; ++i) {
+        if (g->fmt[i]) MoveWindow(g->fmt[i], x, my, S(kFmtWidths[i]), barH, TRUE);
+        x += S(kFmtWidths[i]) + gap;
+    }
     int w = (std::max)(0, (int)(rc.right - rc.left) - mx * 2);
-    int h = (std::max)(0, (int)(rc.bottom - rc.top) - my - mb);
-    MoveWindow(g->edit, mx, my, w, h, TRUE);
+    int top = my + barH + S(8);
+    if (g->findVisible) {
+        int findY = my + barH + gap;
+        int countW = S(46), prevW = S(44), nextW = S(44), closeW = S(28);
+        int editW = (std::max)(S(60), w - countW - prevW - nextW - closeW - gap * 4);
+        int fx = mx;
+        if (g->findEdit) MoveWindow(g->findEdit, fx, findY, editW, barH, TRUE);
+        fx += editW + gap;
+        if (g->findLabel) MoveWindow(g->findLabel, fx, findY, countW, barH, TRUE);
+        fx += countW + gap;
+        if (g->findPrev) MoveWindow(g->findPrev, fx, findY, prevW, barH, TRUE);
+        fx += prevW + gap;
+        if (g->findNext) MoveWindow(g->findNext, fx, findY, nextW, barH, TRUE);
+        fx += nextW + gap;
+        if (g->findClose) MoveWindow(g->findClose, fx, findY, closeW, barH, TRUE);
+        top = findY + barH + S(8);
+    } else if (g->renameVisible) {
+        int renameY = my + barH + gap;
+        int okW = S(44), cancelW = S(56);
+        int editW = (std::max)(S(60), w - okW - cancelW - gap * 2);
+        int rx = mx;
+        if (g->renameEdit) MoveWindow(g->renameEdit, rx, renameY, editW, barH, TRUE);
+        rx += editW + gap;
+        if (g->renameOk) MoveWindow(g->renameOk, rx, renameY, okW, barH, TRUE);
+        rx += okW + gap;
+        if (g->renameCancel) MoveWindow(g->renameCancel, rx, renameY, cancelW, barH, TRUE);
+        top = renameY + barH + S(8);
+    }
+    int h = (std::max)(0, (int)(rc.bottom - rc.top) - top - mb);
+    MoveWindow(g->edit, mx, top, w, h, TRUE);
 }
 
 inline void unregisterIfClosed() {
@@ -791,7 +1146,66 @@ inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
         }
         return 0;
+    case WM_CTLCOLORBTN: {
+        HDC dc = (HDC)w;
+        if (g) {
+            SetTextColor(dc, kText);
+            SetBkColor(dc, kBg);
+            return (LRESULT)g->bgBrush;
+        }
+        break;
+    }
+    case WM_CTLCOLOREDIT: {
+        HDC dc = (HDC)w;
+        if (g) {
+            SetTextColor(dc, kText);
+            SetBkColor(dc, theme::kFieldBg);
+            if (g->fieldBrush) return (LRESULT)g->fieldBrush;
+        }
+        break;
+    }
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)w;
+        if (g) {
+            SetTextColor(dc, kSub);
+            SetBkColor(dc, kBg);
+            return (LRESULT)g->bgBrush;
+        }
+        break;
+    }
     case WM_COMMAND:
+        if (HIWORD(w) == EN_CHANGE && LOWORD(w) == kFindEdit && g) {
+            onFindChanged();
+            return 0;
+        }
+        if (HIWORD(w) == BN_CLICKED) {
+            int id = LOWORD(w);
+            if (id == kFindPrev) {
+                stepFind(true);
+                return 0;
+            }
+            if (id == kFindNext) {
+                stepFind(false);
+                return 0;
+            }
+            if (id == kFindClose) {
+                closeFind();
+                return 0;
+            }
+            if (id == kRenameOk) {
+                confirmRename();
+                return 0;
+            }
+            if (id == kRenameCancel) {
+                cancelRename();
+                return 0;
+            }
+            for (int fmtId : kFmtIds)
+                if (id == fmtId) {
+                    runFormatCommand(id);
+                    return 0;
+                }
+        }
         if (LOWORD(w) == 1 && HIWORD(w) == EN_CHANGE && g && !g->styling && !g->loading && !g->suppress)
             syncFromEdit();
         if (LOWORD(w) == 1 && HIWORD(w) == EN_SELCHANGE && g && !g->styling && !g->loading) refreshReveal();
@@ -820,6 +1234,11 @@ inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (state->edit && IsWindow(state->edit)) DestroyWindow(state->edit);
         if (state->richLib) FreeLibrary(state->richLib);
         if (state->bgBrush) DeleteObject(state->bgBrush);
+        if (state->fieldBrush) DeleteObject(state->fieldBrush);
+        if (state->markerBrush) DeleteObject(state->markerBrush);
+        if (state->markerPen) DeleteObject(state->markerPen);
+        if (state->checkPen) DeleteObject(state->checkPen);
+        if (state->uiFont) DeleteObject(state->uiFont);
         delete state;
         return 0;
     }
@@ -838,6 +1257,10 @@ inline bool ensureWindow() {
         return false;
     }
     state->bgBrush = CreateSolidBrush(kBg);
+    state->fieldBrush = CreateSolidBrush(theme::kFieldBg);
+    state->markerBrush = CreateSolidBrush(kSub);
+    state->markerPen = CreatePen(PS_SOLID, 1, kSub);
+    state->checkPen = CreatePen(PS_SOLID, (std::max)(1, S(2)), kBg);
     HINSTANCE inst = GetModuleHandleW(nullptr);
     if (!g_classRegistered) {
         WNDCLASSEXW wc{sizeof wc};
@@ -891,6 +1314,36 @@ inline bool ensureWindow() {
         DestroyWindow(state->hwnd);
         return false;
     }
+    state->uiFont = theme::font((int)S(12));
+    for (int i = 0; i < kFmtCount; ++i) {
+        state->fmt[i] = CreateWindowExW(0, L"BUTTON", kFmtLabels[i],
+                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 10, 10, state->hwnd,
+                                        (HMENU)(INT_PTR)kFmtIds[i], inst, nullptr);
+        if (state->fmt[i] && state->uiFont) SendMessageW(state->fmt[i], WM_SETFONT, (WPARAM)state->uiFont, FALSE);
+    }
+    state->findEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                      WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0, 10, 10, state->hwnd,
+                                      (HMENU)(INT_PTR)kFindEdit, inst, nullptr);
+    state->findLabel = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_LEFT | SS_CENTERIMAGE, 0, 0, 10, 10,
+                                       state->hwnd, (HMENU)(INT_PTR)kFindLabel, inst, nullptr);
+    state->findPrev = CreateWindowExW(0, L"BUTTON", L"Prev", WS_CHILD | BS_PUSHBUTTON, 0, 0, 10, 10, state->hwnd,
+                                      (HMENU)(INT_PTR)kFindPrev, inst, nullptr);
+    state->findNext = CreateWindowExW(0, L"BUTTON", L"Next", WS_CHILD | BS_PUSHBUTTON, 0, 0, 10, 10, state->hwnd,
+                                      (HMENU)(INT_PTR)kFindNext, inst, nullptr);
+    state->findClose = CreateWindowExW(0, L"BUTTON", L"x", WS_CHILD | BS_PUSHBUTTON, 0, 0, 10, 10, state->hwnd,
+                                       (HMENU)(INT_PTR)kFindClose, inst, nullptr);
+    state->renameEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                        WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0, 10, 10, state->hwnd,
+                                        (HMENU)(INT_PTR)kRenameEdit, inst, nullptr);
+    state->renameOk = CreateWindowExW(0, L"BUTTON", L"Rename", WS_CHILD | BS_PUSHBUTTON, 0, 0, 10, 10, state->hwnd,
+                                      (HMENU)(INT_PTR)kRenameOk, inst, nullptr);
+    state->renameCancel = CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | BS_PUSHBUTTON, 0, 0, 10, 10,
+                                          state->hwnd, (HMENU)(INT_PTR)kRenameCancel, inst, nullptr);
+    for (HWND control : {state->findEdit, state->findLabel, state->findPrev, state->findNext, state->findClose,
+                         state->renameEdit, state->renameOk, state->renameCancel})
+        if (control && state->uiFont) SendMessageW(control, WM_SETFONT, (WPARAM)state->uiFont, FALSE);
+    if (state->findEdit) SetWindowSubclass(state->findEdit, findProc, 2, 0);
+    if (state->renameEdit) SetWindowSubclass(state->renameEdit, renameProc, 3, 0);
     SetWindowSubclass(state->edit, editProc, 1, 0);
     ui::darkScrollbars(state->edit);
     SendMessageW(state->edit, EM_SETBKGNDCOLOR, 0, (LPARAM)kBg);
