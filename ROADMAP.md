@@ -34,7 +34,7 @@ column is the size of the Swift feature folder, as a rough guide to the work.
 | Clipboard history | Text, images (encrypted PNG on disk), files and pins; honors privacy flags; pastes into the previous app |
 | Phase 0 | Screens, scrolling list, command registry, Ctrl+K actions, per-command hotkeys, aliases, favorites, icon, release workflow |
 | Window management | Halves, quarters, thirds, maximize, center, reasonable size, next/previous display, restore |
-| Snippets | `snippets.ini`, placeholders, `{cursor}`; keyword expansion off by default (password fields detected only in Win32 edit controls) |
+| Snippets | `snippets.ini`, placeholders, `{cursor}`; keyword expansion off by default; skipped in password fields (Win32 and UI Automation) |
 | System commands | Lock, sleep, hibernate, shut down, restart, sign out, empty Recycle Bin, show desktop, volume, mute, dark mode, display off |
 | Quicklinks and custom commands | `[Quicklinks]` and `[Commands]` with a typed argument; a scripts folder |
 | File search | Windows Search index, queried on a background thread |
@@ -51,20 +51,22 @@ column is the size of the Swift feature folder, as a rough guide to the work.
 | Dictionary | WordNet 3.1 subset (7.4 MB `dictionary.bin`, generated at build), memory-mapped only while Define Word is open |
 | Window layouts | Save and restore window arrangements across displays |
 | Raycast extensions (first slice) | quickjs-ng in a separate `tinycast-ext.exe` per command; List, ActionPanel, toast, clipboard, LocalStorage, default preferences. `[Extensions] enabled=1` |
-| AI chat + Quick AI | OpenAI-compatible and Anthropic streaming over WinHTTP; keys encrypted with DPAPI; chat window; "Ask Quick AI" row. `[AI] enabled=1` |
-| Quick actions | Fix Grammar, Rewrite, Translate, Summarize through AI; case changes locally. `[QuickActions] enabled=1` |
+| AI chat + Quick AI | OpenAI-compatible and Anthropic streaming over WinHTTP; keys encrypted with DPAPI; chat window; "Ask Quick AI" row; tool calling with MCP tools, approved per call. `[AI] enabled=1` |
+| Quick actions | Fix Grammar, Rewrite, Translate, Summarize through AI; case changes locally; result in a floating Replace/Copy panel. `[QuickActions] enabled=1` |
 | MCP | stdio and Streamable HTTP client, `mcp.json`; MCP Servers screen lists tools. `[MCP] enabled=1` |
 | Dictation | Windows speech recognition in a `tinycast.exe --dictation-helper` child process; floating indicator, pasted into the previous app. `[Dictation] enabled=1` |
-| Camera | Media Foundation preview; photo to clipboard and `Pictures\Tinycast`. `[Camera] enabled=1` |
+| Camera | Media Foundation preview; full-resolution photo to clipboard and `Pictures\Tinycast`. `[Camera] enabled=1` |
 | Sync | One `.tinycast` file per machine in a synced folder (OneDrive, Dropbox); `syncEnabled`, `syncFolder`; tombstones for deletions (90-day expiry; pinned clips sync too) and a folder-change watcher with a 10 min fallback poll |
+| Clipboard extras | Ctrl+1–0 for pinned items; image thumbnails |
+| Window sizes and script output | `[WindowSizes]` presets as commands; `!` custom commands show their output in the palette |
+| Settings window | Sidebar with General, Hotkeys, Features, AI, Advanced; toggles, keycap hotkey fields; aliases and quicklinks editors; API key prompt |
+| Design | Raycast-like palette: section headers, rounded selection, footer with actions, icons for every row, Favorites/Recent/Suggestions home, dark Ctrl+K menu, empty and loading states; secondary windows share `ui.h` controls |
+| Performance | Icons load off the UI thread; per-keystroke date, unit, notes, clipboard and emoji search made 3–4000x faster |
+| Installer and releases | Per-user WiX MSI, winget manifests (`SergioJuniorCE.Tinycast`), `v*` tag releases with zip + MSI + SHA-256, daily `nightly` prerelease |
 
 ## Phase 1: daily-driver parity
 
-Everything is done (see Done above). Left over:
-
-| Feature | Upstream | Windows approach | Memory note | Effort |
-|---|---|---|---|---|
-| **Follow-ups** | | Color emoji (DirectWrite), clipboard thumbnails, Ctrl+1–0 for pins, UI Automation password check for snippet keywords, custom window sizes, script output screen | | M |
+Done (see above). Left over: color emoji (DirectWrite), skipped until it fits in 0.5 MB idle.
 
 ## Phase 2: the rest of Tinycast's everyday set
 
@@ -81,8 +83,7 @@ Done (see above), each off by default. Left over:
 | Feature | Windows approach | Effort |
 |---|---|---|
 | **Extensions: rest of the API** | `fetch`, timers, `Detail`, `Form`, `Grid`, navigation, stored preferences, real icons; then try popular store extensions | L |
-| **AI tools + MCP in chat** | Tool calling in `ai.h`, MCP tools offered to AI chat | M |
-| **Follow-ups** | Quick actions: floating Replace/Copy panel instead of a message box. Camera: full-resolution capture | M |
+| **Follow-ups** | Quick actions panel and camera on real hardware; dictation helper smoke test | S |
 
 ## Not planned
 
@@ -95,6 +96,8 @@ Done (see above), each off by default. Left over:
 
 ## Suggested next
 
-1. Try Phases 1 to 3 on a real desktop: paste targets, keyword expansion, Ctrl+K menus, notes, menu search, calendar, backup, AI with a real key, dictation, camera, sync between two PCs.
-2. AI tool calling with MCP tools in chat.
-3. The rest of the Raycast extension API, tested against popular store extensions.
+1. Try everything on a real desktop: paste targets, keyword expansion, Ctrl+K menus, notes, menu search, calendar, backup, AI with a real key and MCP tools, dictation, camera, sync between two PCs, the MSI install/upgrade/uninstall.
+2. First winget submission after `v0.1.0`, then code signing (SmartScreen warns on unsigned downloads).
+3. The rest of the Raycast extension API, tested against popular store extensions (in progress).
+4. Notes and dictionary follow-ups (in progress).
+5. Find why a real session sits near 12 MB private with the palette open (8 MB budget).
