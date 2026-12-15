@@ -734,7 +734,7 @@ inline void open() {
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         wc.hbrBackground = st->bg;
         wc.lpszClassName = kWindowClass;
-        wc.hIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE);
+        wc.hIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED);
         wc.hIconSm = wc.hIcon;
         if (!RegisterClassExW(&wc)) {
             cleanupFailedOpen(st);
