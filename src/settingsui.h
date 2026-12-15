@@ -712,7 +712,7 @@ inline void createControls(State* state) {
     section(L"Startup");
     state->startLogin = toggle(kStartLogin, L"&Start at login", L"Open Tinycast in the background when you sign in.");
     state->checkUpdates = toggle(kCheckUpdates, L"&Check for updates automatically",
-                                 L"Look for a newer release on GitHub, at most twice a day.");
+                                 L"Download a newer release from GitHub (twice a day) and install it on quit or next launch.");
     section(L"Behavior");
     state->confirmSystem = toggle(kConfirmSystem, L"Confirm before &system commands",
                                   L"Ask before Shut Down, Restart, Sign Out and Empty Recycle Bin.");

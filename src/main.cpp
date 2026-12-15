@@ -545,8 +545,8 @@ static gridview::Layout g_gridLayout;
 static bool g_gridActive;
 static int g_formField = -1;  // Form field currently edited in the search box, -1 when none
 static std::wstring g_extensionsDir, g_extensionDataDir;
-static std::wstring g_updateCheckPath, g_updateDir, g_updateNotified;
-static std::atomic_bool g_updateBusy{false};
+static std::wstring g_updateCheckPath, g_updateDir, g_updateNotified, g_stagedVersion;
+static std::atomic_bool g_updateBusy{false}, g_updateInstalling{false};
 static bool g_checkUpdates, g_restartAfterExit;
 static std::wstring g_pendingMsiPath;
 static std::wstring g_currencyPath, g_localCurrency;
@@ -5268,7 +5268,7 @@ struct UpdateCheckDone {
     updates::Release release;
 };
 struct UpdateInstallDone {
-    bool ok = false, needsPage = false, msi = false;
+    bool ok = false, needsPage = false, msi = false, automatic = false;
     std::wstring error, version, releasePage, msiPath;
 };
 
@@ -5311,10 +5311,42 @@ static void launchExtension(int index) {
     pushScreen(&kExtensionScreen);
 }
 
+// Picks up an MSI staged before Tinycast was killed, as long as it is still newer than this exe.
+static void loadPendingMsi() {
+    if (g_updateDir.empty()) return;
+    std::wstring markerPath = updates::pendingMsiMarkerPath(g_updateDir);
+    std::wstring msiPath = updates::stagedMsiPath(g_updateDir);
+    auto version = updates::pendingMsiVersion(updates::readMarker(markerPath), updates::widen(TINYCAST_VERSION_STR),
+                                              updates::fileExists(msiPath));
+    if (version) {
+        g_pendingMsiPath = msiPath;
+        g_stagedVersion = updates::versionString(*version);
+    } else if (updates::fileExists(markerPath)) {
+        DeleteFileW(markerPath.c_str());
+        DeleteFileW(msiPath.c_str());
+    }
+}
+
+// Manual Check for Updates after an automatic check already staged a release: offer to apply it.
+static void promptStagedUpdate() {
+    if (!g_pendingMsiPath.empty()) {
+        std::wstring text = L"Tinycast " + g_stagedVersion +
+                            L" has been downloaded and will install when Tinycast quits.\n\nQuit and install now?";
+        if (MessageBoxW(nullptr, text.c_str(), L"Tinycast", MB_YESNO | MB_ICONINFORMATION) == IDYES) DestroyWindow(g_wnd);
+    } else {
+        std::wstring text = L"Tinycast " + g_stagedVersion +
+                            L" is installed. The new version starts the next time you open Tinycast.\n\nRestart now?";
+        if (MessageBoxW(nullptr, text.c_str(), L"Tinycast", MB_YESNO | MB_ICONINFORMATION) == IDYES) {
+            g_restartAfterExit = true;
+            DestroyWindow(g_wnd);
+        }
+    }
+}
+
 // Network calls always run off the UI thread; the result comes back as a posted message.
 static void startUpdateCheck(bool automatic) {
     if (g_updateBusy.exchange(true)) return;
-    if (automatic && (!g_checkUpdates ||
+    if (automatic && (!g_checkUpdates || !g_stagedVersion.empty() ||
                       !updates::checkDue(updates::readLastCheck(g_updateCheckPath), (long long)time(nullptr)))) {
         g_updateBusy = false;
         return;
@@ -5342,14 +5374,28 @@ static void startUpdateCheck(bool automatic) {
     }).detach();
 }
 
-static void checkForUpdates() { startUpdateCheck(false); }
+static void checkForUpdates() {
+    if (!g_stagedVersion.empty()) {
+        promptStagedUpdate();
+        return;
+    }
+    if (g_updateBusy.load()) {
+        MessageBoxW(nullptr,
+                    g_updateInstalling.load() ? L"Tinycast is already downloading an update."
+                                               : L"Tinycast is already checking for updates.",
+                    L"Tinycast", MB_ICONINFORMATION);
+        return;
+    }
+    startUpdateCheck(false);
+}
 
-static void beginInstall(const updates::Release& release) {
+static void beginInstall(const updates::Release& release, bool automatic) {
     if (g_updateBusy.exchange(true)) return;
     std::wstring exe = currentExePath(), updateDir = g_updateDir;
     bool msi = updates::isMsiInstall(exe, localAppDataPath());
     if (exe.empty() || updateDir.empty() || (!msi && !updates::folderWritable(updates::folderOf(exe)))) {
         g_updateBusy = false;
+        if (automatic) return;
         std::wstring page = updates::releasePage(release);
         MessageBoxW(nullptr,
                     L"Tinycast cannot replace its executable because its folder is not writable.\n\nOpening the "
@@ -5358,11 +5404,13 @@ static void beginInstall(const updates::Release& release) {
         ShellExecuteW(nullptr, L"open", page.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         return;
     }
-    std::thread([release, exe, updateDir, msi] {
+    g_updateInstalling = true;
+    std::thread([release, exe, updateDir, msi, automatic] {
         auto* done = new UpdateInstallDone;
         done->version = release.versionText;
         done->releasePage = updates::releasePage(release);
         done->msi = msi;
+        done->automatic = automatic;
         if (msi)
             done->ok = updates::prepareMsiUpdate(release, updateDir, done->msiPath, done->error);
         else
@@ -5370,6 +5418,7 @@ static void beginInstall(const updates::Release& release) {
         if (!PostMessageW(g_wnd, WM_UPDATE_INSTALLED, 0, (LPARAM)done)) {
             delete done;
             g_updateBusy = false;
+            g_updateInstalling = false;
         }
     }).detach();
 }
@@ -6008,29 +6057,27 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_UPDATE_CHECKED: {
         auto* done = (UpdateCheckDone*)l;
         g_updateBusy = false;
-        if (!done->automatic || g_checkUpdates) {
+        if (!done->automatic) {
             if (!done->answered) {
-                if (!done->automatic)
-                    MessageBoxW(nullptr, L"Tinycast could not reach GitHub to check for updates.", L"Tinycast",
-                                MB_ICONWARNING);
+                MessageBoxW(nullptr, L"Tinycast could not reach GitHub to check for updates.", L"Tinycast",
+                            MB_ICONWARNING);
             } else if (!done->newer) {
-                if (!done->automatic)
-                    MessageBoxW(nullptr,
-                                (L"Tinycast " + updates::widen(TINYCAST_VERSION_STR) + L" is up to date.").c_str(),
-                                L"Tinycast", MB_ICONINFORMATION);
-            } else if (done->automatic) {
-                if (g_updateNotified != done->release.versionText) {
-                    g_updateNotified = done->release.versionText;
-                    trayBalloon(L"Tinycast update available",
-                                L"Version " + done->release.versionText +
-                                    L" is available. Choose Check for Updates in the tray menu to install.");
-                }
+                MessageBoxW(nullptr,
+                            (L"Tinycast " + updates::widen(TINYCAST_VERSION_STR) + L" is up to date.").c_str(),
+                            L"Tinycast", MB_ICONINFORMATION);
             } else {
-                std::wstring text = L"Tinycast " + done->release.versionText + L" is available (you have " +
-                                    updates::widen(TINYCAST_VERSION_STR) + L").\n\nInstall it now?";
-                if (MessageBoxW(nullptr, text.c_str(), L"Tinycast", MB_YESNO | MB_ICONINFORMATION) == IDYES)
-                    beginInstall(done->release);
+                bool msi = updates::isMsiInstall(currentExePath(), localAppDataPath());
+                if (!g_stagedVersion.empty() && updates::releaseAlreadyStaged(g_stagedVersion, msi, done->release)) {
+                    promptStagedUpdate();
+                } else {
+                    std::wstring text = L"Tinycast " + done->release.versionText + L" is available (you have " +
+                                        updates::widen(TINYCAST_VERSION_STR) + L").\n\nInstall it now?";
+                    if (MessageBoxW(nullptr, text.c_str(), L"Tinycast", MB_YESNO | MB_ICONINFORMATION) == IDYES)
+                        beginInstall(done->release, false);
+                }
             }
+        } else if (g_checkUpdates && done->answered && done->newer && g_stagedVersion.empty()) {
+            beginInstall(done->release, true);
         }
         delete done;
         return 0;
@@ -6038,8 +6085,29 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_UPDATE_INSTALLED: {
         auto* done = (UpdateInstallDone*)l;
         g_updateBusy = false;
+        g_updateInstalling = false;
+        if (done->automatic) {
+            if (done->ok) {
+                g_stagedVersion = done->version;
+                if (done->msi) {
+                    g_pendingMsiPath = std::move(done->msiPath);
+                    updates::writeMarker(updates::pendingMsiMarkerPath(g_updateDir), g_stagedVersion);
+                    if (g_updateNotified != done->version) {
+                        g_updateNotified = done->version;
+                        trayBalloon(updates::kUpdateReadyTitle, updates::autoMsiBalloonText(done->version));
+                    }
+                } else if (g_updateNotified != done->version) {
+                    g_updateNotified = done->version;
+                    trayBalloon(updates::kUpdateReadyTitle, updates::autoPortableBalloonText(done->version));
+                }
+            }
+            delete done;
+            return 0;
+        }
+        if (done->ok) g_stagedVersion = done->version;
         if (done->ok && done->msi) {
             g_pendingMsiPath = std::move(done->msiPath);
+            updates::writeMarker(updates::pendingMsiMarkerPath(g_updateDir), g_stagedVersion);
             DestroyWindow(h);  // run msiexec after the process and its single-instance mutex are gone
             delete done;
             return 0;
@@ -6526,8 +6594,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
                   "; snippetKeywords=1\n"
                   "; 0 skips confirmation for Shut Down, Restart, Sign Out and Empty Recycle Bin.\n"
                   "; confirmSystemCommands=0\n"
-                  "; 1 turns on checking GitHub Releases for a newer Tinycast, at most twice a day (off by default).\n"
-                  "; Check for Updates in the tray menu or launcher always works.\n"
+                  "; 1 turns on automatic updates (off by default): checks GitHub Releases at most twice a day,\n"
+                  "; downloads and verifies a newer Tinycast in the background, then installs it when Tinycast quits\n"
+                  "; (MSI) or on next launch (zip). Check for Updates in the tray menu or launcher always works.\n"
                   "; checkUpdates=1\n"
                   "; The key that uninstalls the selected app, after asking. Modifiers work (Shift+Delete); empty turns it off.\n"
                   "; uninstallKey=Delete\n"
@@ -6675,6 +6744,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     applyDpi(GetDpiForWindow(g_wnd));
 
     trayIcon(NIM_ADD);
+    loadPendingMsi();
     applySettings();
     if (startsAtLogin()) setStartAtLogin(true);  // follow the exe if it moved
     registerProtocol();
