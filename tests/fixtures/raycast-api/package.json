@@ -9,7 +9,8 @@
     { "name": "detail", "title": "Fixture Detail", "mode": "view" },
     { "name": "form", "title": "Fixture Form", "mode": "view" },
     { "name": "nav", "title": "Fixture Navigation", "mode": "view" },
-    { "name": "grid", "title": "Fixture Grid", "mode": "view" }
+    { "name": "grid", "title": "Fixture Grid", "mode": "view" },
+    { "name": "icon", "title": "Fixture Icons", "mode": "view" }
   ],
   "preferences": [
     { "name": "saved", "type": "textfield", "default": "fallback" },

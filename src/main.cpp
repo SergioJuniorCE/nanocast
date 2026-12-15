@@ -10,6 +10,7 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <winver.h>
+#include <wincodec.h>
 #include <atomic>
 #include <chrono>
 #include <climits>
@@ -79,6 +80,7 @@
 #pragma comment(lib, "uuid")
 #pragma comment(lib, "advapi32")
 #pragma comment(lib, "version")
+#pragma comment(lib, "windowscodecs")
 #pragma comment(linker, "\"/manifestdependency:type='win32' name='Microsoft.Windows.Common-Controls' version='6.0.0.0' processorArchitecture='*' publicKeyToken='6595b64144ccf1df' language='*'\"")
 
 struct App {
@@ -393,7 +395,7 @@ struct IconReady {
     uint64_t generation = 0;
     bool isFile = false;
 };
-static std::unordered_map<std::wstring, HBITMAP> g_icons, g_fileIcons;
+static std::unordered_map<std::wstring, HBITMAP> g_icons, g_fileIcons, g_extIcons;
 static std::unordered_set<std::wstring> g_iconsPending, g_fileIconsPending;
 static std::atomic<uint64_t> g_iconGen{1}, g_fileIconGen{1};
 static std::mutex g_iconMu;
@@ -604,7 +606,67 @@ static void clearFileIcons() {
     g_fileIcons.clear();
 }
 
+static void clearExtensionIcons() {
+    for (auto& [path, bmp] : g_extIcons) if (bmp) DeleteObject(bmp);
+    g_extIcons.clear();
+}
+
+// Decodes an extension PNG/JPEG asset to a premultiplied 32bpp bitmap for AlphaBlend.
+static HBITMAP decodeExtensionIcon(const std::wstring& path, int size) {
+    IWICImagingFactory* factory = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))))
+        return nullptr;
+    IWICBitmapDecoder* decoder = nullptr;
+    IWICBitmapFrameDecode* frame = nullptr;
+    IWICFormatConverter* converter = nullptr;
+    IWICBitmapScaler* scaler = nullptr;
+    HBITMAP result = nullptr;
+    if (SUCCEEDED(factory->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ,
+                                                     WICDecodeMetadataCacheOnDemand, &decoder)) &&
+        SUCCEEDED(decoder->GetFrame(0, &frame)) && SUCCEEDED(factory->CreateFormatConverter(&converter)) &&
+        SUCCEEDED(converter->Initialize(frame, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0,
+                                        WICBitmapPaletteTypeCustom)) &&
+        SUCCEEDED(factory->CreateBitmapScaler(&scaler)) &&
+        SUCCEEDED(scaler->Initialize(converter, (UINT)size, (UINT)size, WICBitmapInterpolationModeHighQualityCubic))) {
+        std::vector<BYTE> pixels((size_t)size * size * 4);
+        if (SUCCEEDED(scaler->CopyPixels(nullptr, (UINT)size * 4, (UINT)pixels.size(), pixels.data()))) {
+            BITMAPINFO info{};
+            info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            info.bmiHeader.biWidth = size;
+            info.bmiHeader.biHeight = -size;
+            info.bmiHeader.biPlanes = 1;
+            info.bmiHeader.biBitCount = 32;
+            info.bmiHeader.biCompression = BI_RGB;
+            void* bits = nullptr;
+            HDC screen = GetDC(nullptr);
+            HBITMAP bmp = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+            ReleaseDC(nullptr, screen);
+            if (bmp && bits) {
+                memcpy(bits, pixels.data(), pixels.size());
+                result = bmp;
+            } else if (bmp) {
+                DeleteObject(bmp);
+            }
+        }
+    }
+    if (scaler) scaler->Release();
+    if (converter) converter->Release();
+    if (frame) frame->Release();
+    if (decoder) decoder->Release();
+    factory->Release();
+    return result;
+}
+
+static HBITMAP extensionIconFor(const std::wstring& path) {
+    if (auto it = g_extIcons.find(path); it != g_extIcons.end()) return it->second;
+    if (g_extIcons.size() >= 64) clearExtensionIcons();
+    HBITMAP bmp = decodeExtensionIcon(path, S(kIcon));
+    g_extIcons[path] = bmp;
+    return bmp;
+}
+
 static void clearIcons() {
+    clearExtensionIcons();
     g_iconGen.fetch_add(1);
     g_iconsPending.clear();
     {
@@ -831,7 +893,10 @@ static void enterScreen(const Screen* screen) {
     clearMenuSnapshot();
     clearWindowSnapshot();
     if (screen != &kCalendarScreen) cancelCalendar();
-    if (screen != &kExtensionScreen) g_ext.close();
+    if (screen != &kExtensionScreen) {
+        g_ext.close();
+        clearExtensionIcons();
+    }
     if (screen != &kNotesScreen) std::vector<notes::Summary>().swap(g_noteRows);
     g_noteCache.clear();  // fresh directory snapshot on every entry; freed on leave/hide
     if (screen == &kDictionaryScreen) loadDictionary();
@@ -2575,7 +2640,8 @@ static void extensionDescribe(const Row& row, RowView& view) {
     view.title = item.title;
     view.sub = item.subtitle;
     view.detail = item.detail;
-    if (!item.iconText.empty()) view.lead = item.iconText.c_str();
+    if (!item.iconPath.empty()) view.icon = extensionIconFor(item.iconPath);
+    else if (!item.iconText.empty()) view.lead = item.iconText.c_str();
     if (!item.runs.empty()) {
         view.runs = &item.runs;
         view.mdStyle = item.mdStyle;

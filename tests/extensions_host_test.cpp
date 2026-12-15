@@ -591,6 +591,22 @@ int main() {
         RemoveDirectoryW(support.c_str());
     }
 
+    // Icons: PNG asset path resolution and glyph fallback.
+    {
+        std::wstring support = testSupportDir();
+        Child child;
+        assert(child.start(commandForExt(L"tests\\fixtures\\raycast-api", L"icon", support)));
+        Event event;
+        child.readEvent(event);
+        assert(event.type == Event::Type::Render);
+        RenderView view = mapTree(event.tree, L"tests\\fixtures\\raycast-api");
+        assert(view.rows.size() == 2);
+        assert(view.rows[0].iconPath == L"tests\\fixtures\\raycast-api\\assets\\icon.png" && view.rows[0].iconText.empty());
+        assert(view.rows[1].iconPath.empty() && view.rows[1].iconText == L"G");
+        child.close();
+        RemoveDirectoryW(support.c_str());
+    }
+
     std::puts("extensions host tests passed");
     return 0;
 }
