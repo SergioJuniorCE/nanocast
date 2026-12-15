@@ -138,8 +138,8 @@ constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2, WM_FILES_DONE
                WM_SYNC_DONE = WM_APP + 15, WM_ICON_READY = WM_APP + 16, WM_CURRENCY_DONE = WM_APP + 17,
                WM_SYNC_WAKE = WM_APP + 18, WM_SCRIPT_DONE = WM_APP + 19;
 constexpr ULONG_PTR kLinkCopyData = 0x544C4E4B;  // "TLNK"
-constexpr int kWidth = 680, kBar = 60, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24, kHeader = 28, kFooter = 40,
-              kEmpty = 112, kMaxAppRows = 50;  // kEmpty: the "No results" panel's height
+constexpr int kWidth = 750, kBar = 66, kRow = 38, kPad = 8, kMaxRows = 9, kIcon = 20, kHeader = 26, kFooter = 42,
+              kEmpty = 112, kMaxAppRows = 50, kAnswer = 148;  // kEmpty: the "No results" panel's height; kAnswer: the calculator card's slot
 constexpr int kScrollRows = 3, kHomeRecent = 5, kHomeSuggestions = 4, kGridPage = 3;
 constexpr COLORREF kBg = theme::kBg, kSel = theme::kSel, kText = theme::kText, kSub = theme::kSub;
 
@@ -203,7 +203,7 @@ static void quickAIDescribe(const Row&, RowView&);
 static void quickAIActivate(const Row&, bool);
 static void startQuickAI(const std::wstring& question);
 
-static const Screen kAppsScreen{L"Search for apps and commands\u2026", appsCompute, appsDescribe, appsActivate};
+static const Screen kAppsScreen{L"Search for apps or commands\u2026", appsCompute, appsDescribe, appsActivate};
 static const Screen kClipboardScreen{L"Search clipboard\u2026", clipboardCompute, clipboardDescribe, clipboardActivate};
 static const Screen kFilesScreen{L"Search files\u2026", filesCompute, filesDescribe, filesActivate};
 static const Screen kMenuScreen{L"Search menu items\u2026", menuCompute, menuDescribe, menuActivate};
@@ -344,6 +344,7 @@ static const Command kCommands[] = {
 };
 static std::optional<calc::Result> g_answer;
 static std::wstring g_answerNote;
+static const wchar_t* g_answerUnit;  // a currency answer's target name, for the answer card's chip
 struct WindowRow : windowlist::Item {
     HWND hwnd = nullptr;
     HBITMAP icon = nullptr;
@@ -445,7 +446,11 @@ constexpr UINT kSyncFolderDebounceMs = 1500;
 static int g_sel, g_scroll, g_hover = -1;  // g_hover: the row under the mouse, -1 when none
 static bool g_trackingMouse, g_filesPending;  // g_filesPending: a file query is debouncing or running
 static UINT g_dpi;
-static HFONT g_barFont, g_rowFont, g_subFont, g_smallFont, g_iconFont, g_keyIconFont, g_emptyIconFont, g_boldFont, g_codeFont;
+static HFONT g_barFont, g_rowFont, g_subFont, g_smallFont, g_iconFont, g_keyIconFont, g_emptyIconFont, g_boldFont, g_codeFont,
+    g_footerFont, g_answerFont;
+static HICON g_logo;  // the app icon at the search bar's size, reloaded per DPI
+static std::vector<std::wstring> g_bindingTargets;  // [Hotkeys] targets; hotkey id = kFirstBindingHotkey + index
+static std::vector<std::wstring> g_bindingKeys;     // the same bindings' hotkey text, shown as keycaps on their rows
 static HBRUSH g_bgBrush;
 static HPEN g_divPen, g_borderPen;
 static bool g_drawBorder;
@@ -605,13 +610,18 @@ static int gridTileLeft(int column) {
 static int editAreaHeight() { return g_editHeight * 4 + S(8); }
 static int barHeight() { return g_editArea ? S(kPad) * 2 + editAreaHeight() : S(kBar); }
 
+// The root screen's "Quick AI  Tab" hint; Tab there hands the typed text to Quick AI.
+static bool quickAIHint() { return g_aiOn && !g_screens.empty() && g_screens.back() == &kAppsScreen; }
+
+// Search text starts right of the logo (16 + 20 + 12) and stops short of the Quick AI hint.
 static void positionEdit() {
     if (g_editArea) {
         int height = editAreaHeight();
         int bar = barHeight();
         MoveWindow(g_editArea, S(20), (bar - height) / 2, S(kWidth) - S(40), height, TRUE);
     } else {
-        MoveWindow(g_edit, S(20), (S(kBar) - g_editHeight) / 2, S(kWidth) - S(40), g_editHeight, TRUE);
+        int right = S(kWidth) - (quickAIHint() ? S(150) : S(20));
+        MoveWindow(g_edit, S(48), (S(kBar) - g_editHeight) / 2, right - S(48), g_editHeight, TRUE);
     }
 }
 
@@ -942,6 +952,12 @@ static const wchar_t* groupLabel(const Row& row) {
     return L"";
 }
 
+// A copyable calculator answer is painted as a card; status text ("Fetching rates...") stays a plain row.
+static bool answerCard(int row) {
+    return row >= 0 && row < (int)g_rows.size() && g_rows[(size_t)row].kind == Row::Kind::Answer && g_answer &&
+           !g_answer->copy.empty();
+}
+
 static bool sameGroup(int a, int b) {
     return lstrcmpW(groupLabel(g_rows[(size_t)a]), groupLabel(g_rows[(size_t)b])) == 0;
 }
@@ -966,31 +982,46 @@ static int makeSlots(listview::Slot* slots, int startY, int& height) {
         height = y - startY;
         return written;
     }
-    return listview::layoutSlots(g_scroll, (int)g_rows.size(), kMaxRows, S(kRow), S(kHeader), startY, sameGroup,
+    auto rowHeight = [](int row) { return answerCard(row) ? S(kAnswer) : S(kRow); };
+    return listview::layoutSlots(g_scroll, (int)g_rows.size(), kMaxRows, rowHeight, S(kHeader), startY, sameGroup,
                                  slots, 2 * kMaxRows, height);
 }
 
-static const wchar_t* primaryVerb(const Row& row) {
+// What Enter does to the row, shown in the footer; it must match each screen's activate.
+static const wchar_t* primaryLabel(const Row& row) {
     switch (row.kind) {
-    case Row::Kind::Answer:
-    case Row::Kind::Clip:
-    case Row::Kind::Emoji:
+    case Row::Kind::Answer: return L"Copy Answer";
+    case Row::Kind::Clip: return L"Paste";
+    case Row::Kind::Emoji: return L"Paste Emoji";
     case Row::Kind::Dictionary:
     case Row::Kind::ScriptOutput: return L"Copy";
-    case Row::Kind::Snippet: return L"Paste";
-    case Row::Kind::QuickAI: return L"Ask";
+    case Row::Kind::Snippet: return L"Paste Snippet";
+    case Row::Kind::QuickAI: return row.index == 2 ? L"Copy Answer" : row.index == 0 ? L"Stop" : L"Ask Quick AI";
     case Row::Kind::Mcp: return L"Connect";
     case Row::Kind::Sync: return L"Run";
-    case Row::Kind::Window: return L"Switch";
-    case Row::Kind::Layout: return row.index < 0 ? L"Save" : L"Open";
+    case Row::Kind::Window: return L"Switch to Window";
+    case Row::Kind::Layout: return row.index < 0 ? L"Save Layout" : L"Restore Layout";
     case Row::Kind::Room:
         if (!g_screens.empty() && g_screens.back() == &kRoomsScreen)
-            return row.index >= 0 ? L"Enter" : row.index == -2 ? L"Edit" : L"Create";
-        return L"Enter";
+            return row.index >= 0 ? L"Enter Room" : row.index == -2 ? L"Edit Room" : L"Create Room";
+        return L"Enter Room";
     case Row::Kind::RoomPick:
         if (row.index >= 0 && row.index < (int)g_roomPickRows.size() && g_roomPickRows[(size_t)row.index].picked)
             return L"Remove";
         return L"Add";
+    case Row::Kind::App: return L"Open Application";
+    case Row::Kind::Command:
+    case Row::Kind::Custom:
+    case Row::Kind::ExtensionCommand:
+    case Row::Kind::WindowSize: return L"Open Command";
+    case Row::Kind::Quicklink: return L"Open Quicklink";
+    case Row::Kind::File: return L"Open File";
+    case Row::Kind::Note: return L"Open Note";
+    case Row::Kind::Extension:
+        if (row.index >= 0 && row.index < (int)g_ext.view.rows.size())
+            if (const extensions::Action* action = extensions::primaryAction(g_ext.view.rows[(size_t)row.index].actions))
+                if (!action->title.empty()) return action->title.c_str();
+        return L"Open";
     default: return L"Open";
     }
 }
@@ -1058,19 +1089,23 @@ static void layout() {
 static void applyDpi(UINT dpi) {
     if (dpi == g_dpi) return;
     g_dpi = dpi;
-    for (HFONT f : {g_barFont, g_rowFont, g_subFont, g_smallFont, g_iconFont, g_keyIconFont, g_emptyIconFont, g_boldFont, g_codeFont})
+    for (HFONT f : {g_barFont, g_rowFont, g_subFont, g_smallFont, g_iconFont, g_keyIconFont, g_emptyIconFont, g_boldFont, g_codeFont, g_footerFont, g_answerFont})
         if (f) DeleteObject(f);
-    g_barFont = theme::font(S(19), true);
-    g_rowFont = theme::font(S(16));
+    g_barFont = theme::font(S(18), true);
+    g_rowFont = theme::font(S(14));
     g_subFont = theme::font(S(14));
     g_smallFont = theme::font(S(12));
-    g_iconFont = theme::iconFont(S(15));
+    g_iconFont = theme::iconFont(S(13));
     g_keyIconFont = theme::iconFont(S(11));
     g_emptyIconFont = theme::iconFont(S(28));
-    g_boldFont = CreateFontW(-S(16), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
-                             theme::uiFace());
+    g_boldFont = theme::font(S(14), false, FW_SEMIBOLD);
+    g_footerFont = theme::font(S(12), false, FW_SEMIBOLD);
+    g_answerFont = theme::font(S(24), true, FW_SEMIBOLD);
     g_codeFont = CreateFontW(-S(14), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
                              L"Consolas");
+    if (g_logo) DestroyIcon(g_logo);
+    g_logo = nullptr;
+    LoadIconWithScaleDown(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), S(20), S(20), &g_logo);
     SendMessageW(g_edit, WM_SETFONT, (WPARAM)g_barFont, FALSE);
     if (g_editArea) SendMessageW(g_editArea, WM_SETFONT, (WPARAM)g_barFont, FALSE);
     HDC dc = GetDC(g_edit);
@@ -1241,6 +1276,7 @@ static void enterScreen(const Screen* screen) {
     } else {
         SendMessageW(g_edit, EM_SETCUEBANNER, TRUE, (LPARAM)screen->cue);
     }
+    positionEdit();
     SetWindowTextW(g_edit, L"");
     g_switchingScreen = false;
     refilter();
@@ -2065,10 +2101,15 @@ static std::optional<calc::Result> answerCurrency(const currency::Query& query, 
 
 static void appsCompute(const std::wstring& trimmed, const match::SearchText& query, std::vector<Row>& out) {
     g_answerNote.clear();
+    g_answerUnit = nullptr;
     g_answer = dates::evaluate(trimmed);
     if (!g_answer) g_answer = calc::evaluate(trimmed);
     if (!g_answer && g_currencyOn) {
-        if (auto money = currency::parse(trimmed, localCurrency())) g_answer = answerCurrency(*money, g_answerNote);
+        if (auto money = currency::parse(trimmed, localCurrency())) {
+            g_answer = answerCurrency(*money, g_answerNote);
+            for (const currency::Def& def : currency::kDefs)
+                if (money->to == def.code) g_answerUnit = def.name;
+        }
     }
     if (g_answer) out.push_back({Row::Kind::Answer, 0});  // an answer leads, as in Tinycast
     // Aliases and favorites name an app or command; resolved every pass, since g_apps is replaced in the background.
@@ -4268,6 +4309,11 @@ static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
     if ((m == WM_KEYDOWN || m == WM_SYSKEYDOWN) && g_uninstallKey.vk && w == g_uninstallKey.vk && uninstallSelectedApp(h))
         return 0;  // SYSKEYDOWN carries Alt combinations
     if (m == WM_KEYDOWN) {
+        if (w == VK_TAB && quickAIHint()) {  // the same question the "Ask Quick AI" row would ask
+            if (!g_rows.empty() && g_rows.back().kind == Row::Kind::QuickAI) startQuickAI(g_rows.back().argument);
+            else pushScreen(&kQuickAIScreen);
+            return 0;
+        }
         if (!g_screens.empty() && (g_screens.back() == &kRoomsScreen || g_screens.back() == &kRoomPickerScreen) &&
             w == VK_TAB) {
             if (g_screens.back() == &kRoomsScreen && g_sel >= 0 && g_sel < (int)g_rows.size() &&
@@ -4322,7 +4368,8 @@ static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
         if (w == VK_ESCAPE) return 0;
     }
     if (m == WM_CHAR && w == VK_TAB && !g_screens.empty() &&
-        (g_screens.back() == &kRoomsScreen || g_screens.back() == &kRoomPickerScreen))
+        (g_screens.back() == &kRoomsScreen || g_screens.back() == &kRoomPickerScreen ||
+         g_screens.back() == &kQuickAIScreen || g_screens.back() == &kAppsScreen))
         return 0;
     if (m == WM_CHAR && w == 0x7F) {  // Ctrl+Backspace: the plain EDIT control inserts a box instead
         DWORD caret;
@@ -4482,6 +4529,77 @@ static std::wstring headerLabel(const Row& row) {
     return groupLabel(row);
 }
 
+// A keycap starting at x (ending at x when fromRight), centred on cy; returns its other edge.
+static int paintKeycap(HDC dc, int x, int cy, const wchar_t* text, HFONT font, bool fromRight) {
+    SelectObject(dc, font);
+    SIZE sz{};
+    GetTextExtentPoint32W(dc, text, lstrlenW(text), &sz);
+    int w = (std::max)((int)sz.cx + S(10), S(20)), h = S(20);
+    int left = fromRight ? x - w : x;
+    theme::keycap(dc, {left, cy - h / 2, left + w, cy - h / 2 + h}, text, S(8));
+    return fromRight ? left : left + w;
+}
+
+// The [Hotkeys] text bound to the row's app or command, or null.
+static const std::wstring* rowHotkey(const Row& row) {
+    const std::wstring* id = nullptr;
+    const std::wstring* name = nullptr;  // apps may be bound by name, matched case-blind as bindings::resolve does
+    switch (row.kind) {
+    case Row::Kind::App: id = &g_apps[row.index].id, name = &g_apps[row.index].name; break;
+    case Row::Kind::Command: id = &kCommands[row.index].id; break;
+    case Row::Kind::ExtensionCommand: id = &g_extCommands[row.index].id; break;
+    case Row::Kind::Quicklink: id = &g_quicklinks[row.index].id; break;
+    case Row::Kind::Custom: id = &g_custom[row.index].id; break;
+    case Row::Kind::WindowSize: id = &g_windowSizes[row.index].id; break;
+    default: return nullptr;
+    }
+    for (size_t i = 0; i < g_bindingTargets.size() && i < g_bindingKeys.size(); ++i)
+        if (g_bindingTargets[i] == *id || (name && _wcsicmp(g_bindingTargets[i].c_str(), name->c_str()) == 0))
+            return &g_bindingKeys[i];
+    return nullptr;
+}
+
+// The calculator's answer: the typed expression and the result side by side, each with a small label chip.
+static void paintAnswerCard(HDC dc, const RECT& card, bool selected) {
+    COLORREF fill = selected ? kSel : theme::kKeyBg;
+    theme::roundRect(dc, card, S(16), fill, selected ? theme::kKeyEdge : fill);
+    int mid = (card.left + card.right) / 2, cy = (card.top + card.bottom) / 2;
+    SetDCBrushColor(dc, theme::kBorder);
+    RECT divider{mid, card.top + S(16), mid + (std::max)(1, S(1)), card.bottom - S(16)};
+    FillRect(dc, &divider, (HBRUSH)GetStockObject(DC_BRUSH));
+    int r = S(14);
+    RECT arrow{mid - r, cy - r, mid + r, cy + r};
+    theme::roundRect(dc, arrow, 2 * r, fill, theme::kBorder);
+    SelectObject(dc, g_subFont);
+    SetTextColor(dc, kSub);
+    DrawTextW(dc, L"→", 1, &arrow, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+    wchar_t typed[256];
+    GetWindowTextW(g_edit, typed, 256);
+    const wchar_t* expression = typed;
+    while (*expression == L' ') ++expression;
+    auto half = [&](int left, int right, const wchar_t* text, const wchar_t* label) {
+        RECT big{left + S(16), card.top + S(18), right - S(24), card.top + S(70)};
+        SelectObject(dc, g_answerFont);
+        SetTextColor(dc, kText);
+        DrawTextW(dc, text, -1, &big, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        SelectObject(dc, g_smallFont);
+        SIZE sz{};
+        GetTextExtentPoint32W(dc, label, lstrlenW(label), &sz);
+        int w = sz.cx + S(16), x = (big.left + big.right - w) / 2;
+        RECT chip{x, card.top + S(80), x + w, card.top + S(102)};
+        theme::roundRect(dc, chip, S(22), theme::mix(kText, fill, 8), theme::mix(kText, fill, 8));
+        SetTextColor(dc, kSub);
+        DrawTextW(dc, label, -1, &chip, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
+    };
+    half(card.left, mid, expression, L"Expression");
+    half(mid + S(8), card.right + S(8), g_answer->display.c_str(), g_answerUnit ? g_answerUnit : L"Answer");
+    if (!g_answerNote.empty()) {  // the currency rate date, so a stale rate shows
+        SetTextColor(dc, theme::kFaint);
+        RECT note{mid + S(16), card.top + S(108), card.right - S(16), card.top + S(128)};
+        DrawTextW(dc, g_answerNote.c_str(), -1, &note, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    }
+}
+
 static void paint(HDC dc, const RECT& rc) {
     FillRect(dc, &rc, g_bgBrush);
     SetBkMode(dc, TRANSPARENT);
@@ -4501,6 +4619,16 @@ static void paint(HDC dc, const RECT& rc) {
         LineTo(dc, rc.right, footerTop);
     }
     SelectObject(dc, GetStockObject(NULL_PEN));
+    if (!g_editArea) {  // the multi-line form editor takes the whole bar
+        if (g_logo) DrawIconEx(dc, S(16), (S(kBar) - S(20)) / 2, g_logo, S(20), S(20), 0, nullptr, DI_NORMAL);
+        if (quickAIHint()) {
+            int left = paintKeycap(dc, rc.right - S(16), S(kBar) / 2, L"Tab", g_smallFont, true);
+            SelectObject(dc, g_subFont);
+            SetTextColor(dc, kSub);
+            RECT hint{rc.right - S(150), 0, left - S(8), S(kBar)};
+            DrawTextW(dc, L"Quick AI", -1, &hint, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
+        }
+    }
     if (!g_rows.empty() && !g_screens.empty() && g_screens.back()) {
         listview::Slot slots[2 * kMaxRows];
         int content = 0;
@@ -4512,7 +4640,7 @@ static void paint(HDC dc, const RECT& rc) {
             if (slot.header) {
                 SelectObject(dc, g_smallFont);
                 SetTextColor(dc, kSub);
-                RECT header{S(20), slot.top, rc.right - S(20), slot.top + slot.height};
+                RECT header{S(16), slot.top, rc.right - S(16), slot.top + slot.height};
                 DrawTextW(dc, headerLabel(g_rows[(size_t)slot.row]).c_str(), -1, &header,
                           DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
                 continue;
@@ -4543,6 +4671,10 @@ static void paint(HDC dc, const RECT& rc) {
                 continue;
             }
             int row = slot.row, top = slot.top;
+            if (answerCard(row)) {
+                paintAnswerCard(dc, {S(kPad), top + S(4), rc.right - S(kPad), top + slot.height - S(4)}, row == g_sel);
+                continue;
+            }
             if (row == g_sel || row == g_hover)
                 theme::roundRect(dc, {S(kPad), top, rc.right - S(kPad), top + slot.height}, S(16),
                                  row == g_sel ? kSel : theme::kHover, row == g_sel ? kSel : theme::kHover);
@@ -4554,7 +4686,7 @@ static void paint(HDC dc, const RECT& rc) {
             view.runs = nullptr;
             view.mdStyle = extensions::MarkdownLine::Style::Paragraph;
             g_screens.back()->describe(g_rows[(size_t)row], view);
-            RECT gutter{S(20), top + (slot.height - S(kIcon)) / 2, S(20) + S(kIcon), 0};
+            RECT gutter{S(16), top + (slot.height - S(kIcon)) / 2, S(16) + S(kIcon), 0};
             gutter.bottom = gutter.top + S(kIcon);
             if (view.lead) {  // an emoji or an extension's own icon text
                 SelectObject(dc, g_rowFont);
@@ -4568,62 +4700,65 @@ static void paint(HDC dc, const RECT& rc) {
                 GetObjectW(view.icon, sizeof bm, &bm);
                 HGDIOBJ old = SelectObject(g_iconDc, view.icon);
                 BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-                AlphaBlend(dc, S(20), top + (slot.height - S(kIcon)) / 2, S(kIcon), S(kIcon), g_iconDc, 0, 0,
+                AlphaBlend(dc, S(16), top + (slot.height - S(kIcon)) / 2, S(kIcon), S(kIcon), g_iconDc, 0, 0,
                            bm.bmWidth, bm.bmHeight, blend);
                 SelectObject(g_iconDc, old);
             }
             // The detail takes the width it needs, up to half the row, so the title keeps the rest.
             SelectObject(dc, g_subFont);
-            int detailLeft = rc.right - S(20);
+            int detailLeft = rc.right - S(16);
             if (!view.detail.empty()) {
                 SIZE ds{};
                 GetTextExtentPoint32W(dc, view.detail.c_str(), (int)view.detail.size(), &ds);
-                detailLeft = (std::max)(rc.right - S(20) - (int)ds.cx, rc.right / 2);
+                detailLeft = (std::max)(rc.right - S(16) - (int)ds.cx, rc.right / 2);
             }
-            RECT name{S(56), top, detailLeft - S(12), top + slot.height};
-            RECT kind{detailLeft, top, rc.right - S(20), top + slot.height};
+            RECT name{S(48), top, detailLeft - S(12), top + slot.height};
+            RECT kind{detailLeft, top, rc.right - S(16), top + slot.height};
             SelectObject(dc, g_rowFont);
             SetTextColor(dc, kText);
-            if (view.sub.empty()) {
-                if (view.runs && !view.runs->empty()) {
-                    int x = name.left;
-                    for (const auto& run : *view.runs) {
-                        if (x >= name.right || run.text.empty()) continue;
-                        bool bold = run.bold || view.mdStyle == extensions::MarkdownLine::Style::Heading2 ||
-                                    view.mdStyle == extensions::MarkdownLine::Style::Heading3;
-                        HFONT font = view.mdStyle == extensions::MarkdownLine::Style::Heading1 ? g_barFont
-                                     : (run.code || view.mdStyle == extensions::MarkdownLine::Style::Code) ? g_codeFont
-                                     : bold ? g_boldFont : g_rowFont;
-                        SelectObject(dc, font);
-                        SetTextColor(dc, !run.url.empty() ? RGB(110, 170, 255) : kText);
-                        SIZE runSize{};
-                        GetTextExtentPoint32W(dc, run.text.c_str(), (int)run.text.size(), &runSize);
-                        RECT runRect{x, top, name.right, top + slot.height};
-                        DrawTextW(dc, run.text.c_str(), (int)run.text.size(), &runRect,
-                                  DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS);
-                        x += runSize.cx;
-                    }
-                    SelectObject(dc, g_rowFont);
-                } else {
-                    DrawTextW(dc, view.title.c_str(), (int)view.title.size(), &name,
-                              DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            const std::wstring* hotkey = rowHotkey(g_rows[(size_t)row]);
+            if (view.runs && !view.runs->empty() && view.sub.empty()) {
+                int x = name.left;
+                for (const auto& run : *view.runs) {
+                    if (x >= name.right || run.text.empty()) continue;
+                    bool bold = run.bold || view.mdStyle == extensions::MarkdownLine::Style::Heading2 ||
+                                view.mdStyle == extensions::MarkdownLine::Style::Heading3;
+                    HFONT font = view.mdStyle == extensions::MarkdownLine::Style::Heading1 ? g_barFont
+                                 : (run.code || view.mdStyle == extensions::MarkdownLine::Style::Code) ? g_codeFont
+                                 : bold ? g_boldFont : g_rowFont;
+                    SelectObject(dc, font);
+                    SetTextColor(dc, !run.url.empty() ? RGB(110, 170, 255) : kText);
+                    SIZE runSize{};
+                    GetTextExtentPoint32W(dc, run.text.c_str(), (int)run.text.size(), &runSize);
+                    RECT runRect{x, top, name.right, top + slot.height};
+                    DrawTextW(dc, run.text.c_str(), (int)run.text.size(), &runRect,
+                              DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS);
+                    x += runSize.cx;
                 }
+                SelectObject(dc, g_rowFont);
             } else {
+                // Title in semibold, then the row's hotkey as keycaps, then the dim subtitle in what is left.
+                SelectObject(dc, g_boldFont);
                 SIZE ts{};
                 if (!view.title.empty())
                     GetTextExtentPoint32W(dc, view.title.c_str(), (int)view.title.size(), &ts);
                 int avail = (std::max)(0, (int)(name.right - name.left));
-                int maxTitle = (std::min)(avail, (std::max)(avail * 3 / 5, S(48)));
+                int maxTitle = view.sub.empty() && !hotkey ? avail : (std::min)(avail, (std::max)(avail * 3 / 5, S(48)));
                 int titleW = (std::min)((int)ts.cx, maxTitle);
                 RECT titleRect{name.left, top, name.left + titleW, top + slot.height};
                 if (titleW > 0)
                     DrawTextW(dc, view.title.c_str(), (int)view.title.size(), &titleRect,
                               DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
-                SelectObject(dc, g_subFont);
-                SetTextColor(dc, kSub);
-                int subLeft = name.left + titleW + S(10);
-                if (subLeft < name.right) {
-                    RECT subRect{subLeft, top, name.right, top + slot.height};
+                int x = name.left + titleW + S(10);
+                if (hotkey)
+                    for (const std::wstring& key : ui::splitKeys(*hotkey)) {
+                        if (x + S(20) > name.right) break;
+                        x = paintKeycap(dc, x, top + slot.height / 2, key.c_str(), g_smallFont, false) + S(4);
+                    }
+                if (!view.sub.empty() && x < name.right) {
+                    SelectObject(dc, g_subFont);
+                    SetTextColor(dc, kSub);
+                    RECT subRect{x + (hotkey ? S(6) : 0), top, name.right, top + slot.height};
                     DrawTextW(dc, view.sub.c_str(), (int)view.sub.size(), &subRect,
                               DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
                 }
@@ -4662,32 +4797,32 @@ static void paint(HDC dc, const RECT& rc) {
         RECT hint{S(20), mid + S(24), rc.right - S(20), mid + S(44)};
         DrawTextW(dc, empty.hint.c_str(), -1, &hint, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
     }
-    SelectObject(dc, g_smallFont);
+    // Footer: a menu glyph at the left; at the right the selected row's Enter action, a divider, then Actions.
+    int footerMid = footerTop + S(kFooter) / 2;
+    SelectObject(dc, g_iconFont);
     SetTextColor(dc, kSub);
-    RECT brand{S(20), footerTop, rc.right / 2, rc.bottom};
-    DrawTextW(dc, L"Tinycast", -1, &brand, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
-    auto keycap = [&](int right, const wchar_t* text, HFONT font) {
+    wchar_t menuGlyph = 0xE700;
+    RECT menu{S(16), footerTop, S(16) + S(20), rc.bottom};
+    DrawTextW(dc, &menuGlyph, 1, &menu, DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+    auto labelLeftOf = [&](int right, const wchar_t* label, HFONT font, COLORREF color) {
         SelectObject(dc, font);
-        SIZE sz{};
-        GetTextExtentPoint32W(dc, text, lstrlenW(text), &sz);
-        int bw = (std::max)((int)sz.cx + S(12), S(24)), bh = S(20);
-        int bx = right - bw, by = footerTop + (S(kFooter) - bh) / 2;
-        theme::keycap(dc, {bx, by, right, by + bh}, text, S(8));
-        SelectObject(dc, g_smallFont);
-        return bx;
-    };
-    auto labelLeftOf = [&](int boxLeft, const wchar_t* label) {
-        SetTextColor(dc, kSub);
+        SetTextColor(dc, color);
         SIZE sz{};
         GetTextExtentPoint32W(dc, label, lstrlenW(label), &sz);
-        RECT lr{boxLeft - S(8) - sz.cx, footerTop, boxLeft - S(8), rc.bottom};
+        RECT lr{right - sz.cx, footerTop, right, rc.bottom};
         DrawTextW(dc, label, -1, &lr, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
-        return lr.left - S(16);
+        return (int)lr.left;
     };
-    int right = rc.right - S(20);
-    int actionsLeft = labelLeftOf(keycap(right, L"Ctrl K", g_smallFont), L"Actions");
-    if (g_sel >= 0 && g_sel < (int)g_rows.size())
-        labelLeftOf(keycap(actionsLeft, L"\uE751", g_keyIconFont), primaryVerb(g_rows[(size_t)g_sel]));  // Return key glyph
+    int x = paintKeycap(dc, rc.right - S(16), footerMid, L"K", g_smallFont, true) - S(4);
+    x = paintKeycap(dc, x, footerMid, L"Ctrl", g_smallFont, true) - S(8);
+    x = labelLeftOf(x, L"Actions", g_smallFont, kSub) - S(12);
+    if (g_sel >= 0 && g_sel < (int)g_rows.size()) {
+        SetDCBrushColor(dc, theme::kBorder);
+        RECT divider{x - (std::max)(1, S(1)), footerMid - S(8), x, footerMid + S(8)};
+        FillRect(dc, &divider, (HBRUSH)GetStockObject(DC_BRUSH));
+        x = paintKeycap(dc, divider.left - S(12), footerMid, L"\uE751", g_keyIconFont, true) - S(8);  // Return key glyph
+        labelLeftOf(x, primaryLabel(g_rows[(size_t)g_sel]), g_footerFont, kText);
+    }
     SelectObject(dc, oldFont);
     SelectObject(dc, oldBrush);
     SelectObject(dc, oldPen);
@@ -4733,7 +4868,6 @@ static void trayIcon(DWORD action) {  // NIM_ADD, NIM_MODIFY or NIM_DELETE
 }
 
 constexpr int kLauncherHotkey = 1, kClipboardHotkey = 2, kFirstBindingHotkey = 100;  // WM_HOTKEY ids
-static std::vector<std::wstring> g_bindingTargets;  // [Hotkeys] targets; hotkey id = kFirstBindingHotkey + index
 
 static bool tryHotkey(const std::wstring& text, int id = kLauncherHotkey) {
     auto key = hotkey::parse(text);
@@ -4786,6 +4920,7 @@ static std::vector<std::wstring> commandIds() {
 static void applyBindings(std::wstring& problem) {
     for (int i = 0; i < (int)g_bindingTargets.size(); ++i) UnregisterHotKey(g_wnd, kFirstBindingHotkey + i);
     g_bindingTargets.clear();
+    g_bindingKeys.clear();
     auto add = [&](const std::wstring& line) {
         if (!problem.empty() && problem.back() != L'\n') problem += L'\n';
         problem += line;
@@ -4795,8 +4930,12 @@ static void applyBindings(std::wstring& problem) {
     auto commands = commandIds();
     for (auto& b : parsed.bindings) {
         int id = kFirstBindingHotkey + (int)g_bindingTargets.size();
-        if (RegisterHotKey(g_wnd, id, b.key.mods | MOD_NOREPEAT, b.key.vk)) g_bindingTargets.push_back(b.target);
-        else add(hotkeyProblem(b.hotkeyText.c_str()));
+        if (RegisterHotKey(g_wnd, id, b.key.mods | MOD_NOREPEAT, b.key.vk)) {
+            g_bindingTargets.push_back(b.target);
+            g_bindingKeys.push_back(b.hotkeyText);
+        } else {
+            add(hotkeyProblem(b.hotkeyText.c_str()));
+        }
         // The app index fills in on a background thread, so before it has, nothing can be said to be missing.
         if (!g_apps.empty() && bindings::resolve(b.target, g_apps, commands).kind == bindings::Resolved::Kind::None)
             add(L"The hotkey \"" + b.hotkeyText + L"\" is for \"" + b.target + L"\", which matches no app or command.\n");
@@ -6251,8 +6390,9 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (g_bgBrush) DeleteObject(g_bgBrush);
         if (g_divPen) DeleteObject(g_divPen);
         if (g_borderPen) DeleteObject(g_borderPen);
-        for (HFONT f : {g_barFont, g_rowFont, g_subFont, g_smallFont, g_iconFont, g_keyIconFont, g_emptyIconFont, g_boldFont, g_codeFont})
+        for (HFONT f : {g_barFont, g_rowFont, g_subFont, g_smallFont, g_iconFont, g_keyIconFont, g_emptyIconFont, g_boldFont, g_codeFont, g_footerFont, g_answerFont})
             if (f) DeleteObject(f);
+        if (g_logo) DestroyIcon(g_logo);
         trayIcon(NIM_DELETE);
         PostQuitMessage(0);
         return 0;

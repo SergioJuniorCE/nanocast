@@ -102,6 +102,16 @@ int main() {
     assert(hitSlot(slots, n, 40) == 0);
     assert(hitSlot(slots, n, 99) == 1);
 
+    // Per-row heights: a tall first row (the answer card) pushes the rest down and hit-tests as one row.
+    n = layoutSlots(0, 6, 4, [](int row) { return row == 0 ? 140 : 38; }, 26, 0, same, slots, 16, height);
+    assert(n == 6 && height == 26 + 140 + 38 + 26 + 38 + 38);
+    assert(!slots[1].header && slots[1].top == 26 && slots[1].height == 140);
+    assert(!slots[2].header && slots[2].row == 1 && slots[2].top == 166 && slots[2].height == 38);
+    assert(hitSlot(slots, n, 165) == 0);
+    assert(hitSlot(slots, n, 166) == 1);
+    n = layoutSlots(0, 6, 4, 0, 20, 0, same, slots, 16, height);
+    assert(n == 0 && height == 0);  // a zero row height lays out nothing
+
     {
         std::vector<int> rows{1, 20, 2, 30, 21, 3};  // section = tens digit
         groupBySection(rows, [](int a, int b) { return a / 10 == b / 10; });
