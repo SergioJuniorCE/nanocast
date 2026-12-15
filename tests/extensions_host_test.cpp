@@ -553,25 +553,6 @@ int main() {
         RemoveDirectoryW(support.c_str());
     }
 
-    // Grid: sections, items, content glyph and actions.
-    {
-        std::wstring support = testSupportDir();
-        Child child;
-        assert(child.start(commandForExt(L"tests\\fixtures\\raycast-api", L"grid", support)));
-        Event event;
-        child.readEvent(event);
-        assert(event.type == Event::Type::Render);
-        RenderView view = mapTree(event.tree, L"tests\\fixtures\\raycast-api");
-        assert(view.valid && view.kind == RenderView::Kind::Grid);
-        assert(view.rows.size() == 3);
-        assert(view.rows[0].header && view.rows[0].title == L"Tiles");
-        assert(view.rows[1].title == L"First tile" && view.rows[1].subtitle == L"One" && view.rows[1].iconText == L"G");
-        assert(view.rows[1].actions.size() == 1 && view.rows[1].actions[0].title == L"Copy");
-        assert(view.rows[2].title == L"Second tile");
-        child.close();
-        RemoveDirectoryW(support.c_str());
-    }
-
     // Grid: sections, items, actions and asset icons.
     {
         std::wstring support = testSupportDir();
