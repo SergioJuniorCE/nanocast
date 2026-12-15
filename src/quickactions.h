@@ -274,6 +274,22 @@ struct SequenceWait {
     }
 };
 
+// Places a floating panel next to an anchor point (caret or cursor), flipping to the other side when
+// it would leave the monitor work area and finally clamping so it stays on screen.
+inline RECT placePanel(POINT anchor, SIZE panel, const RECT& work, int gap = 12) {
+    int x = anchor.x + gap;
+    int y = anchor.y + gap;
+    if (x + panel.cx > work.right) x = anchor.x - gap - panel.cx;
+    if (y + panel.cy > work.bottom) y = anchor.y - gap - panel.cy;
+    if (x < work.left) x = work.left;
+    if (y < work.top) y = work.top;
+    if (x + panel.cx > work.right) x = work.right - panel.cx;
+    if (y + panel.cy > work.bottom) y = work.bottom - panel.cy;
+    if (x < work.left) x = work.left;
+    if (y < work.top) y = work.top;
+    return RECT{x, y, x + panel.cx, y + panel.cy};
+}
+
 inline bool enabled(const std::wstring& value) {
     size_t a = 0, b = value.size();
     while (a < b && iswspace(value[a])) ++a;

@@ -99,6 +99,50 @@ inline void publishFrame(State* st, HWND hwnd, camera::Frame&& frame) {
     }
 }
 
+inline bool sampleToFrame(IMFSample* sample, int width, int height, int defaultStride, camera::Frame& frame) {
+    IMFMediaBuffer* buffer = nullptr;
+    bool converted = false;
+    if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buffer)) && buffer) {
+        IMF2DBuffer* buffer2d = nullptr;
+        if (SUCCEEDED(buffer->QueryInterface(IID_PPV_ARGS(&buffer2d))) && buffer2d) {
+            BYTE* top = nullptr;
+            LONG pitch = 0;
+            if (SUCCEEDED(buffer2d->Lock2D(&top, &pitch))) {
+                converted = camera::convertToFrame(top, width, height, (int)pitch, false, frame);
+                buffer2d->Unlock2D();
+            }
+            buffer2d->Release();
+        } else {
+            BYTE* data = nullptr;
+            DWORD maxLen = 0, curLen = 0;
+            if (SUCCEEDED(buffer->Lock(&data, &maxLen, &curLen))) {
+                const int stride = defaultStride != 0 ? defaultStride : width * 4;
+                const BYTE* top = data;
+                if (data && stride < 0) top = data + (size_t)(height - 1) * (size_t)(-stride);
+                converted = camera::convertToFrame(top, width, height, stride, false, frame);
+                buffer->Unlock();
+            }
+        }
+    }
+    if (buffer) buffer->Release();
+    return converted;
+}
+
+inline bool currentGeometry(IMFSourceReader* reader, int& width, int& height, int& stride) {
+    width = height = stride = 0;
+    IMFMediaType* current = nullptr;
+    if (FAILED(reader->GetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &current)) || !current) return false;
+    UINT64 size = 0;
+    if (SUCCEEDED(current->GetUINT64(MF_MT_FRAME_SIZE, &size))) {
+        width = (int)(size >> 32);
+        height = (int)(size & 0xFFFFFFFF);
+    }
+    UINT32 defaultStride = 0;
+    if (SUCCEEDED(current->GetUINT32(MF_MT_DEFAULT_STRIDE, &defaultStride))) stride = (int)defaultStride;
+    current->Release();
+    return width > 0 && height > 0;
+}
+
 inline void readLoop(State* st, HWND hwnd, IMFSourceReader* reader, int width, int height, int defaultStride) {
     const HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     while (!st->stop.load()) {
@@ -116,33 +160,8 @@ inline void readLoop(State* st, HWND hwnd, IMFSourceReader* reader, int width, i
             break;
         }
         if (!sample) continue;
-        IMFMediaBuffer* buffer = nullptr;
-        if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buffer)) && buffer) {
-            camera::Frame frame;
-            bool converted = false;
-            IMF2DBuffer* buffer2d = nullptr;
-            if (SUCCEEDED(buffer->QueryInterface(IID_PPV_ARGS(&buffer2d))) && buffer2d) {
-                BYTE* top = nullptr;
-                LONG pitch = 0;
-                if (SUCCEEDED(buffer2d->Lock2D(&top, &pitch))) {
-                    converted = camera::convertToFrame(top, width, height, (int)pitch, false, frame);
-                    buffer2d->Unlock2D();
-                }
-                buffer2d->Release();
-            } else {
-                BYTE* data = nullptr;
-                DWORD maxLen = 0, curLen = 0;
-                if (SUCCEEDED(buffer->Lock(&data, &maxLen, &curLen))) {
-                    const int stride = defaultStride != 0 ? defaultStride : width * 4;
-                    const BYTE* top = data;
-                    if (data && stride < 0) top = data + (size_t)(height - 1) * (size_t)(-stride);
-                    converted = camera::convertToFrame(top, width, height, stride, false, frame);
-                    buffer->Unlock();
-                }
-            }
-            if (converted) publishFrame(st, hwnd, std::move(frame));
-        }
-        if (buffer) buffer->Release();
+        camera::Frame frame;
+        if (sampleToFrame(sample, width, height, defaultStride, frame)) publishFrame(st, hwnd, std::move(frame));
         sample->Release();
     }
     if (co == S_OK || co == S_FALSE) CoUninitialize();
@@ -202,20 +221,8 @@ inline bool openDevice(State* st, int index) {
         if (st->status == camera::Status::Ok) st->status = camera::Status::Failed;
         return false;
     }
-    UINT32 width = 0, height = 0;
-    int stride = 0;
-    IMFMediaType* current = nullptr;
-    if (SUCCEEDED(reader->GetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, &current)) && current) {
-        UINT64 size = 0;
-        if (SUCCEEDED(current->GetUINT64(MF_MT_FRAME_SIZE, &size))) {
-            width = (UINT32)(size >> 32);
-            height = (UINT32)size;
-        }
-        UINT32 defaultStride = 0;
-        if (SUCCEEDED(current->GetUINT32(MF_MT_DEFAULT_STRIDE, &defaultStride))) stride = (int)defaultStride;
-        current->Release();
-    }
-    if (!width || !height) {
+    int width = 0, height = 0, stride = 0;
+    if (!currentGeometry(reader, width, height, stride)) {
         reader->Release();
         source->Release();
         st->status = camera::Status::Failed;
@@ -224,11 +231,98 @@ inline bool openDevice(State* st, int index) {
     st->source = source;
     st->reader = reader;
     st->deviceIndex = index;
-    st->streamW = (int)width;
-    st->streamH = (int)height;
-    st->streamStride = stride != 0 ? stride : (int)width * 4;
+    st->streamW = width;
+    st->streamH = height;
+    st->streamStride = stride != 0 ? stride : width * 4;
     st->status = camera::Status::Ok;
     return true;
+}
+
+// Opens a second source reader on the device, asks the converter for RGB32 at the largest native
+// frame size, and grabs one sample. The preview reader is already stopped when this runs.
+inline bool captureStill(State* st, camera::Frame& out) {
+    if (!st || st->deviceIndex < 0 || st->deviceIndex >= (int)st->devices.size()) return false;
+    IMFMediaSource* source = nullptr;
+    HRESULT hr = st->devices[(size_t)st->deviceIndex]->ActivateObject(IID_PPV_ARGS(&source));
+    if (FAILED(hr) || !source) {
+        if (source) source->Release();
+        return false;
+    }
+    IMFAttributes* attrs = nullptr;
+    if (SUCCEEDED(MFCreateAttributes(&attrs, 1)) && attrs)
+        attrs->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);
+    IMFSourceReader* reader = nullptr;
+    hr = MFCreateSourceReaderFromMediaSource(source, attrs, &reader);
+    if (attrs) attrs->Release();
+    if (FAILED(hr) || !reader) {
+        if (reader) reader->Release();
+        source->Release();
+        return false;
+    }
+    reader->SetStreamSelection((DWORD)MF_SOURCE_READER_ALL_STREAMS, FALSE);
+    reader->SetStreamSelection((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
+
+    std::vector<camera::FrameSize> sizes;
+    for (DWORD i = 0;; ++i) {
+        IMFMediaType* native = nullptr;
+        if (FAILED(reader->GetNativeMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, i, &native)) || !native) break;
+        UINT64 size = 0;
+        if (SUCCEEDED(native->GetUINT64(MF_MT_FRAME_SIZE, &size))) {
+            const camera::FrameSize frame{(int)(size >> 32), (int)(size & 0xFFFFFFFF)};
+            const size_t bytes = frame.width > 0 && frame.height > 0 ? (size_t)frame.width * (size_t)frame.height * 4 : 0;
+            if (frame.width > 0 && frame.height > 0 && frame.width <= 16384 && frame.height <= 16384 &&
+                bytes <= (256u << 20))
+                sizes.push_back(frame);
+        }
+        native->Release();
+    }
+    const camera::FrameSize best = camera::largestFrame(sizes);
+
+    auto setRgb32 = [&](bool withSize) -> HRESULT {
+        IMFMediaType* type = nullptr;
+        if (FAILED(MFCreateMediaType(&type)) || !type) return E_OUTOFMEMORY;
+        HRESULT r = type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        if (SUCCEEDED(r)) r = type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+        if (SUCCEEDED(r) && withSize) {
+            const UINT64 packed = ((UINT64)(UINT32)best.width << 32) | (UINT32)best.height;
+            r = type->SetUINT64(MF_MT_FRAME_SIZE, packed);
+        }
+        if (SUCCEEDED(r)) r = reader->SetCurrentMediaType((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, type);
+        type->Release();
+        return r;
+    };
+    hr = best.width > 0 ? setRgb32(true) : E_FAIL;
+    if (FAILED(hr)) hr = setRgb32(false);  // driver rejected the full size: fall back to the preview size
+
+    int width = 0, height = 0, stride = 0;
+    bool captured = false;
+    if (SUCCEEDED(hr) && currentGeometry(reader, width, height, stride)) {
+        IMFSample* sample = nullptr;
+        for (int attempt = 0; attempt < 10 && !sample; ++attempt) {
+            DWORD index = 0, flags = 0;
+            LONGLONG timestamp = 0;
+            hr = reader->ReadSample((DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &index, &flags, &timestamp, &sample);
+            if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) {
+                if (sample) {
+                    sample->Release();
+                    sample = nullptr;
+                }
+                break;
+            }
+            if ((flags & MF_SOURCE_READERF_STREAMTICK) && sample) {
+                sample->Release();
+                sample = nullptr;
+            }
+        }
+        if (sample) {
+            captured = sampleToFrame(sample, width, height, stride, out);
+            sample->Release();
+        }
+    }
+    reader->Release();
+    source->Release();
+    if (captured && st->mirrored) camera::mirrorFrame(out);
+    return captured;
 }
 
 inline bool copyPngToClipboard(HWND owner, const std::vector<BYTE>& png) {
@@ -388,12 +482,29 @@ inline void uploadBackBuffer(State* st, HDC dc, int w, int h) {
 
 inline void closeRequested();
 
-// shortcut: the shot is the latest preview frame (mirrored as shown), not a separate full-resolution photo
-// capture like upstream's photo preset; add a capture-preset SourceReader if camera quality matters.
+// Stops the cheap preview, opens a throwaway high-resolution reader for one frame, then restores preview.
+// shortcut: the still blocks the UI thread for the capture, and a driver that rejects RGB32 at the full size
+// falls back to the preview resolution; move it to the worker and add a native decoder if that matters.
+inline bool captureFullRes(camera::Frame& out) {
+    if (!g || g->deviceIndex < 0 || g->deviceIndex >= (int)g->devices.size()) return false;
+    stopWorker(g);
+    clearPending(g);
+    releaseReader(g);
+    const bool ok = captureStill(g, out);
+    if (openDevice(g, g->deviceIndex)) startWorker(g);
+    if (g->hwnd) InvalidateRect(g->hwnd, nullptr, FALSE);
+    return ok;
+}
+
 inline void takePhoto() {
     if (!g || g->status != camera::Status::Ok || g->display.width <= 0 || g->display.height <= 0) return;
+    camera::Frame photo;
+    if (!captureFullRes(photo) || photo.width <= 0 || photo.height <= 0) {
+        MessageBoxW(g->hwnd, L"Couldn't take the photo.", L"Tinycast Camera", MB_ICONERROR);
+        return;
+    }
     std::vector<BYTE> png;
-    if (!camera::encodePng(g->display, png)) {
+    if (!camera::encodePng(photo, png)) {
         MessageBoxW(g->hwnd, L"Couldn't take the photo.", L"Tinycast Camera", MB_ICONERROR);
         return;
     }
@@ -401,7 +512,7 @@ inline void takePhoto() {
     GetLocalTime(&when);
     std::wstring path;
     const std::wstring dir = camera::picturesDir();
-    const bool saved = camera::savePng(dir, when, g->display, path);
+    const bool saved = camera::savePng(dir, when, photo, path);
     const bool copied = copyPngToClipboard(g->hwnd, png);
     std::wstring warning;
     if (!saved) warning = L"The photo could not be saved to " + (dir.empty() ? L"Pictures\\Tinycast" : dir) + L".";

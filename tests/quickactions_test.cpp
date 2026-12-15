@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include "../src/quickactions.h"
+#include "../src/quickactionsui.h"  // compile check: the panel header must stay warning-free
 
 using namespace quickactions;
 
@@ -230,6 +231,37 @@ static void testSequenceWait() {
     assert(late.poll(4, 999) == SequenceWait::State::Changed && late.sequence == 4);
 }
 
+static void testPanelPlacement() {
+    const RECT work{0, 0, 1920, 1040};
+    const SIZE panel{440, 240};
+
+    // Fits below-right of the caret.
+    RECT r = placePanel({100, 100}, panel, work);
+    assert(r.left == 112 && r.top == 112 && r.right == 552 && r.bottom == 352);
+
+    // Flips left near the right edge and above near the bottom edge.
+    r = placePanel({1800, 100}, panel, work);
+    assert(r.right == 1788 && r.left == 1348 && r.top == 112);
+    r = placePanel({100, 950}, panel, work);
+    assert(r.left == 112 && r.bottom == 938 && r.top == 698);
+    r = placePanel({1800, 950}, panel, work);
+    assert(r.left == 1348 && r.top == 698);
+
+    // Clamps when flipping still lands outside the work area (anchored above-left of the monitor).
+    r = placePanel({-200, -50}, panel, work);
+    assert(r.left == 0 && r.top == 0 && r.right == 440 && r.bottom == 240);
+
+    // Secondary monitor left of the primary has negative coordinates.
+    const RECT leftWork{-1920, 0, 0, 1040};
+    r = placePanel({-10, 200}, panel, leftWork);
+    assert(r.right == -22 && r.left == -462 && r.top == 212);
+
+    // Tiny work area: top-left wins over right/bottom overflow.
+    const RECT tiny{50, 60, 250, 160};
+    r = placePanel({60, 70}, panel, tiny);
+    assert(r.left == 50 && r.top == 60);
+}
+
 int main() {
     testActions();
     testPrompts();
@@ -237,6 +269,7 @@ int main() {
     testSelectionAcceptance();
     testClipboardBookkeeping();
     testSequenceWait();
+    testPanelPlacement();
     std::puts("quickactions tests passed");
     return 0;
 }

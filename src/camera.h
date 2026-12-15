@@ -119,6 +119,26 @@ inline RECT aspectFitRect(int imageW, int imageH, int areaW, int areaH) {
     return RECT{left, top, left + (int)w, top + (int)h};
 }
 
+struct FrameSize {
+    int width = 0, height = 0;
+};
+
+// Picks the highest-resolution candidate for a still photo; invalid sizes are ignored.
+inline FrameSize largestFrame(const std::vector<FrameSize>& sizes) {
+    FrameSize best;
+    long long bestArea = 0;
+    for (const FrameSize& size : sizes) {
+        if (size.width <= 0 || size.height <= 0) continue;
+        const long long area = (long long)size.width * size.height;
+        if (area > bestArea ||
+            (area == bestArea && (size.width > best.width || (size.width == best.width && size.height > best.height)))) {
+            best = size;
+            bestArea = area;
+        }
+    }
+    return best;
+}
+
 inline std::wstring photoFileName(const SYSTEMTIME& when, int suffix = 0) {
     wchar_t buf[64];
     if (suffix > 0)
