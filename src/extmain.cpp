@@ -1,13 +1,18 @@
 // tinycast-ext.exe: the QuickJS extension host. One process per extension command, line-delimited
 // JSON on stdin/stdout. AGPL-3.0, as Tinycast; QuickJS is MIT (third_party/quickjs).
 #include <windows.h>
+#include <winhttp.h>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 #include "../third_party/quickjs/quickjs.h"
 #include "extensions.h"
 #include "extensionsruntime.h"
+
+#pragma comment(lib, "winhttp")
 
 static HANDLE g_stdout = nullptr;
 static std::wstring g_storagePath;
@@ -114,6 +119,184 @@ static JSValue nativeStorageSave(JSContext* ctx, JSValueConst, int argc, JSValue
     bool ok = false;
     if (argc > 0) ok = writeStorage(jsString(ctx, argv[0]));
     return JS_NewBool(ctx, ok);
+}
+
+namespace {
+struct HandleCloser {
+    HINTERNET handle = nullptr;
+    ~HandleCloser() {
+        if (handle) WinHttpCloseHandle(handle);
+    }
+    HandleCloser() = default;
+    HandleCloser(const HandleCloser&) = delete;
+    HandleCloser& operator=(const HandleCloser&) = delete;
+};
+}  // namespace
+
+static std::string errorJson(const std::string& message) {
+    return "{\"ok\":false,\"error\":" + extensions::jsonQuote(message) + "}";
+}
+
+// Runs on a worker thread so the caller can enforce the timeout even on a slow or silent server.
+static std::string performFetch(const std::string& method, const std::string& urlUtf8,
+                                const std::string& headersJson, const std::string& body, bool hasBody,
+                                int timeoutMs) {
+    std::wstring url = raycastimport::toWide(urlUtf8);
+    URL_COMPONENTS uc{};
+    uc.dwStructSize = sizeof uc;
+    uc.dwHostNameLength = (DWORD)-1;
+    uc.dwUrlPathLength = (DWORD)-1;
+    uc.dwExtraInfoLength = (DWORD)-1;
+    if (url.empty() || !WinHttpCrackUrl(url.c_str(), (DWORD)url.size(), 0, &uc) ||
+        (uc.nScheme != INTERNET_SCHEME_HTTP && uc.nScheme != INTERNET_SCHEME_HTTPS) || !uc.lpszHostName ||
+        uc.dwHostNameLength == 0)
+        return errorJson("Invalid URL: " + urlUtf8);
+    std::wstring host(uc.lpszHostName, uc.dwHostNameLength);
+    std::wstring target(uc.lpszUrlPath ? uc.lpszUrlPath : L"/", uc.dwUrlPathLength);
+    if (uc.lpszExtraInfo && uc.dwExtraInfoLength) target.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
+    if (target.empty()) target = L"/";
+
+    std::wstring headers;
+    raycastimport::Json list;
+    if (raycastimport::parseJson((const BYTE*)headersJson.data(), headersJson.size(), list) &&
+        list.type == raycastimport::Json::Type::Array) {
+        for (const auto& entry : list.array) {
+            if (entry.type != raycastimport::Json::Type::Array || entry.array.size() != 2 ||
+                entry.array[0].type != raycastimport::Json::Type::String ||
+                entry.array[1].type != raycastimport::Json::Type::String)
+                continue;
+            std::wstring name = raycastimport::toWide(entry.array[0].string);
+            std::wstring value = raycastimport::toWide(entry.array[1].string);
+            for (auto& c : name)
+                if (c == L'\r' || c == L'\n' || c == L':') c = L'_';
+            for (auto& c : value)
+                if (c == L'\r' || c == L'\n') c = L' ';
+            if (name.empty()) continue;
+            headers += name + L": " + value + L"\r\n";
+        }
+    }
+
+    std::wstring wmethod = raycastimport::toWide(method.empty() ? "GET" : method);
+    HandleCloser session, connect, request;
+    session.handle = WinHttpOpen(L"Tinycast/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
+                                 WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session.handle)
+        session.handle = WinHttpOpen(L"Tinycast/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+                                     WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!session.handle) return errorJson("Could not open WinHTTP.");
+    WinHttpSetTimeouts(session.handle, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
+    connect.handle = WinHttpConnect(session.handle, host.c_str(), uc.nPort, 0);
+    if (!connect.handle) return errorJson("Could not connect to " + raycastimport::toUtf8(host));
+    DWORD flags = uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
+    request.handle = WinHttpOpenRequest(connect.handle, wmethod.c_str(), target.c_str(), nullptr,
+                                        WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    if (!request.handle) return errorJson("Could not create the HTTP request.");
+    const wchar_t* headerPtr = headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str();
+    DWORD headerLen = headers.empty() ? 0 : (DWORD)headers.size();
+    DWORD bodyLen = hasBody ? (DWORD)body.size() : 0;
+    LPVOID bodyPtr = hasBody && bodyLen ? (LPVOID)body.data() : nullptr;
+    if (!WinHttpSendRequest(request.handle, headerPtr, headerLen, bodyPtr, bodyLen, bodyLen, 0))
+        return errorJson("Request failed (" + std::to_string(GetLastError()) + ")");
+    if (!WinHttpReceiveResponse(request.handle, nullptr))
+        return errorJson("No response (" + std::to_string(GetLastError()) + ")");
+
+    DWORD status = 0, statusSize = sizeof status;
+    WinHttpQueryHeaders(request.handle, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
+                        &status, &statusSize, WINHTTP_NO_HEADER_INDEX);
+    wchar_t statusText[256] = L"";
+    DWORD statusTextSize = sizeof statusText;
+    WinHttpQueryHeaders(request.handle, WINHTTP_QUERY_STATUS_TEXT, WINHTTP_HEADER_NAME_BY_INDEX, statusText,
+                        &statusTextSize, WINHTTP_NO_HEADER_INDEX);
+    std::string responseHeaders;
+    DWORD rawSize = 0;
+    WinHttpQueryHeaders(request.handle, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX, WINHTTP_NO_OUTPUT_BUFFER,
+                        &rawSize, WINHTTP_NO_HEADER_INDEX);
+    if (rawSize > 0) {
+        std::wstring raw(rawSize / sizeof(wchar_t) + 1, L'\0');
+        if (WinHttpQueryHeaders(request.handle, WINHTTP_QUERY_RAW_HEADERS_CRLF, WINHTTP_HEADER_NAME_BY_INDEX, raw.data(),
+                                &rawSize, WINHTTP_NO_HEADER_INDEX)) {
+            raw.resize(wcsnlen(raw.c_str(), raw.size()));
+            responseHeaders = raycastimport::toUtf8(raw);
+        }
+    }
+    std::string responseBody;
+    for (;;) {
+        DWORD available = 0;
+        if (!WinHttpQueryDataAvailable(request.handle, &available))
+            return errorJson("Could not read the response (" + std::to_string(GetLastError()) + ")");
+        if (!available) break;
+        char buffer[8192];
+        DWORD want = available < sizeof buffer ? available : (DWORD)sizeof buffer;
+        DWORD got = 0;
+        if (!WinHttpReadData(request.handle, buffer, want, &got))
+            return errorJson("Could not read the response (" + std::to_string(GetLastError()) + ")");
+        if (!got) break;
+        if (responseBody.size() + got > (16u << 20)) return errorJson("Response is too large.");
+        responseBody.append(buffer, got);
+    }
+
+    // Response headers as [[name, value], ...] for the JS Headers class.
+    std::string headerPairs = "[";
+    bool firstHeader = true;
+    size_t lineStart = 0;
+    bool firstLine = true;
+    while (lineStart < responseHeaders.size()) {
+        size_t end = responseHeaders.find("\r\n", lineStart);
+        if (end == std::string::npos) end = responseHeaders.size();
+        std::string line = responseHeaders.substr(lineStart, end - lineStart);
+        lineStart = end + 2;
+        if (firstLine) {
+            firstLine = false;
+            continue;
+        }
+        size_t colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        std::string name = line.substr(0, colon), value = line.substr(colon + 1);
+        while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) value.erase(0, 1);
+        if (!firstHeader) headerPairs += ',';
+        firstHeader = false;
+        headerPairs += "[" + extensions::jsonQuote(name) + "," + extensions::jsonQuote(value) + "]";
+    }
+    headerPairs += "]";
+    std::string result = "{\"ok\":true,\"status\":" + std::to_string(status) + ",\"statusText\":" +
+                         extensions::jsonQuote(raycastimport::toUtf8(statusText)) + ",\"body\":" +
+                         extensions::jsonQuote(responseBody) + ",\"headers\":" + headerPairs + "}";
+    return result;
+}
+
+// The JS side wraps this in a Promise. Waiting here blocks the helper's JS loop but not the palette;
+// on timeout the worker is detached and finishes on its own.
+static JSValue nativeFetch(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    std::string method = argc > 0 ? jsString(ctx, argv[0]) : "GET";
+    std::string url = argc > 1 ? jsString(ctx, argv[1]) : "";
+    std::string headers = argc > 2 ? jsString(ctx, argv[2]) : "[]";
+    std::string body = argc > 3 ? jsString(ctx, argv[3]) : "";
+    bool hasBody = argc > 4 && JS_ToBool(ctx, argv[4]) != 0;
+    int timeoutMs = 30000;
+    if (argc > 5) {
+        int32_t value = 0;
+        if (JS_ToInt32(ctx, &value, argv[5]) == 0 && value > 0) timeoutMs = value;
+    }
+    auto result = std::make_shared<std::string>();
+    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!done) return JS_NewString(ctx, errorJson("Could not create a timeout event.").c_str());
+    std::thread worker([result, done, method, url, headers, body, hasBody, timeoutMs] {
+        *result = performFetch(method, url, headers, body, hasBody, timeoutMs);
+        SetEvent(done);
+    });
+    DWORD waited = WaitForSingleObject(done, (DWORD)timeoutMs);
+    std::string output;
+    if (waited == WAIT_OBJECT_0) {
+        worker.join();
+        output = *result;
+    } else {
+        // shortcut: the worker keeps its socket until WinHTTP returns, close the handles to cancel
+        // in-flight requests if slow servers become a real memory concern.
+        worker.detach();
+        output = errorJson("Request timed out");
+    }
+    CloseHandle(done);
+    return JS_NewStringLen(ctx, output.data(), output.size());
 }
 
 static bool callTinycast(JSContext* ctx, const char* method, int argc, JSValueConst* argv) {
@@ -260,6 +443,7 @@ int wmain(int argc, wchar_t** argv) {
     JS_SetPropertyStr(ctx, native, "log", JS_NewCFunction(ctx, nativeLog, "log", 2));
     JS_SetPropertyStr(ctx, native, "storageLoad", JS_NewCFunction(ctx, nativeStorageLoad, "storageLoad", 0));
     JS_SetPropertyStr(ctx, native, "storageSave", JS_NewCFunction(ctx, nativeStorageSave, "storageSave", 1));
+    JS_SetPropertyStr(ctx, native, "fetch", JS_NewCFunction(ctx, nativeFetch, "fetch", 6));
     JS_SetPropertyStr(ctx, global, "__native", native);
     JS_FreeValue(ctx, global);
 

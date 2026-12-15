@@ -472,6 +472,105 @@ inline const char* extensionRuntimeJs() {
     return Promise.resolve();
   }
 
+  // ---- fetch ----
+
+  class Headers {
+    constructor(init) {
+      this._pairs = [];
+      if (init instanceof Headers) {
+        for (const pair of init._pairs) this._pairs.push([pair[0], pair[1]]);
+      } else if (Array.isArray(init)) {
+        for (const pair of init) if (pair && pair.length >= 2) this.append(pair[0], pair[1]);
+      } else if (init && typeof init === "object") {
+        for (const key of Object.keys(init)) this.set(key, init[key]);
+      }
+    }
+    append(name, value) { this._pairs.push([String(name).toLowerCase(), String(value)]); }
+    set(name, value) {
+      const key = String(name).toLowerCase();
+      this._pairs = this._pairs.filter((pair) => pair[0] !== key);
+      this._pairs.push([key, String(value)]);
+    }
+    get(name) {
+      const key = String(name).toLowerCase();
+      for (const pair of this._pairs) if (pair[0] === key) return pair[1];
+      return null;
+    }
+    has(name) { return this.get(name) !== null; }
+    delete(name) {
+      const key = String(name).toLowerCase();
+      this._pairs = this._pairs.filter((pair) => pair[0] !== key);
+    }
+    forEach(callback, thisArg) {
+      for (const pair of this._pairs) callback.call(thisArg, pair[1], pair[0], this);
+    }
+    entries() { return this._pairs[Symbol.iterator](); }
+    keys() { return this._pairs.map((pair) => pair[0])[Symbol.iterator](); }
+    values() { return this._pairs.map((pair) => pair[1])[Symbol.iterator](); }
+    [Symbol.iterator]() { return this.entries(); }
+  }
+
+  class AbortSignal {
+    constructor() {
+      this.aborted = false;
+      this.timeout = null;
+      this._listeners = [];
+    }
+    addEventListener(type, callback) {
+      if (type === "abort" && typeof callback === "function") this._listeners.push(callback);
+    }
+    removeEventListener(type, callback) {
+      if (type === "abort") this._listeners = this._listeners.filter((entry) => entry !== callback);
+    }
+    static timeout(ms) {
+      const signal = new AbortSignal();
+      signal.timeout = Math.max(0, Number(ms) || 0);
+      return signal;
+    }
+  }
+
+  function fetch(input, init) {
+    return new Promise((resolve, reject) => {
+      try {
+        const options = init || {};
+        const url = typeof input === "string" ? input : input && input.url ? String(input.url) : String(input);
+        const method = String(options.method || (input && input.method) || "GET").toUpperCase();
+        const headers = new Headers(options.headers || (input && input.headers));
+        const bodyValue = options.body !== undefined ? options.body : input && input.body;
+        let body = "";
+        let hasBody = 0;
+        if (bodyValue !== undefined && bodyValue !== null) {
+          hasBody = 1;
+          body = typeof bodyValue === "string" ? bodyValue : JSON.stringify(bodyValue);
+        }
+        let timeout = 30000;
+        const signal = options.signal || (input && input.signal);
+        if (signal && typeof signal.timeout === "number") timeout = signal.timeout;
+        if (typeof options.timeout === "number") timeout = options.timeout;
+        const raw = native.fetch(method, url, JSON.stringify(headers._pairs), body, hasBody, Math.floor(timeout));
+        const data = JSON.parse(raw);
+        if (!data || !data.ok) throw new Error(data && data.error ? data.error : "Network request failed");
+        const response = {
+          ok: data.status >= 200 && data.status < 300,
+          status: data.status,
+          statusText: data.statusText || "",
+          url,
+          redirected: false,
+          headers: new Headers(data.headers || []),
+          text: () => Promise.resolve(data.body || ""),
+          json: () => Promise.resolve().then(() => JSON.parse(data.body || "")),
+        };
+        resolve(response);
+      } catch (error) {
+        reject(error);
+      }
+    });
+  }
+
+  globalThis.fetch = fetch;
+  globalThis.Headers = Headers;
+  globalThis.AbortSignal = AbortSignal;
+
   const Clipboard = {
     copy(content) { return emitClipboard("copy", content); },
     paste(content) { return emitClipboard("paste", content); },
@@ -616,6 +715,9 @@ inline const char* extensionRuntimeJs() {
     LocalStorage,
     getPreferenceValues,
     environment,
+    fetch,
+    Headers,
+    AbortSignal,
     showToast,
     showHUD,
     closeMainWindow,

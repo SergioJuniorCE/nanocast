@@ -2,8 +2,13 @@
 #include <cassert>
 #include <cstdio>
 #include <string>
+#include <thread>
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include "../src/extensions.h"
+
+#pragma comment(lib, "ws2_32")
 
 using namespace extensions;
 
@@ -123,10 +128,109 @@ static std::wstring testSupportDir() {
 
 static std::wstring quote(const std::wstring& value) { return L"\"" + value + L"\""; }
 
-static std::wstring commandFor(const std::wstring& command, const std::wstring& supportDir) {
-    return quote(L"build\\tinycast-ext.exe") + L" " + quote(L"tests\\fixtures\\raycast-hello") + L" " + quote(command) +
-           L" " + quote(supportDir);
+static std::wstring commandForExt(const std::wstring& fixture, const std::wstring& command,
+                                  const std::wstring& supportDir) {
+    return quote(L"build\\tinycast-ext.exe") + L" " + quote(fixture) + L" " + quote(command) + L" " +
+           quote(supportDir);
 }
+
+static std::wstring commandFor(const std::wstring& command, const std::wstring& supportDir) {
+    return commandForExt(L"tests\\fixtures\\raycast-hello", command, supportDir);
+}
+
+// Minimal loopback HTTP server for the fetch fixture; no internet, one connection at a time.
+class LoopbackServer {
+public:
+    bool start() {
+        WSADATA data{};
+        if (WSAStartup(MAKEWORD(2, 2), &data) != 0) return false;
+        listenSocket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (listenSocket == INVALID_SOCKET) return false;
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(47321);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (bind(listenSocket, (sockaddr*)&addr, sizeof addr) != 0) return false;
+        if (listen(listenSocket, 8) != 0) return false;
+        thread = std::thread([this] { serve(); });
+        return true;
+    }
+
+    void join() {
+        if (thread.joinable()) thread.join();
+    }
+
+    ~LoopbackServer() {
+        stop = true;
+        if (listenSocket != INVALID_SOCKET) {
+            closesocket(listenSocket);
+            listenSocket = INVALID_SOCKET;
+        }
+        join();
+        WSACleanup();
+    }
+
+    std::string seen;
+
+private:
+    void serve() {
+        for (int index = 0; index < 4 && !stop; ++index) {
+            SOCKET client = accept(listenSocket, nullptr, nullptr);
+            if (client == INVALID_SOCKET) return;
+            std::string request;
+            char buffer[4096];
+            size_t expected = std::string::npos;
+            while (true) {
+                int got = recv(client, buffer, sizeof buffer, 0);
+                if (got <= 0) break;
+                request.append(buffer, got);
+                size_t headerEnd = request.find("\r\n\r\n");
+                if (headerEnd != std::string::npos) {
+                    if (expected == std::string::npos) {
+                        expected = headerEnd + 4;
+                        size_t lower = request.find("content-length:");
+                        if (lower == std::string::npos) lower = request.find("Content-Length:");
+                        if (lower != std::string::npos && lower < headerEnd) {
+                            size_t lineEnd = request.find("\r\n", lower);
+                            expected += (size_t)atoi(request.substr(lower + 15, lineEnd - lower - 15).c_str());
+                        }
+                    }
+                    if (request.size() >= expected) break;
+                }
+            }
+            seen += request + "\n---\n";
+            std::string path = request.substr(request.find(' ') + 1);
+            path = path.substr(0, path.find(' '));
+            std::string status = "200 OK", extra = "", body;
+            if (path == "/get") {
+                body = "hello-get";
+                extra = "X-Reply: pong\r\n";
+            } else if (path == "/post") {
+                size_t headerEnd = request.find("\r\n\r\n");
+                std::string sent = headerEnd == std::string::npos ? "" : request.substr(headerEnd + 4);
+                body = "{\"received\":" + extensions::jsonQuote(sent) + "}";
+                extra = "Content-Type: application/json\r\n";
+            } else if (path == "/missing") {
+                status = "404 Not Found";
+                body = "nope";
+            } else if (path == "/slow") {
+                Sleep(1500);
+                body = "late";
+            } else {
+                status = "404 Not Found";
+                body = "unknown";
+            }
+            std::string response = "HTTP/1.1 " + status + "\r\n" + extra + "Content-Length: " +
+                                   std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+            send(client, response.data(), (int)response.size(), 0);
+            closesocket(client);
+        }
+    }
+
+    SOCKET listenSocket = INVALID_SOCKET;
+    std::thread thread;
+    volatile bool stop = false;
+};
 
 int main() {
     assert(GetFileAttributesW(L"build\\tinycast-ext.exe") != INVALID_FILE_ATTRIBUTES);
@@ -226,6 +330,37 @@ int main() {
         }
         assert(sawToast && sawClipboard && sawDone);
         child.close();
+        RemoveDirectoryW(support.c_str());
+    }
+
+    // fetch: GET with request and response headers, POST JSON body, 404 and timeout.
+    {
+        LoopbackServer server;
+        assert(server.start());
+        std::wstring support = testSupportDir();
+        Child child;
+        assert(child.start(commandForExt(L"tests\\fixtures\\raycast-api", L"fetch", support)));
+        std::vector<std::wstring> lines;
+        Event event;
+        for (int i = 0; i < 5 && lines.empty(); ++i) {
+            child.readEvent(event, 8000);
+            assert(event.type == Event::Type::Render);
+            RenderView view = mapTree(event.tree);
+            if (view.rows.size() >= 4) {
+                for (const auto& row : view.rows) lines.push_back(row.title);
+            }
+        }
+        assert(lines.size() == 4);
+        assert(lines[0] == L"get:200:pong:hello-get");
+        assert(lines[1] == L"post:200:{\"received\":\"{\\\"a\\\":1}\"}");
+        assert(lines[2] == L"missing:404:false:nope");
+        assert(lines[3] == L"timeout:true");
+        child.close();
+        server.join();
+        std::string seen = server.seen;
+        for (auto& c : seen) c = (char)tolower((unsigned char)c);
+        assert(seen.find("x-test: yes") != std::string::npos);
+        assert(seen.find("{\"a\":1}") != std::string::npos);
         RemoveDirectoryW(support.c_str());
     }
 

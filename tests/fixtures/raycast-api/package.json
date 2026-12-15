@@ -1,0 +1,8 @@
+{
+  "name": "api-ext",
+  "title": "API Fixture",
+  "description": "Tiny hand-written CommonJS fixture for the extension host tests.",
+  "commands": [
+    { "name": "fetch", "title": "Fixture Fetch", "mode": "view" }
+  ]
+}
