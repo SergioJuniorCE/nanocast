@@ -56,6 +56,8 @@ cl %FLAGS% /Fe:build\windowsizes_test.exe tests\windowsizes_test.cpp || exit /b 
 build\windowsizes_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\layouts_test.exe tests\layouts_test.cpp || exit /b 1
 build\layouts_test.exe || exit /b 1
+cl %FLAGS% /Fe:build\rooms_test.exe tests\rooms_test.cpp || exit /b 1
+build\rooms_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\customcommands_test.exe tests\customcommands_test.cpp || exit /b 1
 build\customcommands_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\deeplink_test.exe tests\deeplink_test.cpp || exit /b 1

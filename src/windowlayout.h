@@ -50,6 +50,17 @@ inline Rect rounded(double left, double top, double right, double bottom) {
     return {l, t, (std::max)(l, r), (std::max)(t, b)};
 }
 
+// Gap between tiled windows: finite and positive, capped at a tenth of the shorter side.
+inline double sanitizedGap(double gap, const Rect& visible) {
+    if (!std::isfinite(gap) || gap <= 0 || width(visible) <= 0 || height(visible) <= 0) return 0;
+    return (std::min)(gap, (std::min)(width(visible), height(visible)) / 10.0);
+}
+
+inline Rect canvas(const Rect& visible, double gap) {
+    double g = sanitizedGap(gap, visible);
+    return rounded(visible.left + g, visible.top + g, visible.right - g, visible.bottom - g);
+}
+
 struct Screen {
     std::uintptr_t id = 0;
     Rect frame;  // full display bounds, for orientation and overlap
