@@ -13,6 +13,10 @@ inline constexpr COLORREF kBg = RGB(24, 24, 27), kSel = RGB(44, 44, 49), kText =
                           kKeyBg = RGB(34, 34, 38), kKeyEdge = RGB(62, 62, 68), kFieldBg = RGB(34, 34, 38),
                           kHover = RGB(33, 33, 37), kFaint = RGB(104, 104, 112), kThumb = RGB(66, 66, 72);
 
+// Palette acrylic: black tint opacity over the blurred desktop. GDI leaves every client pixel at alpha 0, so
+// DWM adds the painted colours onto the tinted blur: fills stay lighter than the background, text keeps its edges.
+inline constexpr BYTE kBlurTint = 0xE0;
+
 // Icon tints: commands get a hue by area, content rows stay neutral.
 inline constexpr COLORREF kBlue = RGB(92, 156, 255), kPurple = RGB(176, 128, 255), kOrange = RGB(255, 152, 72),
                           kGreen = RGB(72, 200, 128), kRed = RGB(255, 99, 99), kYellow = RGB(246, 196, 64),

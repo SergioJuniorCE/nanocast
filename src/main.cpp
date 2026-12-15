@@ -5403,8 +5403,34 @@ static bool syncPushDue() {
     return true;
 }
 
+// Acrylic behind the palette only. With the accent disabled DWM ignores client alpha, so off, high contrast and
+// Transparency effects off keep today's opaque palette. The accent, not DWMWA_SYSTEMBACKDROP_TYPE: the system
+// backdrop has no tint control and shows the search EDIT (alpha 0) as a lighter box.
+// shortcut: Windows settings changes apply on Reload settings, not live; handle WM_SETTINGCHANGE if users notice.
+// shortcut: builds before Windows 10 1803 have no acrylic accent and stay opaque; also SetWindowCompositionAttribute
+// is undocumented, so move to the system backdrop if Windows drops it.
+// shortcut: painted colours are added onto the blur, so icons wash out over bright desktops; make icon pixels
+// opaque in a 32bpp back buffer if that shows.
+static void applyBackdrop() {
+    HIGHCONTRASTW contrast{sizeof contrast};
+    bool highContrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof contrast, &contrast, 0) &&
+                        (contrast.dwFlags & HCF_HIGHCONTRASTON);
+    DWORD transparency = 1, size = sizeof transparency;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     L"EnableTransparency", RRF_RT_REG_DWORD, nullptr, &transparency, &size))
+        transparency = 1;
+    bool on = currency::settingEnabled(sectionSetting(L"Appearance", L"blur")) && transparency && !highContrast;
+    struct Accent { int state, flags; DWORD tint; int animation; } accent{
+        on ? 4 /* ACCENT_ENABLE_ACRYLICBLURBEHIND */ : 0, 0, (DWORD)theme::kBlurTint << 24 /* AABBGGRR black */, 0};
+    struct Data { int attribute; void* value; SIZE_T size; } data{19 /* WCA_ACCENT_POLICY */, &accent, sizeof accent};
+    using SetAttribute = BOOL(WINAPI*)(HWND, Data*);
+    if (auto set = (SetAttribute)GetProcAddress(GetModuleHandleW(L"user32"), "SetWindowCompositionAttribute"))
+        set(g_wnd, &data);
+}
+
 static void applySettings() {
     static bool listening;
+    applyBackdrop();
     g_aliases = userlists::parseAliases(settingSection(L"Aliases"));
     g_favorites = userlists::parseFavorites(settingSection(L"Favorites"));
     sys::setConfirm(sys::confirmEnabled(setting(L"confirmSystemCommands")));
@@ -6507,6 +6533,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
                   "; syncEnabled=1\n"
                   "; The synced folder. Each PC writes Tinycast\\<machine-id>.tinycast inside it.\n"
                   "; syncFolder=C:\\Users\\me\\OneDrive\n"
+                  "\n"
+                  "; The launcher shows the desktop blurred behind it, unless Transparency effects or high contrast\n"
+                  "; say otherwise in Windows settings. 0 keeps it opaque.\n"
+                  "[Appearance]\n"
+                  "; blur=0\n"
                   "\n"
                   "; Calculator currency: 100 usd to eur, \u20AC20 to $, and a bare 100 usd in your regional\n"
                   "; currency. Rates are ECB daily reference rates, fetched at most once a day and cached in\n"
