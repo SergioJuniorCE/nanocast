@@ -33,11 +33,11 @@ if ($wix) {
 }
 
 $wixVersion = (& $wixPath --version).Split('+')[0]
-$extensions = & $wixPath extension list -g 2>$null
-if ($extensions -notmatch "WixToolset\.Util\.wixext $([regex]::Escape($wixVersion))\b") {
-    & $wixPath extension add -g "WixToolset.Util.wixext/$wixVersion" | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Could not install WixToolset.Util.wixext" }
-}
+# Always add (it is a no-op when present) and pass the DLL path: a bare -ext name was not found on GitHub runners.
+& $wixPath extension add -g "WixToolset.Util.wixext/$wixVersion"
+if ($LASTEXITCODE -ne 0) { throw "Could not install WixToolset.Util.wixext" }
+$utilExt = Join-Path $env:USERPROFILE ".wix\extensions\WixToolset.Util.wixext\$wixVersion\wixext5\WixToolset.Util.wixext.dll"
+if (-not (Test-Path $utilExt)) { throw "WixToolset.Util.wixext not found at $utilExt" }
 
 $outFull = [IO.Path]::GetFullPath($OutputPath)
 $outDir = Split-Path -Parent $outFull
@@ -45,6 +45,6 @@ if ($outDir -and -not (Test-Path $outDir)) { New-Item -ItemType Directory -Force
 
 & $wixPath build (Join-Path $PSScriptRoot 'Tinycast.wxs') -arch x64 `
     -d "Version=$Version" -d "BuildDir=$build" -d "RepoDir=$repo" `
-    -ext WixToolset.Util.wixext -o $outFull -pdbtype none
+    -ext $utilExt -o $outFull -pdbtype none
 if ($LASTEXITCODE -ne 0) { throw "wix build failed with exit code $LASTEXITCODE" }
 Write-Host "Built $outFull"
