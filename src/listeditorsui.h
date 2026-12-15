@@ -12,6 +12,7 @@
 #include <vector>
 #include "listeditors.h"
 #include "quicklinks.h"
+#include "theme.h"
 #pragma comment(lib, "user32")
 #pragma comment(lib, "gdi32")
 #pragma comment(lib, "shell32")
@@ -386,7 +387,7 @@ inline void layout() {
 inline void applyFont() {
     HFONT next = CreateFontW(-MulDiv(9, (int)g->dpi, 72), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-                             DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+                             DEFAULT_PITCH | FF_DONTCARE, theme::uiFace());
     for (HWND child : {g->tab, g->list, g->addBtn, g->editBtn, g->removeBtn, g->openBtn, g->nameLabel,
                        g->nameEdit, g->targetLabel, g->targetEdit, g->targetCombo, g->hint, g->status,
                        g->saveBtn, g->cancelBtn})

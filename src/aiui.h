@@ -13,6 +13,7 @@
 #include <vector>
 #include "ai.h"
 #include "aichat.h"
+#include "theme.h"
 #pragma comment(lib, "user32")
 #pragma comment(lib, "gdi32")
 #pragma comment(lib, "shell32")
@@ -22,8 +23,8 @@
 
 namespace aiui {
 
-inline constexpr COLORREF kBg = RGB(30, 30, 32), kText = RGB(238, 238, 240), kSub = RGB(140, 140, 148),
-                          kCodeBg = RGB(44, 44, 48);
+inline constexpr COLORREF kBg = theme::kBg, kText = theme::kText, kSub = theme::kSub,
+                          kCodeBg = theme::kFieldBg;
 inline constexpr const wchar_t* kChatClass = L"TinycastAIChat";
 inline constexpr const wchar_t* kKeyClass = L"TinycastAIKey";
 inline constexpr UINT kChatDeltaMsg = WM_APP + 1, kChatDoneMsg = WM_APP + 2;  // chat window only
@@ -267,7 +268,7 @@ inline void applyCharFormat(int start, int end, const Style& s) {
     cf.yHeight = (LONG)dip * 15;
     cf.crTextColor = s.marker ? kBg : kText;
     cf.crBackColor = (s.marker || s.heading > 0) ? kBg : ((s.mono || s.codeBlock) ? kCodeBg : kBg);
-    wcscpy_s(cf.szFaceName, LF_FACESIZE, (s.mono || s.codeBlock) ? L"Consolas" : L"Segoe UI");
+    wcscpy_s(cf.szFaceName, LF_FACESIZE, (s.mono || s.codeBlock) ? L"Consolas" : theme::uiFace());
     SendMessageW(g->transcript, EM_SETCHARFORMAT, SCF_SELECTION, (LPARAM)&cf);
 }
 
@@ -601,7 +602,7 @@ inline void applyFont() {
     if (!g) return;
     if (g->font) DeleteObject(g->font);
     g->font = CreateFontW(-S(14), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
-                          L"Segoe UI");
+                          theme::uiFace());
     for (HWND control : {g->list, g->composer, g->newBtn, g->deleteBtn, g->sendBtn})
         if (control) SendMessageW(control, WM_SETFONT, (WPARAM)g->font, FALSE);
 }
@@ -831,7 +832,7 @@ inline bool ensureWindow() {
         cf.yHeight = 15 * 15;
         cf.crTextColor = kText;
         cf.crBackColor = kBg;
-        wcscpy_s(cf.szFaceName, LF_FACESIZE, L"Segoe UI");
+        wcscpy_s(cf.szFaceName, LF_FACESIZE, theme::uiFace());
         SendMessageW(state->transcript, EM_SETCHARFORMAT, SCF_DEFAULT, (LPARAM)&cf);
     }
     SetWindowSubclass(state->composer, composerProc, 1, 0);

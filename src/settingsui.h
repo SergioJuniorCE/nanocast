@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 #include "settings.h"
+#include "theme.h"
 #pragma comment(lib, "user32")
 #pragma comment(lib, "gdi32")
 #pragma comment(lib, "shell32")
@@ -28,8 +29,8 @@
 
 namespace settingsui {
 
-inline constexpr COLORREF kBg = RGB(30, 30, 32), kText = RGB(238, 238, 240), kSub = RGB(140, 140, 148),
-                          kFieldBg = RGB(44, 44, 48), kError = RGB(255, 140, 120);
+inline constexpr COLORREF kBg = theme::kBg, kText = theme::kText, kSub = theme::kSub,
+                          kFieldBg = theme::kFieldBg, kError = RGB(255, 140, 120);
 inline constexpr const wchar_t* kWindowClass = L"TinycastSettings";
 
 enum : int {
@@ -316,7 +317,7 @@ inline void applyFont() {
     if (!g) return;
     if (g->font) DeleteObject(g->font);
     g->font = CreateFontW(-MulDiv(9, (int)g->dpi, 72), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
-                          CLEARTYPE_QUALITY, 0, L"Segoe UI");
+                          CLEARTYPE_QUALITY, 0, theme::uiFace());
     for (HWND child : g->all)
         if (child) SendMessageW(child, WM_SETFONT, (WPARAM)g->font, FALSE);
 }
@@ -710,7 +711,7 @@ inline bool ensureWindow() {
     state->dpi = dpiX;
     auto scale = [&](int v) { return MulDiv(v, (int)state->dpi, 96); };
     state->font = CreateFontW(-MulDiv(9, (int)state->dpi, 72), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
-                              CLEARTYPE_QUALITY, 0, L"Segoe UI");
+                              CLEARTYPE_QUALITY, 0, theme::uiFace());
     HINSTANCE inst = GetModuleHandleW(nullptr);
     if (!g_classRegistered) {
         WNDCLASSEXW wc{sizeof wc};

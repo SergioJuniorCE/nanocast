@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <dwmapi.h>
 #include <shellscalingapi.h>
+#include "theme.h"
 #include <string>
 #pragma comment(lib, "user32")
 #pragma comment(lib, "gdi32")
@@ -62,11 +63,11 @@ public:
         if (y + height > work.bottom) y = work.bottom - height;
 
         destroyResources();
-        bg_ = CreateSolidBrush(RGB(30, 30, 32));
+        bg_ = CreateSolidBrush(theme::kBg);
         statusFont_ = CreateFontW(-scale(13), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY,
-                                  0, L"Segoe UI");
+                                  0, theme::uiFace());
         textFont_ = CreateFontW(-scale(16), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY,
-                                0, L"Segoe UI");
+                                0, theme::uiFace());
         hwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"TinycastDictationIndicator", L"Tinycast Dictation",
                                 WS_POPUP, x, y, width, height, nullptr, nullptr, instance, this);
         if (!hwnd_) {
@@ -115,12 +116,12 @@ private:
         const int pad = MulDiv(16, (int)dpi_, 96);
         RECT statusRect{pad, pad, rc.right - pad, pad + MulDiv(22, (int)dpi_, 96)};
         if (statusFont_) SelectObject(dc, statusFont_);
-        SetTextColor(dc, RGB(140, 140, 148));
+        SetTextColor(dc, theme::kSub);
         DrawTextW(dc, status_.c_str(), -1, &statusRect,
                   DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
         RECT textRect{pad, statusRect.bottom + MulDiv(4, (int)dpi_, 96), rc.right - pad, rc.bottom - pad};
         if (textFont_) SelectObject(dc, textFont_);
-        SetTextColor(dc, RGB(238, 238, 240));
+        SetTextColor(dc, theme::kText);
         DrawTextW(dc, text_.c_str(), -1, &textRect,
                   DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX);
     }
