@@ -762,7 +762,8 @@ inline bool handle(HWND h, UINT m, WPARAM w, LPARAM l, LRESULT& out, UINT dpi, C
         HWND ctl = (HWND)l;
         DWORD_PTR pad = 0;
         // Disabled and read-only edits ask with CTLCOLORSTATIC; they still sit in a field.
-        bool inField = GetWindowSubclass(ctl, fieldProc, kFieldId, &pad) != FALSE;
+        bool inField = GetWindowSubclass(ctl, fieldProc, kFieldId, &pad) ||
+                       GetWindowSubclass(GetParent(ctl), comboProc, kComboId, &pad);  // an editable combo's edit
         COLORREF bg = inField ? mix(kField, kCard, 0.6) : surface;
         SetTextColor(dc, inField ? kSub : toneColor(GetWindowLongPtrW(ctl, GWLP_USERDATA)));
         SetBkColor(dc, bg);

@@ -752,7 +752,7 @@ inline void createControls(State* state) {
     state->languageLabel = label(kDictationLanguageLabel, L"&Language");
     state->dictationLanguage = edit(kDictationLanguage, L"e.g. en-US");
     fieldRow(Kind::Field, state->languageLabel, state->dictationLanguage, 200,
-             L"A BCP-47 tag; empty uses the Windows speech language.");
+             L"Empty uses the Windows speech language.");
 
     page(L"AI", L"\xE8F2");
     section(L"Model");
