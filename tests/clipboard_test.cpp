@@ -67,6 +67,7 @@ int main() {
     auto order = search(pins, L"", 10);
     assert(order.size() == 3 && pins.entries[order[0]].text == L"b" && pins.entries[order[1]].text == L"a" &&
            pins.entries[order[2]].text == L"c");
+    assert(nthPinned(pins, 0) == 1 && nthPinned(pins, 1) == 2 && nthPinned(pins, 2) == -1);
     assert(subtitle(pins.entries[order[0]], 30).starts_with(L"Pinned"));
     assert(pins.add(L"b", 30));  // copying a pin again leaves its place and time alone
     assert(pins.entries[1].text == L"b" && pins.entries[1].copiedAt == 2 && pins.entries[1].pinnedAt == 10);
