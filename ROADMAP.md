@@ -42,13 +42,13 @@ column is the size of the Swift feature folder, as a rough guide to the work.
 | Emoji picker | Static table in the exe (monochrome under GDI) |
 | Deeplinks | `tinycast://commands/...`, `open?query=`, `apps/...`; links cannot run `[Commands]` |
 | Uninstall app | Ctrl+K: the app's uninstaller, or Settings for Store apps |
-| Notes | Floating RichEdit window with Markdown styled in place; `%APPDATA%\Tinycast\notes\*.md`; `msftedit.dll` loaded only while open |
+| Notes | Floating RichEdit window with Markdown styled in place; `%APPDATA%\Tinycast\notes\*.md`; `msftedit.dll` loaded only while open; formatting bar, find bar (Ctrl+F), rename (Ctrl+Shift+R), drawn bullets and checkboxes |
 | Raycast import | `.rayconfig` (scrypt + AES-256-GCM via BCrypt): quicklinks, snippets, aliases, hotkeys, clipboard |
 | Backup / export | Upstream `.tinycast` format; current files copied to `backups\<timestamp>` before a restore |
 | Updates | Opt-in check of GitHub Releases, SHA-256 verified, swapped in on next launch |
 | Menu search | UI Automation walk of the front app's menu bar |
 | Calendar | My Schedule and Join Next Meeting; Windows appointment store, Outlook COM fallback |
-| Dictionary | WordNet 3.1 subset (7.4 MB `dictionary.bin`, generated at build), memory-mapped only while Define Word is open |
+| Dictionary | WordNet 3.1 (10.9 MB `dictionary.bin`, all single-word lemmas, plural and verb forms resolve to the lemma, generated at build), memory-mapped only while Define Word is open |
 | Window layouts | Save and restore window arrangements across displays |
 | Raycast extensions (first slice) | quickjs-ng in a separate `tinycast-ext.exe` per command; List, ActionPanel, toast, clipboard, LocalStorage, default preferences. `[Extensions] enabled=1` |
 | AI chat + Quick AI | OpenAI-compatible and Anthropic streaming over WinHTTP; keys encrypted with DPAPI; chat window; "Ask Quick AI" row; tool calling with MCP tools, approved per call. `[AI] enabled=1` |
@@ -74,7 +74,7 @@ Done (see above). Left over:
 
 | Feature | Windows approach | Effort |
 |---|---|---|
-| **Follow-ups** | Notes: formatting bar, find bar, rename, list-marker decoration. Dictionary: plural and verb forms, rare single-sense words. Backup: confirm a Mac Tinycast reads a Windows export. Rooms (upstream window management) | M |
+| **Follow-ups** | Backup: confirm a Mac Tinycast reads a Windows export. Rooms (upstream window management) | M |
 
 ## Phase 3: heavy features, each behind its own switch
 
@@ -99,5 +99,4 @@ Done (see above), each off by default. Left over:
 1. Try everything on a real desktop: paste targets, keyword expansion, Ctrl+K menus, notes, menu search, calendar, backup, AI with a real key and MCP tools, dictation, camera, sync between two PCs, the MSI install/upgrade/uninstall.
 2. [v0.1.0](https://github.com/SergioJuniorCE/tinycast-win/releases/tag/v0.1.0) is out (zip + MSI). Next: the first winget submission, then code signing (SmartScreen warns on unsigned downloads).
 3. The rest of the Raycast extension API, tested against popular store extensions (in progress).
-4. Notes and dictionary follow-ups (in progress).
 5. Find why a real session sits near 12 MB private with the palette open (8 MB budget).
