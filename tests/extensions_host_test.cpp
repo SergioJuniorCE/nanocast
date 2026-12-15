@@ -438,6 +438,32 @@ int main() {
         RemoveDirectoryW(support.c_str());
     }
 
+    // Detail: markdown lines, metadata items and actions map into rows.
+    {
+        std::wstring support = testSupportDir();
+        Child child;
+        assert(child.start(commandForExt(L"tests\\fixtures\\raycast-api", L"detail", support)));
+        Event event;
+        child.readEvent(event);
+        assert(event.type == Event::Type::Render);
+        RenderView view = mapTree(event.tree);
+        assert(view.valid && view.kind == RenderView::Kind::Detail);
+        assert(view.detailActions.size() == 1 && view.detailActions[0].title == L"Copy");
+        assert(view.metadata.size() == 3 && view.metadata[2].separator);
+        assert(view.rows.size() == 7);
+        assert(view.rows[0].header && view.rows[0].title == L"Details");
+        assert(view.rows[1].title == L"Field" && view.rows[1].subtitle == L"Value");
+        assert(view.rows[2].title == L"Site" && view.rows[2].linkUrl == L"https://example.test/");
+        assert(view.rows[3].mdStyle == MarkdownLine::Style::Heading1 && view.rows[3].title == L"Title");
+        assert(view.rows[4].runs.size() == 7);
+        assert(view.rows[4].linkUrl == L"https://example.test/");
+        assert(view.rows[5].mdStyle == MarkdownLine::Style::Bullet && view.rows[5].title == L"\u2022 item one");
+        assert(view.rows[6].mdStyle == MarkdownLine::Style::Code && view.rows[6].title == L"let x = 1;");
+        assert(view.rows[3].actions.size() == 1 && view.rows[3].actions[0].title == L"Copy");
+        child.close();
+        RemoveDirectoryW(support.c_str());
+    }
+
     std::puts("extensions host tests passed");
     return 0;
 }

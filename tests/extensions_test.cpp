@@ -242,6 +242,21 @@ int main() {
     assert(primaryAction(filterView.rows[1].actions) == &filterView.rows[1].actions[0]);
     assert(primaryAction({}) == nullptr);
 
+    // Markdown: headings, bullets, inline bold/code/links and fenced code blocks.
+    auto markdown = parseMarkdown(L"# Head\n\nA **bold** and `code` and [site](https://example.test/)\n- point\n```\nx = 1;\n```");
+    assert(markdown.size() == 4);
+    assert(markdown[0].style == MarkdownLine::Style::Heading1 && markdown[0].text == L"Head");
+    assert(markdown[1].style == MarkdownLine::Style::Paragraph && markdown[1].text == L"A bold and code and site");
+    bool boldRun = false, codeRun = false, linkRun = false;
+    for (const auto& textRun : markdown[1].runs) {
+        if (textRun.text == L"bold" && textRun.bold) boldRun = true;
+        if (textRun.text == L"code" && textRun.code) codeRun = true;
+        if (textRun.text == L"site" && textRun.url == L"https://example.test/") linkRun = true;
+    }
+    assert(boldRun && codeRun && linkRun);
+    assert(markdown[2].style == MarkdownLine::Style::Bullet && markdown[2].text == L"\u2022 point");
+    assert(markdown[3].style == MarkdownLine::Style::Code && markdown[3].text == L"x = 1;");
+
     // Support folder names cannot escape the data directory.
     assert(supportDirFor(L"C:\\data", L"a/b:c") == L"C:\\data\\a_b_c");
     assert(sanitizeName(L"..") == L"extension");

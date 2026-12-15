@@ -489,6 +489,21 @@ inline const char* extensionRuntimeJs() {
   List.Section = Section("List.Section");
   List.EmptyView = Section("List.EmptyView");
 
+  function Detail(props) {
+    return createElement("Detail", omit(props, ["children", "actions", "metadata"]),
+      slot("actions", props.actions),
+      slot("metadata", props.metadata),
+      props.children);
+  }
+  Detail.Metadata = Section("Detail.Metadata");
+  Detail.Metadata.Label = Section("Detail.Metadata.Label");
+  Detail.Metadata.Link = Section("Detail.Metadata.Link");
+  Detail.Metadata.TagList = Section("Detail.Metadata.TagList");
+  Detail.Metadata.TagList.Item = Section("Detail.Metadata.TagList.Tag");
+  Detail.Metadata.Separator = function Separator() {
+    return createElement("Detail.Metadata.Separator", {});
+  };
+
   function ActionPanel(props) {
     return createElement("ActionPanel", omit(props, ["children"]), props.children);
   }
@@ -762,6 +777,7 @@ inline const char* extensionRuntimeJs() {
 
   const raycastApi = {
     List,
+    Detail,
     ActionPanel,
     Action,
     Toast,

@@ -96,6 +96,8 @@ struct RowView {
     std::wstring title, detail, sub;
     HBITMAP icon = nullptr;
     const wchar_t* lead = nullptr;  // glyph in the icon gutter, such as "=" for an answer
+    const std::vector<extensions::TextRun>* runs = nullptr;
+    extensions::MarkdownLine::Style mdStyle = extensions::MarkdownLine::Style::Paragraph;
 };
 
 struct Screen {
@@ -371,7 +373,7 @@ constexpr UINT_PTR kSaveTimer = 1, kRetryTimer = 2, kFilesTimer = 3, kClipRestor
                    kUpdateTimer = 6, kLayoutTimer = 7, kQuickTimer = 8, kSyncTimer = 9;
 static int g_sel, g_scroll;
 static UINT g_dpi;
-static HFONT g_barFont, g_rowFont, g_subFont, g_smallFont;
+static HFONT g_barFont, g_rowFont, g_subFont, g_smallFont, g_boldFont, g_codeFont;
 static HBRUSH g_bgBrush, g_selBrush, g_keyBrush;
 static HPEN g_divPen, g_keyPen, g_borderPen;
 static bool g_drawBorder;
@@ -716,12 +718,16 @@ static void layout() {
 static void applyDpi(UINT dpi) {
     if (dpi == g_dpi) return;
     g_dpi = dpi;
-    for (HFONT f : {g_barFont, g_rowFont, g_subFont, g_smallFont})
+    for (HFONT f : {g_barFont, g_rowFont, g_subFont, g_smallFont, g_boldFont, g_codeFont})
         if (f) DeleteObject(f);
     g_barFont = theme::font(S(19), true);
     g_rowFont = theme::font(S(16));
     g_subFont = theme::font(S(14));
     g_smallFont = theme::font(S(12));
+    g_boldFont = CreateFontW(-S(16), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
+                             theme::uiFace());
+    g_codeFont = CreateFontW(-S(14), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
+                             L"Consolas");
     SendMessageW(g_edit, WM_SETFONT, (WPARAM)g_barFont, FALSE);
     HDC dc = GetDC(g_edit);
     HGDIOBJ old = SelectObject(dc, g_barFont);
@@ -2554,6 +2560,8 @@ static void extensionDescribe(const Row& row, RowView& view) {
     view.sub.clear();
     view.icon = nullptr;
     view.lead = nullptr;
+    view.runs = nullptr;
+    view.mdStyle = extensions::MarkdownLine::Style::Paragraph;
     if (row.kind != Row::Kind::Extension) return;
     if (row.index < 0) {
         view.title = row.argument;
@@ -2565,12 +2573,20 @@ static void extensionDescribe(const Row& row, RowView& view) {
     view.sub = item.subtitle;
     view.detail = item.detail;
     if (!item.iconText.empty()) view.lead = item.iconText.c_str();
+    if (!item.runs.empty()) {
+        view.runs = &item.runs;
+        view.mdStyle = item.mdStyle;
+    }
 }
 
 static void extensionActivate(const Row& row, bool) {
     if (row.kind != Row::Kind::Extension || row.index < 0 || row.index >= (int)g_ext.view.rows.size()) return;
     const extensions::RowItem& item = g_ext.view.rows[(size_t)row.index];
     if (item.header) return;
+    if (!item.linkUrl.empty()) {
+        ShellExecuteW(nullptr, L"open", item.linkUrl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
     const extensions::Action* action = extensions::primaryAction(item.actions);
     if (!action || action->handler.empty()) return;
     g_ext.host.send(extensions::requestAction(action->handler));
@@ -2959,6 +2975,8 @@ static void paint(HDC dc, const RECT& rc) {
             view.sub.clear();
             view.icon = nullptr;
             view.lead = nullptr;
+            view.runs = nullptr;
+            view.mdStyle = extensions::MarkdownLine::Style::Paragraph;
             g_screens.back()->describe(g_rows[(size_t)row], view);
             if (view.lead) {
                 SelectObject(dc, g_rowFont);
@@ -2987,8 +3005,29 @@ static void paint(HDC dc, const RECT& rc) {
             SelectObject(dc, g_rowFont);
             SetTextColor(dc, kText);
             if (view.sub.empty()) {
-                DrawTextW(dc, view.title.c_str(), (int)view.title.size(), &name,
-                          DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+                if (view.runs && !view.runs->empty()) {
+                    int x = name.left;
+                    for (const auto& run : *view.runs) {
+                        if (x >= name.right || run.text.empty()) continue;
+                        bool bold = run.bold || view.mdStyle == extensions::MarkdownLine::Style::Heading2 ||
+                                    view.mdStyle == extensions::MarkdownLine::Style::Heading3;
+                        HFONT font = view.mdStyle == extensions::MarkdownLine::Style::Heading1 ? g_barFont
+                                     : (run.code || view.mdStyle == extensions::MarkdownLine::Style::Code) ? g_codeFont
+                                     : bold ? g_boldFont : g_rowFont;
+                        SelectObject(dc, font);
+                        SetTextColor(dc, !run.url.empty() ? RGB(110, 170, 255) : kText);
+                        SIZE runSize{};
+                        GetTextExtentPoint32W(dc, run.text.c_str(), (int)run.text.size(), &runSize);
+                        RECT runRect{x, top, name.right, top + slot.height};
+                        DrawTextW(dc, run.text.c_str(), (int)run.text.size(), &runRect,
+                                  DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS);
+                        x += runSize.cx;
+                    }
+                    SelectObject(dc, g_rowFont);
+                } else {
+                    DrawTextW(dc, view.title.c_str(), (int)view.title.size(), &name,
+                              DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+                }
             } else {
                 SIZE ts{};
                 if (!view.title.empty())
@@ -4337,7 +4376,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (g_divPen) DeleteObject(g_divPen);
         if (g_keyPen) DeleteObject(g_keyPen);
         if (g_borderPen) DeleteObject(g_borderPen);
-        for (HFONT f : {g_barFont, g_rowFont, g_subFont, g_smallFont})
+        for (HFONT f : {g_barFont, g_rowFont, g_subFont, g_smallFont, g_boldFont, g_codeFont})
             if (f) DeleteObject(f);
         trayIcon(NIM_DELETE);
         PostQuitMessage(0);

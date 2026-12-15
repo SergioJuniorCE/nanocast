@@ -5,7 +5,8 @@
   "commands": [
     { "name": "fetch", "title": "Fixture Fetch", "mode": "view" },
     { "name": "timers", "title": "Fixture Timers", "mode": "view" },
-    { "name": "prefs", "title": "Fixture Preferences", "mode": "view" }
+    { "name": "prefs", "title": "Fixture Preferences", "mode": "view" },
+    { "name": "detail", "title": "Fixture Detail", "mode": "view" }
   ],
   "preferences": [
     { "name": "saved", "type": "textfield", "default": "fallback" },
