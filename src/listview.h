@@ -46,4 +46,44 @@ inline int hitRow(int y, int rowHeight, int scroll, int count, int page) {
     return index < count ? index : -1;
 }
 
+// One painted list line: either a section header or a selectable row.
+struct Slot {
+    int row;
+    int top;
+    int height;
+    bool header;
+};
+
+// Lays out the visible slice with a section header before the first visible row
+// and before any row whose group differs from the row above it. Returns the
+// number of slots written (up to capacity) and sets height to the total height.
+template <typename SameGroup>
+inline int layoutSlots(int scroll, int count, int page, int rowHeight, int headerHeight, int startY,
+                       SameGroup sameGroup, Slot* out, int capacity, int& height) {
+    height = 0;
+    if (rowHeight <= 0 || headerHeight < 0) return 0;
+    int y = startY, written = 0;
+    int visible = visibleCount(count, page);
+    for (int i = 0; i < visible && scroll + i < count; ++i) {
+        int row = scroll + i;
+        if (i == 0 || !sameGroup(row - 1, row)) {
+            if (out && written < capacity) out[written] = {row, y, headerHeight, true};
+            if (written < capacity) ++written;
+            y += headerHeight;
+        }
+        if (out && written < capacity) out[written] = {row, y, rowHeight, false};
+        if (written < capacity) ++written;
+        y += rowHeight;
+    }
+    height = y - startY;
+    return written;
+}
+
+// Maps a y offset to its row through a laid-out slot list; headers and gaps give -1.
+inline int hitSlot(const Slot* slots, int slotCount, int y) {
+    for (int i = 0; i < slotCount; ++i)
+        if (!slots[i].header && y >= slots[i].top && y < slots[i].top + slots[i].height) return slots[i].row;
+    return -1;
+}
+
 }  // namespace listview
