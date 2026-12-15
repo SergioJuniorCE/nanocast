@@ -860,6 +860,7 @@ inline RenderView mapTree(const raycastimport::Json& tree, const std::wstring& e
             field.type = kindName;
             field.id = nodeText(nodeProp(node, "id"));
             field.title = nodeText(nodeProp(node, "title"));
+            if (field.title.empty()) field.title = nodeText(nodeProp(node, "label"));
             if (field.id.empty()) field.id = field.title;
             if (field.title.empty()) field.title = field.id;
             field.placeholder = nodeText(nodeProp(node, "placeholder"));
