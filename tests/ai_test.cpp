@@ -57,6 +57,99 @@ static void testRequestBodies() {
     assert(requestBody(Provider::OpenAICompatible, blank).find("\"content\":\"real\"") != std::string::npos);
 }
 
+static void testToolRequestBodies() {
+    Tool echo{L"echo", L"Echo text", R"({"type":"object","properties":{"text":{"type":"string"}}})"};
+    Tool bare{L"bare", L"", "not json"};
+    Request openai;
+    openai.model = L"gpt-4o-mini";
+    openai.tools = {echo, bare};
+    openai.messages = {
+        Message{L"user", L"Use echo"},
+        Message{L"assistant", L"Checking", {ToolCall{L"call_1", L"echo", R"({"text":"hi"})"}}, L"", false},
+        Message{L"tool", L"echo: hi", {}, L"call_1", false},
+        Message{L"tool", L"boom", {}, L"call_2", true},
+        Message{L"assistant", L"", {ToolCall{L"call_3", L"bare", "{}"}}, L"", false},
+    };
+    std::string body = requestBody(Provider::OpenAICompatible, openai);
+    auto parsed = backup::parseJson(body);
+    assert(parsed && parsed->kind == backup::Json::Kind::Object);
+    const auto* tools = parsed->get("tools");
+    assert(tools && tools->kind == backup::Json::Kind::Array && tools->array.size() == 2);
+    const auto* fn0 = tools->array[0].get("function");
+    assert(tools->array[0].get("type")->str() && *tools->array[0].get("type")->str() == "function");
+    assert(fn0 && fn0->get("name")->str() && *fn0->get("name")->str() == "echo");
+    assert(fn0->get("description")->str() && *fn0->get("description")->str() == "Echo text");
+    assert(fn0->get("parameters")->get("properties") != nullptr);
+    const auto* fn1 = tools->array[1].get("function");
+    assert(fn1 && fn1->get("description") == nullptr);
+    assert(fn1->get("parameters") && fn1->get("parameters")->kind == backup::Json::Kind::Object &&
+           fn1->get("parameters")->object.size() == 1 &&
+           fn1->get("parameters")->get("type")->str() && *fn1->get("parameters")->get("type")->str() == "object");
+    const auto* msgs = parsed->get("messages");
+    assert(msgs && msgs->array.size() == 5);
+    const auto* assistant = msgs->array[1].get("tool_calls");
+    assert(assistant && assistant->array.size() == 1);
+    assert(*assistant->array[0].get("id")->str() == "call_1");
+    assert(*assistant->array[0].get("function")->get("name")->str() == "echo");
+    assert(*assistant->array[0].get("function")->get("arguments")->str() == R"({"text":"hi"})");
+    assert(msgs->array[2].get("role") && *msgs->array[2].get("role")->str() == "tool");
+    assert(*msgs->array[2].get("tool_call_id")->str() == "call_1");
+    assert(*msgs->array[2].get("content")->str() == "echo: hi");
+    assert(msgs->array[1].get("content") && *msgs->array[1].get("content")->str() == "Checking");
+    const auto& callOnly = msgs->array[4];
+    assert(callOnly.get("content") && callOnly.get("content")->kind == backup::Json::Kind::Null);
+    assert(callOnly.get("tool_calls") && callOnly.get("tool_calls")->array.size() == 1);
+
+    Request anthropic;
+    anthropic.model = L"claude-sonnet-4-5";
+    anthropic.tools = {echo, bare};
+    anthropic.messages = {
+        Message{L"user", L"Use echo"},
+        Message{L"assistant", L"Checking", {ToolCall{L"call_1", L"echo", R"({"text":"hi"})"}}, L"", false},
+        Message{L"tool", L"echo: hi", {}, L"call_1", false},
+        Message{L"tool", L"boom", {}, L"call_2", true},
+    };
+    std::string abody = requestBody(Provider::Anthropic, anthropic);
+    auto a = backup::parseJson(abody);
+    assert(a && a->kind == backup::Json::Kind::Object);
+    const auto* atools = a->get("tools");
+    assert(atools && atools->array.size() == 2);
+    assert(*atools->array[0].get("name")->str() == "echo");
+    assert(atools->array[0].get("input_schema")->get("properties") != nullptr);
+    assert(atools->array[1].get("input_schema")->get("type") != nullptr);
+    const auto* am = a->get("messages");
+    assert(am && am->array.size() == 3);
+    assert(*am->array[0].get("role")->str() == "user");
+    assert(*am->array[0].get("content")->str() == "Use echo");
+    assert(*am->array[1].get("role")->str() == "assistant");
+    const auto* blocks = am->array[1].get("content");
+    assert(blocks && blocks->kind == backup::Json::Kind::Array && blocks->array.size() == 2);
+    assert(*blocks->array[0].get("type")->str() == "text");
+    assert(*blocks->array[0].get("text")->str() == "Checking");
+    assert(*blocks->array[1].get("type")->str() == "tool_use");
+    assert(*blocks->array[1].get("id")->str() == "call_1");
+    assert(*blocks->array[1].get("name")->str() == "echo");
+    assert(*blocks->array[1].get("input")->get("text")->str() == "hi");
+    const auto* results = am->array[2].get("content");
+    assert(results && results->kind == backup::Json::Kind::Array && results->array.size() == 2);
+    assert(*results->array[0].get("type")->str() == "tool_result");
+    assert(*results->array[0].get("tool_use_id")->str() == "call_1");
+    assert(*results->array[0].get("content")->str() == "echo: hi");
+    assert(results->array[0].get("is_error") == nullptr);
+    assert(*results->array[1].get("tool_use_id")->str() == "call_2");
+    assert(results->array[1].get("is_error")->b());
+
+    // Invalid arguments fall back to an empty object, and no tools means no "tools" field.
+    Request fallback;
+    fallback.model = L"m";
+    fallback.messages = {
+        Message{L"assistant", L"", {ToolCall{L"c", L"t", "oops"}}, L"", false}};
+    auto fb = backup::parseJson(requestBody(Provider::Anthropic, fallback));
+    assert(fb && fb->get("messages")->array[0].get("content")->array[0].get("input")->kind ==
+                     backup::Json::Kind::Object);
+    assert(requestBody(Provider::Anthropic, fallback).find("\"tools\"") == std::string::npos);
+}
+
 static void testEndpoints() {
     assert(endpointUrl(Provider::OpenAICompatible, L"") == L"https://api.openai.com/v1/chat/completions");
     assert(endpointUrl(Provider::OpenAICompatible, L"https://api.openai.com/v1/") ==
@@ -207,6 +300,78 @@ static void testAnthropicDecoder() {
     assert(malformed.isTerminal() && err == L"The provider returned malformed streaming data.");
 }
 
+static void testToolDecoders() {
+    // OpenAI: arguments arrive in fragments across deltas, two calls indexed independently.
+    const std::string openaiFixture =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Checking \"}}]}\n\n"
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\","
+        "\"type\":\"function\",\"function\":{\"name\":\"echo\",\"arguments\":\"{\\\"te\"}}]}}]}\n\n"
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,"
+        "\"function\":{\"arguments\":\"xt\\\":\\\"hi\\\"}\"}}]}}]}\n\n"
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_2\","
+        "\"type\":\"function\",\"function\":{\"name\":\"fail\",\"arguments\":\"{\"}}]}}]}\n\n"
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,"
+        "\"function\":{\"arguments\":\"}\"}}]}}]}\n\n"
+        "data: [DONE]\n\n";
+    Decoder openai(Provider::OpenAICompatible);
+    std::vector<std::wstring> deltas;
+    std::wstring error;
+    for (size_t i = 0; i < openaiFixture.size(); i += 5) {
+        assert(openai.feed(openaiFixture.data() + i, (std::min)((size_t)5, openaiFixture.size() - i), deltas, error));
+    }
+    assert(error.empty() && openai.isTerminal());
+    assert(joinDeltas(deltas) == "Checking ");
+    auto calls = openai.toolCalls();
+    assert(calls.size() == 2);
+    assert(calls[0].id == L"call_1" && calls[0].name == L"echo" && calls[0].argumentsJson == R"({"text":"hi"})");
+    assert(calls[1].id == L"call_2" && calls[1].name == L"fail" && calls[1].argumentsJson == "{}");
+
+    // Anthropic: tool_use blocks start with id/name, then input_json_delta fragments fill the input.
+    const std::string anthropicFixture =
+        "event: content_block_start\n"
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
+        "event: content_block_delta\n"
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Let me \"}}\n\n"
+        "event: content_block_stop\n"
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+        "event: content_block_start\n"
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\","
+        "\"id\":\"toolu_1\",\"name\":\"echo\",\"input\":{}}}\n\n"
+        "event: content_block_delta\n"
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\","
+        "\"partial_json\":\"{\\\"text\\\":\"}}\n\n"
+        "event: content_block_delta\n"
+        "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\","
+        "\"partial_json\":\"\\\"hi\\\"}\"}}\n\n"
+        "event: content_block_stop\n"
+        "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n"
+        "event: content_block_start\n"
+        "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\","
+        "\"id\":\"toolu_2\",\"name\":\"bare\",\"input\":{}}}\n\n"
+        "event: content_block_delta\n"
+        "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\","
+        "\"partial_json\":\"{\"}}\n\n"
+        "event: content_block_delta\n"
+        "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\","
+        "\"partial_json\":\"}\"}}\n\n"
+        "event: message_stop\n"
+        "data: {\"type\":\"message_stop\"}\n\n";
+    Decoder anthropic(Provider::Anthropic);
+    std::vector<std::wstring> adeltas;
+    std::wstring aerror;
+    for (size_t i = 0; i < anthropicFixture.size(); i += 9) {
+        assert(anthropic.feed(anthropicFixture.data() + i, (std::min)((size_t)9, anthropicFixture.size() - i),
+                              adeltas, aerror));
+    }
+    assert(aerror.empty() && anthropic.isTerminal());
+    assert(joinDeltas(adeltas) == "Let me ");
+    auto acalls = anthropic.toolCalls();
+    assert(acalls.size() == 2);
+    assert(acalls[0].id == L"toolu_1" && acalls[0].name == L"echo" &&
+           acalls[0].argumentsJson == R"({"text":"hi"})");
+    assert(acalls[1].id == L"toolu_2" && acalls[1].name == L"bare" && acalls[1].argumentsJson == "{}");
+}
+
 static void testStatusDescription() {
     assert(statusDescription(401, L"", "{\"error\":{\"message\":\"bad key sk-1234567890\"}}", L"sk-1234567890") ==
            L"API key rejected - check it in Settings.\n\nbad key [redacted]");
@@ -259,11 +424,13 @@ static void testDpapiRoundTrip() {
 
 int main() {
     testRequestBodies();
+    testToolRequestBodies();
     testEndpoints();
     testSettings();
     testSSEParser();
     testOpenAIDecoder();
     testAnthropicDecoder();
+    testToolDecoders();
     testStatusDescription();
     testDpapiRoundTrip();
     std::printf("ai tests passed\n");
