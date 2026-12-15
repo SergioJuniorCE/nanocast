@@ -3239,6 +3239,27 @@ static std::wstring linkArgument() {
     return result;
 }
 
+static bool quitRequested() {
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    bool found = false;
+    for (int i = 1; argv && i < argc; ++i)
+        if (_wcsicmp(argv[i], L"--quit") == 0) {
+            found = true;
+            break;
+        }
+    if (argv) LocalFree(argv);
+    return found;
+}
+
+// Installer helper: ask the running instance to use its normal tray Quit path and wait for it to exit.
+static void quitRunningInstance() {
+    if (HWND target = FindWindowW(L"TinycastPalette", nullptr)) {
+        PostMessageW(target, WM_COMMAND, MAKEWPARAM(2, 0), 0);
+        for (int i = 0; i < 100 && IsWindow(target); ++i) Sleep(50);
+    }
+}
+
 // Hands a deeplink to the running instance. The first instance may still be creating its window.
 static void forwardLink(const std::wstring& url) {
     for (int attempt = 0; attempt < 40; ++attempt) {
@@ -4344,6 +4365,10 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
+    if (quitRequested()) {
+        quitRunningInstance();
+        return 0;
+    }
     HANDLE mutex = CreateMutexW(nullptr, TRUE, L"TinycastWin.SingleInstance");
     bool alreadyRunning = GetLastError() == ERROR_ALREADY_EXISTS;
     std::wstring link = linkArgument();
