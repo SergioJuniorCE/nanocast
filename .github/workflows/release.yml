@@ -18,6 +18,13 @@ jobs:
       - name: Build and test
         shell: cmd
         run: .\build.bat
+      # Optional Authenticode signing: set repository secrets SIGN_PFX_BASE64 and SIGN_PFX_PASSWORD.
+      - name: Sign executables
+        shell: pwsh
+        env:
+          SIGN_PFX_BASE64: ${{ secrets.SIGN_PFX_BASE64 }}
+          SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
+        run: ./installer/sign.ps1 -Files @('build/tinycast.exe', 'build/tinycast-ext.exe')
       - name: Package
         shell: pwsh
         run: |
@@ -27,6 +34,9 @@ jobs:
           "$hash  tinycast-$tag-x64.zip" | Set-Content -Encoding ascii "tinycast-$tag-x64.zip.sha256"
       - name: Build MSI
         shell: pwsh
+        env:
+          SIGN_PFX_BASE64: ${{ secrets.SIGN_PFX_BASE64 }}
+          SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
         run: |
           dotnet tool install --global wix --version 5.*
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -34,13 +44,14 @@ jobs:
           # shortcut: MSI ProductVersion is numeric only, so prerelease tag suffixes drop to the base triple.
           $version = ($tag -replace '^v', '') -replace '-.*$', ''
           ./installer/build-msi.ps1 -Version $version -OutputPath "tinycast-$tag-x64.msi"
+          ./installer/sign.ps1 "tinycast-$tag-x64.msi"
           $hash = (Get-FileHash -Algorithm SHA256 "tinycast-$tag-x64.msi").Hash.ToLowerInvariant()
           "$hash  tinycast-$tag-x64.msi" | Set-Content -Encoding ascii "tinycast-$tag-x64.msi.sha256"
       - name: Create release
         shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        # shortcut: no code signing, add Authenticode signing before distributing binaries widely.
+        # shortcut: artifacts are unsigned unless SIGN_PFX_BASE64 and SIGN_PFX_PASSWORD secrets are set.
         run: |
           $tag = $env:GITHUB_REF_NAME
           gh release create $tag "tinycast-$tag-x64.zip" "tinycast-$tag-x64.zip.sha256" "tinycast-$tag-x64.msi" "tinycast-$tag-x64.msi.sha256" --generate-notes
