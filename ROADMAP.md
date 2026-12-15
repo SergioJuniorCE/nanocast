@@ -45,7 +45,7 @@ column is the size of the Swift feature folder, as a rough guide to the work.
 | Notes | Floating RichEdit window with Markdown styled in place; `%APPDATA%\Tinycast\notes\*.md`; `msftedit.dll` loaded only while open; formatting bar, find bar (Ctrl+F), rename (Ctrl+Shift+R), drawn bullets and checkboxes |
 | Raycast import | `.rayconfig` (scrypt + AES-256-GCM via BCrypt): quicklinks, snippets, aliases, hotkeys, clipboard |
 | Backup / export | Upstream `.tinycast` format; current files copied to `backups\<timestamp>` before a restore |
-| Updates | Opt-in check of GitHub Releases, SHA-256 verified, swapped in on next launch |
+| Updates | Opt-in hands-off updates: check GitHub Releases (twice a day), SHA-256 verified, staged in the background, installed on quit (MSI) or next launch (portable) |
 | Menu search | UI Automation walk of the front app's menu bar |
 | Calendar | My Schedule and Join Next Meeting; Windows appointment store, Outlook COM fallback |
 | Dictionary | WordNet 3.1 (10.9 MB `dictionary.bin`, all single-word lemmas, plural and verb forms resolve to the lemma, generated at build), memory-mapped only while Define Word is open |
