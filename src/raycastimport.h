@@ -1656,13 +1656,7 @@ inline std::wstring mergeSnippets(const std::wstring& existing, const Parsed& pa
 inline void mergeClipboard(clip::History& history, const Parsed& parsed, double now, Summary& summary) {
     summary.clipboard.skipped += parsed.skippedClips;
     for (auto& c : parsed.clips) {
-        bool duplicate = false;
-        for (auto& e : history.entries)
-            if (e.kind == clip::Kind::Text && e.text == c.text) {
-                duplicate = true;
-                break;
-            }
-        if (duplicate || c.text.empty()) {
+        if (c.text.empty() || history.findText(c.text) >= 0) {
             summary.clipboard.skipped++;
             continue;
         }
@@ -1671,12 +1665,11 @@ inline void mergeClipboard(clip::History& history, const Parsed& parsed, double 
             summary.clipboard.skipped++;
             continue;
         }
-        for (auto& e : history.entries)
-            if (e.kind == clip::Kind::Text && e.text == c.text) {
-                e.copiedAt = at;
-                e.pinnedAt = c.pinned ? at : 0;
-                break;
-            }
+        int index = history.findText(c.text);
+        if (index >= 0) {
+            history.entries[(size_t)index].copiedAt = at;
+            history.entries[(size_t)index].pinnedAt = c.pinned ? at : 0;
+        }
         summary.clipboard.imported++;
     }
     summary.clipboardChanged = summary.clipboard.imported > 0;

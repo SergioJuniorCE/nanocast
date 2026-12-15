@@ -16,26 +16,34 @@
 
 namespace clip {
 
-// Bounds memory: at most 200 unpinned entries of 32K characters (about 12 MB worst case), 100 paths per file
-// entry and 50 image files on disk whose bytes are never resident.
-constexpr size_t kMaxEntries = 200, kMaxChars = 32768, kMaxFiles = 100;
+// Bounds memory: at most 200 unpinned entries, 100 paths per file entry and 50 image files. Long text and
+// image bytes live encrypted in clips/<hash>.bin; text keeps only its first kPreviewChars characters resident.
+constexpr size_t kMaxEntries = 200, kMaxChars = 32768, kMaxFiles = 100, kPreviewChars = 256;
 constexpr size_t kMaxImageBytes = 20u << 20, kMaxImages = 50;
 constexpr size_t kMaxStoredEntries = kMaxEntries * 4;
 
 enum class Kind : UINT8 { Text = 0, Image = 1, Files = 2 };
 
+inline std::wstring textHash(const std::wstring& text);
+inline bool writeTextBlob(const std::wstring& dir, const std::wstring& hash, const std::wstring& text);
+inline bool readTextBlob(const std::wstring& dir, const std::wstring& hash, UINT32 length, std::wstring& out);
+
 struct Entry {
     Kind kind = Kind::Text;
-    std::wstring text;                // Text: the copied text
+    std::wstring text;                // Text: full text when short; first kPreviewChars chars when onDisk
     std::vector<std::wstring> paths;  // Files: CF_HDROP paths
-    std::wstring hash;                // Image: key of the encrypted blob in clips/
+    std::wstring hash;                // Image / onDisk text: key of the encrypted blob in clips/
     int width = 0, height = 0;        // Image dimensions
     UINT32 bytes = 0;                 // Image: PNG size on disk
+    UINT32 length = 0;                // Text: full length in UTF-16 code units (0 for hand-built entries)
+    bool onDisk = false;              // Text: full text is in clips/<hash>.bin
     double copiedAt = 0;              // seconds since the Unix epoch
     double pinnedAt = 0;              // 0 when not pinned; pins sort first and outlive pruning and Clear
 
     bool isPinned() const { return pinnedAt != 0; }
 };
+
+inline size_t entryLength(const Entry& e) { return e.length ? e.length : e.text.size(); }
 
 inline bool safeName(const std::wstring& name) {
     if (name.empty() || name.size() > 128) return false;
@@ -46,6 +54,7 @@ inline bool safeName(const std::wstring& name) {
     return true;
 }
 
+// Blob file name shared by image PNGs and long text.
 inline std::wstring imagePath(const std::wstring& dir, const std::wstring& hash) {
     return dir + L"\\" + hash + L".bin";
 }
@@ -59,7 +68,7 @@ inline bool samePaths(const std::vector<std::wstring>& a, const std::vector<std:
 
 struct History {
     std::vector<Entry> entries;  // storage order: newest first for unpinned; pinned entries keep their place
-    std::wstring dir;            // clips/ directory; empty keeps image operations in memory only
+    std::wstring dir;            // clips/ directory; empty keeps blob operations in memory only
 
     size_t unpinnedCount() const {
         size_t n = 0;
@@ -69,13 +78,49 @@ struct History {
     }
     bool hasUnpinned() const { return unpinnedCount() != 0; }
 
-    void removeImageBlob(const std::wstring& hash) {
+    void removeBlob(const std::wstring& hash) {
         if (!dir.empty()) DeleteFileW(imagePath(dir, hash).c_str());
     }
 
     void eraseAt(size_t i) {
-        if (entries[i].kind == Kind::Image) removeImageBlob(entries[i].hash);
+        if (entries[i].kind == Kind::Image || (entries[i].kind == Kind::Text && entries[i].onDisk))
+            removeBlob(entries[i].hash);
         entries.erase(entries.begin() + i);
+    }
+
+    int findText(const std::wstring& text) const {
+        std::wstring hash = textHash(text);
+        for (size_t i = 0; i < entries.size(); ++i) {
+            const Entry& e = entries[i];
+            if (e.kind != Kind::Text) continue;
+            std::wstring eh = e.hash;
+            if (eh.empty() && !e.onDisk) eh = textHash(e.text);
+            if (eh == hash && entryLength(e) == text.size()) return (int)i;
+        }
+        return -1;
+    }
+
+    bool loadText(const Entry& e, std::wstring& out) const {
+        if (e.kind != Kind::Text) return false;
+        if (!e.onDisk) {
+            out = e.text;
+            return true;
+        }
+        return readTextBlob(dir, e.hash, e.length, out);
+    }
+
+    // Moves a long inline text to its encrypted blob (when dir is set) and shrinks text to the preview.
+    bool externalizeText(Entry& e) {
+        if (e.kind != Kind::Text || e.onDisk) return true;
+        if (e.length == 0) e.length = (UINT32)e.text.size();
+        if (e.hash.empty()) e.hash = textHash(e.text);
+        if (e.text.size() <= kPreviewChars || dir.empty()) return true;
+        if (!writeTextBlob(dir, e.hash, e.text)) return false;
+        std::wstring full = std::move(e.text);
+        std::wstring previewText(full.data(), kPreviewChars);
+        e.text.swap(previewText);
+        e.onDisk = true;
+        return true;
     }
 
     // Pinned entries are never evicted by the 200-entry cap.
@@ -91,12 +136,15 @@ struct History {
     // False when the text is not worth keeping: blank, or too long to hold.
     bool add(const std::wstring& text, double now) {
         if (text.size() > kMaxChars || text.find_first_not_of(L" \t\r\n") == std::wstring::npos) return false;
-        for (size_t i = 0; i < entries.size(); ++i)
-            if (entries[i].kind == Kind::Text && entries[i].text == text) return promote(i, now), true;
+        int existing = findText(text);
+        if (existing >= 0) return promote((size_t)existing, now), true;
         Entry e;
         e.kind = Kind::Text;
         e.text = text;
+        e.hash = textHash(text);
+        e.length = (UINT32)text.size();
         e.copiedAt = now;
+        if (!externalizeText(e)) return false;
         entries.insert(entries.begin(), std::move(e));
         trim();
         return true;
@@ -174,8 +222,8 @@ struct History {
         for (auto& e : entries) {
             if (e.isPinned()) {
                 kept.push_back(std::move(e));
-            } else if (e.kind == Kind::Image) {
-                removeImageBlob(e.hash);
+            } else if (e.kind == Kind::Image || (e.kind == Kind::Text && e.onDisk)) {
+                removeBlob(e.hash);
             }
         }
         entries = std::move(kept);
@@ -213,6 +261,10 @@ inline std::wstring hashBytes(const void* data, size_t size) {
         out += hex[b & 15];
     }
     return out;
+}
+
+inline std::wstring textHash(const std::wstring& text) {
+    return hashBytes(text.data(), text.size() * sizeof(wchar_t));
 }
 
 inline bool protectData(const std::vector<BYTE>& plain, std::vector<BYTE>& out) {
@@ -270,11 +322,12 @@ inline bool readFileBytes(const std::wstring& path, size_t maxSize, std::vector<
     return ok;
 }
 
-// Each entry as its time, pin, kind and payload. "TCB2" distinguishes this from legacy text-only files.
+// Each entry as its time, pin, kind and payload. "TCB3" adds long-text blob metadata; "TCB2" and the legacy
+// text-only layout still load.
 inline std::vector<BYTE> serialize(const History& h) {
     std::vector<BYTE> out;
     auto put = [&](const void* p, size_t n) { out.insert(out.end(), (const BYTE*)p, (const BYTE*)p + n); };
-    static const BYTE magic[4] = {'T', 'C', 'B', '2'};
+    static const BYTE magic[4] = {'T', 'C', 'B', '3'};
     put(magic, sizeof magic);
     for (auto& e : h.entries) {
         UINT8 kind = (UINT8)e.kind;
@@ -283,8 +336,17 @@ inline std::vector<BYTE> serialize(const History& h) {
         put(&kind, sizeof kind);
         if (e.kind == Kind::Text) {
             UINT32 n = (UINT32)e.text.size();
+            UINT32 len = e.length ? e.length : n;
+            UINT8 onDisk = e.onDisk ? 1 : 0;
+            std::wstring hash = e.hash;
+            if (hash.empty() && !e.onDisk) hash = textHash(e.text);
+            UINT32 hl = (UINT32)hash.size();
             put(&n, sizeof n);
             put(e.text.data(), n * sizeof(wchar_t));
+            put(&len, sizeof len);
+            put(&onDisk, sizeof onDisk);
+            put(&hl, sizeof hl);
+            put(hash.data(), hl * sizeof(wchar_t));
         } else if (e.kind == Kind::Files) {
             UINT32 count = (UINT32)e.paths.size();
             put(&count, sizeof count);
@@ -306,18 +368,20 @@ inline std::vector<BYTE> serialize(const History& h) {
     return out;
 }
 
-// Parses "TCB2"; falls back to the legacy text-only layout so old clipboard.bin files still load.
+// Parses "TCB3" and "TCB2"; falls back to the legacy text-only layout so old clipboard.bin files still load.
 inline History deserialize(const BYTE* p, size_t size) {
     History h;
-    static const BYTE magic[4] = {'T', 'C', 'B', '2'};
+    static const BYTE magic3[4] = {'T', 'C', 'B', '3'};
+    static const BYTE magic2[4] = {'T', 'C', 'B', '2'};
     auto get = [&](size_t& at, void* dst, size_t n) {
         if (at > size || n > size - at) return false;
         memcpy(dst, p + at, n);
         at += n;
         return true;
     };
-    if (size >= sizeof magic && memcmp(p, magic, sizeof magic) == 0) {
-        size_t at = sizeof magic;
+    bool current = size >= sizeof magic3 && memcmp(p, magic3, sizeof magic3) == 0;
+    if (current || (size >= sizeof magic2 && memcmp(p, magic2, sizeof magic2) == 0)) {
+        size_t at = 4;
         while (at < size && h.entries.size() < kMaxStoredEntries) {
             Entry e;
             UINT8 kind;
@@ -330,6 +394,29 @@ inline History deserialize(const BYTE* p, size_t size) {
                 if (!get(at, &n, sizeof n) || n > kMaxChars || at > size || (size - at) / sizeof(wchar_t) < n) break;
                 e.text.assign((const wchar_t*)(p + at), n);
                 at += (size_t)n * sizeof(wchar_t);
+                if (current) {
+                    UINT32 len, hl;
+                    UINT8 onDisk;
+                    if (!get(at, &len, sizeof len) || !get(at, &onDisk, sizeof onDisk) || onDisk > 1 ||
+                        !get(at, &hl, sizeof hl) || hl > 128 || at > size || (size - at) / sizeof(wchar_t) < hl)
+                        break;
+                    if (hl) {
+                        e.hash.assign((const wchar_t*)(p + at), hl);
+                        at += (size_t)hl * sizeof(wchar_t);
+                    }
+                    e.length = len;
+                    e.onDisk = onDisk != 0;
+                    if (e.onDisk) {
+                        if (n > kPreviewChars || len <= kPreviewChars || len > kMaxChars || !safeName(e.hash))
+                            break;
+                    } else {
+                        if (len != n) break;
+                        if (e.hash.empty()) e.hash = textHash(e.text);
+                    }
+                } else {
+                    e.length = n;
+                    e.hash = textHash(e.text);
+                }
             } else if (e.kind == Kind::Files) {
                 UINT32 count;
                 if (!get(at, &count, sizeof count) || count > kMaxFiles) break;
@@ -373,6 +460,8 @@ inline History deserialize(const BYTE* p, size_t size) {
         if (n > kMaxChars || size - at < n * sizeof(wchar_t)) break;
         e.text.assign((const wchar_t*)(p + at), n);
         at += n * sizeof(wchar_t);
+        e.length = n;
+        e.hash = textHash(e.text);
         h.entries.push_back(std::move(e));
     }
     return h;
@@ -386,13 +475,16 @@ inline bool save(const History& h, const std::wstring& path) {
     return ok && writeBytesAtomic(path, enc.data(), enc.size());
 }
 
-inline History load(const std::wstring& path) {
+inline History load(const std::wstring& path, const std::wstring& dir = L"") {
     std::vector<BYTE> data;
     if (!readFileBytes(path, (64u << 20) - 1, data)) return {};
     std::vector<BYTE> plain;
     if (!unprotectData(data.data(), data.size(), plain)) return {};
     History h = deserialize(plain.data(), plain.size());
     SecureZeroMemory(plain.data(), plain.size());
+    h.dir = dir;
+    for (auto& e : h.entries)
+        if (e.kind == Kind::Text) h.externalizeText(e);  // old inline long text moves to a blob on load
     return h;
 }
 
@@ -420,6 +512,25 @@ inline bool readImage(const std::wstring& dir, const std::wstring& hash, std::ve
 inline bool deleteImage(const std::wstring& dir, const std::wstring& hash) {
     if (dir.empty() || !safeName(hash)) return false;
     return DeleteFileW(imagePath(dir, hash).c_str()) != 0;
+}
+
+// Long clipboard text uses the same encrypted clips/<hash>.bin blobs as images, keyed by textHash.
+inline bool writeTextBlob(const std::wstring& dir, const std::wstring& hash, const std::wstring& text) {
+    if (text.empty() || text.size() > kMaxChars) return false;
+    std::vector<BYTE> bytes(text.size() * sizeof(wchar_t));
+    memcpy(bytes.data(), text.data(), bytes.size());
+    bool ok = writeImage(dir, hash, bytes);
+    SecureZeroMemory(bytes.data(), bytes.size());
+    return ok;
+}
+
+inline bool readTextBlob(const std::wstring& dir, const std::wstring& hash, UINT32 length, std::wstring& out) {
+    if (length == 0 || length > kMaxChars) return false;
+    std::vector<BYTE> bytes;
+    if (!readImage(dir, hash, bytes) || bytes.size() != (size_t)length * sizeof(wchar_t)) return false;
+    out.assign((const wchar_t*)bytes.data(), bytes.size() / sizeof(wchar_t));
+    SecureZeroMemory(bytes.data(), bytes.size());
+    return true;
 }
 
 namespace detail {
@@ -467,6 +578,7 @@ inline bool contains(const std::wstring& hay, const std::wstring& query) {
 
 inline bool matches(const Entry& e, const std::wstring& query) {
     if (query.empty()) return true;
+    // shortcut: search sees the first 256 chars of long clips, index full blobs if users need to search deeper.
     if (e.kind == Kind::Text) return contains(e.text, query);
     if (e.kind == Kind::Files) {
         for (auto& p : e.paths)

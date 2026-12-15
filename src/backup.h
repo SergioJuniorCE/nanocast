@@ -1828,7 +1828,7 @@ inline void putObjectField(Json& obj, const char* key, Json value) { obj.object[
 
 struct ExportSummary {
     Manifest manifest;
-    int missingImages = 0;
+    int missingImages = 0, missingTexts = 0;
     int skippedHotkeys = 0;
 };
 
@@ -2060,7 +2060,7 @@ inline bool buildBundle(const Model& model, const std::string& appVersion, doubl
     {
         std::string lines;
         int written = 0;
-        int missing = 0;
+        int missing = 0, missingText = 0;
         auto writeItem = [&](const Json& item) {
             lines += dumpJson(item, false);
             lines += '\n';
@@ -2075,9 +2075,14 @@ inline bool buildBundle(const Model& model, const std::string& appVersion, doubl
                 return o;
             };
             if (e.kind == clip::Kind::Text) {
+                std::wstring text;
+                if (!model.clips.loadText(e, text)) {
+                    ++missingText;
+                    continue;
+                }
                 Json o = base();
                 o.object["kind"] = Json::stringValue("text");
-                o.object["text"] = wideJson(e.text);
+                o.object["text"] = wideJson(text);
                 writeItem(o);
             } else if (e.kind == clip::Kind::Files) {
                 for (auto& path : e.paths) {
@@ -2104,6 +2109,7 @@ inline bool buildBundle(const Model& model, const std::string& appVersion, doubl
         bundle["clipboard/items.jsonl"] = BundleFile{std::move(lines), 0};
         counts["clipboard"] = written;
         summary.missingImages = missing;
+        summary.missingTexts = missingText;
     }
 
     // learning/{ranking,emoji,calculator}.json
@@ -2638,9 +2644,9 @@ inline bool parseBundle(const Bundle& bundle, ModelPatch& patch, ImportSummary& 
 // ---- Applying a patch to a model (merge semantics matching upstream) ----
 
 inline bool clipDuplicate(const clip::History& history, const clip::Entry& incoming) {
+    if (incoming.kind == clip::Kind::Text) return history.findText(incoming.text) >= 0;
     for (auto& e : history.entries) {
         if (e.kind != incoming.kind) continue;
-        if (incoming.kind == clip::Kind::Text && e.text == incoming.text) return true;
         if (incoming.kind == clip::Kind::Image && e.hash == incoming.hash) return true;
         if (incoming.kind == clip::Kind::Files && clip::samePaths(e.paths, incoming.paths)) return true;
     }
@@ -3096,7 +3102,7 @@ inline bool gatherFromDisk(const std::wstring& dataDir, double now, bool include
     if (GetFileAttributesW(rankingPath.c_str()) != INVALID_FILE_ATTRIBUTES)
         model.ranking = ranking::load(rankingPath, now);
     if (GetFileAttributesW(clipsPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        model.clips = clip::load(clipsPath);
+        model.clips = clip::load(clipsPath, clipsDir);
         model.clips.dir = clipsDir;
         if (includeImages) {
             for (auto& entry : model.clips.entries) {
@@ -3248,9 +3254,10 @@ inline bool applyRestoreDisk(const std::wstring& dataDir, const PreparedRestore&
     summary = prepared.summary;
     applyPatch(current, prepared.patch, summary, now);
 
-    // Images are new files; write them first so a failure leaves the old history intact.
+    // Images and long text are new blobs; write them first so a failure leaves the old history intact.
     if (!prepared.patch.clips.empty()) {
         ensureDirectory(clipsDir);
+        current.clips.dir = clipsDir;
         for (auto& imp : prepared.patch.clips) {
             if (imp.entry.kind == clip::Kind::Image && !imp.png.empty())
                 if (!clip::writeImage(clipsDir, imp.entry.hash, imp.png)) {
@@ -3258,6 +3265,11 @@ inline bool applyRestoreDisk(const std::wstring& dataDir, const PreparedRestore&
                     return false;
                 }
         }
+        for (auto& entry : current.clips.entries)
+            if (entry.kind == clip::Kind::Text && !current.clips.externalizeText(entry)) {
+                error = L"Couldn't write the restored clipboard history.";
+                return false;
+            }
         if (!clip::save(current.clips, clipsPath)) {
             error = L"Couldn't save the restored clipboard history.";
             return false;
@@ -3343,6 +3355,8 @@ inline std::wstring exportSummaryText(const ExportSummary& s) {
     out += L"Launcher Learning: " + std::to_wstring(s.manifest.count("learning")) + L" records\n";
     if (s.missingImages > 0)
         out += L"\n" + std::to_wstring(s.missingImages) + L" clipboard images were unavailable and skipped.";
+    if (s.missingTexts > 0)
+        out += L"\n" + std::to_wstring(s.missingTexts) + L" clipboard text clips were unavailable and skipped.";
     if (s.skippedHotkeys > 0)
         out += L"\n" + std::to_wstring(s.skippedHotkeys) + L" shortcuts couldn't be converted and were skipped.";
     return out;
@@ -3383,7 +3397,7 @@ inline std::wstring restoreSummaryText(const ImportSummary& s) {
     if (s.duplicateHotkeys > 0) addLine(L"Skipped " + std::to_wstring(s.duplicateHotkeys) + L" duplicate shortcuts.");
     if (s.missingImages > 0)
         addLine(std::to_wstring(s.missingImages) + L" clipboard images were missing from the backup.");
-    if (s.skippedClips > 0) addLine(L"Skipped " + std::to_wstring(s.skippedClips) + L" unreadable or missing file clips.");
+    if (s.skippedClips > 0) addLine(L"Skipped " + std::to_wstring(s.skippedClips) + L" unreadable or missing clips.");
     if (out.empty()) out = L"Nothing to import from this file.";
     return out;
 }

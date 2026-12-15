@@ -320,13 +320,7 @@ inline Outcome run(const std::wstring& settingsPath, const std::wstring& snippet
         if (c.text.empty() || c.text.size() > clip::kMaxChars ||
             c.text.find_first_not_of(L" \t\r\n") == std::wstring::npos)
             continue;
-        bool duplicate = false;
-        for (auto& e : history.entries)
-            if (e.kind == clip::Kind::Text && e.text == c.text) {
-                duplicate = true;
-                break;
-            }
-        if (!duplicate) {
+        if (history.findText(c.text) < 0) {
             clipWillChange = true;
             break;
         }

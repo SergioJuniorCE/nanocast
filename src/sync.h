@@ -281,6 +281,12 @@ inline std::wstring quicklinkKey(const std::wstring& name) { return L"quicklink:
 inline std::wstring snippetKey(const std::wstring& name) { return L"snippet:" + fold(name); }
 inline std::wstring noteKey(const std::wstring& name) { return L"note:" + fold(name); }
 
+inline std::wstring clipKeyMaterial(const std::wstring& material) {
+    std::string bytes = backup::utf8(material);
+    return L"clip:" + clip::hashBytes(bytes.data(), bytes.size());
+}
+
+// Incoming entries from a parsed bundle carry their full text inline.
 inline std::wstring clipKey(const clip::Entry& e) {
     std::wstring material;
     if (e.kind == clip::Kind::Text) {
@@ -294,8 +300,16 @@ inline std::wstring clipKey(const clip::Entry& e) {
     } else {
         material = L"image\n" + e.hash;
     }
-    std::string bytes = backup::utf8(material);
-    return L"clip:" + clip::hashBytes(bytes.data(), bytes.size());
+    return clipKeyMaterial(material);
+}
+
+inline std::wstring clipKey(const clip::History& h, const clip::Entry& e) {
+    if (e.kind == clip::Kind::Text) {
+        std::wstring text;
+        if (!h.loadText(e, text)) return {};
+        return clipKeyMaterial(L"text\n" + text);
+    }
+    return clipKey(e);
 }
 
 inline std::map<std::wstring, double> itemTimes(const backup::Model& local, const std::wstring& dataDir) {
@@ -312,7 +326,7 @@ inline std::map<std::wstring, double> itemTimes(const backup::Model& local, cons
     for (auto& note : local.notes)
         times[noteKey(note.name)] = note.mtime > 0 ? (double)note.mtime : settingsTime;
     for (auto& entry : local.clips.entries)
-        if (entry.isPinned()) times[clipKey(entry)] = entry.pinnedAt;
+        if (entry.isPinned()) times[clipKey(local.clips, entry)] = entry.pinnedAt;
     return times;
 }
 
@@ -721,7 +735,7 @@ inline void planMerge(const backup::Model& local, const backup::PreparedRestore&
     {
         for (auto& entry : local.clips.entries) {
             if (!entry.isPinned()) continue;
-            std::wstring key = clipKey(entry);
+            std::wstring key = clipKey(local.clips, entry);
             if (localDeleted(key, entry.pinnedAt)) {
                 plan.deleteClipKeys.push_back(key);
                 ++plan.changes;
@@ -735,7 +749,7 @@ inline void planMerge(const backup::Model& local, const backup::PreparedRestore&
             if (!incomingAllowed(key, imp.entry.pinnedAt)) continue;
             bool localNewer = false;
             for (auto& e : local.clips.entries) {
-                if (!e.isPinned() || clipKey(e) != key) continue;
+                if (!e.isPinned() || clipKey(local.clips, e) != key) continue;
                 if (!peerWins(imp.entry.pinnedAt, peerId, e.pinnedAt, localId)) localNewer = true;
                 break;
             }
@@ -865,12 +879,12 @@ inline bool applyClipChanges(const std::wstring& dataDir, const MergePlan& plan,
     std::wstring clipsPath = dataDir + L"\\clipboard.bin";
     std::wstring clipsDir = dataDir + L"\\clips";
     clip::History history;
-    if (GetFileAttributesW(clipsPath.c_str()) != INVALID_FILE_ATTRIBUTES) history = clip::load(clipsPath);
+    if (GetFileAttributesW(clipsPath.c_str()) != INVALID_FILE_ATTRIBUTES) history = clip::load(clipsPath, clipsDir);
     history.dir = clipsDir;
     if (!plan.deleteClipKeys.empty()) {
         std::set<std::wstring> drop(plan.deleteClipKeys.begin(), plan.deleteClipKeys.end());
         for (size_t i = history.entries.size(); i-- > 0;)
-            if (drop.count(clipKey(history.entries[i]))) history.eraseAt(i);
+            if (drop.count(clipKey(history, history.entries[i]))) history.eraseAt(i);
     }
     for (auto& imp : plan.upsertClips) {
         if (imp.entry.kind == clip::Kind::Image && !imp.png.empty())
@@ -881,7 +895,7 @@ inline bool applyClipChanges(const std::wstring& dataDir, const MergePlan& plan,
         std::wstring key = clipKey(imp.entry);
         bool found = false;
         for (auto& e : history.entries) {
-            if (clipKey(e) != key) continue;
+            if (clipKey(history, e) != key) continue;
             e.pinnedAt = imp.entry.pinnedAt;
             if (e.kind == clip::Kind::Image) {
                 e.width = imp.entry.width;
@@ -891,7 +905,14 @@ inline bool applyClipChanges(const std::wstring& dataDir, const MergePlan& plan,
             found = true;
             break;
         }
-        if (!found) history.entries.insert(history.entries.begin(), imp.entry);
+        if (!found) {
+            clip::Entry entry = imp.entry;
+            if (!history.externalizeText(entry)) {
+                error = L"Couldn't write synced clipboard text.";
+                return false;
+            }
+            history.entries.insert(history.entries.begin(), std::move(entry));
+        }
     }
     if (!clip::save(history, clipsPath)) {
         error = L"Couldn't save synced clipboard pins.";
