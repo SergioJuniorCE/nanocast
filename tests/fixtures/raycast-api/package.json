@@ -4,6 +4,12 @@
   "description": "Tiny hand-written CommonJS fixture for the extension host tests.",
   "commands": [
     { "name": "fetch", "title": "Fixture Fetch", "mode": "view" },
-    { "name": "timers", "title": "Fixture Timers", "mode": "view" }
+    { "name": "timers", "title": "Fixture Timers", "mode": "view" },
+    { "name": "prefs", "title": "Fixture Preferences", "mode": "view" }
+  ],
+  "preferences": [
+    { "name": "saved", "type": "textfield", "default": "fallback" },
+    { "name": "enabled", "type": "checkbox", "default": false },
+    { "name": "mode", "type": "dropdown", "default": "a" }
   ]
 }

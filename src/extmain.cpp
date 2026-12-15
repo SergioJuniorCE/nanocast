@@ -355,27 +355,73 @@ static void pump(JSContext* ctx, JSRuntime* rt) {
     }
 }
 
+static std::string preferenceOverrideJson(const extensions::Preference& preference, const raycastimport::Json& value) {
+    using raycastimport::Json;
+    const Json* chosen = &value;
+    if (value.type == Json::Type::Object) {
+        if (const auto* windows = value.get("windows")) chosen = windows;
+        else if (const auto* macos = value.get("macOS")) chosen = macos;
+    }
+    if (preference.type == "checkbox") {
+        bool on = false;
+        if (chosen->type == Json::Type::Bool) on = chosen->boolean;
+        else if (chosen->type == Json::Type::Number) on = chosen->number != "0" && !chosen->number.empty();
+        else if (chosen->type == Json::Type::String) {
+            std::string lower = chosen->string;
+            for (auto& c : lower) c = (char)tolower((unsigned char)c);
+            on = lower == "1" || lower == "true" || lower == "on" || lower == "yes";
+        }
+        return on ? "true" : "false";
+    }
+    std::string text;
+    switch (chosen->type) {
+    case Json::Type::String: text = chosen->string; break;
+    case Json::Type::Number: text = chosen->number; break;
+    case Json::Type::Bool: text = chosen->boolean ? "true" : "false"; break;
+    default: break;
+    }
+    return extensions::jsonQuote(text);
+}
+
 static std::string preferredJson(const std::vector<extensions::Preference>& extensionPrefs,
-                                 const std::vector<extensions::Preference>& commandPrefs) {
-    std::vector<std::pair<std::string, std::string>> values;
+                                 const std::vector<extensions::Preference>& commandPrefs,
+                                 const std::wstring& supportDir) {
+    struct Entry {
+        const extensions::Preference* preference;
+        std::string json;
+    };
+    std::vector<Entry> values;
     auto set = [&](const extensions::Preference& preference) {
         std::string json = extensions::jsonStringify(*extensions::effectivePreferenceDefault(preference));
         for (auto& entry : values) {
-            if (entry.first == preference.name) {
-                entry.second = json;
+            if (entry.preference->name == preference.name) {
+                entry.preference = &preference;
+                entry.json = json;
                 return;
             }
         }
-        values.push_back({preference.name, json});
+        values.push_back({&preference, json});
     };
     for (const auto& preference : extensionPrefs) set(preference);
     for (const auto& preference : commandPrefs) set(preference);
+
+    std::string stored;
+    raycastimport::Json overrides;
+    if (!supportDir.empty() && extensions::readTextFileUtf8(supportDir + L"\\preferences.json", stored) &&
+        raycastimport::parseJson((const BYTE*)stored.data(), stored.size(), overrides) &&
+        overrides.type == raycastimport::Json::Type::Object) {
+        for (auto& entry : values) {
+            if (const auto* value = overrides.get(entry.preference->name.c_str()))
+                entry.json = preferenceOverrideJson(*entry.preference, *value);
+        }
+    }
+
     std::string out = "{";
     for (size_t i = 0; i < values.size(); ++i) {
         if (i) out += ',';
-        out += extensions::jsonQuote(values[i].first);
+        out += extensions::jsonQuote(values[i].preference->name);
         out += ':';
-        out += values[i].second;
+        out += values[i].json;
     }
     out += '}';
     return out;
@@ -437,7 +483,7 @@ int wmain(int argc, wchar_t** argv) {
     environment += '}';
 
     std::string config = "{\"environment\":" + environment +
-                         ",\"preferences\":" + preferredJson(manifest->preferences, command->preferences) +
+                         ",\"preferences\":" + preferredJson(manifest->preferences, command->preferences, supportDir) +
                          ",\"launchProps\":{\"launchType\":\"userInitiated\",\"arguments\":{}},\"mode\":" +
                          extensions::jsonQuote(raycastimport::toUtf8(command->mode)) + "}";
 

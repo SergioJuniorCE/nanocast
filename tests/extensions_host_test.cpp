@@ -122,8 +122,19 @@ static std::wstring testSupportDir() {
     assert(n > 0 && n < MAX_PATH);
     std::wstring dir = std::wstring(temp, n) + L"tinycast-ext-test-" + std::to_wstring(GetCurrentProcessId());
     DeleteFileW((dir + L"\\storage.json").c_str());
+    DeleteFileW((dir + L"\\preferences.json").c_str());
     RemoveDirectoryW(dir.c_str());
     return dir;
+}
+
+static bool writeTextFile(const std::wstring& path, const std::string& text) {
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    bool ok = text.empty() || (WriteFile(file, text.data(), (DWORD)text.size(), &written, nullptr) &&
+                               written == text.size());
+    CloseHandle(file);
+    return ok;
 }
 
 static std::wstring quote(const std::wstring& value) { return L"\"" + value + L"\""; }
@@ -391,6 +402,39 @@ int main() {
         assert(lines[1] == L"log: timeout");
         assert(!sawCancelled);
         child.close();
+        RemoveDirectoryW(support.c_str());
+    }
+
+    // Stored preferences override defaults; LocalStorage persists across helper launches.
+    {
+        std::wstring support = testSupportDir();
+        CreateDirectoryW(support.c_str(), nullptr);
+        assert(writeTextFile(support + L"\\preferences.json",
+                             "{\"saved\":\"persisted\",\"enabled\":true,\"mode\":\"b\"}"));
+        auto run = [&](const wchar_t* expectCounter) {
+            Child child;
+            assert(child.start(commandForExt(L"tests\\fixtures\\raycast-api", L"prefs", support)));
+            Event event;
+            std::vector<std::wstring> lines;
+            for (int i = 0; i < 5; ++i) {
+                child.readEvent(event);
+                assert(event.type == Event::Type::Render);
+                RenderView view = mapTree(event.tree);
+                lines.clear();
+                for (const auto& row : view.rows) lines.push_back(row.title);
+                if (!lines.empty() && lines.back() == std::wstring(L"counter:") + expectCounter) break;
+            }
+            assert(lines.size() == 4);
+            assert(lines[0] == L"saved:persisted");
+            assert(lines[1] == L"enabled:true");
+            assert(lines[2] == L"mode:b");
+            assert(lines[3] == std::wstring(L"counter:") + expectCounter);
+            child.close();
+        };
+        run(L"1");
+        run(L"2");
+        DeleteFileW((support + L"\\storage.json").c_str());
+        DeleteFileW((support + L"\\preferences.json").c_str());
         RemoveDirectoryW(support.c_str());
     }
 
