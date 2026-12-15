@@ -1286,6 +1286,40 @@ inline std::vector<Summary> searchCached(const std::wstring& dir, SearchCache& c
     return out;
 }
 
+// ---- Find in note --------------------------------------------------------
+
+inline std::vector<Range> findMatches(const std::wstring& source, const std::wstring& query) {
+    std::vector<Range> out;
+    if (query.empty() || query.size() > source.size()) return out;
+    std::wstring foldedQuery;
+    foldedQuery.reserve(query.size());
+    for (wchar_t c : query) foldedQuery += (wchar_t)towlower(c);
+    std::wstring foldedSource;
+    foldedSource.reserve(source.size());
+    for (wchar_t c : source) foldedSource += (wchar_t)towlower(c);
+    size_t from = 0;
+    while (from + foldedQuery.size() <= foldedSource.size()) {
+        size_t at = foldedSource.find(foldedQuery, from);
+        if (at == std::wstring::npos) break;
+        out.push_back(rangeOf((int)at, (int)(at + foldedQuery.size())));
+        from = at + foldedQuery.size();
+    }
+    return out;
+}
+
+// Index of the first match starting at or after `from`; earlier matches are accepted when `backward`.
+inline int findNextIndex(const std::vector<Range>& matches, int from, bool backward) {
+    if (matches.empty()) return -1;
+    if (!backward) {
+        for (int i = 0; i < (int)matches.size(); ++i)
+            if (matches[i].location >= from) return i;
+        return 0;
+    }
+    for (int i = (int)matches.size() - 1; i >= 0; --i)
+        if (matches[i].location <= from) return i;
+    return (int)matches.size() - 1;
+}
+
 inline std::vector<SearchResult> search(const std::wstring& dir, const std::wstring& rawQuery, size_t limit = 200) {
     std::vector<SearchResult> results;
     Query query = makeQuery(rawQuery);

@@ -327,6 +327,25 @@ static void testSearch() {
     RemoveDirectoryW(root.c_str());
 }
 
+static void testFind() {
+    auto matches = findMatches(L"One two one ONE", L"one");
+    assert(matches.size() == 3);
+    assert(matches[0] == (Range{0, 3}));
+    assert(matches[1] == (Range{8, 3}));
+    assert(matches[2] == (Range{12, 3}));
+    assert(findMatches(L"aaa", L"aa").size() == 1);
+    assert(findMatches(L"anything", L"").empty());
+    assert(findMatches(L"", L"x").empty());
+    assert(findMatches(L"short", L"longer query").empty());
+    assert(findNextIndex(matches, 0, false) == 0);
+    assert(findNextIndex(matches, 3, false) == 1);
+    assert(findNextIndex(matches, 13, false) == 0);  // wraps
+    assert(findNextIndex(matches, 13, true) == 2);
+    assert(findNextIndex(matches, 2, true) == 0);
+    assert(findNextIndex(matches, -1, true) == 2);  // wraps
+    assert(findNextIndex({}, 0, false) == -1);
+}
+
 static void testReveal() {
     Markdown md = parse(L"# Head\nhello **bold**\n- item\n```\ncode\n```\n- [ ] task\n");
     auto none = revealedLines({0, 0}, md, false);
@@ -456,6 +475,7 @@ int main() {
     testNaming();
     testStorage();
     testSearch();
+    testFind();
     testReveal();
     testEditing();
     std::puts("notes_test: all passed");

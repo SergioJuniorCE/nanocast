@@ -38,17 +38,23 @@ inline constexpr int kFmtIds[kFmtCount] = {kFmtBold, kFmtItalic, kFmtHeading, kF
 inline constexpr const wchar_t* kFmtLabels[kFmtCount] = {L"B", L"I", L"H", L"List", L"Checklist",
                                                          L"Code", L"Link"};
 inline constexpr int kFmtWidths[kFmtCount] = {28, 28, 28, 46, 74, 50, 44};
+inline constexpr int kFindEdit = 108, kFindPrev = 109, kFindNext = 110, kFindClose = 111, kFindLabel = 112;
 
 struct State {
     HWND hwnd = nullptr, edit = nullptr;
     HWND fmt[kFmtCount]{};
+    HWND findEdit = nullptr, findPrev = nullptr, findNext = nullptr, findClose = nullptr, findLabel = nullptr;
     HMODULE richLib = nullptr;
-    HBRUSH bgBrush = nullptr;
+    HBRUSH bgBrush = nullptr, fieldBrush = nullptr;
     HFONT uiFont = nullptr;
     UINT dpi = 96;
     std::wstring id, source, styledSource;
     notes::Markdown md;
     std::vector<char> revealed;
+    std::wstring findQuery;
+    std::vector<notes::Range> findMatches;
+    int findIndex = -1;
+    bool findVisible = false;
     bool dirty = false, loading = false, styling = false, suppress = false, swallowChar = false;
 };
 
@@ -574,6 +580,107 @@ inline void runFormatCommand(int id) {
     }
 }
 
+// ---- Find bar ------------------------------------------------------------
+
+inline void layoutEdit();
+
+inline std::wstring controlText(HWND control) {
+    if (!control) return L"";
+    int n = GetWindowTextLengthW(control);
+    if (n <= 0) return L"";
+    std::wstring text((size_t)n + 1, L'\0');
+    int got = GetWindowTextW(control, text.data(), n + 1);
+    text.resize(got > 0 ? (size_t)got : 0);
+    return text;
+}
+
+inline void updateFindLabel() {
+    if (!g || !g->findLabel) return;
+    std::wstring label;
+    if (!g->findQuery.empty()) {
+        size_t total = g->findMatches.size();
+        if (total > 0 && g->findIndex >= 0 && g->findIndex < (int)total)
+            label = std::to_wstring(g->findIndex + 1) + L"/" + std::to_wstring(total);
+        else
+            label = L"0/" + std::to_wstring(total);
+    }
+    SetWindowTextW(g->findLabel, label.c_str());
+}
+
+inline void selectFindMatch() {
+    if (!g || g->findIndex < 0 || g->findIndex >= (int)g->findMatches.size()) return;
+    notes::Range r = g->findMatches[(size_t)g->findIndex];
+    selectRange(r.location, r.end());
+    SendMessageW(g->edit, EM_SCROLLCARET, 0, 0);
+    updateFindLabel();
+}
+
+inline void onFindChanged() {
+    if (!g || !g->findEdit) return;
+    g->findQuery = controlText(g->findEdit);
+    g->findMatches = notes::findMatches(g->source, g->findQuery);
+    if (g->findMatches.empty()) {
+        g->findIndex = -1;
+        updateFindLabel();
+        return;
+    }
+    g->findIndex = notes::findNextIndex(g->findMatches, currentSelection().location, false);
+    selectFindMatch();
+}
+
+inline void stepFind(bool backward) {
+    if (!g || !g->findEdit) return;
+    g->findQuery = controlText(g->findEdit);
+    g->findMatches = notes::findMatches(g->source, g->findQuery);
+    if (g->findMatches.empty()) {
+        g->findIndex = -1;
+        updateFindLabel();
+        return;
+    }
+    int count = (int)g->findMatches.size();
+    if (g->findIndex >= 0 && g->findIndex < count) {
+        g->findIndex = backward ? (g->findIndex + count - 1) % count : (g->findIndex + 1) % count;
+    } else {
+        g->findIndex = notes::findNextIndex(g->findMatches, currentSelection().location, backward);
+    }
+    selectFindMatch();
+}
+
+inline void openFind() {
+    if (!g || !g->findEdit) return;
+    if (!g->findVisible) {
+        g->findVisible = true;
+        ShowWindow(g->findEdit, SW_SHOW);
+        ShowWindow(g->findLabel, SW_SHOW);
+        ShowWindow(g->findPrev, SW_SHOW);
+        ShowWindow(g->findNext, SW_SHOW);
+        ShowWindow(g->findClose, SW_SHOW);
+        notes::Range sel = currentSelection();
+        if (sel.length > 0 && sel.length <= 100) {
+            std::wstring picked = g->source.substr((size_t)sel.location, (size_t)sel.length);
+            if (picked.find(L'\n') == std::wstring::npos) SetWindowTextW(g->findEdit, picked.c_str());
+        } else if (!g->findQuery.empty()) {
+            SetWindowTextW(g->findEdit, g->findQuery.c_str());
+        }
+        layoutEdit();
+    }
+    SetFocus(g->findEdit);
+    SendMessageW(g->findEdit, EM_SETSEL, 0, -1);
+    onFindChanged();
+}
+
+inline void closeFind() {
+    if (!g || !g->findVisible) return;
+    g->findVisible = false;
+    ShowWindow(g->findEdit, SW_HIDE);
+    ShowWindow(g->findLabel, SW_HIDE);
+    ShowWindow(g->findPrev, SW_HIDE);
+    ShowWindow(g->findNext, SW_HIDE);
+    ShowWindow(g->findClose, SW_HIDE);
+    SetFocus(g->edit);
+    layoutEdit();
+}
+
 inline void pastePlainText() {
     if (!g || !g->edit) return;
     std::wstring text;
@@ -607,6 +714,24 @@ inline void openNotesFolder() {
 
 inline void closeRequested();
 inline void newNote();
+
+inline LRESULT CALLBACK findProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
+    if (!g) return DefSubclassProc(h, m, w, l);
+    if (m == WM_KEYDOWN) {
+        bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        if (w == VK_RETURN || w == VK_F3) {
+            stepFind(shift);
+            return 0;
+        }
+        if (w == VK_ESCAPE) {
+            closeFind();
+            return 0;
+        }
+    } else if (m == WM_CHAR) {
+        if (w == VK_RETURN || w == VK_ESCAPE) return 0;
+    }
+    return DefSubclassProc(h, m, w, l);
+}
 
 inline LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
     if (!g) return DefSubclassProc(h, m, w, l);
@@ -655,6 +780,9 @@ inline LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
             switch (vk) {
             case 'N':
                 newNote();
+                return 0;
+            case 'F':
+                openFind();
                 return 0;
             case 'P':
                 if (g_searchHook) g_searchHook();
@@ -721,7 +849,12 @@ inline LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
             }
         }
         if (vk == VK_ESCAPE && !ctrl && !alt) {
-            closeRequested();
+            if (g->findVisible) closeFind();
+            else closeRequested();
+            return 0;
+        }
+        if (vk == VK_F3 && !ctrl && !alt && g->findVisible) {
+            stepFind(shift);
             return 0;
         }
         if (vk == VK_TAB && !ctrl && !alt) {
@@ -770,8 +903,24 @@ inline void layoutEdit() {
         if (g->fmt[i]) MoveWindow(g->fmt[i], x, my, S(kFmtWidths[i]), barH, TRUE);
         x += S(kFmtWidths[i]) + gap;
     }
-    int top = my + barH + S(8);
     int w = (std::max)(0, (int)(rc.right - rc.left) - mx * 2);
+    int top = my + barH + S(8);
+    if (g->findVisible) {
+        int findY = my + barH + gap;
+        int countW = S(46), prevW = S(44), nextW = S(44), closeW = S(28);
+        int editW = (std::max)(S(60), w - countW - prevW - nextW - closeW - gap * 4);
+        int fx = mx;
+        if (g->findEdit) MoveWindow(g->findEdit, fx, findY, editW, barH, TRUE);
+        fx += editW + gap;
+        if (g->findLabel) MoveWindow(g->findLabel, fx, findY, countW, barH, TRUE);
+        fx += countW + gap;
+        if (g->findPrev) MoveWindow(g->findPrev, fx, findY, prevW, barH, TRUE);
+        fx += prevW + gap;
+        if (g->findNext) MoveWindow(g->findNext, fx, findY, nextW, barH, TRUE);
+        fx += nextW + gap;
+        if (g->findClose) MoveWindow(g->findClose, fx, findY, closeW, barH, TRUE);
+        top = findY + barH + S(8);
+    }
     int h = (std::max)(0, (int)(rc.bottom - rc.top) - top - mb);
     MoveWindow(g->edit, mx, top, w, h, TRUE);
 }
@@ -832,10 +981,45 @@ inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         break;
     }
+    case WM_CTLCOLOREDIT: {
+        HDC dc = (HDC)w;
+        if (g) {
+            SetTextColor(dc, kText);
+            SetBkColor(dc, theme::kFieldBg);
+            if (g->fieldBrush) return (LRESULT)g->fieldBrush;
+        }
+        break;
+    }
+    case WM_CTLCOLORSTATIC: {
+        HDC dc = (HDC)w;
+        if (g) {
+            SetTextColor(dc, kSub);
+            SetBkColor(dc, kBg);
+            return (LRESULT)g->bgBrush;
+        }
+        break;
+    }
     case WM_COMMAND:
+        if (HIWORD(w) == EN_CHANGE && LOWORD(w) == kFindEdit && g) {
+            onFindChanged();
+            return 0;
+        }
         if (HIWORD(w) == BN_CLICKED) {
-            for (int id : kFmtIds)
-                if (LOWORD(w) == id) {
+            int id = LOWORD(w);
+            if (id == kFindPrev) {
+                stepFind(true);
+                return 0;
+            }
+            if (id == kFindNext) {
+                stepFind(false);
+                return 0;
+            }
+            if (id == kFindClose) {
+                closeFind();
+                return 0;
+            }
+            for (int fmtId : kFmtIds)
+                if (id == fmtId) {
                     runFormatCommand(id);
                     return 0;
                 }
@@ -868,6 +1052,7 @@ inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (state->edit && IsWindow(state->edit)) DestroyWindow(state->edit);
         if (state->richLib) FreeLibrary(state->richLib);
         if (state->bgBrush) DeleteObject(state->bgBrush);
+        if (state->fieldBrush) DeleteObject(state->fieldBrush);
         if (state->uiFont) DeleteObject(state->uiFont);
         delete state;
         return 0;
@@ -887,6 +1072,7 @@ inline bool ensureWindow() {
         return false;
     }
     state->bgBrush = CreateSolidBrush(kBg);
+    state->fieldBrush = CreateSolidBrush(theme::kFieldBg);
     HINSTANCE inst = GetModuleHandleW(nullptr);
     if (!g_classRegistered) {
         WNDCLASSEXW wc{sizeof wc};
@@ -948,6 +1134,20 @@ inline bool ensureWindow() {
                                         (HMENU)(INT_PTR)kFmtIds[i], inst, nullptr);
         if (state->fmt[i] && state->uiFont) SendMessageW(state->fmt[i], WM_SETFONT, (WPARAM)state->uiFont, FALSE);
     }
+    state->findEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                      WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0, 10, 10, state->hwnd,
+                                      (HMENU)(INT_PTR)kFindEdit, inst, nullptr);
+    state->findLabel = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_LEFT | SS_CENTERIMAGE, 0, 0, 10, 10,
+                                       state->hwnd, (HMENU)(INT_PTR)kFindLabel, inst, nullptr);
+    state->findPrev = CreateWindowExW(0, L"BUTTON", L"Prev", WS_CHILD | BS_PUSHBUTTON, 0, 0, 10, 10, state->hwnd,
+                                      (HMENU)(INT_PTR)kFindPrev, inst, nullptr);
+    state->findNext = CreateWindowExW(0, L"BUTTON", L"Next", WS_CHILD | BS_PUSHBUTTON, 0, 0, 10, 10, state->hwnd,
+                                      (HMENU)(INT_PTR)kFindNext, inst, nullptr);
+    state->findClose = CreateWindowExW(0, L"BUTTON", L"x", WS_CHILD | BS_PUSHBUTTON, 0, 0, 10, 10, state->hwnd,
+                                       (HMENU)(INT_PTR)kFindClose, inst, nullptr);
+    for (HWND control : {state->findEdit, state->findLabel, state->findPrev, state->findNext, state->findClose})
+        if (control && state->uiFont) SendMessageW(control, WM_SETFONT, (WPARAM)state->uiFont, FALSE);
+    if (state->findEdit) SetWindowSubclass(state->findEdit, findProc, 2, 0);
     SetWindowSubclass(state->edit, editProc, 1, 0);
     SendMessageW(state->edit, EM_SETBKGNDCOLOR, 0, (LPARAM)kBg);
     SendMessageW(state->edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(0, 0));
