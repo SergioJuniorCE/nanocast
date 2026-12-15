@@ -61,7 +61,7 @@ column is the size of the Swift feature folder, as a rough guide to the work.
 | Clipboard extras | Ctrl+1–0 for pinned items; image thumbnails |
 | Window sizes and script output | `[WindowSizes]` presets as commands; `!` custom commands show their output in the palette |
 | Settings window | Sidebar with General, Hotkeys, Features, AI, Advanced; toggles, keycap hotkey fields; aliases and quicklinks editors; API key prompt |
-| Design | Raycast-like palette: section headers, rounded selection, footer with actions, icons for every row, Favorites/Recent/Suggestions home, dark Ctrl+K menu, empty and loading states; secondary windows share `ui.h` controls |
+| Design | Raycast-like palette: section headers, rounded selection, footer with actions, icons for every row, Favorites/Recent/Suggestions home, Raycast-style Ctrl+K popover (icons, groups, keycaps, search), empty and loading states; secondary windows share `ui.h` controls |
 | Performance | Icons load off the UI thread; per-keystroke date, unit, notes, clipboard and emoji search made 3–4000x faster ; caches, buffers and COM DLLs released on hide |
 | Installer and releases | Per-user WiX MSI, winget manifests (`SergioJuniorCE.Tinycast`), `v*` tag releases with zip + MSI + SHA-256, daily `nightly` prerelease |
 
