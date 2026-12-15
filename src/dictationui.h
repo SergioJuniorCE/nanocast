@@ -5,6 +5,7 @@
 #include <dwmapi.h>
 #include <shellscalingapi.h>
 #include "theme.h"
+#include "ui.h"
 #include <string>
 #pragma comment(lib, "user32")
 #pragma comment(lib, "gdi32")
@@ -74,8 +75,7 @@ public:
             destroyResources();
             return;
         }
-        DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_ROUND;
-        DwmSetWindowAttribute(hwnd_, DWMWA_WINDOW_CORNER_PREFERENCE, &corners, sizeof corners);
+        ui::frame(hwnd_);
         ShowWindow(hwnd_, SW_SHOW);
         SetForegroundWindow(hwnd_);
         SetFocus(hwnd_);

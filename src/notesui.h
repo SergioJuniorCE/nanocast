@@ -14,6 +14,7 @@
 #include <vector>
 #include "notes.h"
 #include "theme.h"
+#include "ui.h"
 #pragma comment(lib, "user32")
 #pragma comment(lib, "gdi32")
 #pragma comment(lib, "shell32")
@@ -881,8 +882,7 @@ inline bool ensureWindow() {
         g = nullptr;
         return false;
     }
-    BOOL dark = TRUE;
-    DwmSetWindowAttribute(state->hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof dark);
+    ui::frame(state->hwnd);
     state->edit = CreateWindowExW(0, MSFTEDIT_CLASS, L"",
                                   WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_NOHIDESEL |
                                       ES_AUTOVSCROLL | ES_WANTRETURN,
@@ -892,6 +892,7 @@ inline bool ensureWindow() {
         return false;
     }
     SetWindowSubclass(state->edit, editProc, 1, 0);
+    ui::darkScrollbars(state->edit);
     SendMessageW(state->edit, EM_SETBKGNDCOLOR, 0, (LPARAM)kBg);
     SendMessageW(state->edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(0, 0));
     TextStyle base;
