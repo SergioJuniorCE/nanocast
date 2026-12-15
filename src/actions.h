@@ -16,12 +16,12 @@
 
 namespace actions {
 
-enum class Kind { App, Answer, ClipboardCommand, Clip, Window, Emoji, File, Layout, Calendar, Note, Dictionary, McpTool };
+enum class Kind { App, Answer, ClipboardCommand, Clip, Window, Emoji, File, Layout, Room, Calendar, Note, Dictionary, McpTool };
 enum class Id {
     Open, RunAsAdmin, OpenFileLocation, CopyName, CopyAppId, Uninstall,
     CopyAnswer, CopyAnswerGrouped, Paste, Copy, DeleteEntry, TogglePin, CopyPath,
-    CloseWindow, MinimizeWindow, DeleteLayout, JoinMeeting, CopyMeetingLink, CopyContents, DeleteNote, CopyWord,
-    CopyDefinition, CopyToolName,
+    CloseWindow, MinimizeWindow, DeleteLayout, EnterRoom, NextLayout, RememberArrangement, ChooseWindows,
+    DeleteRoom, JoinMeeting, CopyMeetingLink, CopyContents, DeleteNote, CopyWord, CopyDefinition, CopyToolName,
 };
 
 struct Item {
@@ -53,6 +53,7 @@ struct Handlers {
     void (*windowAction)(void* ctx, int row, Id id) = nullptr;
     void (*togglePin)(void* ctx, int row) = nullptr;
     void (*deleteLayout)(void* ctx, int row) = nullptr;
+    void (*roomAction)(void* ctx, int row, Id id) = nullptr;
     void (*deleteNote)(void* ctx, int row) = nullptr;
     void (*dismiss)(void* ctx) = nullptr;
 };
@@ -97,6 +98,13 @@ inline std::vector<Item> itemsFor(Kind kind, bool runAsAdministrator = false, bo
         break;
     case Kind::Layout:
         out.push_back({Id::DeleteLayout, L"&Delete layout"});
+        break;
+    case Kind::Room:
+        out.push_back({Id::EnterRoom, L"&Enter room"});
+        out.push_back({Id::NextLayout, L"&Next layout"});
+        out.push_back({Id::RememberArrangement, L"&Remember arrangement"});
+        out.push_back({Id::ChooseWindows, L"Choose &windows"});
+        out.push_back({Id::DeleteRoom, L"&Delete room"});
         break;
     case Kind::Calendar:
         if (calendarHasLink) {
@@ -376,6 +384,13 @@ inline void show(HWND owner, POINT at, const Target& target, const Handlers& han
         break;
     case Id::DeleteLayout:
         if (handlers.deleteLayout) handlers.deleteLayout(handlers.ctx, target.row);
+        break;
+    case Id::EnterRoom:
+    case Id::NextLayout:
+    case Id::RememberArrangement:
+    case Id::ChooseWindows:
+    case Id::DeleteRoom:
+        if (handlers.roomAction) handlers.roomAction(handlers.ctx, target.row, items[cmd - 1].id);
         break;
     case Id::JoinMeeting:
         handlers.run(handlers.ctx, target.row, false);

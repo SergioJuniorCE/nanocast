@@ -71,6 +71,7 @@
 #include "updates.h"
 #include "../res/version.h"
 #include "layouts.h"
+#include "rooms.h"
 #include "theme.h"
 
 #pragma comment(lib, "user32")
@@ -93,7 +94,7 @@ struct App {
 };
 
 struct Row {
-    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji, File, Snippet, Layout, Menu, Calendar, Note, Dictionary, ExtensionCommand, Extension, QuickAI, Mcp, Sync, WindowSize, ScriptOutput } kind;
+    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji, File, Snippet, Layout, Room, RoomPick, Menu, Calendar, Note, Dictionary, ExtensionCommand, Extension, QuickAI, Mcp, Sync, WindowSize, ScriptOutput } kind;
     int index;
     std::wstring argument;  // quicklink argument typed after its name
     const wchar_t* section = nullptr;  // overrides the kind's section header, as the home view's Recent does
@@ -162,6 +163,20 @@ static void layoutsCompute(const std::wstring&, const match::SearchText&, std::v
 static void layoutsDescribe(const Row&, RowView&);
 static void layoutsActivate(const Row&, bool);
 static void saveWindowLayout();
+static void roomsCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
+static void roomsDescribe(const Row&, RowView&);
+static void roomsActivate(const Row&, bool);
+static void roomPickCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
+static void roomPickDescribe(const Row&, RowView&);
+static void roomPickActivate(const Row&, bool);
+static void enterPreviousRoom();
+static void tidyCurrentRoom();
+static void enterRoomAt(int index);
+static void openRoomPicker(const std::wstring& editing, const std::wstring& name);
+static void cycleRoomLayout(int index, bool backwards);
+static void rememberRoomArrangement(int index);
+static void deleteRoomAt(int index);
+static void trayBalloon(const std::wstring& title, const std::wstring& text);
 static void importRaycast();
 static void menuCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
 static void menuDescribe(const Row&, RowView&);
@@ -192,6 +207,8 @@ static const Screen kCalendarScreen{L"Search calendar\u2026", calendarCompute, c
 static const Screen kWindowScreen{L"Search windows\u2026", windowCompute, windowDescribe, windowActivate};
 static const Screen kSaveLayoutScreen{L"Name this layout\u2026", saveLayoutCompute, saveLayoutDescribe, saveLayoutActivate};
 static const Screen kLayoutsScreen{L"Search layouts\u2026", layoutsCompute, layoutsDescribe, layoutsActivate};
+static const Screen kRoomsScreen{L"Search rooms\u2026", roomsCompute, roomsDescribe, roomsActivate};
+static const Screen kRoomPickerScreen{L"Choose windows for room\u2026", roomPickCompute, roomPickDescribe, roomPickActivate};
 static void snippetsCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
 static void snippetsDescribe(const Row&, RowView&);
 static void snippetsActivate(const Row&, bool);
@@ -277,6 +294,10 @@ static const Command kCommands[] = {
     {L"Restore Window", L"tinycast:window-restore", match::text(L"Restore Window"), nullptr, [] { windowlayout::perform(windowlayout::Command::Restore); }, always},
     {L"Save Window Layout", L"tinycast:save-window-layout", match::text(L"Save Window Layout"), nullptr, saveWindowLayout, always},
     {L"Restore Layout", L"tinycast:restore-layout", match::text(L"Restore Layout"), &kLayoutsScreen, nullptr, always},
+    {L"Switch Room", L"tinycast:switch-room", match::text(L"Switch Room"), &kRoomsScreen, nullptr, always},
+    {L"Create Room", L"tinycast:create-room", match::text(L"Create Room"), &kRoomsScreen, nullptr, always},
+    {L"Switch to Previous Room", L"tinycast:previous-room", match::text(L"Switch to Previous Room"), nullptr, enterPreviousRoom, always},
+    {L"Tidy Current Room", L"tinycast:tidy-current-room", match::text(L"Tidy Current Room"), nullptr, tidyCurrentRoom, always},
     {L"Switch Windows", L"tinycast:window", match::text(L"Switch Windows"), &kWindowScreen, nullptr, always},
     {L"Search Emoji", L"tinycast:emoji", match::text(L"Search Emoji"), &kEmojiScreen, nullptr, always},
     {L"Search Files", L"tinycast:files", match::text(L"Search Files"), &kFilesScreen, nullptr, always},
@@ -327,6 +348,31 @@ static bool g_windowsLoaded;
 static std::unordered_map<std::wstring, std::wstring> g_fileDescCache;
 static std::vector<layouts::Layout> g_layouts;
 static layouts::Layout g_layoutDraft;
+static std::vector<rooms::Room> g_rooms;
+static rooms::Ledger g_roomLedger;
+static rooms::MinimumStore g_roomMinimums;
+static std::wstring g_roomsPath, g_roomLedgerPath, g_roomMinimumsPath, g_currentRoom;
+static int g_windowGap = 0;
+struct RoomPickerState {
+    struct Pick {
+        bool isApp = false;
+        rooms::LiveWindow live;
+        std::wstring app, appId, appName;
+    };
+    std::wstring name, editing;
+    std::vector<Pick> picks;
+    bool loaded = false;
+    std::vector<rooms::LiveWindow> windows;
+};
+struct RoomPickRow {
+    bool isApp = false;
+    rooms::LiveWindow live;
+    std::wstring app, appId, appName;
+    bool picked = false;
+    int pickNumber = 0;
+};
+static RoomPickerState g_roomPicker;
+static std::vector<RoomPickRow> g_roomPickRows;
 struct PendingLayoutWindow {
     layouts::Entry entry;
     layouts::Rect target;
@@ -810,6 +856,8 @@ static const wchar_t* groupLabel(const Row& row) {
     case Row::Kind::File: return L"Files";
     case Row::Kind::Snippet: return L"Snippets";
     case Row::Kind::Layout: return L"Layouts";
+    case Row::Kind::Room: return L"Rooms";
+    case Row::Kind::RoomPick: return L"Windows & Apps";
     case Row::Kind::Menu: return L"Menu Items";
     case Row::Kind::Calendar: return L"Calendar";
     case Row::Kind::Note: return L"Notes";
@@ -851,6 +899,14 @@ static const wchar_t* primaryVerb(const Row& row) {
     case Row::Kind::Sync: return L"Run";
     case Row::Kind::Window: return L"Switch";
     case Row::Kind::Layout: return row.index < 0 ? L"Save" : L"Open";
+    case Row::Kind::Room:
+        if (!g_screens.empty() && g_screens.back() == &kRoomsScreen)
+            return row.index >= 0 ? L"Enter" : row.index == -2 ? L"Edit" : L"Create";
+        return L"Enter";
+    case Row::Kind::RoomPick:
+        if (row.index >= 0 && row.index < (int)g_roomPickRows.size() && g_roomPickRows[(size_t)row.index].picked)
+            return L"Remove";
+        return L"Add";
     default: return L"Open";
     }
 }
@@ -958,6 +1014,15 @@ static void unloadDictionary() {
     g_dictionaryEntry = 0;
 }
 
+static void clearRoomPicker() {
+    std::vector<RoomPickerState::Pick>().swap(g_roomPicker.picks);
+    std::vector<rooms::LiveWindow>().swap(g_roomPicker.windows);
+    std::vector<RoomPickRow>().swap(g_roomPickRows);
+    g_roomPicker.name.clear();
+    g_roomPicker.editing.clear();
+    g_roomPicker.loaded = false;
+}
+
 static bool loadDictionary() {
     if (g_dictionary.isOpen()) return true;
     wchar_t path[MAX_PATH];
@@ -987,6 +1052,7 @@ static void hide() {
     clearWindowSnapshot();  // the snapshot lives only while the palette shows
     clearScriptOutput();
     std::vector<layouts::Entry>().swap(g_layoutDraft.entries);
+    clearRoomPicker();
     clearMenuSnapshot();
     std::vector<notes::Summary>().swap(g_noteRows);
     g_noteCache.clear();
@@ -1021,6 +1087,13 @@ static void enterScreen(const Screen* screen) {
         clearMcp();
         g_mcpServers = mcp::loadServers();
     } else clearMcp();
+    if (screen == &kRoomPickerScreen) {
+        g_roomPicker.loaded = false;
+        std::vector<rooms::LiveWindow>().swap(g_roomPicker.windows);
+        std::vector<RoomPickRow>().swap(g_roomPickRows);
+    } else {
+        clearRoomPicker();
+    }
     g_switchingScreen = true;
     if (screen == &kScriptOutputScreen && !g_scriptTitle.empty()) {
         std::wstring cue = g_scriptTitle + L" output...";
@@ -1855,6 +1928,11 @@ static void appsCompute(const std::wstring& trimmed, const match::SearchText& qu
             if (userlists::matches(g_custom[i], target)) return Row{Row::Kind::Custom, i};
         for (int i = 0; i < (int)g_windowSizes.size(); ++i)
             if (userlists::matches(g_windowSizes[i], target)) return Row{Row::Kind::WindowSize, i};
+        for (int i = 0; i < (int)g_rooms.size(); ++i) {
+            if (_wcsicmp(rooms::id(g_rooms[(size_t)i].name).c_str(), target.c_str()) == 0 ||
+                _wcsicmp(g_rooms[(size_t)i].name.c_str(), target.c_str()) == 0)
+                return Row{Row::Kind::Room, i};
+        }
         return std::nullopt;
     };
     if (query.units.empty()) {  // the home view: favorites, then what was opened lately, then a few places to start
@@ -1887,6 +1965,7 @@ static void appsCompute(const std::wstring& trimmed, const match::SearchText& qu
                                      : row->kind == Row::Kind::Quicklink      ? g_quicklinks[row->index].id
                                      : row->kind == Row::Kind::Custom         ? g_custom[row->index].id
                                      : row->kind == Row::Kind::WindowSize     ? g_windowSizes[row->index].id
+                                     : row->kind == Row::Kind::Room           ? rooms::id(g_rooms[(size_t)row->index].name)
                                                                               : kCommands[row->index].id;
             aliases.try_emplace(&id, match::text(a.name));
         }
@@ -1952,6 +2031,9 @@ static void appsCompute(const std::wstring& trimmed, const match::SearchText& qu
         consider(g_custom[i].name, g_custom[i].id, g_customText[(size_t)i], {Row::Kind::Custom, i});
     for (int i = 0; i < (int)g_windowSizes.size(); ++i)
         consider(g_windowSizes[i].name, g_windowSizes[i].id, g_windowSizeText[(size_t)i], {Row::Kind::WindowSize, i});
+    for (int i = 0; i < (int)g_rooms.size(); ++i)
+        consider(g_rooms[(size_t)i].name, rooms::id(g_rooms[(size_t)i].name),
+                 match::text(g_rooms[(size_t)i].name), {Row::Kind::Room, i});
     size_t length = query.units.size();
     auto less = [&](const ScoredRow& a, const ScoredRow& b) {
         int c = ranking::compare(a.cand, b.cand, length);
@@ -2003,6 +2085,14 @@ static void appsDescribe(const Row& row, RowView& view) {
         view.title = g_windowSizes[row.index].name;
         view.detail = L"Window size";
         break;
+    case Row::Kind::Room:
+        if (row.index >= 0 && row.index < (int)g_rooms.size()) {
+            const rooms::Room& room = g_rooms[(size_t)row.index];
+            view.title = room.name;
+            view.detail = L"Room \u00B7 " + rooms::summary(room);
+            view.sub = rooms::appNames(room);
+        }
+        break;
     case Row::Kind::QuickAI:
         if (row.index == -1 && !row.argument.empty()) {
             view.title = L"Ask Quick AI";
@@ -2023,6 +2113,7 @@ static void appsDescribe(const Row& row, RowView& view) {
     case Row::Kind::File:
     case Row::Kind::Snippet:
     case Row::Kind::Layout:
+    case Row::Kind::RoomPick:
     case Row::Kind::Menu:
     case Row::Kind::Calendar:
     case Row::Kind::Note:
@@ -2164,12 +2255,19 @@ static void appsActivate(const Row& row, bool) {
         hide();
         break;
     }
+    case Row::Kind::Room:
+        if (row.index >= 0 && row.index < (int)g_rooms.size()) {
+            recordVisit(rooms::id(g_rooms[(size_t)row.index].name));
+            enterRoomAt(row.index);
+        }
+        break;
     case Row::Kind::Clip:
     case Row::Kind::Window:
     case Row::Kind::Emoji:
     case Row::Kind::File:
     case Row::Kind::Snippet:
     case Row::Kind::Layout:
+    case Row::Kind::RoomPick:
     case Row::Kind::Menu:
     case Row::Kind::Calendar:
     case Row::Kind::Note:
@@ -2902,6 +3000,484 @@ static void layoutsActivate(const Row& row, bool) {
     runLayout(g_layouts[row.index]);
 }
 
+// ---- Rooms ------------------------------------------------------------------
+// shortcut: palette rows stand in for upstream's room preview and HUD; add an overlay window if a
+// live preview is needed.
+
+static bool roomsTargetDisplay(rooms::Display& out) {
+    if (auto display = rooms::cursorDisplay()) {
+        out = *display;
+        return true;
+    }
+    auto displays = rooms::connectedDisplays();
+    if (displays.empty()) return false;
+    out = displays[0];
+    return true;
+}
+
+static const wchar_t* roomValidationMessage(rooms::Validation validation) {
+    switch (validation) {
+    case rooms::Validation::EmptyName: return L"Enter a name for the room.";
+    case rooms::Validation::DuplicateName: return L"A room with this name already exists.";
+    case rooms::Validation::NoWindows: return L"Choose at least one window for the room.";
+    case rooms::Validation::InvalidCharacter: return L"Names cannot contain null characters.";
+    default: return L"";
+    }
+}
+
+static void roomsCompute(const std::wstring& trimmed, const match::SearchText&, std::vector<Row>& out) {
+    for (int i : rooms::search(g_rooms, trimmed)) out.push_back({Row::Kind::Room, i});
+    if (!trimmed.empty()) {
+        if (int existing = rooms::findByName(g_rooms, trimmed); existing >= 0)
+            out.push_back({Row::Kind::Room, -2, g_rooms[(size_t)existing].name});
+        else
+            out.push_back({Row::Kind::Room, -1, trimmed});
+    }
+}
+
+static void roomsDescribe(const Row& row, RowView& view) {
+    view.title.clear();
+    view.detail.clear();
+    view.icon = nullptr;
+    view.lead = nullptr;
+    if (row.kind != Row::Kind::Room) return;
+    if (row.index < 0) {
+        if (row.index == -1) view.title = L"Create Room \u201C" + row.argument + L"\u201D";
+        else if (row.index == -2) view.title = L"Choose Windows for \u201C" + row.argument + L"\u201D";
+        if (row.index == -1 || row.index == -2)
+            view.detail = L"Pick the open windows that belong in it";
+        return;
+    }
+    if (row.index >= (int)g_rooms.size()) return;
+    const rooms::Room& room = g_rooms[(size_t)row.index];
+    view.title = room.name;
+    std::wstring detail;
+    if (!g_currentRoom.empty() && _wcsicmp(g_currentRoom.c_str(), room.name.c_str()) == 0) detail = L"Current \u00B7 ";
+    rooms::Display target;
+    std::wstring device;
+    if (roomsTargetDisplay(target)) device = target.device;
+    detail += rooms::summary(room) + L" \u00B7 " + rooms::kindTitle(room.layoutOn(device));
+    view.detail = detail;
+    view.sub = rooms::appNames(room);
+}
+
+static void roomsActivate(const Row& row, bool) {
+    if (row.kind != Row::Kind::Room) return;
+    if (row.index >= 0 && row.index < (int)g_rooms.size()) {
+        recordVisit(rooms::id(g_rooms[(size_t)row.index].name));
+        enterRoomAt(row.index);
+    } else if (row.index == -1) {
+        openRoomPicker(L"", row.argument);
+    } else if (row.index == -2) {
+        openRoomPicker(row.argument, row.argument);
+    }
+}
+
+static bool sameRoomPick(const RoomPickerState::Pick& lhs, const RoomPickerState::Pick& rhs) {
+    if (lhs.isApp != rhs.isApp) return false;
+    if (!lhs.isApp) return lhs.live.hwnd != 0 && lhs.live.hwnd == rhs.live.hwnd;
+    return rooms::appKey(lhs.app, lhs.appId, lhs.appName) == rooms::appKey(rhs.app, rhs.appId, rhs.appName);
+}
+
+static bool samePickAsRow(const RoomPickerState::Pick& pick, const RoomPickRow& row) {
+    if (pick.isApp != row.isApp) return false;
+    if (!pick.isApp) return pick.live.hwnd != 0 && pick.live.hwnd == row.live.hwnd;
+    return rooms::appKey(pick.app, pick.appId, pick.appName) == rooms::appKey(row.app, row.appId, row.appName);
+}
+
+static void openRoomPicker(const std::wstring& editing, const std::wstring& name) {
+    clearRoomPicker();
+    g_roomPicker.editing = editing;
+    g_roomPicker.name = layouts::trim(name);
+    if (IsWindowVisible(g_wnd)) pushScreen(&kRoomPickerScreen);
+    else show(&kRoomPickerScreen, true);
+}
+
+static void loadRoomPickerSnapshot() {
+    g_roomPicker.windows = rooms::snapshotWindows();
+    g_roomPicker.picks.clear();
+    g_roomPicker.loaded = true;
+    if (g_roomPicker.editing.empty()) return;
+    int roomIndex = rooms::findByName(g_rooms, g_roomPicker.editing);
+    if (roomIndex < 0) return;
+    const rooms::Room& room = g_rooms[(size_t)roomIndex];
+    auto assignment = rooms::matchWindows(room.windows, g_roomPicker.windows,
+                                          rooms::claimedHwnds(g_rooms, room.name));
+    for (int i = 0; i < (int)room.windows.size(); ++i) {
+        const rooms::Window& member = room.windows[(size_t)i];
+        RoomPickerState::Pick pick;
+        if (assignment[(size_t)i] >= 0) {
+            pick.isApp = false;
+            pick.live = g_roomPicker.windows[(size_t)assignment[(size_t)i]];
+            pick.app = pick.live.app;
+            pick.appId = pick.live.appId;
+            pick.appName = pick.live.appName;
+        } else {
+            pick.isApp = true;
+            pick.app = member.app;
+            pick.appId = member.appId;
+            pick.appName = member.appName;
+        }
+        bool duplicate = false;
+        for (const auto& existing : g_roomPicker.picks)
+            if (sameRoomPick(existing, pick)) duplicate = true;
+        if (!duplicate) g_roomPicker.picks.push_back(std::move(pick));
+    }
+}
+
+static void roomPickCompute(const std::wstring& trimmed, const match::SearchText&, std::vector<Row>& out) {
+    if (!g_roomPicker.loaded) loadRoomPickerSnapshot();
+    g_roomPickRows.clear();
+    std::wstring folded = layouts::folded(trimmed);
+    auto matches = [&](const std::wstring& text) {
+        return trimmed.empty() || layouts::folded(text).find(folded) != std::wstring::npos;
+    };
+    auto markPicked = [&](RoomPickRow& row) {
+        for (size_t i = 0; i < g_roomPicker.picks.size(); ++i)
+            if (samePickAsRow(g_roomPicker.picks[i], row)) {
+                row.picked = true;
+                row.pickNumber = (int)i + 1;
+                break;
+            }
+    };
+    for (const rooms::LiveWindow& window : g_roomPicker.windows) {
+        if (!trimmed.empty() && !matches(window.title) && !matches(window.appName)) continue;
+        RoomPickRow row;
+        row.isApp = false;
+        row.live = window;
+        row.app = window.app;
+        row.appId = window.appId;
+        row.appName = window.appName;
+        markPicked(row);
+        g_roomPickRows.push_back(std::move(row));
+    }
+    auto addAppRow = [&](const std::wstring& app, const std::wstring& appId, const std::wstring& appName) {
+        if (!matches(appName)) return false;
+        RoomPickRow row;
+        row.isApp = true;
+        row.app = app;
+        row.appId = appId;
+        row.appName = appName;
+        for (const RoomPickRow& existing : g_roomPickRows) {
+            if (!existing.isApp) continue;
+            if (rooms::appKey(existing.app, existing.appId, existing.appName) ==
+                rooms::appKey(app, appId, appName))
+                return false;
+        }
+        markPicked(row);
+        g_roomPickRows.push_back(std::move(row));
+        return true;
+    };
+    if (trimmed.empty()) {
+        for (const auto& pick : g_roomPicker.picks)
+            if (pick.isApp) addAppRow(pick.app, pick.appId, pick.appName);
+    } else {
+        for (const auto& pick : g_roomPicker.picks)
+            if (pick.isApp) addAppRow(pick.app, pick.appId, pick.appName);
+        int added = 0;
+        for (const App& app : g_apps) {
+            if (added >= 30) break;
+            if (!matches(app.name)) continue;
+            bool open = false;
+            for (const auto& window : g_roomPicker.windows)
+                if (window.appId == app.id || _wcsicmp(window.appName.c_str(), app.name.c_str()) == 0) {
+                    open = true;
+                    break;
+                }
+            if (open) continue;
+            if (addAppRow(L"", app.id, app.name)) ++added;
+        }
+    }
+    for (int i = 0; i < (int)g_roomPickRows.size(); ++i) out.push_back({Row::Kind::RoomPick, i});
+}
+
+static void roomPickDescribe(const Row& row, RowView& view) {
+    view.title.clear();
+    view.detail.clear();
+    view.icon = nullptr;
+    view.lead = nullptr;
+    if (row.kind != Row::Kind::RoomPick || row.index < 0 || row.index >= (int)g_roomPickRows.size()) return;
+    const RoomPickRow& pick = g_roomPickRows[(size_t)row.index];
+    std::wstring detail = pick.isApp ? L"App" : pick.appName;
+    if (pick.isApp) view.title = pick.appName;
+    else view.title = pick.live.title.empty() ? pick.appName : pick.live.title;
+    if (pick.picked) detail = L"#" + std::to_wstring(pick.pickNumber) + (detail.empty() ? L"" : L" \u00B7 " + detail);
+    view.detail = detail;
+}
+
+static void toggleRoomPick(size_t rowIndex) {
+    if (rowIndex >= g_roomPickRows.size()) return;
+    const RoomPickRow row = g_roomPickRows[rowIndex];
+    int found = -1;
+    for (int i = 0; i < (int)g_roomPicker.picks.size(); ++i)
+        if (samePickAsRow(g_roomPicker.picks[(size_t)i], row)) found = i;
+    if (found >= 0) {
+        g_roomPicker.picks.erase(g_roomPicker.picks.begin() + found);
+    } else {
+        RoomPickerState::Pick pick;
+        pick.isApp = row.isApp;
+        pick.live = row.live;
+        pick.app = row.app;
+        pick.appId = row.appId;
+        pick.appName = row.appName;
+        g_roomPicker.picks.push_back(std::move(pick));
+    }
+    refilter();
+}
+
+static void saveRoomsOrReport() {
+    if (!rooms::saveRooms(g_rooms, g_roomsPath))
+        MessageBoxW(g_wnd, L"Could not write rooms.ini.", L"Tinycast", MB_ICONERROR);
+}
+
+static void saveRoomPicker() {
+    if (g_roomPicker.picks.empty()) {
+        trayBalloon(L"Tinycast", L"Pick at least one window or app for the room");
+        return;
+    }
+    std::wstring name = layouts::trim(g_roomPicker.name);
+    if (name.empty()) {
+        trayBalloon(L"Tinycast", L"Type a name for the room first");
+        return;
+    }
+    int editingIndex = g_roomPicker.editing.empty() ? -1 : rooms::findByName(g_rooms, g_roomPicker.editing);
+    rooms::Room base = editingIndex >= 0 ? g_rooms[(size_t)editingIndex] : rooms::Room{};
+    base.name = name;
+    std::vector<rooms::LiveWindow> livePicked;
+    for (const auto& pick : g_roomPicker.picks)
+        if (!pick.isApp) livePicked.push_back(pick.live);
+    rooms::Room room = base;
+    if (!livePicked.empty()) {
+        auto displays = rooms::connectedDisplays();
+        std::map<std::wstring, int> counts;
+        for (const auto& window : livePicked) {
+            int display = rooms::displayForRect(window.frame, displays);
+            if (display >= 0) counts[displays[(size_t)display].device]++;
+        }
+        rooms::Display host;
+        bool haveHost = false;
+        int bestCount = -1;
+        for (const auto& entry : counts) {
+            if (entry.second <= bestCount) continue;
+            for (const auto& display : displays)
+                if (display.device == entry.first) {
+                    host = display;
+                    haveHost = true;
+                    bestCount = entry.second;
+                }
+        }
+        if (!haveHost && roomsTargetDisplay(host)) haveHost = true;
+        if (haveHost) {
+            std::vector<rooms::Size> minimums;
+            for (const auto& window : livePicked)
+                minimums.push_back(
+                    g_roomMinimums.sizeFor(rooms::windowKey(window.app, window.appId, window.appName)));
+            auto learned = rooms::learnRoom(base, livePicked, {}, host, counts.size() > 1, g_windowGap,
+                                            minimums, true);
+            std::vector<rooms::Window> learnedWindows = learned.first.windows;
+            room = learned.first;
+            room.windows.clear();
+            size_t next = 0;
+            for (const auto& pick : g_roomPicker.picks) {
+                if (!pick.isApp) {
+                    if (next < learnedWindows.size()) room.windows.push_back(learnedWindows[next++]);
+                } else {
+                    rooms::Window w;
+                    w.app = pick.app;
+                    w.appId = pick.appId;
+                    w.appName = pick.appName;
+                    room.windows.push_back(std::move(w));
+                }
+            }
+        } else {
+            room.windows.clear();
+            for (const auto& pick : g_roomPicker.picks) {
+                rooms::Window w;
+                w.app = pick.app;
+                w.appId = pick.appId;
+                w.appName = pick.appName;
+                if (!pick.isApp) {
+                    w.title = pick.live.title;
+                    w.hwnd = pick.live.hwnd;
+                }
+                room.windows.push_back(std::move(w));
+            }
+        }
+    } else {
+        room.windows.clear();
+        for (const auto& pick : g_roomPicker.picks) {
+            rooms::Window w;
+            w.app = pick.app;
+            w.appId = pick.appId;
+            w.appName = pick.appName;
+            room.windows.push_back(std::move(w));
+        }
+    }
+    room.name = layouts::trim(name);
+    rooms::Validation validation = rooms::validateRoom(g_rooms, room, g_roomPicker.editing);
+    if (validation != rooms::Validation::Ok) {
+        trayBalloon(L"Tinycast", roomValidationMessage(validation));
+        return;
+    }
+    std::wstring savedName = room.name;
+    if (editingIndex >= 0) g_rooms[(size_t)editingIndex] = room;
+    else g_rooms.push_back(room);
+    std::stable_sort(g_rooms.begin(), g_rooms.end(),
+                     [](const rooms::Room& a, const rooms::Room& b) { return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0; });
+    if (!rooms::saveRooms(g_rooms, g_roomsPath)) {
+        MessageBoxW(g_wnd, L"Could not write rooms.ini.", L"Tinycast", MB_ICONERROR);
+        return;
+    }
+    clearRoomPicker();
+    hide();
+    int index = rooms::findByName(g_rooms, savedName);
+    if (index >= 0) enterRoomAt(index);
+}
+
+static void roomPickActivate(const Row& row, bool alternate) {
+    if (row.kind != Row::Kind::RoomPick || row.index < 0 || row.index >= (int)g_roomPickRows.size()) return;
+    if (alternate) {
+        saveRoomPicker();
+        return;
+    }
+    toggleRoomPick((size_t)row.index);
+}
+
+static void cycleRoomLayout(int index, bool backwards) {
+    if (index < 0 || index >= (int)g_rooms.size()) return;
+    rooms::Display target;
+    if (!roomsTargetDisplay(target)) return;
+    auto live = rooms::snapshotWindows();
+    auto choices = rooms::layoutChoices(g_rooms[(size_t)index], live, target, g_windowGap, g_roomMinimums.sizes,
+                                        rooms::claimedHwnds(g_rooms, g_rooms[(size_t)index].name));
+    auto next = rooms::nextLayout(g_rooms[(size_t)index].layoutOn(target.device), choices, backwards);
+    if (!next) {
+        trayBalloon(L"Tinycast", L"Only one layout fits these windows here");
+        return;
+    }
+    g_rooms[(size_t)index].layoutsByDisplay[layouts::folded(target.device)] = *next;
+    saveRoomsOrReport();
+    if (IsWindowVisible(g_wnd)) InvalidateRect(g_wnd, nullptr, FALSE);
+}
+
+static void rememberRoomArrangement(int index) {
+    if (index < 0 || index >= (int)g_rooms.size()) return;
+    rooms::Room room = g_rooms[(size_t)index];
+    auto live = rooms::snapshotWindows();
+    auto assignment = rooms::matchWindows(room.windows, live, rooms::claimedHwnds(g_rooms, room.name));
+    std::vector<rooms::LiveWindow> arranged;
+    std::vector<rooms::Window> kept;
+    for (int i = 0; i < (int)room.windows.size(); ++i) {
+        int found = assignment[(size_t)i];
+        if (found >= 0 && !live[(size_t)found].minimized) arranged.push_back(live[(size_t)found]);
+        else kept.push_back(room.windows[(size_t)i]);
+    }
+    if (arranged.empty()) {
+        trayBalloon(L"Tinycast", L"None of " + room.name + L"'s windows are open");
+        return;
+    }
+    auto displays = rooms::connectedDisplays();
+    std::map<std::wstring, int> counts;
+    for (const auto& window : arranged) {
+        int display = rooms::displayForRect(window.frame, displays);
+        if (display >= 0) counts[displays[(size_t)display].device]++;
+    }
+    rooms::Display host;
+    bool haveHost = false;
+    int bestCount = -1;
+    for (const auto& entry : counts) {
+        if (entry.second <= bestCount) continue;
+        for (const auto& display : displays)
+            if (display.device == entry.first) {
+                host = display;
+                haveHost = true;
+                bestCount = entry.second;
+            }
+    }
+    if (!haveHost && roomsTargetDisplay(host)) haveHost = true;
+    if (!haveHost) return;
+    std::vector<rooms::Size> minimums;
+    for (const auto& window : arranged)
+        minimums.push_back(g_roomMinimums.sizeFor(rooms::windowKey(window.app, window.appId, window.appName)));
+    auto learned = rooms::learnRoom(room, arranged, kept, host, counts.size() > 1, g_windowGap, minimums, false);
+    rooms::Room updated = learned.first;
+    rooms::Validation validation = rooms::validateRoom(g_rooms, updated, room.name);
+    if (validation != rooms::Validation::Ok) {
+        trayBalloon(L"Tinycast", roomValidationMessage(validation));
+        return;
+    }
+    g_rooms[(size_t)index] = updated;
+    if (!rooms::saveRooms(g_rooms, g_roomsPath)) {
+        MessageBoxW(g_wnd, L"Could not write rooms.ini.", L"Tinycast", MB_ICONERROR);
+        return;
+    }
+    trayBalloon(L"Tinycast", room.name + L" \u2014 remembered as " + rooms::kindTitle(learned.second.kind));
+    if (IsWindowVisible(g_wnd)) InvalidateRect(g_wnd, nullptr, FALSE);
+}
+
+static void deleteRoomAt(int index) {
+    if (index < 0 || index >= (int)g_rooms.size()) return;
+    std::wstring name = g_rooms[(size_t)index].name;
+    std::wstring question = L"Delete \"" + name + L"\"?\n\nIts windows stay open. Its shortcut goes with it.";
+    if (MessageBoxW(g_wnd, question.c_str(), L"Tinycast", MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
+    if (_wcsicmp(g_currentRoom.c_str(), name.c_str()) == 0) g_currentRoom.clear();
+    g_rooms.erase(g_rooms.begin() + index);
+    saveRoomsOrReport();
+    if (IsWindowVisible(g_wnd)) refilter();
+}
+
+static void enterRoomAt(int index) {
+    if (index < 0 || index >= (int)g_rooms.size()) return;
+    if (IsWindowVisible(g_wnd)) hide();
+    rooms::Room room = g_rooms[(size_t)index];
+    rooms::EnterContext ctx;
+    ctx.gap = g_windowGap;
+    if (!roomsTargetDisplay(ctx.target)) return;
+    ctx.ledger = &g_roomLedger;
+    ctx.ledgerPath = g_roomLedgerPath;
+    ctx.minimums = &g_roomMinimums;
+    ctx.minimumsPath = g_roomMinimumsPath;
+    ctx.claimed = rooms::claimedHwnds(g_rooms, room.name);
+    rooms::Outcome outcome = rooms::enter(room, ctx);
+    if (outcome.placed == 0) {
+        std::wstring text = L"Couldn't Enter \"" + room.name +
+                            L"\"\n\nNone of its windows are open. Open them, then choose them again.";
+        MessageBoxW(nullptr, text.c_str(), L"Tinycast", MB_ICONERROR | MB_OK);
+        return;
+    }
+    g_currentRoom = room.name;
+    int found = rooms::findByName(g_rooms, room.name);
+    if (found >= 0) {
+        g_rooms[(size_t)found].lastEntered = (long long)time(nullptr);
+        if (!rooms::saveRooms(g_rooms, g_roomsPath)) trayBalloon(L"Tinycast", L"Could not write rooms.ini.");
+    }
+    if (!outcome.missing.empty()) {
+        std::wstring missing;
+        for (const auto& name : outcome.missing) {
+            if (!missing.empty()) missing += L", ";
+            missing += name;
+        }
+        trayBalloon(L"Tinycast", room.name + L" \u2014 " + missing + L" not open");
+    }
+}
+
+static void enterPreviousRoom() {
+    int index = rooms::previous(g_rooms, g_currentRoom);
+    if (index < 0) {
+        trayBalloon(L"Tinycast", L"No room to go back to");
+        return;
+    }
+    enterRoomAt(index);
+}
+
+static void tidyCurrentRoom() {
+    int index = g_currentRoom.empty() ? -1 : rooms::findByName(g_rooms, g_currentRoom);
+    if (index < 0) {
+        trayBalloon(L"Tinycast", L"Enter a room first");
+        return;
+    }
+    enterRoomAt(index);
+}
 
 static void notesCompute(const std::wstring& trimmed, const match::SearchText&, std::vector<Row>& out) {
     g_noteRows = notes::searchCached(g_notesDir, g_noteCache, trimmed);
@@ -3285,6 +3861,11 @@ static void actionsMenu() {
         if (row.index < 0 || row.index >= (int)g_layouts.size()) return;
         target.kind = actions::Kind::Layout;
         break;
+    case Row::Kind::Room:
+        if (row.index < 0 || row.index >= (int)g_rooms.size()) return;
+        target.kind = actions::Kind::Room;
+        break;
+    case Row::Kind::RoomPick: return;
     case Row::Kind::Snippet: return;
     case Row::Kind::Menu: return;
     case Row::Kind::Extension: return;
@@ -3366,6 +3947,20 @@ static void actionsMenu() {
                 MessageBoxW(g_wnd, L"Could not write layouts.ini.", L"Tinycast", MB_ICONERROR);
             refilter();
         },
+        [](void*, int i, actions::Id id) {
+            if (i < 0 || i >= (int)g_rows.size() || g_rows[i].kind != Row::Kind::Room) return;
+            int index = g_rows[i].index;
+            if (id == actions::Id::EnterRoom) {
+                if (index >= 0) enterRoomAt(index);
+                return;
+            }
+            if (index < 0 || index >= (int)g_rooms.size()) return;
+            if (id == actions::Id::NextLayout) cycleRoomLayout(index, false);
+            else if (id == actions::Id::RememberArrangement) rememberRoomArrangement(index);
+            else if (id == actions::Id::ChooseWindows)
+                openRoomPicker(g_rooms[(size_t)index].name, g_rooms[(size_t)index].name);
+            else if (id == actions::Id::DeleteRoom) deleteRoomAt(index);
+        },
         [](void*, int i) {
             if (i < 0 || i >= (int)g_rows.size() || g_rows[i].kind != Row::Kind::Note) return;
             if (g_rows[i].index < 0 || g_rows[i].index >= (int)g_noteRows.size()) return;
@@ -3418,6 +4013,13 @@ static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
     if ((m == WM_KEYDOWN || m == WM_SYSKEYDOWN) && g_uninstallKey.vk && w == g_uninstallKey.vk && uninstallSelectedApp(h))
         return 0;  // SYSKEYDOWN carries Alt combinations
     if (m == WM_KEYDOWN) {
+        if (!g_screens.empty() && (g_screens.back() == &kRoomsScreen || g_screens.back() == &kRoomPickerScreen) &&
+            w == VK_TAB) {
+            if (g_screens.back() == &kRoomsScreen && g_sel >= 0 && g_sel < (int)g_rows.size() &&
+                g_rows[(size_t)g_sel].kind == Row::Kind::Room && g_rows[(size_t)g_sel].index >= 0)
+                cycleRoomLayout(g_rows[(size_t)g_sel].index, GetKeyState(VK_SHIFT) < 0);
+            return 0;
+        }
         if (GetKeyState(VK_CONTROL) < 0 && !g_screens.empty() && g_screens.back() == &kClipboardScreen &&
             ((w >= '1' && w <= '9') || w == '0')) {
             int slot = w == '0' ? 9 : (int)(w - '1');
@@ -3447,6 +4049,9 @@ static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
         return 0;
     }
     if (m == WM_CHAR && (w == VK_RETURN || w == VK_ESCAPE)) return 0;  // no beep
+    if (m == WM_CHAR && w == VK_TAB && !g_screens.empty() &&
+        (g_screens.back() == &kRoomsScreen || g_screens.back() == &kRoomPickerScreen))
+        return 0;
     if (m == WM_CHAR && w == 0x7F) {  // Ctrl+Backspace: the plain EDIT control inserts a box instead
         DWORD caret;
         SendMessageW(h, EM_GETSEL, 0, (LPARAM)&caret);
@@ -3490,7 +4095,9 @@ static Glyph commandGlyph(const std::wstring& id) {
         {L"window-center", {0xE73F, kGreen}}, {L"window-reasonable-size", {0xE923, kGreen}},
         {L"window-next-display", {0xE7F4, kGreen}}, {L"window-previous-display", {0xE7F4, kGreen}},
         {L"window-restore", {0xE777, kGreen}}, {L"save-window-layout", {0xE78C, kGreen}},
-        {L"restore-layout", {0xE8A1, kGreen}}, {L"window", {0xE7C4, kGreen}}, {L"emoji", {0xE76E, kPink}},
+        {L"restore-layout", {0xE8A1, kGreen}}, {L"switch-room", {0xE7C4, kGreen}},
+        {L"create-room", {0xE710, kGreen}}, {L"previous-room", {0xE72B, kGreen}},
+        {L"tidy-current-room", {0xE8A1, kGreen}}, {L"window", {0xE7C4, kGreen}}, {L"emoji", {0xE76E, kPink}},
         {L"files", {0xE8B7, kTeal}}, {L"menu-search", {0xE700, kBlue}}, {L"snippets", {0xE943, kOrange}},
         {L"check-updates", {0xE896, kBlue}}, {L"raycast-import", {0xE8B5, kBlue}}, {L"calendar", {0xE787, kRed}},
         {L"join-next-meeting", {0xE714, kRed}}, {L"notes", {0xE70B, kYellow}}, {L"new-note", {0xE70F, kYellow}},
@@ -3533,6 +4140,16 @@ static Glyph rowGlyph(const Row& row) {
     case Row::Kind::File: return {0xE8A5, kGrey};
     case Row::Kind::Snippet: return {0xE943, kGrey};
     case Row::Kind::Layout: return row.index < 0 ? Glyph{0xE78C, kGreen} : Glyph{0xE8A1, kGrey};
+    case Row::Kind::Room:
+        return row.index < 0 ? Glyph{(wchar_t)(row.index == -2 ? 0xE8B5 : 0xE710), kGreen}
+                             : Glyph{0xE7C4, kGrey};
+    case Row::Kind::RoomPick:
+        if (row.index >= 0 && row.index < (int)g_roomPickRows.size()) {
+            const RoomPickRow& pick = g_roomPickRows[(size_t)row.index];
+            if (pick.picked) return {0xE73E, kGreen};
+            return pick.isApp ? Glyph{0xE71D, kGrey} : Glyph{0xE7C4, kGrey};
+        }
+        return {0xE7C4, kGrey};
     case Row::Kind::Menu: return row.index < 0 ? Glyph{0xE946, kGrey} : Glyph{0xE700, kGrey};
     case Row::Kind::Calendar:
         if (row.index >= 0 && row.index < (int)g_calendarRows.size()) {
@@ -3572,12 +4189,16 @@ static EmptyState emptyState() {
         return {0xE721, L"No files found", L"Only folders Windows Search indexes are searched"};
     }
     if (screen == &kSaveLayoutScreen) return {0xE78C, L"Name this layout", L"Type a name, then press Enter"};
+    if (screen == &kRoomPickerScreen)
+        return !g_query.empty() ? EmptyState{0xE946, L"No windows or apps found", L"Try a different search"}
+                                : EmptyState{0xE7C4, L"No open windows", L"Type an app's name to add it"};
     if (!g_query.empty()) return {0xE721, L"No results", L"Try a different search"};
     if (screen == &kClipboardScreen) return {0xE77F, L"Clipboard history is empty", L"Copied text, images and files show up here"};
     if (screen == &kWindowScreen) return {0xE7C4, L"No other windows", L"Open windows show up here"};
     if (screen == &kSnippetsScreen) return {0xE943, L"No snippets yet", L"Snippets you add show up here"};
     if (screen == &kNotesScreen) return {0xE70B, L"No notes yet", L"Create one with New Note"};
     if (screen == &kLayoutsScreen) return {0xE8A1, L"No saved layouts", L"Save one with Save Window Layout"};
+    if (screen == &kRoomsScreen) return {0xE7C4, L"No rooms yet", L"Type a name to make your first room"};
     return {0xE946, L"Nothing here yet", L""};
 }
 
@@ -3850,6 +4471,7 @@ static std::vector<std::wstring> commandIds() {
     for (const auto& c : g_custom) ids.push_back(c.id);
     for (const auto& w : g_windowSizes) ids.push_back(w.id);
     for (const auto& l : g_layouts) ids.push_back(layouts::id(l.name));
+    for (const auto& r : g_rooms) ids.push_back(rooms::id(r.name));
     return ids;
 }
 
@@ -3903,6 +4525,8 @@ static void fireTarget(const bindings::Resolved& target) {
             if (g_windowSizes[i].id == target.command) runWindowSize(i);
         for (const auto& l : g_layouts)
             if (layouts::id(l.name) == target.command) runLayout(l);
+        for (int i = 0; i < (int)g_rooms.size(); ++i)
+            if (rooms::id(g_rooms[(size_t)i].name) == target.command) enterRoomAt(i);
     }
 }
 
@@ -4369,6 +4993,11 @@ static void applySettings() {
     for (auto& [name, target] : quicklinks::parse(settingSection(L"Quicklinks")))
         g_quicklinks.push_back({name, target, L"quicklink:" + name, match::text(name)});
     g_layouts = layouts::load(g_layoutsPath);
+    g_rooms = rooms::loadRooms(g_roomsPath);
+    if (!g_currentRoom.empty() && rooms::findByName(g_rooms, g_currentRoom) < 0) g_currentRoom.clear();
+    g_roomMinimums = rooms::MinimumStore::load(g_roomMinimumsPath);
+    g_windowGap = g_settingsPath.empty() ? 0 : GetPrivateProfileIntW(L"General", L"windowGap", 0, g_settingsPath.c_str());
+    g_windowGap = (std::max)(0, (std::min)(64, g_windowGap));
     g_custom = customcommands::parseSection(settingSection(L"Commands"));
     if (!g_scriptsDir.empty()) customcommands::appendScripts(g_custom, g_scriptsDir);
     g_customText.clear();
@@ -5272,6 +5901,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_ENDSESSION:  // sign-out and shutdown end the process without WM_DESTROY
         if (w) {
+            if (!g_roomLedger.entries.empty()) rooms::restoreLedger(g_roomLedger, g_roomLedgerPath);
             cancelQuickAction();
             finishClipboardRestore();
             saveClips();
@@ -5279,6 +5909,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_DESTROY:
+        if (!g_roomLedger.entries.empty()) rooms::restoreLedger(g_roomLedger, g_roomLedgerPath);
         g_syncWatcher.stop();
         g_ext.close();
         if (g_dictationSession) g_dictationSession->cancel();
@@ -5343,6 +5974,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
         g_snippetsPath = dir + L"\\snippets.ini";
         g_layoutsPath = dir + L"\\layouts.ini";
         if (GetFileAttributesW(g_layoutsPath.c_str()) == INVALID_FILE_ATTRIBUTES) layouts::save({}, g_layoutsPath);
+        g_roomsPath = dir + L"\\rooms.ini";
+        if (GetFileAttributesW(g_roomsPath.c_str()) == INVALID_FILE_ATTRIBUTES) rooms::saveRooms({}, g_roomsPath);
+        g_roomLedgerPath = dir + L"\\room-parking.ini";
+        g_roomMinimumsPath = dir + L"\\room-minimums.ini";
+        g_roomLedger = rooms::Ledger::load(g_roomLedgerPath);
+        g_roomMinimums = rooms::MinimumStore::load(g_roomMinimumsPath);
         g_settingsPath = dir + L"\\settings.ini";
         g_updateCheckPath = dir + L"\\" + updates::kCheckFileName;
         g_currencyPath = dir + L"\\currency-rates.txt";
@@ -5399,6 +6036,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
                   "; checkUpdates=1\n"
                   "; The key that uninstalls the selected app, after asking. Modifiers work (Shift+Delete); empty turns it off.\n"
                   "; uninstallKey=Delete\n"
+                  "; Gap in pixels between windows in a room, 0 to 64 (0 tiles edge to edge).\n"
+                  "; windowGap=0\n"
                   "; 1 turns on Sync through a synced folder such as OneDrive (off by default). Set Sync Folder in\n"
                   "; the launcher picks and enables it; Sync Now and Sync Status are in the launcher too.\n"
                   "; syncEnabled=1\n"
@@ -5533,6 +6172,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     applySettings();
     if (startsAtLogin()) setStartAtLogin(true);  // follow the exe if it moved
     registerProtocol();
+    if (!g_roomLedger.entries.empty()) rooms::restoreLedger(g_roomLedger, g_roomLedgerPath);
     startIndexing(true);
     if (!link.empty()) openLink(link);
 
