@@ -550,6 +550,7 @@ static std::vector<App>* indexApps() {
         }
         folder->Release();
     }
+    CoFreeUnusedLibrariesEx(0, 0);
     CoUninitialize();
     return apps;
 }
@@ -603,7 +604,10 @@ static void iconWorker() {
             delete ready;
         }
     }
-    if (com) CoUninitialize();
+    if (com) {
+        CoFreeUnusedLibrariesEx(0, 0);
+        CoUninitialize();
+    }
 }
 
 static void enqueueIcon(const std::wstring& key, const std::wstring& parsingName, bool isFile) {
@@ -995,6 +999,7 @@ static void hide() {
         std::vector<snippets::KeywordMatcher::Keyword>().swap(g_snippetKeywords.keywords);
         g_snippetsDirty = true;
     }
+    CoFreeUnusedLibrariesEx(0, 0);  // WIC and shell handlers stay loaded while their COM objects are cached
 }
 
 static void enterScreen(const Screen* screen) {
@@ -1272,9 +1277,10 @@ static void captureClipboard() {
     if (imageIsPng) {
         if (!clipimage::pngSize(image.data(), image.size(), width, height)) return;
         png = std::move(image);
-    } else if (!clipimage::dibToPng(image.data(), image.size(), png, width, height)) {
-        return;
     } else {
+        bool converted = clipimage::dibToPng(image.data(), image.size(), png, width, height);
+        CoFreeUnusedLibrariesEx(0, 0);  // WIC ran on the UI apartment, which stays initialized for the process
+        if (!converted) return;
         std::vector<BYTE>().swap(image);  // drop the raw DIB before hashing and writing the PNG
     }
     if (png.empty() || png.size() > clip::kMaxImageBytes) return;

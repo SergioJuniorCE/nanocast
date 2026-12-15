@@ -664,6 +664,7 @@ inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (device) device->Release();
         st->devices.clear();
         if (st->mfStarted) MFShutdown();
+        CoFreeUnusedLibrariesEx(0, 0);
         if (st->back) DeleteObject(st->back);
         if (st->font) DeleteObject(st->font);
         if (st->bg) DeleteObject(st->bg);

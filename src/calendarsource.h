@@ -552,6 +552,7 @@ inline Result load(double nowUtc, int spanDays = calendar::kSpanDays) {
 
     if (comInitialized) CoUninitialize();
     if (roInitialized) RoUninitialize();
+    CoFreeUnusedLibrariesEx(0, 0);
     return result;
 }
 
