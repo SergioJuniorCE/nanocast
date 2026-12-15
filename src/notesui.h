@@ -30,10 +30,21 @@ inline constexpr const wchar_t* kWindowClass = L"TinycastNotes";
 inline constexpr UINT_PTR kSaveTimer = 1;
 inline constexpr UINT kDebounceMs = 300;
 
+inline constexpr int kFmtBold = 101, kFmtItalic = 102, kFmtHeading = 103, kFmtList = 104,
+                     kFmtChecklist = 105, kFmtCode = 106, kFmtLink = 107;
+inline constexpr int kFmtCount = 7;
+inline constexpr int kFmtIds[kFmtCount] = {kFmtBold, kFmtItalic, kFmtHeading, kFmtList,
+                                           kFmtChecklist, kFmtCode, kFmtLink};
+inline constexpr const wchar_t* kFmtLabels[kFmtCount] = {L"B", L"I", L"H", L"List", L"Checklist",
+                                                         L"Code", L"Link"};
+inline constexpr int kFmtWidths[kFmtCount] = {28, 28, 28, 46, 74, 50, 44};
+
 struct State {
     HWND hwnd = nullptr, edit = nullptr;
+    HWND fmt[kFmtCount]{};
     HMODULE richLib = nullptr;
     HBRUSH bgBrush = nullptr;
+    HFONT uiFont = nullptr;
     UINT dpi = 96;
     std::wstring id, source, styledSource;
     notes::Markdown md;
@@ -547,6 +558,22 @@ inline bool applyPlan(const notes::EditPlan& plan) {
     return true;
 }
 
+inline void runFormatCommand(int id) {
+    if (!g || !g->edit) return;
+    SetFocus(g->edit);
+    notes::Range sel = currentSelection();
+    switch (id) {
+    case kFmtBold: applyPlan(notes::planToggleInline(g->source, sel, notes::InlineStyle::Bold)); break;
+    case kFmtItalic: applyPlan(notes::planToggleInline(g->source, sel, notes::InlineStyle::Italic)); break;
+    case kFmtHeading: applyPlan(notes::planSetHeading(g->source, sel, 1)); break;
+    case kFmtList: applyPlan(notes::planToggleList(g->source, sel, notes::ListStyle::Bullet)); break;
+    case kFmtChecklist: applyPlan(notes::planToggleList(g->source, sel, notes::ListStyle::Task)); break;
+    case kFmtCode: applyPlan(notes::planToggleInline(g->source, sel, notes::InlineStyle::Code)); break;
+    case kFmtLink: applyPlan(notes::planToggleLink(g->source, sel)); break;
+    default: break;
+    }
+}
+
 inline void pastePlainText() {
     if (!g || !g->edit) return;
     std::wstring text;
@@ -737,10 +764,16 @@ inline void layoutEdit() {
     if (!g || !g->hwnd || !g->edit) return;
     RECT rc{};
     GetClientRect(g->hwnd, &rc);
-    int mx = S(16), my = S(10), mb = S(14);
+    int mx = S(16), my = S(8), mb = S(14), barH = S(24), gap = S(4);
+    int x = mx;
+    for (int i = 0; i < kFmtCount; ++i) {
+        if (g->fmt[i]) MoveWindow(g->fmt[i], x, my, S(kFmtWidths[i]), barH, TRUE);
+        x += S(kFmtWidths[i]) + gap;
+    }
+    int top = my + barH + S(8);
     int w = (std::max)(0, (int)(rc.right - rc.left) - mx * 2);
-    int h = (std::max)(0, (int)(rc.bottom - rc.top) - my - mb);
-    MoveWindow(g->edit, mx, my, w, h, TRUE);
+    int h = (std::max)(0, (int)(rc.bottom - rc.top) - top - mb);
+    MoveWindow(g->edit, mx, top, w, h, TRUE);
 }
 
 inline void unregisterIfClosed() {
@@ -790,7 +823,23 @@ inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
         }
         return 0;
+    case WM_CTLCOLORBTN: {
+        HDC dc = (HDC)w;
+        if (g) {
+            SetTextColor(dc, kText);
+            SetBkColor(dc, kBg);
+            return (LRESULT)g->bgBrush;
+        }
+        break;
+    }
     case WM_COMMAND:
+        if (HIWORD(w) == BN_CLICKED) {
+            for (int id : kFmtIds)
+                if (LOWORD(w) == id) {
+                    runFormatCommand(id);
+                    return 0;
+                }
+        }
         if (LOWORD(w) == 1 && HIWORD(w) == EN_CHANGE && g && !g->styling && !g->loading && !g->suppress)
             syncFromEdit();
         if (LOWORD(w) == 1 && HIWORD(w) == EN_SELCHANGE && g && !g->styling && !g->loading) refreshReveal();
@@ -819,6 +868,7 @@ inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (state->edit && IsWindow(state->edit)) DestroyWindow(state->edit);
         if (state->richLib) FreeLibrary(state->richLib);
         if (state->bgBrush) DeleteObject(state->bgBrush);
+        if (state->uiFont) DeleteObject(state->uiFont);
         delete state;
         return 0;
     }
@@ -890,6 +940,13 @@ inline bool ensureWindow() {
     if (!state->edit) {
         DestroyWindow(state->hwnd);
         return false;
+    }
+    state->uiFont = theme::font((int)S(12));
+    for (int i = 0; i < kFmtCount; ++i) {
+        state->fmt[i] = CreateWindowExW(0, L"BUTTON", kFmtLabels[i],
+                                        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON, 0, 0, 10, 10, state->hwnd,
+                                        (HMENU)(INT_PTR)kFmtIds[i], inst, nullptr);
+        if (state->fmt[i] && state->uiFont) SendMessageW(state->fmt[i], WM_SETFONT, (WPARAM)state->uiFont, FALSE);
     }
     SetWindowSubclass(state->edit, editProc, 1, 0);
     SendMessageW(state->edit, EM_SETBKGNDCOLOR, 0, (LPARAM)kBg);
