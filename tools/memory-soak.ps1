@@ -2,10 +2,12 @@
 # Seeds a throwaway APPDATA/LOCALAPPDATA sandbox, runs open/close cycles through the palette's real
 # message handlers (WM_HOTKEY, WM_SETTEXT, WM_KEYDOWN) and records private bytes, working set and
 # GDI/USER handle counts after every hide. PowerShell 5.1 compatible.
+# NOTE: this opens and closes the palette on the desktop every cycle, and stops the running Tinycast
+# for the duration; run it only while nobody is using the PC.
 [CmdletBinding()]
 param(
     [string]$Exe = "",
-    [string]$MainExe = "C:\Users\sergi\dev\tinycast-win\build\tinycast.exe",
+    [string]$MainExe = "",
     [string]$SandboxDir = "",
     [int]$Cycles = 25,
     [int]$SettleSeconds = 4,
@@ -26,6 +28,7 @@ $ErrorActionPreference = "Stop"
 
 $script:RepoRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 if (-not $Exe) { $Exe = Join-Path $script:RepoRoot "build\tinycast.exe" }
+if (-not $MainExe) { $MainExe = Join-Path $script:RepoRoot "build\tinycast.exe" }
 if (-not $SandboxDir) { $SandboxDir = Join-Path $env:TEMP "tinycast-memory-soak" }
 $Exe = [System.IO.Path]::GetFullPath($Exe)
 $SandboxDir = [System.IO.Path]::GetFullPath($SandboxDir)
