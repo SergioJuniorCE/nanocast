@@ -15,8 +15,11 @@
 #include <climits>
 #include <cstdint>
 #include <ctime>
+#include <deque>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include "actions.h"
 #include "ai.h"
 #include "aiui.h"
@@ -117,7 +120,7 @@ constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2, WM_FILES_DONE
                WM_MENU_DONE = WM_APP + 6, WM_CALENDAR_DONE = WM_APP + 7, WM_EXT_EVENT = WM_APP + 8,
                WM_QUICK_DONE = WM_APP + 9, WM_AI_DELTA = WM_APP + 10, WM_AI_DONE = WM_APP + 11,
                WM_MCP_DONE = WM_APP + 12, WM_DICTATION_UPDATE = WM_APP + 13, WM_DICTATION_DONE = WM_APP + 14,
-               WM_SYNC_DONE = WM_APP + 15;
+               WM_SYNC_DONE = WM_APP + 15, WM_ICON_READY = WM_APP + 16;
 constexpr ULONG_PTR kLinkCopyData = 0x544C4E4B;  // "TLNK"
 constexpr int kWidth = 680, kBar = 56, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24, kMaxAppRows = 50;
 constexpr int kScrollRows = 3;
@@ -366,7 +369,24 @@ static int g_sel, g_scroll;
 static UINT g_dpi;
 static HFONT g_barFont, g_rowFont;
 static HBRUSH g_bgBrush;
+struct IconRequest {
+    std::wstring key, parsingName;
+    int size = 0;
+    uint64_t generation = 0;
+    bool isFile = false;
+};
+struct IconReady {
+    std::wstring key;
+    HBITMAP bmp = nullptr;
+    uint64_t generation = 0;
+    bool isFile = false;
+};
 static std::unordered_map<std::wstring, HBITMAP> g_icons, g_fileIcons;
+static std::unordered_set<std::wstring> g_iconsPending, g_fileIconsPending;
+static std::atomic<uint64_t> g_iconGen{1}, g_fileIconGen{1};
+static std::mutex g_iconMu;
+static std::deque<IconRequest> g_iconQueue;
+static bool g_iconWorkerRunning = false;
 static std::atomic_bool g_indexing;
 struct FileQueryDone {
     uint64_t generation;
@@ -477,37 +497,99 @@ static void startIndexing() {
     }).detach();
 }
 
-// shortcut: icons load on the UI thread, at most kMaxRows per keystroke and cached; move off-thread if a slow icon stalls typing.
-static HBITMAP iconForParsingName(const std::wstring& parsingName) {
+static HBITMAP iconForParsingName(const std::wstring& parsingName, int size) {
     HBITMAP bmp = nullptr;
-    IShellItemImageFactory* factory;
+    IShellItemImageFactory* factory = nullptr;
     if (SUCCEEDED(SHCreateItemFromParsingName(parsingName.c_str(), nullptr, IID_PPV_ARGS(&factory)))) {
-        factory->GetImage({S(kIcon), S(kIcon)}, SIIGBF_ICONONLY, &bmp);
+        factory->GetImage({size, size}, SIIGBF_ICONONLY, &bmp);
         factory->Release();
     }
     return bmp;
 }
 
+// Loads shell/file icons on a short-lived worker thread (exits when idle for zero idle memory) so typing never blocks on shell I/O.
+static void iconWorker() {
+    bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED));
+    for (;;) {
+        IconRequest req;
+        {
+            std::lock_guard<std::mutex> lock(g_iconMu);
+            if (g_iconQueue.empty()) {
+                g_iconWorkerRunning = false;
+                break;
+            }
+            req = std::move(g_iconQueue.front());
+            g_iconQueue.pop_front();
+        }
+        uint64_t curGen = req.isFile ? g_fileIconGen.load() : g_iconGen.load();
+        if (req.generation != curGen) continue;
+        HBITMAP bmp = com ? iconForParsingName(req.parsingName, req.size) : nullptr;
+        curGen = req.isFile ? g_fileIconGen.load() : g_iconGen.load();
+        if (req.generation != curGen) {
+            if (bmp) DeleteObject(bmp);
+            continue;
+        }
+        auto* ready = new IconReady{std::move(req.key), bmp, req.generation, req.isFile};
+        if (!g_wnd || !PostMessageW(g_wnd, WM_ICON_READY, 0, (LPARAM)ready)) {
+            if (ready->bmp) DeleteObject(ready->bmp);
+            delete ready;
+        }
+    }
+    if (com) CoUninitialize();
+}
+
+static void enqueueIcon(const std::wstring& key, const std::wstring& parsingName, bool isFile) {
+    auto& pending = isFile ? g_fileIconsPending : g_iconsPending;
+    if (!pending.insert(key).second) return;
+    uint64_t gen = isFile ? g_fileIconGen.load() : g_iconGen.load();
+    int size = S(kIcon);
+    bool start = false;
+    {
+        std::lock_guard<std::mutex> lock(g_iconMu);
+        if (g_iconQueue.size() >= 32) {
+            const auto& dropped = g_iconQueue.front();
+            (dropped.isFile ? g_fileIconsPending : g_iconsPending).erase(dropped.key);
+            g_iconQueue.pop_front();
+        }
+        g_iconQueue.push_back({key, parsingName, size, gen, isFile});
+        if (!g_iconWorkerRunning) {
+            g_iconWorkerRunning = true;
+            start = true;
+        }
+    }
+    if (start) std::thread(iconWorker).detach();
+}
+
 static HBITMAP iconFor(const std::wstring& id) {
     if (auto it = g_icons.find(id); it != g_icons.end()) return it->second;
-    return g_icons[id] = iconForParsingName(L"shell:AppsFolder\\" + id);
+    enqueueIcon(id, L"shell:AppsFolder\\" + id, false);
+    return nullptr;
 }
 
 static HBITMAP fileIconFor(const std::wstring& path) {
     if (auto it = g_fileIcons.find(path); it != g_fileIcons.end()) return it->second;
-    if (g_fileIcons.size() >= 64) {  // keep file icons from accumulating across searches
-        for (auto& [key, bmp] : g_fileIcons) if (bmp) DeleteObject(bmp);
-        g_fileIcons.clear();
-    }
-    return g_fileIcons[path] = iconForParsingName(path);
+    enqueueIcon(path, path, true);
+    return nullptr;
 }
 
 static void clearFileIcons() {
+    g_fileIconGen.fetch_add(1);
+    g_fileIconsPending.clear();
+    {
+        std::lock_guard<std::mutex> lock(g_iconMu);
+        std::erase_if(g_iconQueue, [](const IconRequest& r) { return r.isFile; });
+    }
     for (auto& [path, bmp] : g_fileIcons) if (bmp) DeleteObject(bmp);
     g_fileIcons.clear();
 }
 
 static void clearIcons() {
+    g_iconGen.fetch_add(1);
+    g_iconsPending.clear();
+    {
+        std::lock_guard<std::mutex> lock(g_iconMu);
+        std::erase_if(g_iconQueue, [](const IconRequest& r) { return !r.isFile; });
+    }
     for (auto& [id, bmp] : g_icons) if (bmp) DeleteObject(bmp);
     g_icons.clear();
     clearFileIcons();
@@ -3639,6 +3721,28 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     }
+    case WM_ICON_READY: {
+        auto* ready = (IconReady*)l;
+        if (ready) {
+            auto& pending = ready->isFile ? g_fileIconsPending : g_iconsPending;
+            pending.erase(ready->key);
+            uint64_t curGen = ready->isFile ? g_fileIconGen.load() : g_iconGen.load();
+            if (ready->generation == curGen) {
+                auto& cache = ready->isFile ? g_fileIcons : g_icons;
+                if (ready->isFile && cache.size() >= 64) {  // keep file icons from accumulating across searches
+                    for (auto& [k, b] : cache) if (b) DeleteObject(b);
+                    cache.clear();
+                }
+                if (auto it = cache.find(ready->key); it != cache.end() && it->second) DeleteObject(it->second);
+                cache[ready->key] = ready->bmp;
+                if (IsWindowVisible(h)) InvalidateRect(h, nullptr, FALSE);
+            } else if (ready->bmp) {
+                DeleteObject(ready->bmp);
+            }
+            delete ready;
+        }
+        return 0;
+    }
     case WM_FILES_DONE: {
         auto* done = (FileQueryDone*)l;
         if (done->generation == g_fileGeneration.load() && !g_screens.empty() && g_screens.back() == &kFilesScreen) {
@@ -3959,6 +4063,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         saveClips();  // a copy from the last two seconds is still only in memory
         notesui::flush();
         clearMcp();
+        clearIcons();
         trayIcon(NIM_DELETE);
         PostQuitMessage(0);
         return 0;
