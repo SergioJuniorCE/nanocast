@@ -6,6 +6,7 @@
 #include <climits>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace match {
@@ -81,7 +82,8 @@ inline bool isSeparator(wchar_t u) {
 
 namespace detail {
 // A query separator may skip ahead, so this only rules out a letter the text lacks.
-inline bool isRoughSubsequence(const std::wstring& q, const std::wstring& t) {
+inline bool isRoughSubsequence(std::wstring_view q, std::wstring_view t) {
+    if (q.size() == 1 && !isSeparator(q[0])) return t.find(q[0]) != std::wstring_view::npos;
     size_t pos = 0;
     for (wchar_t u : q) {
         if (isSeparator(u)) {
@@ -89,22 +91,36 @@ inline bool isRoughSubsequence(const std::wstring& q, const std::wstring& t) {
             continue;
         }
         size_t found = t.find(u, pos);
-        if (found == std::wstring::npos) return false;
+        if (found == std::wstring_view::npos) return false;
         pos = found + 1;
     }
     return true;
 }
 
-inline int wordPoints(const std::wstring& t, int column, const std::vector<int>& humps) {
-    bool start = isSeparator(t[column - 1]) && !isSeparator(t[column]);
-    return start || std::find(humps.begin(), humps.end(), column) != humps.end() ? 3 : 2;
+inline int wordPoints(std::wstring_view t, int column, const int* humps, size_t humpCount) {
+    if (isSeparator(t[column - 1]) && !isSeparator(t[column])) return 3;
+    for (size_t i = 0; i < humpCount; ++i)
+        if (humps[i] == column) return 3;
+    return 2;
 }
 
 // One row per query character; a running maximum keeps a row linear in the text.
-inline std::optional<Outcome> align(const std::wstring& q, const std::wstring& t, const std::vector<int>& humps,
+inline std::optional<Outcome> align(std::wstring_view q, std::wstring_view t, const int* humps, size_t humpCount,
                                     int letters) {
     const int width = (int)t.size();
-    std::vector<int> previous(width, INT_MIN), current(width, INT_MIN);
+    constexpr int kStackWidth = 256;
+    int prevStack[kStackWidth], currStack[kStackWidth];
+    std::vector<int> prevHeap, currHeap;
+    int *previous = prevStack, *current = currStack;
+    if (width <= kStackWidth) {
+        std::fill_n(previous, width, INT_MIN);
+        std::fill_n(current, width, INT_MIN);
+    } else {
+        prevHeap.assign((size_t)width, INT_MIN);
+        currHeap.assign((size_t)width, INT_MIN);
+        previous = prevHeap.data();
+        current = currHeap.data();
+    }
     int anchor = -1, rowStart = 0, rowEnd = 0, matched = 0, skipped = 0;
     for (wchar_t unit : q) {
         bool unitIsSeparator = isSeparator(unit);
@@ -121,7 +137,7 @@ inline std::optional<Outcome> align(const std::wstring& q, const std::wstring& t
                 current[column] = INT_MIN;
                 continue;
             }
-            int points = bothSeparators ? 1 : (anchor < 0 && column == 0 ? 4 : wordPoints(t, column, humps));
+            int points = bothSeparators ? 1 : (anchor < 0 && column == 0 ? 4 : wordPoints(t, column, humps, humpCount));
             if (anchor < 0) {
                 current[column] = points;
             } else {
@@ -152,16 +168,27 @@ inline std::optional<Outcome> align(const std::wstring& q, const std::wstring& t
 }
 }  // namespace detail
 
-// The best alignment of a query over a text, where a word start outscores any other letter.
-inline std::optional<Outcome> match(const SearchText& query, const SearchText& target) {
-    const auto& q = query.units;
-    const auto& t = target.units;
+inline int countLetters(std::wstring_view q) {
+    int letters = 0;
+    for (wchar_t u : q)
+        if (!isSeparator(u)) ++letters;
+    return letters;
+}
+
+// View-based match so read-only tables (such as emoji_data) can match without heap allocations.
+inline std::optional<Outcome> matchView(std::wstring_view q, int letters, std::wstring_view t,
+                                        const int* humps = nullptr, size_t humpCount = 0) {
     if (q.empty()) return std::nullopt;
     if (q == t) return Outcome{true};
-    int letters = (int)std::count_if(q.begin(), q.end(), [](wchar_t u) { return !isSeparator(u); });
     if (letters > (int)t.size()) return std::nullopt;
-    if (letters > 2 && !detail::isRoughSubsequence(q, t)) return std::nullopt;
-    return detail::align(q, t, target.humps, letters);
+    if (letters >= 1 && !detail::isRoughSubsequence(q, t)) return std::nullopt;
+    return detail::align(q, t, humps, humpCount, letters);
+}
+
+// The best alignment of a query over a text, where a word start outscores any other letter.
+inline std::optional<Outcome> match(const SearchText& query, const SearchText& target) {
+    if (query.units.empty()) return std::nullopt;
+    return matchView(query.units, countLetters(query.units), target.units, target.humps.data(), target.humps.size());
 }
 
 // SearchSensitivity.medium, Tinycast's default.
