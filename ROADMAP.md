@@ -56,7 +56,7 @@ column is the size of the Swift feature folder, as a rough guide to the work.
 | MCP | stdio and Streamable HTTP client, `mcp.json`; MCP Servers screen lists tools. `[MCP] enabled=1` |
 | Dictation | Windows speech recognition, floating indicator, pasted into the previous app. `[Dictation] enabled=1` |
 | Camera | Media Foundation preview; photo to clipboard and `Pictures\Tinycast`. `[Camera] enabled=1` |
-| Sync | One `.tinycast` file per machine in a synced folder (OneDrive, Dropbox); `syncEnabled`, `syncFolder` |
+| Sync | One `.tinycast` file per machine in a synced folder (OneDrive, Dropbox); `syncEnabled`, `syncFolder`; tombstones for deletions (90-day expiry; pinned clips sync too) and a folder-change watcher with a 10 min fallback poll |
 
 ## Phase 1: daily-driver parity
 
@@ -84,7 +84,7 @@ Done (see above), each off by default. Left over:
 | **Extensions: rest of the API** | `fetch`, timers, `Detail`, `Form`, `Grid`, navigation, stored preferences, real icons; then try popular store extensions | L |
 | **AI tools + MCP in chat** | Tool calling in `ai.h`, MCP tools offered to AI chat | M |
 | **Dictation in a child process** | Windows keeps about 2.7 MB of speech DLLs loaded after the first dictation; a helper process would return it | S |
-| **Follow-ups** | Quick actions: floating Replace/Copy panel instead of a message box. Camera: full-resolution capture. Sync: deletions (no tombstones yet), folder change notifications instead of a 30 s poll | M |
+| **Follow-ups** | Quick actions: floating Replace/Copy panel instead of a message box. Camera: full-resolution capture | M |
 
 ## Not planned
 

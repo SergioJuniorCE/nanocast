@@ -121,7 +121,7 @@ constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2, WM_FILES_DONE
                WM_MENU_DONE = WM_APP + 6, WM_CALENDAR_DONE = WM_APP + 7, WM_EXT_EVENT = WM_APP + 8,
                WM_QUICK_DONE = WM_APP + 9, WM_AI_DELTA = WM_APP + 10, WM_AI_DONE = WM_APP + 11,
                WM_MCP_DONE = WM_APP + 12, WM_DICTATION_UPDATE = WM_APP + 13, WM_DICTATION_DONE = WM_APP + 14,
-               WM_SYNC_DONE = WM_APP + 15, WM_ICON_READY = WM_APP + 16;
+               WM_SYNC_DONE = WM_APP + 15, WM_ICON_READY = WM_APP + 16, WM_SYNC_WAKE = WM_APP + 17;
 constexpr ULONG_PTR kLinkCopyData = 0x544C4E4B;  // "TLNK"
 constexpr int kWidth = 680, kBar = 60, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24, kHeader = 26, kFooter = 38,
               kMaxAppRows = 50;
@@ -368,7 +368,9 @@ static void quickTransformAi(const std::wstring& system, const std::wstring& tex
         [reply, done, ctx](const std::wstring& error) { done(ctx, error.empty(), error.empty() ? *reply : error); });
 }
 constexpr UINT_PTR kSaveTimer = 1, kRetryTimer = 2, kFilesTimer = 3, kClipRestoreTimer = 4, kSnippetTimer = 5,
-                   kUpdateTimer = 6, kLayoutTimer = 7, kQuickTimer = 8, kSyncTimer = 9;
+                   kUpdateTimer = 6, kLayoutTimer = 7, kQuickTimer = 8, kSyncTimer = 9, kSyncWatchTimer = 10,
+                   kSyncPushTimer = 11;
+constexpr UINT kSyncFolderDebounceMs = 1500;
 static int g_sel, g_scroll;
 static UINT g_dpi;
 static HFONT g_barFont, g_rowFont, g_subFont, g_smallFont;
@@ -463,6 +465,8 @@ static sync::Identity g_syncId;
 static sync::State g_syncState;
 static sync::Debouncer g_syncDebounce;
 static sync::LocalState g_syncLocal;
+static sync::FolderWatcher g_syncWatcher;
+static std::wstring g_syncWatchFolder;
 static std::atomic_bool g_syncBusy{false};
 static std::vector<sync::StatusRow> g_syncRows;
 struct SyncDone {
@@ -3534,6 +3538,31 @@ static bool settingsHotkeyFree(const std::wstring& text) {
     return true;
 }
 
+static void syncLocalTick() {
+    if (!g_syncOn || g_syncFolder.empty()) return;
+    sync::LocalState local = sync::scanLocal(g_dataDir);
+    bool changed = false;
+    if (!g_syncLocalPrimed) {
+        g_syncLocal = std::move(local);
+        g_syncLocalPrimed = true;
+        g_syncDebounce.note(now());
+        changed = true;
+    } else if (!(local == g_syncLocal)) {
+        g_syncLocal = std::move(local);
+        g_syncDebounce.note(now());
+        changed = true;
+    }
+    if (changed && g_wnd) SetTimer(g_wnd, kSyncPushTimer, (UINT)(sync::kDebounceSeconds * 1000), nullptr);
+}
+
+static bool syncPushDue() {
+    if (!g_syncDebounce.pending) return false;
+    if (!g_syncDebounce.due(now())) return false;
+    g_syncDebounce.clear();
+    if (g_wnd) KillTimer(g_wnd, kSyncPushTimer);
+    return true;
+}
+
 static void applySettings() {
     static bool listening;
     g_aliases = userlists::parseAliases(settingSection(L"Aliases"));
@@ -3632,18 +3661,36 @@ static void applySettings() {
     g_syncFolder = setting(L"syncFolder");
     while (g_syncFolder.size() > 3 && (g_syncFolder.back() == L'\\' || g_syncFolder.back() == L'/'))
         g_syncFolder.pop_back();
-    KillTimer(g_wnd, kSyncTimer);
     if (g_syncOn && !g_syncFolder.empty() && !g_dataDir.empty()) {
         if (g_syncId.id.empty()) g_syncId = sync::loadOrCreateIdentity(g_dataDir);
         sync::loadState(g_dataDir, g_syncState);
-        SetTimer(g_wnd, kSyncTimer, 30000, nullptr);
         if (!wasSyncOn || wasSyncFolder != g_syncFolder) {
+            KillTimer(g_wnd, kSyncTimer);
+            KillTimer(g_wnd, kSyncWatchTimer);
+            KillTimer(g_wnd, kSyncPushTimer);
+            g_syncDebounce.clear();
+            g_syncWatcher.stop();
+            g_syncWatchFolder.clear();
+            backup::ensureDirectory(g_syncFolder + L"\\" + sync::kSubfolder);
+            if (g_syncWatcher.start(g_syncFolder + L"\\" + sync::kSubfolder, g_dataDir, g_wnd, WM_SYNC_WAKE))
+                g_syncWatchFolder = g_syncFolder;
+            SetTimer(g_wnd, kSyncTimer, sync::kFallbackPollMs, nullptr);
             g_syncLocal = sync::scanLocal(g_dataDir);
             g_syncLocalPrimed = true;
             g_syncDebounce.note(now());
+            SetTimer(g_wnd, kSyncPushTimer, (UINT)(sync::kDebounceSeconds * 1000), nullptr);
             startSyncPass(false, false);
+        } else if (g_syncWatchFolder != g_syncFolder) {
+            backup::ensureDirectory(g_syncFolder + L"\\" + sync::kSubfolder);
+            if (g_syncWatcher.start(g_syncFolder + L"\\" + sync::kSubfolder, g_dataDir, g_wnd, WM_SYNC_WAKE))
+                g_syncWatchFolder = g_syncFolder;
         }
     } else {
+        g_syncWatcher.stop();
+        g_syncWatchFolder.clear();
+        KillTimer(g_wnd, kSyncTimer);
+        KillTimer(g_wnd, kSyncWatchTimer);
+        KillTimer(g_wnd, kSyncPushTimer);
         g_syncLocalPrimed = false;
         g_syncDebounce.clear();
     }
@@ -3824,6 +3871,7 @@ static void syncNow() {
     g_syncLocal = sync::scanLocal(g_dataDir);
     g_syncLocalPrimed = true;
     g_syncDebounce.clear();
+    KillTimer(g_wnd, kSyncPushTimer);
     startSyncPass(true, true);
 }
 
@@ -3919,19 +3967,33 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
         }
         if (w == kUpdateTimer) startUpdateCheck(true);
-        if (w == kSyncTimer) {
-            if (!g_syncOn || g_syncFolder.empty() || g_syncBusy.load()) return 0;
-            sync::LocalState local = sync::scanLocal(g_dataDir);
-            if (!g_syncLocalPrimed) {
-                g_syncLocal = std::move(local);
-                g_syncLocalPrimed = true;
-                g_syncDebounce.note(now());
-            } else if (!(local == g_syncLocal)) {
-                g_syncLocal = std::move(local);
-                g_syncDebounce.note(now());
+        if (w == kSyncWatchTimer) {
+            KillTimer(h, kSyncWatchTimer);
+            if (!g_syncOn || g_syncFolder.empty()) return 0;
+            if (g_syncBusy.load()) {
+                SetTimer(h, kSyncWatchTimer, 2000, nullptr);  // retry once the current sync pass finishes
+                return 0;
             }
-            bool push = g_syncDebounce.due(now());
-            if (push) g_syncDebounce.clear();
+            syncLocalTick();
+            startSyncPass(syncPushDue(), false);
+            return 0;
+        }
+        if (w == kSyncPushTimer) {
+            KillTimer(h, kSyncPushTimer);
+            if (!g_syncOn || g_syncFolder.empty()) return 0;
+            if (g_syncBusy.load()) {
+                if (g_syncDebounce.pending) SetTimer(h, kSyncPushTimer, 5000, nullptr);
+                return 0;
+            }
+            syncLocalTick();
+            if (syncPushDue()) startSyncPass(true, false);
+            return 0;
+        }
+        if (w == kSyncTimer) {
+            if (!g_syncOn || g_syncFolder.empty()) return 0;
+            if (g_syncBusy.load()) return 0;
+            syncLocalTick();
+            bool push = syncPushDue();
             startSyncPass(push, false);
             return 0;
         }
@@ -4153,7 +4215,15 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (done->pull.changed) {
             applySettings();
             g_snippetsDirty = true;
+            if (done->pull.clipsChanged) {
+                g_clips = clip::load(g_clipsPath);
+                g_clips.dir = g_clipsDir;
+                g_clipsDirty = false;
+            }
+            g_noteCache.clear();
         }
+        syncLocalTick();
+        if (g_syncOn && !g_syncFolder.empty() && !g_syncBusy.load() && syncPushDue()) startSyncPass(true, false);
         if (done->manual) {
             std::wstring report = sync::statusText(g_syncState, g_syncId, g_syncFolder, g_syncOn);
             if (!done->pull.error.empty()) report += L"\n\nPull: " + done->pull.error;
@@ -4169,6 +4239,14 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         delete done;
         return 0;
     }
+    case WM_SYNC_WAKE:
+        if (!g_syncOn || g_syncFolder.empty()) return 0;
+        if (w == 0) {
+            SetTimer(h, kSyncWatchTimer, kSyncFolderDebounceMs, nullptr);  // reset on bursts of cloud-client writes
+        } else {
+            if (!g_syncBusy.load()) syncLocalTick();
+        }
+        return 0;
     case WM_AI_DELTA: {
         auto* msg = (quickai::DeltaMsg*)l;
         if (msg) {
@@ -4319,6 +4397,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_DESTROY:
+        g_syncWatcher.stop();
         g_ext.close();
         if (g_dictationSession) g_dictationSession->cancel();
         g_dictationPanel.close();
