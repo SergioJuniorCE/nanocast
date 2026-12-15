@@ -28,7 +28,7 @@ namespace notesui {
 inline constexpr COLORREF kBg = theme::kBg, kText = theme::kText, kSub = theme::kSub,
                           kMarker = RGB(100, 100, 110), kLink = RGB(122, 162, 247),
                           kCodeBg = theme::kFieldBg;
-inline constexpr const wchar_t* kWindowClass = L"TinycastNotes";
+inline constexpr const wchar_t* kWindowClass = L"NanoCastNotes";
 inline constexpr UINT_PTR kSaveTimer = 1;
 inline constexpr UINT kDebounceMs = 300;
 
@@ -801,7 +801,7 @@ inline void confirmRename() {
     if (!g || !g->renameVisible) return;
     auto renamed = notes::renameNote(g_dir, g->id, controlText(g->renameEdit));
     if (!renamed) {
-        MessageBoxW(g->hwnd, L"That title cannot be used, or the note could not be renamed.", L"Tinycast Notes",
+        MessageBoxW(g->hwnd, L"That title cannot be used, or the note could not be renamed.", L"NanoCast Notes",
                     MB_ICONWARNING | MB_OK);
         return;
     }
@@ -1111,7 +1111,7 @@ inline void closeRequested() {
     if (!g || !g->hwnd) return;
     if (!flush()) {
         if (MessageBoxW(g->hwnd, L"This note could not be saved. Close anyway and lose the last changes?",
-                        L"Tinycast Notes", MB_OKCANCEL | MB_ICONWARNING) != IDOK)
+                        L"NanoCast Notes", MB_OKCANCEL | MB_ICONWARNING) != IDOK)
             return;
     }
     HWND h = g->hwnd;
@@ -1294,7 +1294,7 @@ inline bool ensureWindow() {
     int width = S(440), height = S(240);
     int x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - width) / 2;
     int y = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - height) / 2;
-    state->hwnd = CreateWindowExW(WS_EX_TOPMOST, kWindowClass, L"Tinycast Notes", WS_OVERLAPPEDWINDOW, x, y, width,
+    state->hwnd = CreateWindowExW(WS_EX_TOPMOST, kWindowClass, L"NanoCast Notes", WS_OVERLAPPEDWINDOW, x, y, width,
                                   height, nullptr, nullptr, inst, nullptr);
     if (!state->hwnd) {
         if (g_classRegistered) {
@@ -1375,7 +1375,7 @@ inline void newNote() {
     if (!ensureWindow()) return;
     if (!flush()) {
         MessageBoxW(g->hwnd, L"This note could not be saved. Check that the notes folder is writable.",
-                    L"Tinycast Notes", MB_ICONWARNING | MB_OK);
+                    L"NanoCast Notes", MB_ICONWARNING | MB_OK);
         return;
     }
     auto doc = notes::createNote(g_dir);
@@ -1442,7 +1442,7 @@ inline void openNote(const std::wstring& id) {
     }
     if (!flush()) {
         MessageBoxW(g->hwnd, L"This note could not be saved. Check that the notes folder is writable.",
-                    L"Tinycast Notes", MB_ICONWARNING | MB_OK);
+                    L"NanoCast Notes", MB_ICONWARNING | MB_OK);
         if (!wasOpen && g && g->hwnd) {
             DestroyWindow(g->hwnd);
             unregisterIfClosed();

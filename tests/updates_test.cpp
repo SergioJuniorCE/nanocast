@@ -75,7 +75,7 @@ int main() {
 
     // Checksum file parsing: sha256sum format, case-insensitive hex, first token only.
     auto digest = parseChecksum(
-        L"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  tinycast-v0.2.0-x64.zip\r\n");
+        L"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  nanocast-v0.2.0-x64.zip\r\n");
     assert(digest);
     assert((*digest)[0] == 0xba && (*digest)[1] == 0x78 && (*digest)[12] == 0x5d && (*digest)[16] == 0xb0 &&
            (*digest)[31] == 0xad);
@@ -88,12 +88,12 @@ int main() {
 
     // Fixture in the shape of /repos/.../releases/latest, with extra fields to skip.
     const std::wstring fixture = LR"JSON({
-      "url": "https://api.github.com/repos/SergioJuniorCE/tinycast-win/releases/123",
-      "html_url": "https://github.com/SergioJuniorCE/tinycast-win/releases/tag/v0.2.0",
+      "url": "https://api.github.com/repos/SergioJuniorCE/nanocast-win/releases/123",
+      "html_url": "https://github.com/SergioJuniorCE/nanocast-win/releases/tag/v0.2.0",
       "id": 1234567890123,
       "author": {"login": "SergioJuniorCE", "id": 42, "site_admin": false},
       "tag_name": "v0.2.0",
-      "name": "Tinycast 0.2.0",
+      "name": "NanoCast 0.2.0",
       "draft": false,
       "prerelease": false,
       "created_at": "2026-01-02T03:04:05Z",
@@ -101,38 +101,38 @@ int main() {
       "reactions": {"total_count": 0, "eyes": 0},
       "assets": [
         {
-          "url": "https://api.github.com/repos/SergioJuniorCE/tinycast-win/releases/assets/1",
+          "url": "https://api.github.com/repos/SergioJuniorCE/nanocast-win/releases/assets/1",
           "id": 1,
-          "name": "tinycast-v0.2.0-x64.zip.sha256",
+          "name": "nanocast-v0.2.0-x64.zip.sha256",
           "label": null,
           "uploader": {"login": "github-actions[bot]", "id": 41898282},
           "size": 88,
-          "browser_download_url": "https://github.com/SergioJuniorCE/tinycast-win/releases/download/v0.2.0/tinycast-v0.2.0-x64.zip.sha256"
+          "browser_download_url": "https://github.com/SergioJuniorCE/nanocast-win/releases/download/v0.2.0/nanocast-v0.2.0-x64.zip.sha256"
         },
         {
-          "name": "tinycast-v0.2.0-arm64.zip",
+          "name": "nanocast-v0.2.0-arm64.zip",
           "size": 200,
           "browser_download_url": "https://example.invalid/arm64.zip"
         },
         {
-          "name": "tinycast-v0.2.0-x64.zip",
+          "name": "nanocast-v0.2.0-x64.zip",
           "size": 1500000,
-          "browser_download_url": "https://github.com/SergioJuniorCE/tinycast-win/releases/download/v0.2.0/tinycast-v0.2.0-x64.zip"
+          "browser_download_url": "https://github.com/SergioJuniorCE/nanocast-win/releases/download/v0.2.0/nanocast-v0.2.0-x64.zip"
         }
       ],
-      "tarball_url": "https://api.github.com/repos/SergioJuniorCE/tinycast-win/tarball/v0.2.0"
+      "tarball_url": "https://api.github.com/repos/SergioJuniorCE/nanocast-win/tarball/v0.2.0"
     })JSON";
     Release r = mustParse(fixture);
     assert(r.tag == L"v0.2.0");
     assert(r.version == *parseVersion(L"0.2.0"));
     assert(r.versionText == L"0.2.0");
-    assert(r.htmlUrl == L"https://github.com/SergioJuniorCE/tinycast-win/releases/tag/v0.2.0");
-    assert(r.assetName == L"tinycast-v0.2.0-x64.zip");
+    assert(r.htmlUrl == L"https://github.com/SergioJuniorCE/nanocast-win/releases/tag/v0.2.0");
+    assert(r.assetName == L"nanocast-v0.2.0-x64.zip");
     assert(r.assetUrl ==
-           L"https://github.com/SergioJuniorCE/tinycast-win/releases/download/v0.2.0/tinycast-v0.2.0-x64.zip");
+           L"https://github.com/SergioJuniorCE/nanocast-win/releases/download/v0.2.0/nanocast-v0.2.0-x64.zip");
     assert(r.assetSize == 1500000);
     assert(r.checksumUrl ==
-           L"https://github.com/SergioJuniorCE/tinycast-win/releases/download/v0.2.0/tinycast-v0.2.0-x64.zip.sha256");
+           L"https://github.com/SergioJuniorCE/nanocast-win/releases/download/v0.2.0/nanocast-v0.2.0-x64.zip.sha256");
     assert(isNewer(r, *parseVersion(L"0.1.9")));
     assert(!isNewer(r, *parseVersion(L"0.2.0")));
     assert(!isNewer(r, *parseVersion(L"0.3.0")));
@@ -140,10 +140,10 @@ int main() {
     // Asset selection falls back to the first zip (never the .sha256) and leaves checksumUrl empty.
     Release fallback = mustParse(
         L"{\"tag_name\":\"v1.0.0\",\"assets\":["
-        L"{\"name\":\"tinycast-v1.0.0-x64.zip.sha256\",\"size\":64,\"browser_download_url\":\"https://x/y.sha256\"},"
-        L"{\"name\":\"Tinycast-OTHER.zip\",\"size\":10,\"browser_download_url\":\"https://x/other.zip\"}]}"
+        L"{\"name\":\"nanocast-v1.0.0-x64.zip.sha256\",\"size\":64,\"browser_download_url\":\"https://x/y.sha256\"},"
+        L"{\"name\":\"NanoCast-OTHER.zip\",\"size\":10,\"browser_download_url\":\"https://x/other.zip\"}]}"
         L"}");
-    assert(fallback.assetName == L"Tinycast-OTHER.zip");
+    assert(fallback.assetName == L"NanoCast-OTHER.zip");
     assert(fallback.checksumUrl.empty());
     assert(fallback.assetSize == 10);
     assert(releasePage(fallback) == kReleasePage);
@@ -151,47 +151,47 @@ int main() {
 
     // MSI installs pick the release's .msi; portable copies still pick the .zip when both exist.
     const std::wstring bothAssets = std::wstring(L"{\"tag_name\":\"v1.0.0\",\"assets\":[") +
-        L"{\"name\":\"tinycast-v1.0.0-x64.zip.sha256\",\"size\":64,\"browser_download_url\":\"https://x/z.sha256\"},"
-        L"{\"name\":\"tinycast-v1.0.0-x64.zip\",\"size\":100,\"browser_download_url\":\"https://x/z.zip\"},"
-        L"{\"name\":\"tinycast-v1.0.0-x64.msi.sha256\",\"size\":64,\"browser_download_url\":\"https://x/m.msi.sha256\"},"
-        L"{\"name\":\"tinycast-v1.0.0-x64.msi\",\"size\":200,\"browser_download_url\":\"https://x/m.msi\"}"
+        L"{\"name\":\"nanocast-v1.0.0-x64.zip.sha256\",\"size\":64,\"browser_download_url\":\"https://x/z.sha256\"},"
+        L"{\"name\":\"nanocast-v1.0.0-x64.zip\",\"size\":100,\"browser_download_url\":\"https://x/z.zip\"},"
+        L"{\"name\":\"nanocast-v1.0.0-x64.msi.sha256\",\"size\":64,\"browser_download_url\":\"https://x/m.msi.sha256\"},"
+        L"{\"name\":\"nanocast-v1.0.0-x64.msi\",\"size\":200,\"browser_download_url\":\"https://x/m.msi\"}"
         L"]}";
     Release portable = mustParse(bothAssets);
-    assert(portable.assetName == L"tinycast-v1.0.0-x64.zip");
+    assert(portable.assetName == L"nanocast-v1.0.0-x64.zip");
     assert(portable.checksumUrl == L"https://x/z.sha256");
     assert(portable.assetSize == 100);
     auto msi = parseReleaseJson(bothAssets, true);
     assert(msi);
-    assert(msi->assetName == L"tinycast-v1.0.0-x64.msi");
+    assert(msi->assetName == L"nanocast-v1.0.0-x64.msi");
     assert(msi->assetUrl == L"https://x/m.msi");
     assert(msi->checksumUrl == L"https://x/m.msi.sha256");
     assert(msi->assetSize == 200);
     // MSI installs never fall back to the zip asset.
     assert(!parseReleaseJson(
         L"{\"tag_name\":\"v1.0.0\",\"assets\":["
-        L"{\"name\":\"tinycast-v1.0.0-x64.zip\",\"size\":1,\"browser_download_url\":\"https://x/y.zip\"}]}",
+        L"{\"name\":\"nanocast-v1.0.0-x64.zip\",\"size\":1,\"browser_download_url\":\"https://x/y.zip\"}]}",
         true));
     auto fallbackMsi = parseReleaseJson(
         std::wstring(L"{\"tag_name\":\"v1.0.0\",\"assets\":["
-                     L"{\"name\":\"Tinycast-OTHER.MSI\",\"size\":10,\"browser_download_url\":\"https://x/o.msi\"}]}"),
+                     L"{\"name\":\"NanoCast-OTHER.MSI\",\"size\":10,\"browser_download_url\":\"https://x/o.msi\"}]}"),
         true);
-    assert(fallbackMsi && fallbackMsi->assetName == L"Tinycast-OTHER.MSI");
+    assert(fallbackMsi && fallbackMsi->assetName == L"NanoCast-OTHER.MSI");
     assert(fallbackMsi->checksumUrl.empty());
 
-    // MSI install detection: exe must be under <LOCALAPPDATA>\Programs\Tinycast.
+    // MSI install detection: exe must be under <LOCALAPPDATA>\Programs\NanoCast.
     const std::wstring local = L"C:\\Users\\me\\AppData\\Local";
-    assert(isMsiInstall(local + L"\\Programs\\Tinycast\\tinycast.exe", local));
-    assert(isMsiInstall(L"C:\\USERS\\ME\\appdata\\local\\PROGRAMS\\tinycast\\TINYCAST.EXE", local + L"\\"));
-    assert(!isMsiInstall(local + L"\\Programs\\Tinycast2\\tinycast.exe", local));
-    assert(!isMsiInstall(local + L"\\Programs\\Other\\tinycast.exe", local));
-    assert(!isMsiInstall(L"C:\\Portable\\tinycast.exe", local));
+    assert(isMsiInstall(local + L"\\Programs\\NanoCast\\nanocast.exe", local));
+    assert(isMsiInstall(L"C:\\USERS\\ME\\appdata\\local\\PROGRAMS\\nanocast\\NANOCAST.EXE", local + L"\\"));
+    assert(!isMsiInstall(local + L"\\Programs\\NanoCast2\\nanocast.exe", local));
+    assert(!isMsiInstall(local + L"\\Programs\\Other\\nanocast.exe", local));
+    assert(!isMsiInstall(L"C:\\Portable\\nanocast.exe", local));
     assert(!isMsiInstall(L"", local));
-    assert(!isMsiInstall(local + L"\\Programs\\Tinycast\\tinycast.exe", L""));
+    assert(!isMsiInstall(local + L"\\Programs\\NanoCast\\nanocast.exe", L""));
 
     // Hands-off automatic updates: balloon wording, staged marker gating, and no duplicate installs.
-    assert(autoMsiBalloonText(L"0.2.0") == L"Version 0.2.0 is ready and will install when Tinycast quits.");
+    assert(autoMsiBalloonText(L"0.2.0") == L"Version 0.2.0 is ready and will install when NanoCast quits.");
     assert(autoPortableBalloonText(L"0.2.0") ==
-           L"Version 0.2.0 is installed. The new version starts the next time you open Tinycast, or restart now.");
+           L"Version 0.2.0 is installed. The new version starts the next time you open NanoCast, or restart now.");
     auto pending = pendingMsiVersion(L"0.2.0\n", L"0.1.1", true);
     assert(pending && *pending == *parseVersion(L"0.2.0"));
     pending = pendingMsiVersion(L" v0.2.0 ", L"0.1.1", true);
@@ -220,7 +220,7 @@ int main() {
         return std::wstring(L"{\"tag_name\":\"") + tag + L"\"," + flags + L",\"assets\":" + assets + L"}";
     };
     const wchar_t* oneZip =
-        L"[{\"name\":\"tinycast-v1.0.0-x64.zip\",\"size\":1,\"browser_download_url\":\"https://x/y.zip\"}]";
+        L"[{\"name\":\"nanocast-v1.0.0-x64.zip\",\"size\":1,\"browser_download_url\":\"https://x/y.zip\"}]";
     assert(parseReleaseJson(withTag(L"v1.0.0", L"\"draft\":true,\"prerelease\":false", oneZip)) == std::nullopt);
     assert(parseReleaseJson(withTag(L"v1.0.0", L"\"draft\":false,\"prerelease\":true", oneZip)) == std::nullopt);
     assert(parseReleaseJson(withTag(L"v1.0.0-beta.1", L"\"draft\":false,\"prerelease\":false", oneZip)) == std::nullopt);

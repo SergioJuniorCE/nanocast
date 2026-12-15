@@ -90,7 +90,7 @@ int main() {
     // Encrypted round trip, and a truncated file keeps the entries before the cut.
     wchar_t dir[MAX_PATH];
     GetTempPathW(MAX_PATH, dir);
-    std::wstring path = std::wstring(dir) + L"tinycast_clipboard_test.bin";
+    std::wstring path = std::wstring(dir) + L"nanocast_clipboard_test.bin";
     assert(save(s, path));
     History back = load(path);
     DeleteFileW(path.c_str());
@@ -114,7 +114,7 @@ int main() {
            legacyDirect.entries[0].text == L"old one" && legacyDirect.entries[1].text == L"old two");
     std::vector<BYTE> legacyEnc;
     assert(protectData(legacy, legacyEnc));
-    std::wstring legacyPath = tempPath(L"tinycast_clipboard_legacy.bin");
+    std::wstring legacyPath = tempPath(L"nanocast_clipboard_legacy.bin");
     assert(writeBytesAtomic(legacyPath, legacyEnc.data(), legacyEnc.size()));
     History legacyLoaded = load(legacyPath);
     DeleteFileW(legacyPath.c_str());
@@ -122,7 +122,7 @@ int main() {
            legacyLoaded.entries[1].copiedAt == 2);
 
     // Image metadata stays in history while the encrypted bytes live in clips/<hash>.bin.
-    std::wstring clipsDir = tempPath(L"tinycast_clips");
+    std::wstring clipsDir = tempPath(L"nanocast_clips");
     CreateDirectoryW(clipsDir.c_str(), nullptr);
     std::vector<BYTE> blob = {1, 2, 3, 4};
     std::wstring h1 = hashBytes(blob.data(), blob.size());
@@ -190,7 +190,7 @@ int main() {
     assert(all.addImage(h1, 640, 480, (UINT32)blob.size(), 3));
     assert(writeImage(clipsDir, h1, blob));
     all.togglePin(1, 4);
-    std::wstring allPath = tempPath(L"tinycast_clipboard_all.bin");
+    std::wstring allPath = tempPath(L"nanocast_clipboard_all.bin");
     assert(save(all, allPath));
     History restored = load(allPath);
     DeleteFileW(allPath.c_str());
@@ -218,7 +218,7 @@ int main() {
     assert(search(longH, L"start", 10).size() == 1 && search(longH, L"tail-marker", 10).empty());
     assert(longH.add(longText, 11));  // dedupe by hash promotes instead of adding a second row
     assert(longH.entries.size() == 1 && longH.entries[0].copiedAt == 11);
-    std::wstring longPath = tempPath(L"tinycast_clipboard_long.bin");
+    std::wstring longPath = tempPath(L"nanocast_clipboard_long.bin");
     assert(save(longH, longPath));
     History longBack = load(longPath, clipsDir);
     DeleteFileW(longPath.c_str());
@@ -251,7 +251,7 @@ int main() {
     put2(longText.data(), longText.size() * sizeof(wchar_t));
     std::vector<BYTE> tcb2Enc;
     assert(protectData(tcb2, tcb2Enc));
-    std::wstring tcb2Path = tempPath(L"tinycast_clipboard_tcb2.bin");
+    std::wstring tcb2Path = tempPath(L"nanocast_clipboard_tcb2.bin");
     assert(writeBytesAtomic(tcb2Path, tcb2Enc.data(), tcb2Enc.size()));
     History migrated = load(tcb2Path, clipsDir);
     DeleteFileW(tcb2Path.c_str());

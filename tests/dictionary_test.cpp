@@ -356,7 +356,7 @@ int main() {
     wchar_t tmpDir[MAX_PATH];
     DWORD n = GetTempPathW(MAX_PATH, tmpDir);
     assert(n > 0 && n < MAX_PATH);
-    std::wstring path = std::wstring(tmpDir) + L"tinycast-dictionary-test.bin";
+    std::wstring path = std::wstring(tmpDir) + L"nanocast-dictionary-test.bin";
     HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     assert(f != INVALID_HANDLE_VALUE);
     DWORD written = 0;

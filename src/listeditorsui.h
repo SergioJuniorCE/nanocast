@@ -24,7 +24,7 @@
 
 namespace listeditorsui {
 
-inline constexpr const wchar_t* kWindowClass = L"TinycastListEditors";
+inline constexpr const wchar_t* kWindowClass = L"NanoCastListEditors";
 inline constexpr int kIdSegAliases = 1000, kIdList = 1001, kIdAdd = 1002, kIdEdit = 1003, kIdRemove = 1004,
                      kIdOpen = 1005, kIdNameLabel = 1006, kIdName = 1007, kIdTargetLabel = 1008,
                      kIdTargetEdit = 1009, kIdTargetCombo = 1010, kIdHint = 1011, kIdStatus = 1012,
@@ -321,7 +321,7 @@ inline void applyTab() {
     ListView_SetColumn(g->list, 1, &col);
     SetWindowTextW(g->nameLabel, aliases ? L"&Alias:" : L"&Name:");
     SetWindowTextW(g->targetLabel, aliases ? L"&Target:" : L"&URL or path:");
-    SetWindowTextW(g->hint, aliases ? L"Target: app name, app ID, or command ID (for example tinycast:clipboard)."
+    SetWindowTextW(g->hint, aliases ? L"Target: app name, app ID, or command ID (for example nanocast:clipboard)."
                                     : L"{query}: typed text, {clipboard}: clipboard, {date}: today's date.");
     ShowWindow(g->targetEdit, aliases ? SW_HIDE : SW_SHOW);
     ShowWindow(g->targetCombo, aliases ? SW_SHOW : SW_HIDE);
@@ -652,7 +652,7 @@ inline bool ensureWindow(HWND owner, listeditors::Tab tab) {
     int width = S(720), height = S(520);
     int x = area.left + (area.right - area.left - width) / 2;
     int y = area.top + (area.bottom - area.top - height) / 2;
-    st->hwnd = CreateWindowExW(WS_EX_CONTROLPARENT, kWindowClass, L"Tinycast Aliases and Quicklinks",
+    st->hwnd = CreateWindowExW(WS_EX_CONTROLPARENT, kWindowClass, L"NanoCast Aliases and Quicklinks",
                                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y, width, height, owner, nullptr, inst,
                                nullptr);
     if (!st->hwnd) {

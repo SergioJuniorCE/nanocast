@@ -78,7 +78,7 @@ int main() {
     wchar_t temp[MAX_PATH];
     DWORD n = GetTempPathW(MAX_PATH, temp);
     assert(n > 0 && n < MAX_PATH);
-    root = std::wstring(temp) + L"tinycast_sync_test_" + std::to_wstring(GetCurrentProcessId());
+    root = std::wstring(temp) + L"nanocast_sync_test_" + std::to_wstring(GetCurrentProcessId());
     removeTree(root);
     ensureDir(root);
     std::wstring folder = root + L"\\shared";
@@ -238,10 +238,10 @@ int main() {
         std::wstring error;
         backup::ExportSummary exportSummary;
         assert(backup::exportToFile(dataC, root + L"\\evil_source.tinycast", 1000, exportSummary, error));
-        ensureDir(peerFolder + L"\\Tinycast");
+        ensureDir(peerFolder + L"\\NanoCast");
         std::vector<BYTE> evilBytes;
         assert(backup::readFileAll(root + L"\\evil_source.tinycast", evilBytes));
-        assert(backup::writeFileBytesAtomic(peerFolder + L"\\Tinycast\\peerX.tinycast", evilBytes.data(),
+        assert(backup::writeFileBytesAtomic(peerFolder + L"\\NanoCast\\peerX.tinycast", evilBytes.data(),
                                             evilBytes.size()));
         assert(sync::pull(dataD, peerFolder, 1500, idD, sd, pull));
         assert(!contains(readText(dataD + L"\\settings.ini"), L"Evil"));
@@ -325,11 +325,11 @@ int main() {
         sync::State sj;
         std::wstring shared = root + L"\\shared_partial";
         ensureDir(shared);
-        ensureDir(shared + L"\\Tinycast");
+        ensureDir(shared + L"\\NanoCast");
         std::vector<BYTE> valid;
         assert(backup::readFileAll(sync::ownFilePath(folder, ia.id), valid));
         std::vector<BYTE> partial(valid.begin(), valid.begin() + valid.size() / 2);
-        std::wstring peer1 = shared + L"\\Tinycast\\peer1.tinycast";
+        std::wstring peer1 = shared + L"\\NanoCast\\peer1.tinycast";
         assert(backup::writeFileBytesAtomic(peer1, partial.data(), partial.size()));
         assert(sync::pull(dataJ, shared, 1000, ij, sj, pull));
         assert(!pull.changed && pull.peersSkipped == 1);
@@ -342,7 +342,7 @@ int main() {
         assert(contains(readText(dataJ + L"\\settings.ini"), L"Alpha=https://alpha.example"));
 
         // Locked file (another process holds it with no sharing): skipped, then applied once unlocked.
-        std::wstring peer2 = shared + L"\\Tinycast\\peer2.tinycast";
+        std::wstring peer2 = shared + L"\\NanoCast\\peer2.tinycast";
         assert(backup::writeFileBytesAtomic(peer2, valid.data(), valid.size()));
         HANDLE lock = CreateFileW(peer2.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         assert(lock != INVALID_HANDLE_VALUE);
@@ -397,7 +397,7 @@ int main() {
         // Keep a stale peer copy from before the delete, as an older client would have written.
         std::vector<BYTE> staleBytes;
         assert(backup::readFileAll(sync::ownFilePath(shared, idDelB.id), staleBytes));
-        assert(backup::writeFileBytesAtomic(shared + L"\\Tinycast\\oldpc.tinycast", staleBytes.data(),
+        assert(backup::writeFileBytesAtomic(shared + L"\\NanoCast\\oldpc.tinycast", staleBytes.data(),
                                             staleBytes.size()));
 
         // Delete note, snippet, quicklink, alias, favorite and pinned clip on A.
@@ -477,7 +477,7 @@ int main() {
         WNDCLASSW wc{};
         wc.lpfnWndProc = DefWindowProcW;
         wc.hInstance = GetModuleHandleW(nullptr);
-        wc.lpszClassName = L"TinycastSyncTestWatcher";
+        wc.lpszClassName = L"NanoCastSyncTestWatcher";
         RegisterClassW(&wc);
         HWND wnd = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, wc.hInstance,
                                    nullptr);

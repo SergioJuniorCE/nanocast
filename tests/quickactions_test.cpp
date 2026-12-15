@@ -71,7 +71,7 @@ static void testActions() {
             assert(std::wcscmp(kActions[i].title, kActions[j].title) != 0);
             assert(std::wcscmp(kActions[i].commandId, kActions[j].commandId) != 0);
         }
-        assert(std::wcsncmp(kActions[i].commandId, L"tinycast:", 9) == 0);
+        assert(std::wcsncmp(kActions[i].commandId, L"nanocast:", 9) == 0);
         assert(find(kActions[i].id) == &kActions[i]);
     }
     assert(!find(Id::FixGrammar)->previewsResult);

@@ -15,12 +15,12 @@ int main() {
     // Reading a section keeps order and skips comments, blanks and malformed lines.
     {
         std::wstring ini = L"; top comment\r\n[General]\r\nhotkey=Alt+Space\r\n\r\n[Aliases]\r\n"
-                           L"; alias comment\r\nvs = Visual Studio Code\r\ncode=tinycast:clipboard\r\n"
+                           L"; alias comment\r\nvs = Visual Studio Code\r\ncode=nanocast:clipboard\r\n"
                            L"broken\r\n; trailing\r\n\r\n[Quicklinks]\r\nGoogle=https://example.com/?q={query}\r\n";
         auto aliases = readSection(ini, L"Aliases");
         assert(aliases.size() == 2);
         assert(aliases[0].first == L"vs" && aliases[0].second == L"Visual Studio Code");
-        assert(aliases[1].first == L"code" && aliases[1].second == L"tinycast:clipboard");
+        assert(aliases[1].first == L"code" && aliases[1].second == L"nanocast:clipboard");
         assert(readSection(ini, L"Missing").empty());
     }
 
@@ -92,14 +92,14 @@ int main() {
         assert(validateAliasTarget(L"") == L"Enter an app name, app ID, or command ID.");
         assert(validateAliasTarget(L"   ").size() > 0);
         assert(validateAliasTarget(L"Notepad").empty());
-        assert(validateAliasTarget(L"tinycast:clipboard").empty());
+        assert(validateAliasTarget(L"nanocast:clipboard").empty());
         assert(!validateAliasTarget(L"a\nb").empty());
         assert(validateQuicklinkTarget(L"https://example.com/?q=a=b&x={query}").empty());
         assert(validateQuicklinkTarget(L"C:\\My Docs\\a=b.txt").empty());
         assert(validateQuicklinkTarget(L"").size() > 0);
         assert(!validateQuicklinkTarget(L"line\r\nbreak").empty());
-        assert(targetKnown(L"notepad", {L"Notepad", L"tinycast:clipboard"}));
-        assert(targetKnown(L"TINYCAST:CLIPBOARD", {L"Notepad", L"tinycast:clipboard"}));
+        assert(targetKnown(L"notepad", {L"Notepad", L"nanocast:clipboard"}));
+        assert(targetKnown(L"NANOCAST:CLIPBOARD", {L"Notepad", L"nanocast:clipboard"}));
         assert(!targetKnown(L"Unknown", {L"Notepad"}));
         assert(!targetKnown(L"", {L"Notepad"}));
     }
@@ -130,17 +130,17 @@ int main() {
         std::wstring path = std::wstring(tempDir) + L"listeditors_test_" + std::to_wstring(GetCurrentProcessId()) + L".ini";
         DeleteFileW(path.c_str());
         std::wstring original =
-            L"; tinycast test file\r\n[General]\r\ncomment=kept\r\nhotkey=Alt+Space\r\n\r\n"
+            L"; nanocast test file\r\n[General]\r\ncomment=kept\r\nhotkey=Alt+Space\r\n\r\n"
             L"[Aliases]\r\n; aliases comment\r\nvs=Visual Studio Code\r\n\r\n"
             L"[Quicklinks]\r\n; quicklinks comment\r\nSearch=https://example.com/search?q={query}&lang=en\r\n";
         assert(writeSettingsText(path, original));
-        assert(saveSection(path, L"Aliases", {{L"vs", L"Notepad"}, {L"caf\u00e9", L"tinycast:clipboard"}}));
+        assert(saveSection(path, L"Aliases", {{L"vs", L"Notepad"}, {L"caf\u00e9", L"nanocast:clipboard"}}));
         assert(saveSection(path, L"Quicklinks",
                            {{L"Search", L"https://example.com/search?q={query}&lang=en"},
                             {L"\u65e5\u672c", L"C:\\Users\\me\\Docs"}}));
         std::wstring saved;
         assert(readSettingsText(path, saved));
-        assert(contains(saved, L"; tinycast test file\r\n"));
+        assert(contains(saved, L"; nanocast test file\r\n"));
         assert(contains(saved, L"comment=kept\r\n"));
         assert(contains(saved, L"; quicklinks comment\r\n"));
         assert(readSection(saved, L"Aliases").size() == 2);
@@ -150,7 +150,7 @@ int main() {
         // Win32 profile API sees the saved aliases through the same path the app reads.
         wchar_t buf[256] = L"";
         GetPrivateProfileStringW(L"Aliases", L"caf\u00e9", L"", buf, 256, path.c_str());
-        assert(std::wstring(buf) == L"tinycast:clipboard");
+        assert(std::wstring(buf) == L"nanocast:clipboard");
         // Reading a missing file yields empty text so save can create it.
         std::wstring missing = path + L".missing";
         DeleteFileW(missing.c_str());

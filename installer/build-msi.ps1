@@ -1,4 +1,4 @@
-# Builds the per-user Tinycast MSI with WiX Toolset v5.
+# Builds the per-user NanoCast MSI with WiX Toolset v5.
 param(
     [Parameter(Mandatory = $true)][string]$Version,
     [Parameter(Mandatory = $true)][string]$OutputPath
@@ -15,7 +15,7 @@ if ($parts[0] -gt 255 -or $parts[1] -gt 255 -or $parts[2] -gt 65535) {
 
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $build = Join-Path $repo 'build'
-foreach ($file in @('tinycast.exe', 'tinycast-ext.exe', 'dictionary.bin')) {
+foreach ($file in @('nanocast.exe', 'nanocast-ext.exe', 'dictionary.bin')) {
     if (-not (Test-Path (Join-Path $build $file))) {
         throw "Missing build\$file; run build.bat first."
     }
@@ -43,7 +43,7 @@ $outFull = [IO.Path]::GetFullPath($OutputPath)
 $outDir = Split-Path -Parent $outFull
 if ($outDir -and -not (Test-Path $outDir)) { New-Item -ItemType Directory -Force $outDir | Out-Null }
 
-& $wixPath build (Join-Path $PSScriptRoot 'Tinycast.wxs') -arch x64 `
+& $wixPath build (Join-Path $PSScriptRoot 'NanoCast.wxs') -arch x64 `
     -d "Version=$Version" -d "BuildDir=$build" -d "RepoDir=$repo" `
     -ext $utilExt -o $outFull -pdbtype none
 if ($LASTEXITCODE -ne 0) { throw "wix build failed with exit code $LASTEXITCODE" }

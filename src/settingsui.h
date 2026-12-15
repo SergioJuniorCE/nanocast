@@ -32,7 +32,7 @@
 
 namespace settingsui {
 
-inline constexpr const wchar_t* kWindowClass = L"TinycastSettings";
+inline constexpr const wchar_t* kWindowClass = L"NanoCastSettings";
 
 enum : int {
     kSidebarId = 100,
@@ -435,7 +435,7 @@ inline bool commitSettings() {
         std::wstring latest = settings::readText(g_settingsPath, exists);
         std::wstring updated = settings::apply(latest, g->loaded, draft, iniChanged);
         if (iniChanged && !backup::writeFileTextAtomic(g_settingsPath, updated, true)) {
-            MessageBoxW(g->hwnd, L"Couldn't write settings.ini.", L"Tinycast", MB_ICONERROR);
+            MessageBoxW(g->hwnd, L"Couldn't write settings.ini.", L"NanoCast", MB_ICONERROR);
             return false;
         }
     }
@@ -710,7 +710,7 @@ inline void createControls(State* state) {
 
     page(L"General", L"\xE713");
     section(L"Startup");
-    state->startLogin = toggle(kStartLogin, L"&Start at login", L"Open Tinycast in the background when you sign in.");
+    state->startLogin = toggle(kStartLogin, L"&Start at login", L"Open NanoCast in the background when you sign in.");
     state->checkUpdates = toggle(kCheckUpdates, L"&Check for updates automatically",
                                  L"Download a newer release from GitHub (twice a day) and install it on quit or next launch.");
     section(L"Behavior");
@@ -728,7 +728,7 @@ inline void createControls(State* state) {
     state->hotkey = addControl(state, L"EDIT", L"", tab | ES_AUTOHSCROLL, kHotkeyEdit);
     state->hotkeyClear = button(kHotkeyClear, L"Clear");
     state->errHotkey = error(kErrHotkey);
-    fieldRow(Kind::Keycap, state->hotkeyLabel, state->hotkey, 210, L"Opens Tinycast from anywhere.",
+    fieldRow(Kind::Keycap, state->hotkeyLabel, state->hotkey, 210, L"Opens NanoCast from anywhere.",
              state->hotkeyClear, 68, state->errHotkey);
     state->clipHotkeyLabel = label(kClipHotkeyLabel, L"&Clipboard hotkey");
     state->clipHotkey = addControl(state, L"EDIT", L"", tab | ES_AUTOHSCROLL, kClipHotkeyEdit);
@@ -856,7 +856,7 @@ inline bool ensureWindow() {
     int width = size.right - size.left, height = size.bottom - size.top;
     int x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - width) / 2;
     int y = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - height) / 2;
-    state->hwnd = CreateWindowExW(WS_EX_APPWINDOW, kWindowClass, L"Tinycast Settings",
+    state->hwnd = CreateWindowExW(WS_EX_APPWINDOW, kWindowClass, L"NanoCast Settings",
                                   WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y, width, height, nullptr, nullptr, inst,
                                   nullptr);
     if (!state->hwnd) {
@@ -930,7 +930,7 @@ inline bool handleMessage(MSG* msg) {
 inline std::optional<std::wstring> chooseFolder(HWND owner) {
     IFileDialog* dialog = nullptr;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) {
-        MessageBoxW(owner, L"Couldn't open the folder dialog.", L"Tinycast", MB_ICONERROR);
+        MessageBoxW(owner, L"Couldn't open the folder dialog.", L"NanoCast", MB_ICONERROR);
         return std::nullopt;
     }
     DWORD options = 0;

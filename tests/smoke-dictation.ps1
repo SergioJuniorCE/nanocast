@@ -1,4 +1,4 @@
-# Live smoke test for `tinycast.exe --dictation-helper`: binary-safe framed pipe over redirected stdio.
+# Live smoke test for `nanocast.exe --dictation-helper`: binary-safe framed pipe over redirected stdio.
 # PowerShell 5.1 compatible. Usage: powershell -NoProfile -ExecutionPolicy Bypass -File tests\smoke-dictation.ps1 [-Exe path]
 param(
     [string]$Exe = ""
@@ -6,7 +6,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-if (-not $Exe) { $Exe = Join-Path $repoRoot 'build\tinycast.exe' }
+if (-not $Exe) { $Exe = Join-Path $repoRoot 'build\nanocast.exe' }
 elseif (-not [System.IO.Path]::IsPathRooted($Exe)) { $Exe = Join-Path (Get-Location).Path $Exe }
 $Exe = [System.IO.Path]::GetFullPath($Exe)
 if (-not (Test-Path -LiteralPath $Exe)) {

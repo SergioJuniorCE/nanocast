@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="NanoCast"
+           Manufacturer="SergioJuniorCE"
+           Version="$(var.Version)"
+           UpgradeCode="249F5B37-63C1-48E4-87EF-6DEA26E7C4CA"
+           Scope="perUser"
+           Compressed="yes"
+           InstallerVersion="500">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of NanoCast is already installed. Uninstall it before installing this version."
+                  AllowSameVersionUpgrades="yes" />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Property Id="ARPHELPLINK" Value="https://github.com/SergioJuniorCE/nanocast-win" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/SergioJuniorCE/nanocast-win" />
+    <Property Id="ARPCOMMENTS" Value="Fast, low-memory keystroke launcher. Licensed under AGPL-3.0." />
+    <Icon Id="NanoCastIcon" SourceFile="$(var.RepoDir)\res\nanocast.ico" />
+    <Property Id="ARPPRODUCTICON" Value="NanoCastIcon" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="NanoCast" />
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="Main" Title="NanoCast" Level="1">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="UninstallCleanup" />
+    </Feature>
+
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Component Id="NanoCastExe" Guid="D00E4F9D-7C31-45D5-AB15-804C3CFACE9C">
+        <File Id="NanoCastExeFile" Source="$(var.BuildDir)\nanocast.exe" />
+        <RegistryValue Root="HKCU" Key="Software\NanoCast\Installer" Name="NanoCastExe" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="NanoCastExtExe" Guid="49976277-D80C-41A9-BC33-6F0D3168F81B">
+        <File Id="NanoCastExtExeFile" Source="$(var.BuildDir)\nanocast-ext.exe" />
+        <RegistryValue Root="HKCU" Key="Software\NanoCast\Installer" Name="NanoCastExtExe" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="DictionaryBin" Guid="9B79937A-3739-49D1-A741-157142C9A5E5">
+        <File Id="DictionaryBinFile" Source="$(var.BuildDir)\dictionary.bin" />
+        <RegistryValue Root="HKCU" Key="Software\NanoCast\Installer" Name="DictionaryBin" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="LicenseFile" Guid="13432121-A3CB-4A63-A409-9FD56B237B96">
+        <File Id="LicenseFile" Source="$(var.RepoDir)\LICENSE" />
+        <RegistryValue Root="HKCU" Key="Software\NanoCast\Installer" Name="LicenseFile" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="WordNetLicenseFile" Guid="55B3B2B0-10F4-4BB4-8D8B-0E3B7D4C5A61">
+        <File Id="WordNetLicenseFile" Source="$(var.RepoDir)\res\WORDNET-LICENSE.txt" />
+        <RegistryValue Root="HKCU" Key="Software\NanoCast\Installer" Name="WordNetLicenseFile" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+      <Component Id="ReadmeFile" Guid="65C4C3C1-21E5-4CC5-9E9C-1F4C8E5D6B72">
+        <File Id="ReadmeFile" Source="$(var.RepoDir)\README.md" />
+        <RegistryValue Root="HKCU" Key="Software\NanoCast\Installer" Name="ReadmeFile" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Component Id="StartMenuShortcut" Directory="ProgramMenuFolder" Guid="7782C5E1-98C9-4F7A-AE45-7D0E4B6A8C83">
+      <Shortcut Id="NanoCastStartMenuShortcut" Name="NanoCast" Description="Fast, low-memory keystroke launcher"
+                Target="[INSTALLFOLDER]nanocast.exe" WorkingDirectory="INSTALLFOLDER" Icon="NanoCastIcon" />
+      <RemoveFolder Id="RemoveStartMenuShortcut" On="uninstall" />
+      <RegistryValue Root="HKCU" Key="Software\NanoCast\Installer" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <!-- Never creates the Run value; removes the app's "start at login" entry only on uninstall. -->
+    <Component Id="UninstallCleanup" Directory="INSTALLFOLDER" Guid="8AB3D6F2-A9DA-4A8B-BF56-8E1F5C7B9D94">
+      <RemoveRegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="NanoCast" />
+      <RemoveRegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="Tinycast" />
+      <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+      <RemoveFolder Id="RemoveProgramsFolder" Directory="ProgramsFolder" On="uninstall" />
+      <RegistryValue Root="HKCU" Key="Software\NanoCast\Installer" Name="UninstallCleanup" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <SetProperty Id="WixQuietExecCmdLine" Value="&quot;[INSTALLFOLDER]nanocast.exe&quot; --quit"
+                 Before="StopNanoCast" Sequence="execute" />
+    <CustomAction Id="StopNanoCast" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec"
+                  Execute="immediate" Return="check" />
+    <SetProperty Id="WixShellExecTarget" Value="[INSTALLFOLDER]nanocast.exe"
+                 Before="LaunchNanoCast" Sequence="execute" />
+    <CustomAction Id="LaunchNanoCast" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixShellExec"
+                  Execute="immediate" Return="check" />
+
+    <InstallExecuteSequence>
+      <Custom Action="StopNanoCast" Before="InstallValidate" Condition="Installed OR WIX_UPGRADE_DETECTED" />
+      <Custom Action="LaunchNanoCast" After="InstallFinalize" Condition="NOT REMOVE" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

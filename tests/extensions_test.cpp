@@ -167,12 +167,12 @@ int main() {
     assert(manifest->commands.size() == 2);
     const Command& pick = manifest->commands[0];
     assert(pick.name == L"Demo Pick");
-    assert(pick.id == L"tinycast:ext/demo-ext/pick");
+    assert(pick.id == L"nanocast:ext/demo-ext/pick");
     assert(pick.mode == L"view");
     assert(pick.entryFile == L"C:\\ext\\demo\\dist\\pick.js");
     assert(pick.keywords.size() == 2 && pick.keywords[0] == L"demo" && pick.keywords[1] == L"pick");
     const Command& run = manifest->commands[1];
-    assert(run.mode == L"no-view" && run.disabledByDefault && run.id == L"tinycast:ext/demo-ext/run");
+    assert(run.mode == L"no-view" && run.disabledByDefault && run.id == L"nanocast:ext/demo-ext/run");
     assert(manifest->preferences.size() == 4);
     assert(jsonStringify(*effectivePreferenceDefault(manifest->preferences[0])) == "\"Hello\"");
     assert(jsonStringify(*effectivePreferenceDefault(manifest->preferences[1])) == "true");

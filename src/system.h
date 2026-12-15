@@ -93,26 +93,26 @@ void toggleDarkMode();
 void openWindowsSettings();
 void turnOffDisplay();
 
-inline constexpr Action kLockScreen{L"Lock Screen", L"tinycast:lock-screen", lockScreen, always, false, nullptr, nullptr};
-inline constexpr Action kSleep{L"Sleep", L"tinycast:sleep", sleep, sleepEnabled, false, nullptr, nullptr};
-inline constexpr Action kHibernate{L"Hibernate", L"tinycast:hibernate", hibernate, hibernateEnabled, false, nullptr, nullptr};
-inline constexpr Action kShutDown{L"Shut Down", L"tinycast:shut-down", shutDown, always, true,
+inline constexpr Action kLockScreen{L"Lock Screen", L"nanocast:lock-screen", lockScreen, always, false, nullptr, nullptr};
+inline constexpr Action kSleep{L"Sleep", L"nanocast:sleep", sleep, sleepEnabled, false, nullptr, nullptr};
+inline constexpr Action kHibernate{L"Hibernate", L"nanocast:hibernate", hibernate, hibernateEnabled, false, nullptr, nullptr};
+inline constexpr Action kShutDown{L"Shut Down", L"nanocast:shut-down", shutDown, always, true,
                                   L"Shut down this PC?", L"Applications with unsaved changes may ask you to save."};
-inline constexpr Action kRestart{L"Restart", L"tinycast:restart", restart, always, true,
+inline constexpr Action kRestart{L"Restart", L"nanocast:restart", restart, always, true,
                                  L"Restart this PC?", L"Applications with unsaved changes may ask you to save."};
-inline constexpr Action kSignOut{L"Sign Out", L"tinycast:sign-out", signOut, always, true,
+inline constexpr Action kSignOut{L"Sign Out", L"nanocast:sign-out", signOut, always, true,
                                  L"Sign out now?", L"Applications with unsaved changes may ask you to save."};
-inline constexpr Action kEmptyRecycleBin{L"Empty Recycle Bin", L"tinycast:empty-recycle-bin", emptyRecycleBin, always, true,
+inline constexpr Action kEmptyRecycleBin{L"Empty Recycle Bin", L"nanocast:empty-recycle-bin", emptyRecycleBin, always, true,
                                          L"Empty Recycle Bin?",
                                          L"The items in the Recycle Bin will be permanently deleted."};
-inline constexpr Action kShowDesktop{L"Show Desktop", L"tinycast:show-desktop", showDesktop, always, false, nullptr, nullptr};
-inline constexpr Action kToggleMute{L"Toggle Mute", L"tinycast:toggle-mute", toggleMute, always, false, nullptr, nullptr};
-inline constexpr Action kVolumeUp{L"Turn Volume Up", L"tinycast:volume-up", volumeUp, always, false, nullptr, nullptr};
-inline constexpr Action kVolumeDown{L"Turn Volume Down", L"tinycast:volume-down", volumeDown, always, false, nullptr, nullptr};
-inline constexpr Action kToggleDarkMode{L"Toggle Dark Mode", L"tinycast:toggle-dark-mode", toggleDarkMode, always, false, nullptr, nullptr};
-inline constexpr Action kOpenWindowsSettings{L"Open Windows Settings", L"tinycast:open-windows-settings", openWindowsSettings,
+inline constexpr Action kShowDesktop{L"Show Desktop", L"nanocast:show-desktop", showDesktop, always, false, nullptr, nullptr};
+inline constexpr Action kToggleMute{L"Toggle Mute", L"nanocast:toggle-mute", toggleMute, always, false, nullptr, nullptr};
+inline constexpr Action kVolumeUp{L"Turn Volume Up", L"nanocast:volume-up", volumeUp, always, false, nullptr, nullptr};
+inline constexpr Action kVolumeDown{L"Turn Volume Down", L"nanocast:volume-down", volumeDown, always, false, nullptr, nullptr};
+inline constexpr Action kToggleDarkMode{L"Toggle Dark Mode", L"nanocast:toggle-dark-mode", toggleDarkMode, always, false, nullptr, nullptr};
+inline constexpr Action kOpenWindowsSettings{L"Open Windows Settings", L"nanocast:open-windows-settings", openWindowsSettings,
                                              always, false, nullptr, nullptr};
-inline constexpr Action kTurnOffDisplay{L"Turn Off Display", L"tinycast:turn-off-display", turnOffDisplay, always, false,
+inline constexpr Action kTurnOffDisplay{L"Turn Off Display", L"nanocast:turn-off-display", turnOffDisplay, always, false,
                                         nullptr, nullptr};
 
 inline constexpr Action kActions[] = {

@@ -1,4 +1,4 @@
-Tinycast for Windows ships dictionary.bin, a compact subset of WordNet 3.1.
+NanoCast for Windows ships dictionary.bin, a compact subset of WordNet 3.1.
 
 WordNet Release 3.0/3.1 is provided by Princeton University under the following license:
 

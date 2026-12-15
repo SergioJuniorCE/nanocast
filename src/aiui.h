@@ -33,8 +33,8 @@ namespace aiui {
 
 inline constexpr COLORREF kBg = theme::kBg, kText = theme::kText, kSub = theme::kSub,
                           kCodeBg = theme::kFieldBg;
-inline constexpr const wchar_t* kChatClass = L"TinycastAIChat";
-inline constexpr const wchar_t* kKeyClass = L"TinycastAIKey";
+inline constexpr const wchar_t* kChatClass = L"NanoCastAIChat";
+inline constexpr const wchar_t* kKeyClass = L"NanoCastAIKey";
 inline constexpr UINT kChatDeltaMsg = WM_APP + 1, kChatDoneMsg = WM_APP + 2, kChatToolsReadyMsg = WM_APP + 3,
                       kChatToolDoneMsg = WM_APP + 4;  // chat window only
 inline constexpr UINT_PTR kRenderTimer = 1;
@@ -122,11 +122,11 @@ inline LRESULT CALLBACK keyWndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (id == IDOK) {
             std::wstring key = ai::trim(windowText(p->edit));
             if (key.empty()) {
-                MessageBoxW(h, L"Enter an API key.", L"Tinycast", MB_ICONINFORMATION);
+                MessageBoxW(h, L"Enter an API key.", L"NanoCast", MB_ICONINFORMATION);
                 return 0;
             }
             if (!ai::saveApiKey(g_keysPath, key)) {
-                MessageBoxW(h, L"Could not save the AI API key.", L"Tinycast", MB_ICONERROR);
+                MessageBoxW(h, L"Could not save the AI API key.", L"NanoCast", MB_ICONERROR);
                 return 0;
             }
             p->accepted = true;
@@ -923,7 +923,7 @@ inline void deleteChat() {
     std::wstring targetId = g->chats[(size_t)g->active].id;
     std::wstring title = aichat::displayTitle(g->chats[(size_t)g->active]);
     std::wstring question = L"Delete \"" + title + L"\"?";
-    if (MessageBoxW(g->hwnd, question.c_str(), L"Tinycast AI Chat", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) !=
+    if (MessageBoxW(g->hwnd, question.c_str(), L"NanoCast AI Chat", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) !=
         IDYES)
         return;
     bool wasCurrent = g->current.id == targetId;
@@ -1288,7 +1288,7 @@ inline bool ensureWindow() {
     int width = S(860), height = S(600);
     int x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - width) / 2;
     int y = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - height) / 2;
-    state->hwnd = CreateWindowExW(0, kChatClass, L"Tinycast AI Chat", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y, width, height, nullptr,
+    state->hwnd = CreateWindowExW(0, kChatClass, L"NanoCast AI Chat", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, x, y, width, height, nullptr,
                                   nullptr, inst, nullptr);
     if (!state->hwnd) {
         g = nullptr;

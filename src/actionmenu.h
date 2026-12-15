@@ -329,7 +329,7 @@ inline int show(HWND owner, POINT anchor, const wchar_t* title, const std::vecto
         wc.lpfnWndProc = proc;
         wc.hInstance = GetModuleHandleW(nullptr);
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.lpszClassName = L"TinycastActions";
+        wc.lpszClassName = L"NanoCastActions";
         return RegisterClassW(&wc);
     }();
     if (!cls) return -1;
@@ -342,7 +342,7 @@ inline int show(HWND owner, POINT anchor, const wchar_t* title, const std::vecto
             theme::font(S(12, dpi)), theme::font(S(14, dpi)), theme::font(S(12, dpi)), theme::iconFont(S(16, dpi)),
             theme::iconFont(S(12, dpi))};
     GetCursorPos(&s.cursor);
-    HWND w = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"TinycastActions", L"", WS_POPUP,
+    HWND w = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"NanoCastActions", L"", WS_POPUP,
                              0, 0, 0, 0, owner, nullptr, GetModuleHandleW(nullptr), &s);
     if (w) {
         BOOL dark = TRUE;

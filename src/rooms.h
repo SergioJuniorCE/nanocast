@@ -1014,7 +1014,7 @@ inline std::wstring formatUnitFrame(const UnitFrame& f) {
 }
 
 inline std::wstring writeRooms(const std::vector<Room>& all) {
-    std::wstring out = L"; Tinycast window rooms. One room per [Name] section.\n"
+    std::wstring out = L"; NanoCast window rooms. One room per [Name] section.\n"
                        L"; layout=auto|focus|stack|columns|grid|custom|saved; display.<device>=<layout>;\n"
                        L"; frame=x,y,width,height as fractions of the display's work area; cell=column,columns,row,rows.\n";
     for (const Room& room : all) {
@@ -1308,7 +1308,7 @@ inline std::wstring writeLedger(const std::vector<LedgerEntry>& entriesIn) {
     std::stable_sort(entries.begin(), entries.end(), [](const LedgerEntry& a, const LedgerEntry& b) {
         return a.hwnd != b.hwnd ? a.hwnd < b.hwnd : a.hidden < b.hidden;
     });
-    std::wstring out = L"; Tinycast room parking ledger. Written before a window moves or hides.\n"
+    std::wstring out = L"; NanoCast room parking ledger. Written before a window moves or hides.\n"
                        L"; kind=parked|hidden; state=0 normal, 1 maximized, 2 minimized.\n";
     for (size_t i = 0; i < entries.size(); ++i) {
         const LedgerEntry& e = entries[i];
@@ -1455,7 +1455,7 @@ struct MinimumStore {
         return true;
     }
     std::wstring serialize() const {
-        std::wstring out = L"; Tinycast room minimum window sizes learned by trying.\n";
+        std::wstring out = L"; NanoCast room minimum window sizes learned by trying.\n";
         int index = 1;
         for (const auto& [key, size] : sizes) {
             out += L"\n[" + std::to_wstring(index++) + L"]\n";

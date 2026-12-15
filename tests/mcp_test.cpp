@@ -32,7 +32,7 @@ int main() {
            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n");
     assert(notificationJson("x", "{}") == "{\"jsonrpc\":\"2.0\",\"method\":\"x\",\"params\":{}}");
     assert(declineJson("7", true) ==
-           "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32601,\"message\":\"Tinycast exposes no MCP "
+           "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32601,\"message\":\"NanoCast exposes no MCP "
            "capabilities.\"}}\n");
     // Methods containing quotes are escaped.
     assert(requestJson(1, "a\"b") == "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"a\\\"b\"}");

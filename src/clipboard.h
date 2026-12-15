@@ -270,7 +270,7 @@ inline std::wstring textHash(const std::wstring& text) {
 inline bool protectData(const std::vector<BYTE>& plain, std::vector<BYTE>& out) {
     if (plain.size() > MAXDWORD) return false;
     DATA_BLOB in{(DWORD)plain.size(), const_cast<BYTE*>(plain.data())}, blob{};
-    if (!CryptProtectData(&in, L"Tinycast clipboard", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &blob))
+    if (!CryptProtectData(&in, L"NanoCast clipboard", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &blob))
         return false;
     out.assign(blob.pbData, blob.pbData + blob.cbData);
     LocalFree(blob.pbData);

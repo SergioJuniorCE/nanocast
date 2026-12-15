@@ -194,7 +194,7 @@ int main() {
     WNDCLASSW wc{};
     wc.lpfnWndProc = menuTestProc;
     wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = L"TinycastMenuSearchTest";
+    wc.lpszClassName = L"NanoCastMenuSearchTest";
     assert(RegisterClassW(&wc));
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"Menu test", WS_OVERLAPPEDWINDOW, 0, 0, 200, 160, nullptr,
                                 nullptr, wc.hInstance, nullptr);

@@ -1,4 +1,4 @@
-// Returns freed heap pages and trims the working set when Tinycast goes idle (palette hidden, window closed).
+// Returns freed heap pages and trims the working set when NanoCast goes idle (palette hidden, window closed).
 #pragma once
 #include <windows.h>
 #include <malloc.h>

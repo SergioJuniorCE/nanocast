@@ -35,7 +35,7 @@ namespace cameraui {
 // Owned by the camera window; the main palette's WM_APP values end at +7.
 inline constexpr UINT kMsgFrame = WM_APP + 64;
 inline constexpr UINT kMsgError = WM_APP + 65;
-inline constexpr const wchar_t* kWindowClass = L"TinycastCamera";
+inline constexpr const wchar_t* kWindowClass = L"NanoCastCamera";
 inline constexpr COLORREF kBg = theme::kBg, kStage = RGB(0, 0, 0), kText = theme::kText,
                           kSub = theme::kSub;
 
@@ -494,12 +494,12 @@ inline void takePhoto() {
     if (!g || g->status != camera::Status::Ok || g->display.width <= 0 || g->display.height <= 0) return;
     camera::Frame photo;
     if (!captureFullRes(photo) || photo.width <= 0 || photo.height <= 0) {
-        MessageBoxW(g->hwnd, L"Couldn't take the photo.", L"Tinycast Camera", MB_ICONERROR);
+        MessageBoxW(g->hwnd, L"Couldn't take the photo.", L"NanoCast Camera", MB_ICONERROR);
         return;
     }
     std::vector<BYTE> png;
     if (!camera::encodePng(photo, png)) {
-        MessageBoxW(g->hwnd, L"Couldn't take the photo.", L"Tinycast Camera", MB_ICONERROR);
+        MessageBoxW(g->hwnd, L"Couldn't take the photo.", L"NanoCast Camera", MB_ICONERROR);
         return;
     }
     SYSTEMTIME when{};
@@ -509,12 +509,12 @@ inline void takePhoto() {
     const bool saved = camera::savePng(dir, when, photo, path);
     const bool copied = copyPngToClipboard(g->hwnd, png);
     std::wstring warning;
-    if (!saved) warning = L"The photo could not be saved to " + (dir.empty() ? L"Pictures\\Tinycast" : dir) + L".";
+    if (!saved) warning = L"The photo could not be saved to " + (dir.empty() ? L"Pictures\\NanoCast" : dir) + L".";
     if (!copied) {
         if (!warning.empty()) warning += L"\n";
         warning += L"The photo could not be copied to the clipboard.";
     }
-    if (!warning.empty()) MessageBoxW(g->hwnd, warning.c_str(), L"Tinycast Camera", MB_ICONWARNING);
+    if (!warning.empty()) MessageBoxW(g->hwnd, warning.c_str(), L"NanoCast Camera", MB_ICONWARNING);
     if (saved || copied) closeRequested();
 }
 
@@ -761,7 +761,7 @@ inline void open() {
     const int width = wr.right - wr.left, height = wr.bottom - wr.top;
     const int x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - width) / 2;
     const int y = mi.rcWork.top + (mi.rcWork.bottom - mi.rcWork.top - height) / 2;
-    st->hwnd = CreateWindowExW(exStyle, kWindowClass, L"Tinycast Camera", style, x, y, width, height, nullptr,
+    st->hwnd = CreateWindowExW(exStyle, kWindowClass, L"NanoCast Camera", style, x, y, width, height, nullptr,
                                nullptr, inst, nullptr);
     if (!st->hwnd) {
         g = nullptr;

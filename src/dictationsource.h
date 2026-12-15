@@ -1,4 +1,4 @@
-// Palette side of dictation: starts `tinycast.exe --dictation-helper` for one session, streams events over
+// Palette side of dictation: starts `nanocast.exe --dictation-helper` for one session, streams events over
 // pipes, and kills the helper through a job object if the palette exits. No WinRT/speech DLLs here.
 // AGPL-3.0, as Tinycast.
 #pragma once

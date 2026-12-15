@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="docs/icon.png" width="96" alt="Tinycast for Windows">
+<img src="docs/icon.png" width="96" alt="NanoCast for Windows">
 
-# Tinycast for Windows
+# NanoCast for Windows
 
 **A native, low-memory launcher for Windows 10/11 — Raycast's workflow with a plain C++ Win32 + GDI core.**
 
@@ -11,15 +11,15 @@
 [![Win32 + GDI](https://img.shields.io/badge/Win32%20%2B%20GDI-no%20runtime-2b2b2b)](#how-it-stays-small)
 [![Idle memory](https://img.shields.io/badge/idle-~5%20MB%20private-3fb950)](#how-it-stays-small)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
-[![Release](https://img.shields.io/badge/release-v0.1.1-brightgreen)](https://github.com/SergioJuniorCE/tinycast-win/releases/tag/v0.1.1)
+[![Release](https://img.shields.io/badge/release-v0.2.0-brightgreen)](https://github.com/SergioJuniorCE/nanocast-win/releases/tag/v0.2.0)
 
 </div>
 
 <p align="center">
-  <img src="docs/screenshot-palette.png" width="680" alt="Tinycast palette searching for settings with blurred desktop behind it">
+  <img src="docs/screenshot-palette.png" width="680" alt="NanoCast palette searching for settings with blurred desktop behind it">
 </p>
 
-Tinycast for Windows is an independent, unofficial Windows port of [Tinycast](https://github.com/abue-ammar/tinycast), the native macOS launcher. It follows upstream's behavior and ports its pure logic, with the interface rewritten in Win32 + GDI. The goal is simple: the speed and workflow of Raycast, at a fraction of the memory.
+NanoCast for Windows is an independent, unofficial Windows port of [Tinycast](https://github.com/abue-ammar/tinycast), the native macOS launcher. It follows upstream's behavior and ports its pure logic, with the interface rewritten in Win32 + GDI. The goal is simple: the speed and workflow of Raycast, at a fraction of the memory.
 
 | | |
 |---|---|
@@ -41,7 +41,7 @@ Tinycast for Windows is an independent, unofficial Windows port of [Tinycast](ht
 
 - **Clipboard History** — text, images, files and pins, with privacy-flag support and pasted straight into the previous app. Long text is stored as encrypted blobs on disk; only a short preview stays in memory.
 - **Snippets** — `snippets.ini` with placeholders (`{clipboard}`, `{date}`, `{time}`, `{uuid}`, `{cursor}`…), optional keyword expansion in other apps that skips password fields.
-- **Notes** — floating RichEdit window with Markdown styled in place, formatting and find bars, saved as `%APPDATA%\Tinycast\notes\*.md`.
+- **Notes** — floating RichEdit window with Markdown styled in place, formatting and find bars, saved as `%APPDATA%\NanoCast\notes\*.md`.
 - **Emoji picker**, **Dictionary** (WordNet 3.1, memory-mapped only while open), **Calendar** (My Schedule and Join Next Meeting), **File search** (Windows Search index), **Menu search** (UI Automation walk of the front app's menu bar).
 
 ### Raycast-style interface
@@ -59,9 +59,9 @@ Tinycast for Windows is an independent, unofficial Windows port of [Tinycast](ht
 
 ### Automation and extensibility
 
-- **Raycast extensions** via an on-demand `tinycast-ext.exe` helper (quickjs-ng, one process per command): List, Detail (Markdown), Form (with multi-line `TextArea`), Grid (tiles with 2D arrow keys, `aspectRatio`/`fit`/`inset` props, images, emoji icons), ActionPanel, navigation, toast, clipboard, LocalStorage, stored preferences, `fetch`, timers, PNG/JPEG icons.
+- **Raycast extensions** via an on-demand `nanocast-ext.exe` helper (quickjs-ng, one process per command): List, Detail (Markdown), Form (with multi-line `TextArea`), Grid (tiles with 2D arrow keys, `aspectRatio`/`fit`/`inset` props, images, emoji icons), ActionPanel, navigation, toast, clipboard, LocalStorage, stored preferences, `fetch`, timers, PNG/JPEG icons.
 - **Quicklinks** (`{query}`, `{clipboard}`, `{date}` placeholders), **custom commands** (`!` captures stdout/stderr into the palette), and a `scripts` folder.
-- **Deeplinks** (`tinycast://commands/...`, `open?query=`, `apps/...`), app uninstall from Ctrl+K, and `.rayconfig` import (quicklinks, snippets, aliases, hotkeys, clipboard).
+- **Deeplinks** (`nanocast://commands/...`, `open?query=`, `apps/...`), app uninstall from Ctrl+K, and `.rayconfig` import (quicklinks, snippets, aliases, hotkeys, clipboard).
 - **Backup / export** in upstream's `.tinycast` format, with automatic snapshots before a restore, and **Sync** through OneDrive/Dropbox-style folders with per-machine files and deletion tombstones.
 
 ### AI, optional and local-first
@@ -74,7 +74,7 @@ Each is off by default and behind its own switch:
 | **Quick actions** | `[QuickActions] enabled=1` | Fix Grammar, Rewrite, Translate, Summarize through AI; case changes locally; Replace/Copy result panel |
 | **MCP** | `[MCP] enabled=1` | stdio and Streamable HTTP MCP client (`mcp.json`); servers start only when needed |
 | **Dictation** | `[Dictation] enabled=1` | Windows speech recognition in a `--dictation-helper` child process; floating indicator; text pasted into the previous app |
-| **Camera** | `[Camera] enabled=1` | Media Foundation preview; full-resolution photo to clipboard and `Pictures\Tinycast` |
+| **Camera** | `[Camera] enabled=1` | Media Foundation preview; full-resolution photo to clipboard and `Pictures\NanoCast` |
 
 <p align="center">
   <img src="docs/screenshot-actions.png" width="520" alt="Ctrl+K action popover over the palette">
@@ -83,20 +83,20 @@ Each is off by default and behind its own switch:
 
 ## Install
 
-Requires **Windows 10 or 11, x64**. Grab the latest release from the [Releases page](https://github.com/SergioJuniorCE/tinycast-win/releases):
+Requires **Windows 10 or 11, x64**. Grab the latest release from the [Releases page](https://github.com/SergioJuniorCE/nanocast-win/releases):
 
 | Download | Notes |
 |---|---|
-| [`tinycast-v0.1.1-x64.msi`](https://github.com/SergioJuniorCE/tinycast-win/releases/download/v0.1.1/tinycast-v0.1.1-x64.msi) | **Recommended.** Per-user install to `%LOCALAPPDATA%\Programs\Tinycast`, no elevation. Adds Start Menu entry and cleans up its "start at login" value on uninstall. |
-| [`tinycast-v0.1.1-x64.zip`](https://github.com/SergioJuniorCE/tinycast-win/releases/download/v0.1.1/tinycast-v0.1.1-x64.zip) | Portable. Extract anywhere writable and run `tinycast.exe`. |
+| [`nanocast-v0.2.0-x64.msi`](https://github.com/SergioJuniorCE/nanocast-win/releases/download/v0.2.0/nanocast-v0.2.0-x64.msi) | **Recommended.** Per-user install to `%LOCALAPPDATA%\Programs\NanoCast`, no elevation. Adds Start Menu entry and cleans up its "start at login" value on uninstall. |
+| [`nanocast-v0.2.0-x64.zip`](https://github.com/SergioJuniorCE/nanocast-win/releases/download/v0.2.0/nanocast-v0.2.0-x64.zip) | Portable. Extract anywhere writable and run `nanocast.exe`. |
 
-Each asset has a matching `.sha256` file. Tinycast lives in the tray: left-click opens the palette, right-click opens its menu (Reload settings, Check for Updates, Open settings.ini, Start at login, Quit). A rolling `nightly` prerelease is rebuilt from `main`; stable installs never receive prereleases.
+Each asset has a matching `.sha256` file. NanoCast lives in the tray: left-click opens the palette, right-click opens its menu (Reload settings, Check for Updates, Open settings.ini, Start at login, Quit). A rolling `nightly` prerelease is rebuilt from `main`; stable installs never receive prereleases.
 
-**Updates.** Pick **Check for Updates** in the tray or the palette at any time. For hands-off updates, set `checkUpdates=1` in `[General]` (opt-in, off by default): Tinycast checks GitHub Releases at startup and at most twice a day, downloads and SHA-256-verifies a newer stable release in the background, and installs it when Tinycast quits (MSI) or on next launch (portable zip), with a tray notification when it is ready.
+**Updates.** Pick **Check for Updates** in the tray or the palette at any time. For hands-off updates, set `checkUpdates=1` in `[General]` (opt-in, off by default): NanoCast checks GitHub Releases at startup and at most twice a day, downloads and SHA-256-verifies a newer stable release in the background, and installs it when NanoCast quits (MSI) or on next launch (portable zip), with a tray notification when it is ready.
 
 ### winget
 
-Manifests live in `installer/winget/` for the package ID `SergioJuniorCE.Tinycast`, already updated to v0.1.1 with the release URL and SHA-256. The first submission has not been sent yet — run:
+Manifests live in `installer/winget/` for the package ID `SergioJuniorCE.NanoCast`, updated to v0.2.0 with the release URL and SHA-256. To submit or update them, run:
 
 ```
 wingetcreate submit installer/winget/
@@ -106,11 +106,11 @@ Once accepted, add a `WINGET_TOKEN` repository secret (a GitHub token with `publ
 
 ### Code signing
 
-Release binaries are unsigned unless the repository secrets `SIGN_PFX_BASE64` (base64 of a `.pfx`) and `SIGN_PFX_PASSWORD` are set; the release workflow then signs `tinycast.exe`, `tinycast-ext.exe` and the MSI with Authenticode before publishing (`installer/sign.ps1`). Without a certificate, Windows SmartScreen may warn on first download.
+Release binaries are unsigned unless the repository secrets `SIGN_PFX_BASE64` (base64 of a `.pfx`) and `SIGN_PFX_PASSWORD` are set; the release workflow then signs `nanocast.exe`, `nanocast-ext.exe` and the MSI with Authenticode before publishing (`installer/sign.ps1`). Without a certificate, Windows SmartScreen may warn on first download.
 
 ## Configuration
 
-Everything lives in `%APPDATA%\Tinycast\`. On first run Tinycast writes a commented `settings.ini` template; edit it from the tray (**Open settings.ini**) or use the **Tinycast Settings** window (General, Hotkeys, Features, AI, Advanced), which preserves comments and unknown keys. **Reload settings** applies changes without restarting.
+Everything lives in `%APPDATA%\NanoCast\`. On first run NanoCast writes a commented `settings.ini` template; edit it from the tray (**Open settings.ini**) or use the **NanoCast Settings** window (General, Hotkeys, Features, AI, Advanced), which preserves comments and unknown keys. **Reload settings** applies changes without restarting.
 
 | Section | Keys | Purpose |
 |---|---|---|
@@ -129,7 +129,7 @@ Everything lives in `%APPDATA%\Tinycast\`. On first run Tinycast writes a commen
 Memory is the reason this project exists, so the roadmap sets rules every feature follows:
 
 1. **Idle budget:** at most **8 MB private** with every daily-driver feature enabled (measured: about 5 MB cold and about 5.3 MB after the palette has loaded icons and hidden).
-2. **Nothing heavy stays resident.** Shell icon extraction runs in an on-demand `tinycast.exe --icon-helper` child that exits once the icons are loaded or the palette hides, so its ~5.4 MB of shell DLLs never stay in the launcher; extension JavaScript runs in a throwaway helper process; `dictionary.bin` is memory-mapped only while Define Word is open; `msftedit.dll` loads only while Notes is open; images decode only for the visible view.
+2. **Nothing heavy stays resident.** Shell icon extraction runs in an on-demand `nanocast.exe --icon-helper` child that exits once the icons are loaded or the palette hides, so its ~5.4 MB of shell DLLs never stay in the launcher; extension JavaScript runs in a throwaway helper process; `dictionary.bin` is memory-mapped only while Define Word is open; `msftedit.dll` loads only while Notes is open; images decode only for the visible view.
 3. **Use what Windows already has:** Windows Search for files, DPAPI for keys, UI Automation for menu search, `shell:AppsFolder` for apps, Media Foundation for the camera, SAPI for dictation.
 4. **Icons, decoded images, COM/WIC libraries, heap blocks, and temporary buffers are released when the palette hides**, so a long session does not grow.
 5. **Long clipboard text** lives in encrypted blobs on disk with only a ~256-character preview in memory.
@@ -141,17 +141,17 @@ Needs **Visual Studio 2022** with the *Desktop development with C++* workload. N
 
 ```cmd
 build.bat
-build\tinycast.exe
+build\nanocast.exe
 ```
 
-`build.bat` compiles the extension helper and `tinycast.exe`, then builds and runs all 46 assert-based test programs under `tests/`. It also generates `build\dictionary.bin` once from pinned WordNet 3.1 files (downloaded to `%TEMP%` and SHA-256 verified; see `res\make-dictionary.ps1`). Quit the app from its tray icon.
+`build.bat` compiles the extension helper and `nanocast.exe`, then builds and runs all 46 assert-based test programs under `tests/`. It also generates `build\dictionary.bin` once from pinned WordNet 3.1 files (downloaded to `%TEMP%` and SHA-256 verified; see `res\make-dictionary.ps1`). Quit the app from its tray icon.
 
 ```
 src/          one header per feature (pure logic + small Win32 layer), main.cpp is the palette
 tests/        an assert-based test program for each feature, run by build.bat
 res/          icons, manifests, generator scripts (icon, emoji table, dictionary, version.h)
-installer/    WiX per-user MSI (installer/Tinycast.wxs, build-msi.ps1) + winget manifests
-third_party/  quickjs-ng (MIT), used only by tinycast-ext.exe
+installer/    WiX per-user MSI (installer/NanoCast.wxs, build-msi.ps1) + winget manifests
+third_party/  quickjs-ng (MIT), used only by nanocast-ext.exe
 docs/         README screenshots
 .github/      release.yml (v* tags → zip + MSI + checksums) and daily.yml (nightly prerelease)
 ROADMAP.md    feature parity matrix, rules and what remains
@@ -159,7 +159,7 @@ ROADMAP.md    feature parity matrix, rules and what remains
 
 ## Credits and license
 
-Tinycast for Windows is an independent fork, **not affiliated with or endorsed by the Tinycast project**. It is licensed under **AGPL-3.0**, the same license as [Tinycast](https://github.com/abue-ammar/tinycast), because features and logic are ported from it.
+NanoCast for Windows is an independent fork, **not affiliated with or endorsed by the Tinycast project**. It is licensed under **AGPL-3.0**, the same license as [Tinycast](https://github.com/abue-ammar/tinycast), because features and logic are ported from it.
 
 - Upstream: [abue-ammar/tinycast](https://github.com/abue-ammar/tinycast) — architecture, models and pure logic ports; [Raycast](https://www.raycast.com) for the API and interface this follows.
 - [QuickJS-ng](https://github.com/quickjs-ng/quickjs) (MIT) — JavaScript runtime for the extension helper.

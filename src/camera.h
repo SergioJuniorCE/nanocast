@@ -54,7 +54,7 @@ inline const wchar_t* message(Status status) {
     case Status::NoCamera:
         return L"No camera found.";
     case Status::Denied:
-        return L"Tinycast has no access to the camera.\n\nTurn on camera access for desktop apps in "
+        return L"NanoCast has no access to the camera.\n\nTurn on camera access for desktop apps in "
                L"Settings > Privacy & security > Camera.";
     case Status::InUse:
         return L"The camera is in use by another app.";
@@ -162,7 +162,7 @@ inline std::wstring picturesDir() {
         if (GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH) - 1u < MAX_PATH - 1u)
             dir = std::wstring(profile) + L"\\Pictures";
     }
-    return dir.empty() ? L"" : dir + L"\\Tinycast";
+    return dir.empty() ? L"" : dir + L"\\NanoCast";
 }
 
 inline bool encodePng(const Frame& frame, std::vector<BYTE>& png) {
@@ -215,7 +215,7 @@ inline bool encodePng(const Frame& frame, std::vector<BYTE>& png) {
     return ok;
 }
 
-// Writes Pictures\Tinycast\Camera-YYYYMMDD-HHMMSS.png, adding -2, -3... on a same-second collision.
+// Writes Pictures\NanoCast\Camera-YYYYMMDD-HHMMSS.png, adding -2, -3... on a same-second collision.
 inline bool savePng(const std::wstring& dir, const SYSTEMTIME& when, const Frame& frame, std::wstring& outPath) {
     if (dir.empty()) return false;
     std::vector<BYTE> png;

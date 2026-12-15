@@ -129,9 +129,9 @@ int main() {
     bad.aiBaseUrl = L"ftp://example.com";
     settings::Issues issues = settings::validate(bad);
     assert(!issues.ok());
-    assert(issues.hotkey == L"Not a hotkey Tinycast can read.");
-    assert(issues.clipboardHotkey == L"Not a hotkey Tinycast can read.");
-    assert(issues.uninstallKey == L"Not a key Tinycast can read.");
+    assert(issues.hotkey == L"Not a hotkey NanoCast can read.");
+    assert(issues.clipboardHotkey == L"Not a hotkey NanoCast can read.");
+    assert(issues.uninstallKey == L"Not a key NanoCast can read.");
     assert(issues.aiBaseUrl == L"Enter a valid provider base URL.");
     bad.aiBaseUrl = L"http://example.com/v1";
     assert(!settings::validate(bad).aiBaseUrl.empty());

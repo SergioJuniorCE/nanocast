@@ -422,10 +422,10 @@ inline std::string notificationJson(const std::string& method, const std::string
     return out;
 }
 
-// Tinycast exposes no capabilities, so a server request is always declined the same way.
+// NanoCast exposes no capabilities, so a server request is always declined the same way.
 inline std::string declineJson(const std::string& idJson, bool newlineTerminated = false) {
     std::string out = "{\"jsonrpc\":\"2.0\",\"id\":" + (idJson.empty() ? std::string("null") : idJson) +
-                      ",\"error\":{\"code\":-32601,\"message\":\"Tinycast exposes no MCP capabilities.\"}}";
+                      ",\"error\":{\"code\":-32601,\"message\":\"NanoCast exposes no MCP capabilities.\"}}";
     if (newlineTerminated) out += '\n';
     return out;
 }
@@ -907,12 +907,12 @@ inline std::vector<Server> loadConfigFile(const std::wstring& path) {
     return parseConfig(text);
 }
 
-// The only place Tinycast reads server definitions: the user's own %APPDATA%\Tinycast\mcp.json.
+// The only place NanoCast reads server definitions: the user's own %APPDATA%\NanoCast\mcp.json.
 inline std::wstring configPath() {
     wchar_t appData[MAX_PATH] = L"";
     DWORD n = GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) return {};
-    return std::wstring(appData) + L"\\Tinycast\\mcp.json";
+    return std::wstring(appData) + L"\\NanoCast\\mcp.json";
 }
 
 inline std::vector<Server> loadServers() {
@@ -1042,7 +1042,7 @@ public:
             connected_ = true;
         }
         const std::string handshake = std::string("{\"protocolVersion\":\"") + kProtocolVersion +
-            "\",\"capabilities\":{},\"clientInfo\":{\"name\":\"tinycast\",\"version\":\"" TINYCAST_VERSION_STR "\"}}";
+            "\",\"capabilities\":{},\"clientInfo\":{\"name\":\"nanocast\",\"version\":\"" NANOCAST_VERSION_STR "\"}}";
         Json result;
         if (!request("initialize", handshake, result, error)) {
             disconnect();
@@ -1268,7 +1268,7 @@ inline bool Client::requestStdio(const std::string& body, int timeoutSeconds, Js
             if (line.empty()) continue;
             Message msg = parseMessage(line);
             if (msg.kind == Message::Kind::Request) {
-                detail::writeAll(stdin_, declineJson(msg.idJson, true));  // Tinycast exposes no capabilities
+                detail::writeAll(stdin_, declineJson(msg.idJson, true));  // NanoCast exposes no capabilities
             } else if ((msg.kind == Message::Kind::Response || msg.kind == Message::Kind::Failure) && msg.id == wantId) {
                 if (msg.kind == Message::Kind::Failure) {
                     error = toWide(msg.error);
@@ -1323,10 +1323,10 @@ inline bool Client::httpPost(const std::string& body, int timeoutSeconds, std::s
     target += extra;
     if (target.empty()) target = L"/";
 
-    HINTERNET session = WinHttpOpen(L"Tinycast-Windows", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
+    HINTERNET session = WinHttpOpen(L"NanoCast-Windows", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
                                     WINHTTP_NO_PROXY_BYPASS, 0);
     if (!session)
-        session = WinHttpOpen(L"Tinycast-Windows", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+        session = WinHttpOpen(L"NanoCast-Windows", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
                               WINHTTP_NO_PROXY_BYPASS, 0);
     HINTERNET conn = nullptr, req = nullptr;
     bool ok = false;
@@ -1422,7 +1422,7 @@ inline bool Client::httpPost(const std::string& body, int timeoutSeconds, std::s
         return false;
     }
     if (status == 401 || status == 403) {
-        error = L"The server rejected Tinycast's credentials.";
+        error = L"The server rejected NanoCast's credentials.";
         return false;
     }
     if (status == 404 && !sessionId_.empty()) {
@@ -1445,7 +1445,7 @@ inline bool Client::requestHttp(const std::string& body, int timeoutSeconds, Jso
     auto messages = messagesFromHttp(responseBody, contentType);
     const Message* match = findResponse(messages, wantId);
     if (!match) {
-        error = L"The server sent a response Tinycast could not read.";
+        error = L"The server sent a response NanoCast could not read.";
         return false;
     }
     if (match->kind == Message::Kind::Failure) {

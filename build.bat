@@ -13,7 +13,7 @@ cl %QJSFLAGS% /c third_party\quickjs\quickjs.c || exit /b 1
 cl %QJSFLAGS% /c third_party\quickjs\libregexp.c || exit /b 1
 cl %QJSFLAGS% /c third_party\quickjs\libunicode.c || exit /b 1
 cl %QJSFLAGS% /c third_party\quickjs\dtoa.c || exit /b 1
-cl %FLAGS% /O1 /Ithird_party\quickjs /Fe:build\tinycast-ext.exe src\extmain.cpp build\qjs\quickjs.obj build\qjs\libregexp.obj build\qjs\libunicode.obj build\qjs\dtoa.obj /link /SUBSYSTEM:CONSOLE /STACK:8388608 || exit /b 1
+cl %FLAGS% /O1 /Ithird_party\quickjs /Fe:build\nanocast-ext.exe src\extmain.cpp build\qjs\quickjs.obj build\qjs\libregexp.obj build\qjs\libunicode.obj build\qjs\dtoa.obj /link /SUBSYSTEM:CONSOLE /STACK:8388608 || exit /b 1
 cl %FLAGS% /Fe:build\match_test.exe tests\match_test.cpp || exit /b 1
 build\match_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\ranking_test.exe tests\ranking_test.cpp || exit /b 1
@@ -109,7 +109,7 @@ cl %FLAGS% /Fe:build\gridtile_test.exe tests\gridtile_test.cpp || exit /b 1
 build\gridtile_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\sync_test.exe tests\sync_test.cpp || exit /b 1
 build\sync_test.exe || exit /b 1
-rc /nologo /fo build\tinycast.res res\tinycast.rc || exit /b 1
-cl %FLAGS% /O1 /bigobj /Fe:build\tinycast.exe src\main.cpp build\tinycast.res /link /SUBSYSTEM:WINDOWS || exit /b 1
+rc /nologo /fo build\nanocast.res res\nanocast.rc || exit /b 1
+cl %FLAGS% /O1 /bigobj /Fe:build\nanocast.exe src\main.cpp build\nanocast.res /link /SUBSYSTEM:WINDOWS || exit /b 1
 powershell -NoProfile -ExecutionPolicy Bypass -File res\make-dictionary.ps1 || exit /b 1
-echo Built build\tinycast.exe
+echo Built build\nanocast.exe

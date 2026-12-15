@@ -180,7 +180,7 @@ static void testNaming() {
 static void testStorage() {
     wchar_t temp[MAX_PATH];
     GetTempPathW(MAX_PATH, temp);
-    std::wstring root = std::wstring(temp) + L"tinycast_notes_test_" + std::to_wstring(GetCurrentProcessId());
+    std::wstring root = std::wstring(temp) + L"nanocast_notes_test_" + std::to_wstring(GetCurrentProcessId());
     std::wstring dir = root + L"\\notes";
     // Start clean in case a previous run left files.
     DeleteFileW((dir + L"\\Untitled.md").c_str());
@@ -254,7 +254,7 @@ static void testStorage() {
 static void testRename() {
     wchar_t temp[MAX_PATH];
     GetTempPathW(MAX_PATH, temp);
-    std::wstring root = std::wstring(temp) + L"tinycast_notes_rename_" + std::to_wstring(GetCurrentProcessId());
+    std::wstring root = std::wstring(temp) + L"nanocast_notes_rename_" + std::to_wstring(GetCurrentProcessId());
     std::wstring dir = root + L"\\notes";
     for (const wchar_t* name : {L"Untitled.md", L"Other.md", L"New Name.md", L"Other 2.md", L"Case.md", L"case.md"})
         DeleteFileW((dir + L"\\" + name).c_str());
@@ -335,7 +335,7 @@ static void testSearch() {
     // End-to-end search over a temp folder: title matches outrank body-only matches.
     wchar_t temp[MAX_PATH];
     GetTempPathW(MAX_PATH, temp);
-    std::wstring root = std::wstring(temp) + L"tinycast_notes_search_" + std::to_wstring(GetCurrentProcessId());
+    std::wstring root = std::wstring(temp) + L"nanocast_notes_search_" + std::to_wstring(GetCurrentProcessId());
     std::wstring dir = root + L"\\notes";
     DeleteFileW((dir + L"\\Untitled.md").c_str());
     DeleteFileW((dir + L"\\Other.md").c_str());

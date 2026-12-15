@@ -120,7 +120,7 @@ static std::wstring testSupportDir() {
     wchar_t temp[MAX_PATH];
     DWORD n = GetTempPathW(MAX_PATH, temp);
     assert(n > 0 && n < MAX_PATH);
-    std::wstring dir = std::wstring(temp, n) + L"tinycast-ext-test-" + std::to_wstring(GetCurrentProcessId());
+    std::wstring dir = std::wstring(temp, n) + L"nanocast-ext-test-" + std::to_wstring(GetCurrentProcessId());
     DeleteFileW((dir + L"\\storage.json").c_str());
     DeleteFileW((dir + L"\\preferences.json").c_str());
     RemoveDirectoryW(dir.c_str());
@@ -141,7 +141,7 @@ static std::wstring quote(const std::wstring& value) { return L"\"" + value + L"
 
 static std::wstring commandForExt(const std::wstring& fixture, const std::wstring& command,
                                   const std::wstring& supportDir) {
-    return quote(L"build\\tinycast-ext.exe") + L" " + quote(fixture) + L" " + quote(command) + L" " +
+    return quote(L"build\\nanocast-ext.exe") + L" " + quote(fixture) + L" " + quote(command) + L" " +
            quote(supportDir);
 }
 
@@ -244,7 +244,7 @@ private:
 };
 
 int main() {
-    assert(GetFileAttributesW(L"build\\tinycast-ext.exe") != INVALID_FILE_ATTRIBUTES);
+    assert(GetFileAttributesW(L"build\\nanocast-ext.exe") != INVALID_FILE_ATTRIBUTES);
     assert(GetFileAttributesW(L"tests\\fixtures\\raycast-hello\\package.json") != INVALID_FILE_ATTRIBUTES);
 
     // View command: props, preferences, environment, LocalStorage effect, state update and actions.

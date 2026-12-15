@@ -1,4 +1,4 @@
-# Regenerates res/tinycast.ico: a dark rounded square with a light diamond ring.
+# Regenerates res/nanocast.ico: a dark rounded square with a light diamond ring.
 Add-Type -AssemblyName System.Drawing
 $ErrorActionPreference = 'Stop'
 
@@ -98,7 +98,7 @@ foreach ($size in $sizes) {
     $bmp.Dispose()
 }
 
-$out = Join-Path $PSScriptRoot 'tinycast.ico'
+$out = Join-Path $PSScriptRoot 'nanocast.ico'
 $fs = [System.IO.File]::Create($out)
 $w = New-Object System.IO.BinaryWriter $fs
 $w.Write([uint16]0)

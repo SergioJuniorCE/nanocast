@@ -1,4 +1,4 @@
-// tinycast:// deeplinks: URL parsing with UTF-8 percent-decoding. Pure logic plus the registry command line.
+// nanocast:// deeplinks: URL parsing with UTF-8 percent-decoding. Pure logic plus the registry command line.
 // AGPL-3.0, as Tinycast.
 #pragma once
 #include <windows.h>
@@ -15,7 +15,7 @@ constexpr size_t kMaxLength = 32768;
 struct Link {
     enum class Kind { Open, Command, App };
     Kind kind = Kind::Open;
-    std::wstring target;  // command ID ("tinycast:clipboard") or app ID / name
+    std::wstring target;  // command ID ("nanocast:clipboard") or app ID / name
     std::wstring query;   // for Kind::Open
 };
 
@@ -85,7 +85,7 @@ inline std::optional<std::wstring> percentDecode(const std::wstring& in) {
 }
 
 inline bool startsWithScheme(const std::wstring& url) {
-    static constexpr wchar_t scheme[] = L"tinycast://";
+    static constexpr wchar_t scheme[] = L"nanocast://";
     constexpr size_t n = 11;
     if (url.size() < n) return false;
     for (size_t i = 0; i < n; ++i)
@@ -93,8 +93,8 @@ inline bool startsWithScheme(const std::wstring& url) {
     return true;
 }
 
-// Forms: tinycast://commands/<command-id>, tinycast://open?query=<text>, tinycast://apps/<id or name>,
-// and the bare tinycast:// which opens the launcher like upstream's empty link.
+// Forms: nanocast://commands/<command-id>, nanocast://open?query=<text>, nanocast://apps/<id or name>,
+// and the bare nanocast:// which opens the launcher like upstream's empty link.
 inline std::optional<Link> parse(const std::wstring& url) {
     if (url.size() > kMaxLength || !startsWithScheme(url)) return std::nullopt;
     std::wstring_view rest(url.data() + 11, url.size() - 11);
@@ -137,10 +137,10 @@ inline std::optional<Link> parse(const std::wstring& url) {
     if (host == L"commands") {
         if (pathOpt->empty()) return std::nullopt;
         std::wstring target = *pathOpt;
-        bool alreadyScoped = (target.size() >= 9 && _wcsnicmp(target.c_str(), L"tinycast:", 9) == 0) ||
+        bool alreadyScoped = (target.size() >= 9 && _wcsnicmp(target.c_str(), L"nanocast:", 9) == 0) ||
                              (target.size() >= 7 && _wcsnicmp(target.c_str(), L"layout:", 7) == 0) ||
                              (target.size() >= 5 && _wcsnicmp(target.c_str(), L"room:", 5) == 0);
-        if (!alreadyScoped) target = L"tinycast:" + target;
+        if (!alreadyScoped) target = L"nanocast:" + target;
         return Link{Link::Kind::Command, std::move(target), {}};
     }
     if (host == L"apps") {
@@ -150,7 +150,7 @@ inline std::optional<Link> parse(const std::wstring& url) {
     return std::nullopt;
 }
 
-// HKCU\Software\Classes\tinycast\shell\open\command wants the exe quoted and "%1" separate.
+// HKCU\Software\Classes\nanocast\shell\open\command wants the exe quoted and "%1" separate.
 inline std::wstring openCommand(const std::wstring& exe) {
     return L"\"" + exe + L"\" \"%1\"";
 }

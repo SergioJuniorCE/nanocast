@@ -1,8 +1,8 @@
-# Memory soak test for Tinycast for Windows.
+# Memory soak test for NanoCast for Windows.
 # Seeds a throwaway APPDATA/LOCALAPPDATA sandbox, runs open/close cycles through the palette's real
 # message handlers (WM_HOTKEY, WM_SETTEXT, WM_KEYDOWN) and records private bytes, working set and
 # GDI/USER handle counts after every hide. PowerShell 5.1 compatible.
-# NOTE: this opens and closes the palette on the desktop every cycle, and stops the running Tinycast
+# NOTE: this opens and closes the palette on the desktop every cycle, and stops the running NanoCast
 # for the duration; run it only while nobody is using the PC.
 [CmdletBinding()]
 param(
@@ -27,28 +27,28 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $script:RepoRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
-if (-not $Exe) { $Exe = Join-Path $script:RepoRoot "build\tinycast.exe" }
-if (-not $MainExe) { $MainExe = Join-Path $script:RepoRoot "build\tinycast.exe" }
-if (-not $SandboxDir) { $SandboxDir = Join-Path $env:TEMP "tinycast-memory-soak" }
+if (-not $Exe) { $Exe = Join-Path $script:RepoRoot "build\nanocast.exe" }
+if (-not $MainExe) { $MainExe = Join-Path $script:RepoRoot "build\nanocast.exe" }
+if (-not $SandboxDir) { $SandboxDir = Join-Path $env:TEMP "nanocast-memory-soak" }
 $Exe = [System.IO.Path]::GetFullPath($Exe)
 $SandboxDir = [System.IO.Path]::GetFullPath($SandboxDir)
 if ($MainExe) { $MainExe = [System.IO.Path]::GetFullPath($MainExe) }
 if ($Cycles -lt 1) { throw "Cycles must be at least 1." }
 
-if (-not (Test-Path -LiteralPath $Exe)) { throw "Tinycast exe not found: $Exe" }
+if (-not (Test-Path -LiteralPath $Exe)) { throw "NanoCast exe not found: $Exe" }
 
 $script:RoamingDir = Join-Path $SandboxDir "AppData\Roaming"
 $script:LocalDir = Join-Path $SandboxDir "AppData\Local"
-$script:DataDir = Join-Path $script:RoamingDir "Tinycast"
+$script:DataDir = Join-Path $script:RoamingDir "NanoCast"
 $script:ExtDir = Join-Path $script:DataDir "extensions\soak-grid"
-$script:HelperExe = Join-Path (Split-Path -Parent $Exe) "tinycast-ext.exe"
+$script:HelperExe = Join-Path (Split-Path -Parent $Exe) "nanocast-ext.exe"
 
 $nativeCode = @"
 using System;
 using System.Text;
 using System.Runtime.InteropServices;
 
-public static class TinycastSoakNative {
+public static class NanoCastSoakNative {
     [StructLayout(LayoutKind.Sequential)]
     public struct PROCESS_MEMORY_COUNTERS_EX {
         public uint cb;
@@ -160,7 +160,7 @@ $script:CtrlKState = "untested"
 $script:ClipboardFirstBytes = [int64]-1
 $script:MainWasRunning = $false
 $script:MainPids = @()
-$script:ExistingTinycast = @()
+$script:ExistingNanoCast = @()
 $script:RegSnapshotDone = $false
 $script:RegProtocolExisted = $false
 $script:RegProtocolDefault = $null
@@ -191,13 +191,13 @@ function Get-ProcessPathSafe($proc) {
     try { return $proc.Path } catch { return $null }
 }
 
-function Get-TinycastProcesses() {
-    return @(Get-Process -Name "tinycast" -ErrorAction SilentlyContinue)
+function Get-NanoCastProcesses() {
+    return @(Get-Process -Name "nanocast" -ErrorAction SilentlyContinue)
 }
 
 function Get-HelperProcesses() {
     $found = New-Object System.Collections.Generic.List[object]
-    foreach ($p in @(Get-Process -Name "tinycast-ext" -ErrorAction SilentlyContinue)) {
+    foreach ($p in @(Get-Process -Name "nanocast-ext" -ErrorAction SilentlyContinue)) {
         $path = Get-ProcessPathSafe $p
         if ($path -and ($path -ieq $script:HelperExe)) { $found.Add($p) | Out-Null }
     }
@@ -214,21 +214,21 @@ function Ensure-Alive() {
     if ($script:Proc.HasExited) {
         $code = $null
         try { $code = $script:Proc.ExitCode } catch {}
-        throw ("Sandbox Tinycast exited unexpectedly (exit code " + $code + ").")
+        throw ("Sandbox NanoCast exited unexpectedly (exit code " + $code + ").")
     }
 }
 
 function Get-Sample([string]$label) {
     Ensure-Alive
-    $pmc = New-Object TinycastSoakNative+PROCESS_MEMORY_COUNTERS_EX
-    $pmc.cb = [uint32][System.Runtime.InteropServices.Marshal]::SizeOf([type][TinycastSoakNative+PROCESS_MEMORY_COUNTERS_EX])
-    $ok = [TinycastSoakNative]::GetProcessMemoryInfo($script:Proc.Handle, [ref]$pmc, $pmc.cb)
+    $pmc = New-Object NanoCastSoakNative+PROCESS_MEMORY_COUNTERS_EX
+    $pmc.cb = [uint32][System.Runtime.InteropServices.Marshal]::SizeOf([type][NanoCastSoakNative+PROCESS_MEMORY_COUNTERS_EX])
+    $ok = [NanoCastSoakNative]::GetProcessMemoryInfo($script:Proc.Handle, [ref]$pmc, $pmc.cb)
     if (-not $ok) {
         $err = [System.Runtime.InteropServices.Marshal]::GetLastWin32Error()
         throw ("GetProcessMemoryInfo failed (Win32 error " + $err + ").")
     }
-    $gdi = [int][TinycastSoakNative]::GetGuiResources($script:Proc.Handle, 0)
-    $user = [int][TinycastSoakNative]::GetGuiResources($script:Proc.Handle, 1)
+    $gdi = [int][NanoCastSoakNative]::GetGuiResources($script:Proc.Handle, 0)
+    $user = [int][NanoCastSoakNative]::GetGuiResources($script:Proc.Handle, 1)
     $helpers = Get-HelperCount
     $private = [int64]$pmc.PrivateUsage.ToUInt64()
     $ws = [int64]$pmc.WorkingSetSize.ToUInt64()
@@ -265,10 +265,10 @@ function Wait-Condition {
 }
 
 function Find-WindowForSandbox([string]$className) {
-    $w = [TinycastSoakNative]::FindByClass($className)
+    $w = [NanoCastSoakNative]::FindByClass($className)
     if ($w -eq [IntPtr]::Zero) { return [IntPtr]::Zero }
     [uint32]$ownerPid = 0
-    [void][TinycastSoakNative]::GetWindowThreadProcessId($w, [ref]$ownerPid)
+    [void][NanoCastSoakNative]::GetWindowThreadProcessId($w, [ref]$ownerPid)
     if ($null -ne $script:Proc -and $ownerPid -eq $script:Proc.Id) { return $w }
     return [IntPtr]::Zero
 }
@@ -277,7 +277,7 @@ function Wait-WindowShown([string]$className, [int]$TimeoutMs) {
     $found = [IntPtr]::Zero
     $ok = Wait-Condition -TimeoutMs $TimeoutMs -What ($className + " window") -Condition {
         $w = Find-WindowForSandbox $className
-        if ($w -ne [IntPtr]::Zero -and [TinycastSoakNative]::IsWindowVisible($w)) {
+        if ($w -ne [IntPtr]::Zero -and [NanoCastSoakNative]::IsWindowVisible($w)) {
             $script:FoundWindow = $w
             return $true
         }
@@ -297,21 +297,21 @@ function Wait-WindowGone([string]$className, [int]$TimeoutMs) {
 function Send-Message([IntPtr]$hwnd, [uint32]$msg, [int64]$wParam, [int64]$lParam, [int]$timeoutMs = 7000) {
     if ($hwnd -eq [IntPtr]::Zero) { throw "Send-Message on null window." }
     $result = [IntPtr]::Zero
-    [void][TinycastSoakNative]::SendMessageTimeoutW($hwnd, $msg, [IntPtr]$wParam, [IntPtr]$lParam, $script:SMTO_ABORTIFHUNG, [uint32]$timeoutMs, [ref]$result)
+    [void][NanoCastSoakNative]::SendMessageTimeoutW($hwnd, $msg, [IntPtr]$wParam, [IntPtr]$lParam, $script:SMTO_ABORTIFHUNG, [uint32]$timeoutMs, [ref]$result)
     Ensure-Alive
 }
 
 function Send-Text([IntPtr]$hwnd, [string]$text, [int]$timeoutMs = 7000) {
     if ($hwnd -eq [IntPtr]::Zero) { throw "Send-Text on null window." }
     $result = [IntPtr]::Zero
-    [void][TinycastSoakNative]::SendMessageTimeoutStringW($hwnd, $script:WM_SETTEXT, [IntPtr]::Zero, $text, $script:SMTO_ABORTIFHUNG, [uint32]$timeoutMs, [ref]$result)
+    [void][NanoCastSoakNative]::SendMessageTimeoutStringW($hwnd, $script:WM_SETTEXT, [IntPtr]::Zero, $text, $script:SMTO_ABORTIFHUNG, [uint32]$timeoutMs, [ref]$result)
     Ensure-Alive
 }
 
 function Get-EditControl() {
-    $edit = [TinycastSoakNative]::GetDlgItem($script:Palette, 1)
+    $edit = [NanoCastSoakNative]::GetDlgItem($script:Palette, 1)
     if ($edit -eq [IntPtr]::Zero) {
-        $edit = [TinycastSoakNative]::FindChildByClass($script:Palette, "Edit")
+        $edit = [NanoCastSoakNative]::FindChildByClass($script:Palette, "Edit")
     }
     if ($edit -eq [IntPtr]::Zero) { throw "Could not find the palette's search Edit control." }
     return $edit
@@ -343,10 +343,10 @@ function Ensure-PaletteShown() {
     # the apps root. Returns only when it is visible.
     for ($attempt = 0; $attempt -lt 3; $attempt++) {
         Ensure-Alive
-        if ([TinycastSoakNative]::IsWindowVisible($script:Palette)) { return }
+        if ([NanoCastSoakNative]::IsWindowVisible($script:Palette)) { return }
         Send-PaletteHotkey 1
         $ok = Wait-Condition -TimeoutMs 1500 -IntervalMs 40 -What "palette visible" -Condition {
-            return [TinycastSoakNative]::IsWindowVisible($script:Palette)
+            return [NanoCastSoakNative]::IsWindowVisible($script:Palette)
         }
         if ($ok) { return }
     }
@@ -356,11 +356,11 @@ function Ensure-PaletteShown() {
 function Hide-Palette() {
     Ensure-Alive
     for ($i = 0; $i -lt 3; $i++) {
-        if (-not [TinycastSoakNative]::IsWindowVisible($script:Palette)) { return }
+        if (-not [NanoCastSoakNative]::IsWindowVisible($script:Palette)) { return }
         Send-PaletteHotkey 1
         Start-Sleep -Milliseconds 80
     }
-    if ([TinycastSoakNative]::IsWindowVisible($script:Palette)) {
+    if ([NanoCastSoakNative]::IsWindowVisible($script:Palette)) {
         throw "Palette stayed visible after WM_HOTKEY hide attempts."
     }
 }
@@ -370,18 +370,18 @@ function Reset-ToRoot() {
     # hotkey switches to root (visible); from root it hides and a second hotkey reopens root; from hidden
     # the hotkey reopens root. Also recovers if a deactivation hide races with the switch.
     Ensure-Alive
-    if (-not [TinycastSoakNative]::IsWindowVisible($script:Palette)) {
+    if (-not [NanoCastSoakNative]::IsWindowVisible($script:Palette)) {
         Ensure-PaletteShown
         return
     }
     Send-PaletteHotkey 1
     Start-Sleep -Milliseconds 80
-    if (-not [TinycastSoakNative]::IsWindowVisible($script:Palette)) {
+    if (-not [NanoCastSoakNative]::IsWindowVisible($script:Palette)) {
         Send-PaletteHotkey 1
     }
     Ensure-PaletteShown
     Start-Sleep -Milliseconds 60
-    if (-not [TinycastSoakNative]::IsWindowVisible($script:Palette)) {
+    if (-not [NanoCastSoakNative]::IsWindowVisible($script:Palette)) {
         Ensure-PaletteShown
     }
 }
@@ -390,7 +390,7 @@ function Set-RootQuery([string]$text) {
     for ($attempt = 0; $attempt -lt 3; $attempt++) {
         Ensure-PaletteShown
         Set-Query $text
-        if ([TinycastSoakNative]::IsWindowVisible($script:Palette)) { return }
+        if ([NanoCastSoakNative]::IsWindowVisible($script:Palette)) { return }
     }
     throw ("Palette stayed hidden while typing root query '" + $text + "'.")
 }
@@ -423,15 +423,15 @@ function Set-RegistryValueSnapshot([string]$subkey, [string]$name, [hashtable]$s
 
 function Backup-RegistryState() {
     $script:RegSnapshotDone = $true
-    $script:RegProtocolExisted = Test-Path -LiteralPath "HKCU:\Software\Classes\tinycast"
-    $script:RegProtocolDefault = Get-RegistryValueSnapshot "Software\Classes\tinycast" ""
-    $script:RegProtocolUrl = Get-RegistryValueSnapshot "Software\Classes\tinycast" "URL Protocol"
-    $script:RegProtocolIcon = Get-RegistryValueSnapshot "Software\Classes\tinycast" "DefaultIcon"
-    $script:RegProtocolCommand = Get-RegistryValueSnapshot "Software\Classes\tinycast\shell\open\command" ""
-    $run = Get-RegistryValueSnapshot "Software\Microsoft\Windows\CurrentVersion\Run" "Tinycast"
+    $script:RegProtocolExisted = Test-Path -LiteralPath "HKCU:\Software\Classes\nanocast"
+    $script:RegProtocolDefault = Get-RegistryValueSnapshot "Software\Classes\nanocast" ""
+    $script:RegProtocolUrl = Get-RegistryValueSnapshot "Software\Classes\nanocast" "URL Protocol"
+    $script:RegProtocolIcon = Get-RegistryValueSnapshot "Software\Classes\nanocast" "DefaultIcon"
+    $script:RegProtocolCommand = Get-RegistryValueSnapshot "Software\Classes\nanocast\shell\open\command" ""
+    $run = Get-RegistryValueSnapshot "Software\Microsoft\Windows\CurrentVersion\Run" "NanoCast"
     $script:RegRunExists = [bool]$run.Exists
     $script:RegRunValue = $run.Value
-    $approved = Get-RegistryValueSnapshot "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "Tinycast"
+    $approved = Get-RegistryValueSnapshot "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "NanoCast"
     $script:RegApprovedExists = [bool]$approved.Exists
     $script:RegApprovedValue = $approved.Value
 }
@@ -443,40 +443,40 @@ function Restore-RegistryState() {
             $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Software\Classes", $true)
             if ($null -ne $key) {
                 try {
-                    $probe = $key.OpenSubKey("tinycast")
+                    $probe = $key.OpenSubKey("nanocast")
                     if ($null -ne $probe) {
                         $probe.Close()
-                        $key.DeleteSubKeyTree("tinycast")
+                        $key.DeleteSubKeyTree("nanocast")
                     }
                 } finally { $key.Close() }
             }
         } else {
-            Set-RegistryValueSnapshot "Software\Classes\tinycast" "" $script:RegProtocolDefault ([Microsoft.Win32.RegistryValueKind]::String)
-            Set-RegistryValueSnapshot "Software\Classes\tinycast" "URL Protocol" $script:RegProtocolUrl ([Microsoft.Win32.RegistryValueKind]::String)
-            Set-RegistryValueSnapshot "Software\Classes\tinycast" "DefaultIcon" $script:RegProtocolIcon ([Microsoft.Win32.RegistryValueKind]::String)
-            Set-RegistryValueSnapshot "Software\Classes\tinycast\shell\open\command" "" $script:RegProtocolCommand ([Microsoft.Win32.RegistryValueKind]::String)
+            Set-RegistryValueSnapshot "Software\Classes\nanocast" "" $script:RegProtocolDefault ([Microsoft.Win32.RegistryValueKind]::String)
+            Set-RegistryValueSnapshot "Software\Classes\nanocast" "URL Protocol" $script:RegProtocolUrl ([Microsoft.Win32.RegistryValueKind]::String)
+            Set-RegistryValueSnapshot "Software\Classes\nanocast" "DefaultIcon" $script:RegProtocolIcon ([Microsoft.Win32.RegistryValueKind]::String)
+            Set-RegistryValueSnapshot "Software\Classes\nanocast\shell\open\command" "" $script:RegProtocolCommand ([Microsoft.Win32.RegistryValueKind]::String)
         }
     } catch { Write-Host ("Warning: could not restore protocol registry key: " + $_.Exception.Message) -ForegroundColor Yellow }
     try {
-        Set-RegistryValueSnapshot "Software\Microsoft\Windows\CurrentVersion\Run" "Tinycast" @{ Exists = $script:RegRunExists; Value = $script:RegRunValue } ([Microsoft.Win32.RegistryValueKind]::String)
-        Set-RegistryValueSnapshot "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "Tinycast" @{ Exists = $script:RegApprovedExists; Value = $script:RegApprovedValue } ([Microsoft.Win32.RegistryValueKind]::Binary)
+        Set-RegistryValueSnapshot "Software\Microsoft\Windows\CurrentVersion\Run" "NanoCast" @{ Exists = $script:RegRunExists; Value = $script:RegRunValue } ([Microsoft.Win32.RegistryValueKind]::String)
+        Set-RegistryValueSnapshot "Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run" "NanoCast" @{ Exists = $script:RegApprovedExists; Value = $script:RegApprovedValue } ([Microsoft.Win32.RegistryValueKind]::Binary)
     } catch { Write-Host ("Warning: could not restore Run registry value: " + $_.Exception.Message) -ForegroundColor Yellow }
 }
 
-function Stop-MainTinycastIfRunning() {
-    $all = @(Get-TinycastProcesses)
-    $script:ExistingTinycast = @()
+function Stop-MainNanoCastIfRunning() {
+    $all = @(Get-NanoCastProcesses)
+    $script:ExistingNanoCast = @()
     foreach ($p in $all) {
         $path = Get-ProcessPathSafe $p
         $row = [pscustomobject]@{ Id = $p.Id; Path = $path }
-        $script:ExistingTinycast += $row
+        $script:ExistingNanoCast += $row
     }
-    if ($script:ExistingTinycast.Count -eq 0) {
-        Write-Host "Existing tinycast processes: none."
+    if ($script:ExistingNanoCast.Count -eq 0) {
+        Write-Host "Existing nanocast processes: none."
         return
     }
-    Write-Host "Existing tinycast processes:"
-    foreach ($row in $script:ExistingTinycast) { Write-Host ("  pid " + $row.Id + "  " + $row.Path) }
+    Write-Host "Existing nanocast processes:"
+    foreach ($row in $script:ExistingNanoCast) { Write-Host ("  pid " + $row.Id + "  " + $row.Path) }
     foreach ($p in $all) {
         $path = Get-ProcessPathSafe $p
         if ($MainExe -and $path -and ($path -ieq $MainExe)) {
@@ -485,7 +485,7 @@ function Stop-MainTinycastIfRunning() {
         }
     }
     if ($script:MainWasRunning) {
-        Write-Host ("Main checkout Tinycast is running (pid " + ($script:MainPids -join ", ") + "); stopping it for the soak.")
+        Write-Host ("Main checkout NanoCast is running (pid " + ($script:MainPids -join ", ") + "); stopping it for the soak.")
         foreach ($id in $script:MainPids) {
             try { Stop-Process -Id $id -Force -ErrorAction Stop } catch { Write-Host ("Warning: Stop-Process " + $id + ": " + $_.Exception.Message) -ForegroundColor Yellow }
         }
@@ -493,7 +493,7 @@ function Stop-MainTinycastIfRunning() {
             try { Wait-Process -Id $id -Timeout 5 -ErrorAction SilentlyContinue } catch {}
         }
     } else {
-        Write-Host "Main checkout Tinycast was not running."
+        Write-Host "Main checkout NanoCast was not running."
     }
 }
 
@@ -590,10 +590,10 @@ function Start-SandboxProcess() {
         $palette = [IntPtr]::Zero
         while ((Get-Date) -lt $deadline) {
             if ($p.HasExited) { break }
-            $palette = [TinycastSoakNative]::FindByClass("TinycastPalette")
+            $palette = [NanoCastSoakNative]::FindByClass("NanoCastPalette")
             if ($palette -ne [IntPtr]::Zero) {
                 [uint32]$wpid = 0
-                [void][TinycastSoakNative]::GetWindowThreadProcessId($palette, [ref]$wpid)
+                [void][NanoCastSoakNative]::GetWindowThreadProcessId($palette, [ref]$wpid)
                 if ($wpid -ne $p.Id) { $palette = [IntPtr]::Zero }
             }
             if ($palette -ne [IntPtr]::Zero) {
@@ -601,7 +601,7 @@ function Start-SandboxProcess() {
                 if (-not $p.HasExited) {
                     $script:Proc = $p
                     $script:Palette = $palette
-                    Write-Host ("Launched sandbox Tinycast pid " + $p.Id + " (attempt " + $attempt + ").")
+                    Write-Host ("Launched sandbox NanoCast pid " + $p.Id + " (attempt " + $attempt + ").")
                     return
                 }
                 break
@@ -611,10 +611,10 @@ function Start-SandboxProcess() {
         if (-not $p.HasExited) {
             try { $p.Kill(); $p.WaitForExit(2000) | Out-Null } catch {}
         }
-        Write-Host ("Launch attempt " + $attempt + " did not produce the sandbox palette (another tinycast instance may hold the mutex); retrying...")
+        Write-Host ("Launch attempt " + $attempt + " did not produce the sandbox palette (another nanocast instance may hold the mutex); retrying...")
         Start-Sleep -Seconds 2
     }
-    throw ("Could not launch sandbox Tinycast after " + $maxAttempts + " attempts.")
+    throw ("Could not launch sandbox NanoCast after " + $maxAttempts + " attempts.")
 }
 
 function Continue-Query([string]$text) {
@@ -633,35 +633,35 @@ function Get-VkKeyLParam([int]$vk) {
 function Try-CtrlK([string]$context, [string]$query) {
     if ($SkipCtrlK -or $script:CtrlKState -eq "unsupported") { return $false }
     Ensure-Alive
-    [void][TinycastSoakNative]::EnsureMessageQueue()
+    [void][NanoCastSoakNative]::EnsureMessageQueue()
     $appeared = $false
     for ($attempt = 1; $attempt -le 3; $attempt++) {
         Ensure-PaletteShown
         Set-RootQuery $query
         $edit = Get-EditControl
         [uint32]$wpid = 0
-        [uint32]$uiThread = [TinycastSoakNative]::GetWindowThreadProcessId($script:Palette, [ref]$wpid)
-        $current = [TinycastSoakNative]::GetCurrentThreadId()
+        [uint32]$uiThread = [NanoCastSoakNative]::GetWindowThreadProcessId($script:Palette, [ref]$wpid)
+        $current = [NanoCastSoakNative]::GetCurrentThreadId()
         $attached = $false
         $saved = New-Object byte[] 256
-        [void][TinycastSoakNative]::GetKeyboardState($saved)
+        [void][NanoCastSoakNative]::GetKeyboardState($saved)
         try {
-            $attached = [TinycastSoakNative]::AttachThreadInput($current, $uiThread, $true)
+            $attached = [NanoCastSoakNative]::AttachThreadInput($current, $uiThread, $true)
             if ($attached) {
                 $keys = New-Object byte[] 256
                 [Array]::Copy($saved, $keys, 256)
                 $keys[$script:VK_CONTROL] = 0x80
                 $keys[$script:VK_LCONTROL] = 0x80
-                [void][TinycastSoakNative]::SetKeyboardState($keys)
+                [void][NanoCastSoakNative]::SetKeyboardState($keys)
                 Start-Sleep -Milliseconds 25
-                [void][TinycastSoakNative]::PostMessageW($edit, $script:WM_KEYDOWN, [IntPtr]$script:VK_K, [IntPtr](Get-VkKeyLParam $script:VK_K))
+                [void][NanoCastSoakNative]::PostMessageW($edit, $script:WM_KEYDOWN, [IntPtr]$script:VK_K, [IntPtr](Get-VkKeyLParam $script:VK_K))
                 $appeared = Wait-Condition -TimeoutMs 1000 -IntervalMs 30 -What "Ctrl+K popover" -Condition {
-                    return ((Find-WindowForSandbox "TinycastActions") -ne [IntPtr]::Zero)
+                    return ((Find-WindowForSandbox "NanoCastActions") -ne [IntPtr]::Zero)
                 }
-                [void][TinycastSoakNative]::SetKeyboardState($saved)
+                [void][NanoCastSoakNative]::SetKeyboardState($saved)
             }
         } finally {
-            if ($attached) { [void][TinycastSoakNative]::AttachThreadInput($current, $uiThread, $false) }
+            if ($attached) { [void][NanoCastSoakNative]::AttachThreadInput($current, $uiThread, $false) }
         }
         if ($appeared) { break }
         Start-Sleep -Milliseconds 100
@@ -676,14 +676,14 @@ function Try-CtrlK([string]$context, [string]$query) {
     }
     Start-Sleep -Milliseconds 150
     [void](Get-Sample ("ctrlk-open " + $context))
-    [void][TinycastSoakNative]::PostMessageW($script:Palette, $script:WM_KEYDOWN, [IntPtr]$script:VK_ESCAPE, [IntPtr](Get-VkKeyLParam $script:VK_ESCAPE))
+    [void][NanoCastSoakNative]::PostMessageW($script:Palette, $script:WM_KEYDOWN, [IntPtr]$script:VK_ESCAPE, [IntPtr](Get-VkKeyLParam $script:VK_ESCAPE))
     $closed = Wait-Condition -TimeoutMs 2000 -IntervalMs 30 -What "Ctrl+K close" -Condition {
-        return ((Find-WindowForSandbox "TinycastActions") -eq [IntPtr]::Zero)
+        return ((Find-WindowForSandbox "NanoCastActions") -eq [IntPtr]::Zero)
     }
     if (-not $closed) {
-        [void][TinycastSoakNative]::PostMessageW($script:Palette, $script:WM_KEYDOWN, [IntPtr]$script:VK_ESCAPE, [IntPtr](Get-VkKeyLParam $script:VK_ESCAPE))
+        [void][NanoCastSoakNative]::PostMessageW($script:Palette, $script:WM_KEYDOWN, [IntPtr]$script:VK_ESCAPE, [IntPtr](Get-VkKeyLParam $script:VK_ESCAPE))
         $closed = Wait-Condition -TimeoutMs 2000 -IntervalMs 30 -What "Ctrl+K close retry" -Condition {
-            return ((Find-WindowForSandbox "TinycastActions") -eq [IntPtr]::Zero)
+            return ((Find-WindowForSandbox "NanoCastActions") -eq [IntPtr]::Zero)
         }
     }
     if (-not $closed) { throw "Ctrl+K popover did not close after Escape." }
@@ -728,32 +728,32 @@ function Wait-ClipboardRecorded([int]$cycle) {
 }
 
 function Test-SettingsWindow([string]$context) {
-    if ((Find-WindowForSandbox "TinycastSettings") -ne [IntPtr]::Zero) {
+    if ((Find-WindowForSandbox "NanoCastSettings") -ne [IntPtr]::Zero) {
         throw "Settings window already open before test."
     }
     Hide-Palette
     Start-Sleep -Milliseconds $StepDelayMs
     Send-Message $script:Palette $script:WM_COMMAND 8 0
-    $hwnd = Wait-WindowShown "TinycastSettings" 5000
+    $hwnd = Wait-WindowShown "NanoCastSettings" 5000
     Start-Sleep -Milliseconds 300
     [void](Get-Sample ("settings-open " + $context))
-    [void][TinycastSoakNative]::PostMessageW($hwnd, $script:WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
-    Wait-WindowGone "TinycastSettings" 4000
+    [void][NanoCastSoakNative]::PostMessageW($hwnd, $script:WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
+    Wait-WindowGone "NanoCastSettings" 4000
     Start-Sleep -Milliseconds 180
     $script:Counts.SettingsOpenClose++
 }
 
 function Test-NotesWindow([string]$context) {
-    if ((Find-WindowForSandbox "TinycastNotes") -ne [IntPtr]::Zero) {
+    if ((Find-WindowForSandbox "NanoCastNotes") -ne [IntPtr]::Zero) {
         throw "Notes window already open before test."
     }
     Ensure-PaletteShown
     Invoke-EnterQuery "Open Notes"
-    $hwnd = Wait-WindowShown "TinycastNotes" 5000
+    $hwnd = Wait-WindowShown "NanoCastNotes" 5000
     Start-Sleep -Milliseconds 350
     [void](Get-Sample ("notes-open " + $context))
-    [void][TinycastSoakNative]::PostMessageW($hwnd, $script:WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
-    Wait-WindowGone "TinycastNotes" 4000
+    [void][NanoCastSoakNative]::PostMessageW($hwnd, $script:WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero)
+    Wait-WindowGone "NanoCastNotes" 4000
     Start-Sleep -Milliseconds 180
     return $true
 }
@@ -774,10 +774,10 @@ function Run-Cycle([int]$cycle) {
     elseif (($cycle % 5) -eq 0) { Wait-ClipboardRecorded $cycle }
 
     # Open the palette from hidden with WM_HOTKEY id 1.
-    if ([TinycastSoakNative]::IsWindowVisible($script:Palette)) { Hide-Palette }
+    if ([NanoCastSoakNative]::IsWindowVisible($script:Palette)) { Hide-Palette }
     Send-PaletteHotkey 1
     $shown = Wait-Condition -TimeoutMs 3000 -What "palette show" -Condition {
-        return [TinycastSoakNative]::IsWindowVisible($script:Palette)
+        return [NanoCastSoakNative]::IsWindowVisible($script:Palette)
     }
     if (-not $shown) { throw ("Palette did not show at start of cycle " + $cycle + ".") }
     Trace-Phase "palette-open"
@@ -841,7 +841,7 @@ function Run-Cycle([int]$cycle) {
         return ((Get-HelperCount) -ge 1)
     }
     if (-not $started) {
-        Add-Failure ("Extension helper tinycast-ext.exe did not start on cycle " + $cycle + ".")
+        Add-Failure ("Extension helper nanocast-ext.exe did not start on cycle " + $cycle + ".")
     } else {
         $script:Counts.ExtensionLaunches++
         Start-Sleep -Milliseconds 900
@@ -853,10 +853,10 @@ function Run-Cycle([int]$cycle) {
         # The fixture's Action.CopyToClipboard calls closeMainWindow(); its close event hides
         # the palette asynchronously, so give it a moment before deciding the palette state.
         [void](Wait-Condition -TimeoutMs 1200 -IntervalMs 50 -What "extension action close" -Condition {
-            return (-not [TinycastSoakNative]::IsWindowVisible($script:Palette))
+            return (-not [NanoCastSoakNative]::IsWindowVisible($script:Palette))
         })
     }
-    if ([TinycastSoakNative]::IsWindowVisible($script:Palette)) {
+    if ([NanoCastSoakNative]::IsWindowVisible($script:Palette)) {
         Reset-ToRoot
         Trace-Phase "extension-root"
     } else {
@@ -866,9 +866,9 @@ function Run-Cycle([int]$cycle) {
         return ((Get-HelperCount) -eq 0)
     }
     if (-not $helperGone) {
-        Add-Failure ("Extension helper tinycast-ext.exe left running after closing the extension on cycle " + $cycle + ".")
+        Add-Failure ("Extension helper nanocast-ext.exe left running after closing the extension on cycle " + $cycle + ".")
     }
-    if ([TinycastSoakNative]::IsWindowVisible($script:Palette)) {
+    if ([NanoCastSoakNative]::IsWindowVisible($script:Palette)) {
         Hide-Palette
     }
     Start-Sleep -Milliseconds 120
@@ -886,7 +886,7 @@ function Run-Cycle([int]$cycle) {
     }
 
     Ensure-Alive
-    if ([TinycastSoakNative]::IsWindowVisible($script:Palette)) { Hide-Palette }
+    if ([NanoCastSoakNative]::IsWindowVisible($script:Palette)) { Hide-Palette }
     Start-Sleep -Milliseconds 180
     $sample = Get-Sample ("cycle " + $cycle + " idle")
     $script:CycleSamples.Add($sample) | Out-Null
@@ -919,7 +919,7 @@ try {
     Write-Host ("Sandbox:   " + $SandboxDir)
     Write-Host ("Cycles:    " + $Cycles)
 
-    # Preserve the user's clipboard text and the registry keys Tinycast rewrites on startup.
+    # Preserve the user's clipboard text and the registry keys NanoCast rewrites on startup.
     try {
         $orig = Get-Clipboard -Raw -ErrorAction Stop
         if ($null -ne $orig) {
@@ -930,7 +930,7 @@ try {
 
     Seed-Sandbox
     Backup-RegistryState
-    Stop-MainTinycastIfRunning
+    Stop-MainNanoCastIfRunning
 
     Start-SandboxProcess
     Write-Host ("Waiting " + $SettleSeconds + " s for startup indexing and first paint to settle...")
@@ -950,21 +950,21 @@ try {
 
     Write-Section "Shutdown and final checks"
     Ensure-Alive
-    if ([TinycastSoakNative]::IsWindowVisible($script:Palette)) { Hide-Palette }
+    if ([NanoCastSoakNative]::IsWindowVisible($script:Palette)) { Hide-Palette }
     Start-Sleep -Milliseconds 250
     $finalIdle = Get-Sample "final idle before quit"
 
     # Graceful quit through the tray Quit path (WM_COMMAND id 2) so pending clipboard history reaches disk.
     [uint32]$wpid = 0
-    [void][TinycastSoakNative]::GetWindowThreadProcessId($script:Palette, [ref]$wpid)
-    [void][TinycastSoakNative]::PostMessageW($script:Palette, $script:WM_COMMAND, [IntPtr]2, [IntPtr]::Zero)
+    [void][NanoCastSoakNative]::GetWindowThreadProcessId($script:Palette, [ref]$wpid)
+    [void][NanoCastSoakNative]::PostMessageW($script:Palette, $script:WM_COMMAND, [IntPtr]2, [IntPtr]::Zero)
     $quitOk = Wait-Condition -TimeoutMs 5000 -IntervalMs 100 -What "sandbox quit" -Condition {
         return $script:Proc.HasExited
     }
     if ($quitOk) {
         $script:SandboxExitedGracefully = $true
     } else {
-        Add-Failure "Sandbox Tinycast did not exit within 5 s after the tray Quit message."
+        Add-Failure "Sandbox NanoCast did not exit within 5 s after the tray Quit message."
     }
     Start-Sleep -Milliseconds 300
     $helpersAtEnd = Get-HelperCount
@@ -1079,7 +1079,7 @@ try {
         Add-Failure ("Helper processes were present at an idle sample: max " + $maxIdleHelpers + ".")
     }
     if ($script:Counts.ExtensionLaunches -lt 1) {
-        Add-Failure "Extension Grid command did not launch tinycast-ext.exe in any cycle."
+        Add-Failure "Extension Grid command did not launch nanocast-ext.exe in any cycle."
     }
     if (-not $script:Counts.ClipboardVerified) {
         Add-Failure "Clipboard listener was not verified."
@@ -1103,7 +1103,7 @@ try {
     Write-Section "Cleanup"
     try {
         if ($null -ne $script:Proc -and -not $script:Proc.HasExited) {
-            Write-Host ("Stopping sandbox Tinycast pid " + $script:Proc.Id + "...")
+            Write-Host ("Stopping sandbox NanoCast pid " + $script:Proc.Id + "...")
             try { Stop-Process -Id $script:Proc.Id -Force -ErrorAction Stop } catch {}
             try { [void]$script:Proc.WaitForExit(3000) } catch {}
         }
@@ -1119,15 +1119,15 @@ try {
     if ($script:MainWasRunning -and -not $NoRestartMain) {
         try {
             if (Test-Path -LiteralPath $MainExe) {
-                Write-Host ("Restarting main checkout Tinycast: " + $MainExe)
+                Write-Host ("Restarting main checkout NanoCast: " + $MainExe)
                 Start-Process -FilePath $MainExe -WorkingDirectory (Split-Path -Parent $MainExe) | Out-Null
                 Start-Sleep -Milliseconds 800
             } else {
                 Write-Host ("Warning: main exe not found for restart: " + $MainExe) -ForegroundColor Yellow
             }
-        } catch { Write-Host ("Warning: could not restart main Tinycast: " + $_.Exception.Message) -ForegroundColor Yellow }
+        } catch { Write-Host ("Warning: could not restart main NanoCast: " + $_.Exception.Message) -ForegroundColor Yellow }
     } elseif ($script:MainWasRunning) {
-        Write-Host "Main checkout Tinycast was running before but -NoRestartMain was set; not restarting."
+        Write-Host "Main checkout NanoCast was running before but -NoRestartMain was set; not restarting."
     }
     if (-not $KeepSandbox) {
         try {

@@ -208,10 +208,10 @@ int main() {
         if (h.target == L"Safari") {
             sawSafari = true;
             assert(h.chord == L"Alt+Win+S");
-        } else if (h.target == L"tinycast:clipboard") {
+        } else if (h.target == L"nanocast:clipboard") {
             sawClip = true;
             assert(h.chord == L"Shift+Win+C");
-        } else if (h.target == L"tinycast:emoji") {
+        } else if (h.target == L"nanocast:emoji") {
             sawEmoji = true;
             assert(h.chord == L"Ctrl+Alt+Space");
         }
