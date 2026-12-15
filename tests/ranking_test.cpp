@@ -94,5 +94,14 @@ int main() {
     assert(compare(aliased(cand(6, &a), AliasHit::None), cand(6, &b), 2) < 0);
     assert(compare(aliased(cand(6, &a), AliasHit::None), cand(6, &b, 2), 2) > 0);
 
+
+    // The home view's Recent: opened keys newest first, never-opened ones left out.
+    Table recent;
+    recent[L"a"].openedAt = 10;
+    recent[L"b"].openedAt = 30;
+    recent[L"c"].openedAt = 20;
+    recent[L"never"].anchor = 5;
+    auto keys = mostRecent(recent);
+    assert(keys.size() == 3 && *keys[0] == L"b" && *keys[1] == L"c" && *keys[2] == L"a");
     std::puts("ranking_test: all passed");
 }

@@ -90,6 +90,7 @@ struct Row {
     enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji, File, Snippet, Layout, Menu, Calendar, Note, Dictionary, ExtensionCommand, Extension, QuickAI, Mcp, Sync } kind;
     int index;
     std::wstring argument;  // quicklink argument typed after its name
+    const wchar_t* section = nullptr;  // overrides the kind's section header, as the home view's Recent does
 };
 
 struct RowView {
@@ -125,7 +126,7 @@ constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2, WM_FILES_DONE
 constexpr ULONG_PTR kLinkCopyData = 0x544C4E4B;  // "TLNK"
 constexpr int kWidth = 680, kBar = 60, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24, kHeader = 26, kFooter = 38,
               kMaxAppRows = 50;
-constexpr int kScrollRows = 3;
+constexpr int kScrollRows = 3, kHomeRecent = 5, kHomeSuggestions = 4;
 constexpr COLORREF kBg = theme::kBg, kSel = theme::kSel, kText = theme::kText, kSub = theme::kSub;
 
 static void appsCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
@@ -630,8 +631,9 @@ static void releaseBackBuffer() {
     }
 }
 
-static const wchar_t* groupLabel(Row::Kind kind) {
-    switch (kind) {
+static const wchar_t* groupLabel(const Row& row) {
+    if (row.section) return row.section;
+    switch (row.kind) {
     case Row::Kind::App: return L"Applications";
     case Row::Kind::Command:
     case Row::Kind::Custom:
@@ -657,7 +659,7 @@ static const wchar_t* groupLabel(Row::Kind kind) {
 }
 
 static bool sameGroup(int a, int b) {
-    return lstrcmpW(groupLabel(g_rows[(size_t)a].kind), groupLabel(g_rows[(size_t)b].kind)) == 0;
+    return lstrcmpW(groupLabel(g_rows[(size_t)a]), groupLabel(g_rows[(size_t)b])) == 0;
 }
 
 // Writes the visible header/row slots and the total content height; returns the slot count.
@@ -753,7 +755,7 @@ static void refilter() {
     g_scroll = 0;
     g_screens.back()->compute(trimmed, query, g_rows);
     listview::groupBySection(g_rows, [](const Row& a, const Row& b) {
-        return lstrcmpW(groupLabel(a.kind), groupLabel(b.kind)) == 0;
+        return lstrcmpW(groupLabel(a), groupLabel(b)) == 0;
     });
     layout();
 }
@@ -1508,9 +1510,26 @@ static void appsCompute(const std::wstring& trimmed, const match::SearchText& qu
             if (userlists::matches(g_custom[i], target)) return Row{Row::Kind::Custom, i};
         return std::nullopt;
     };
-    if (query.units.empty()) {
-        for (auto& target : g_favorites)
-            if (auto row = resolveRow(target)) out.push_back(*row);
+    if (query.units.empty()) {  // the home view: favorites, then what was opened lately, then a few places to start
+        auto shown = [&](const Row& row) {
+            return std::any_of(out.begin(), out.end(), [&](const Row& r) { return r.kind == row.kind && r.index == row.index; });
+        };
+        auto add = [&](std::optional<Row> row, const wchar_t* section) {
+            if (!row || shown(*row)) return false;
+            row->section = section;
+            out.push_back(*row);
+            return true;
+        };
+        for (auto& target : g_favorites) add(resolveRow(target), L"Favorites");
+        int recent = 0;
+        for (const std::wstring* id : ranking::mostRecent(g_visits)) {
+            if (recent == kHomeRecent) break;
+            if (add(resolveRow(*id), L"Recent")) ++recent;
+        }
+        int suggested = 0;
+        for (const wchar_t* id : {L"tinycast:clipboard", L"tinycast:files", L"tinycast:window", L"tinycast:quick-ai",
+                                  L"tinycast:emoji", L"tinycast:settings"})
+            if (suggested < kHomeSuggestions && add(resolveRow(id), L"Suggestions")) ++suggested;
         return;
     }
     std::unordered_map<const std::wstring*, match::SearchText> aliases;  // keyed by the address of the entry's id string; the first listed wins
@@ -3038,7 +3057,7 @@ static void paint(HDC dc, const RECT& rc) {
                 SelectObject(dc, g_smallFont);
                 SetTextColor(dc, kSub);
                 RECT header{S(22), slot.top, rc.right - S(22), slot.top + slot.height};
-                DrawTextW(dc, groupLabel(g_rows[(size_t)slot.row].kind), -1, &header,
+                DrawTextW(dc, groupLabel(g_rows[(size_t)slot.row]), -1, &header,
                           DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
                 continue;
             }
