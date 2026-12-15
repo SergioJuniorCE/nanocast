@@ -6,11 +6,12 @@ Goal: everything a Raycast user reaches for daily, at a fraction of Raycast's me
 
 ## Rules every feature follows
 
-1. **Memory budget.** Idle with every Phase 1 feature on: **at most 8 MB private** (cold idle with all of Phase 1: about 4.9 MB; after shell icon extraction warms, hidden idle is about 9.5–9.9 MB, so moving icon extraction off-process is open work).
+1. **Memory budget.** Idle with every Phase 1 feature on: **at most 8 MB private** (measured: about 4.9–5 MB cold idle; about 5.3 MB after the palette has loaded icons and hidden, now that shell icons come from a short-lived helper process).
    Measure before and after every feature and put the numbers in its commit.
 2. **Nothing heavy stays resident.** A feature that needs more than about 1 MB loads when it is used and
    frees that memory when its screen closes. Runtimes (JavaScript, AI clients, speech models) run in a
-   child process, or are created for one command and then destroyed.
+   child process, or are created for one command and then destroyed. Shell icon extraction (`--icon-helper`)
+   runs in a short-lived child too, so its ~5.4 MB of shell/XAML DLLs never stay in the launcher process.
 3. **Use what Windows already has** (Windows Search, DPAPI, UI Automation, `shell:AppsFolder`) instead of
    keeping a copy of it in memory.
 4. **Port, don't redesign.** Logic is translated from upstream line by line, with tests. Behavior changes
@@ -63,7 +64,7 @@ column is the size of the Swift feature folder, as a rough guide to the work.
 | Window sizes and script output | `[WindowSizes]` presets as commands; `!` custom commands show their output in the palette |
 | Settings window | Sidebar with General, Hotkeys, Features, AI, Advanced; toggles, keycap hotkey fields; aliases and quicklinks editors; API key prompt |
 | Design | Raycast-like palette with an acrylic backdrop (`[Appearance] blur`): section headers, rounded selection, footer with actions, icons for every row, Favorites/Recent/Suggestions home, Raycast-style Ctrl+K popover (icons, groups, keycaps, search), empty and loading states, calculator answer card, hotkey keycaps on rows, Tab to Quick AI; secondary windows share `ui.h` controls |
-| Performance | Icons load off the UI thread; per-keystroke date, unit, notes, clipboard and emoji search made 3–4000x faster ; caches, buffers and COM DLLs released on hide. `tools/memory-soak.ps1` (shows on screen) cycles the palette 25 times: no per-cycle leak (cold hidden idle 4.9 MB private, warm hidden idles 9.5–9.9 MB, open ~9.5–10.1 MB, peak 10.1 MB, +0.38 MB drift, flat GDI/USER handles, clipboard blobs and helper count). Warm hidden idle is the ~4.5 MB of shell icon DLLs loading in-process |
+| Performance | Icons load off the UI thread through a short-lived `tinycast.exe --icon-helper` child (spawned on demand, exits when the batch drains or the palette hides; shell/XAML DLLs never load in the launcher), so hidden idle stays ~5.3 MB private after use instead of ~9.5–9.9 MB; per-keystroke date, unit, notes, clipboard and emoji search made 3–4000x faster; caches, buffers and COM DLLs released on hide. `tools/memory-soak.ps1` (shows on screen) cycles the palette 25 times: no per-cycle leak before the helper split (cold hidden idle 4.9 MB, peak 10.1 MB, +0.38 MB drift, flat GDI/USER handles, clipboard blobs and helper count) |
 | Installer and releases | Per-user WiX MSI, winget manifests (`SergioJuniorCE.Tinycast`), `v*` tag releases with zip + MSI + SHA-256, daily `nightly` prerelease |
 
 ## Phase 1: daily-driver parity
@@ -101,4 +102,4 @@ Done (see above), each off by default. Left over:
 1. Try everything on a real desktop: paste targets, keyword expansion, Ctrl+K menus, notes, menu search, calendar, backup, AI with a real key and MCP tools, dictation, camera, sync between two PCs, the MSI install/upgrade/uninstall.
 2. [v0.1.1](https://github.com/SergioJuniorCE/tinycast-win/releases/tag/v0.1.1) is out (zip + MSI). `installer/winget/` is updated to v0.1.1 and passes `winget validate`; next is sending the first winget submission, then adding a code-signing certificate through the optional `SIGN_PFX_BASE64` / `SIGN_PFX_PASSWORD` secrets in `release.yml` (SmartScreen warns on unsigned downloads).
 3. Try popular Raycast store extensions against the new API (fetch, timers, Detail, Form, navigation, Grid).
-5. Move shell icon extraction out of the launcher process so hidden idle after icons are used returns under the 8 MB private budget (today it stays at ~9.5–9.9 MB because shell/XAML DLLs load in-process).
+4. Re-run `tools/memory-soak.ps1` when the PC is idle to confirm 25 cycles after the icon-helper split (a single-cycle check already showed 5.36 MB private with the palette open, 5.34 MB after hiding, and no helper left running; the soak itself shows on screen).
