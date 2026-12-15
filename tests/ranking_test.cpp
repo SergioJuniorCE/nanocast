@@ -43,7 +43,7 @@ int main() {
     visit(table, L"old", L"", t0 - 10000 * kHalfLife);
     wchar_t dir[MAX_PATH];
     GetTempPathW(MAX_PATH, dir);
-    std::wstring path = std::wstring(dir) + L"tinycast_ranking_test.tsv";
+    std::wstring path = std::wstring(dir) + L"nanocast_ranking_test.tsv";
     assert(save(table, path));
     Table loaded = load(path, t0);
     DeleteFileW(path.c_str());

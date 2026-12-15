@@ -262,20 +262,20 @@ int main() {
         m.hotkey = L"Ctrl+Shift+Space";
         m.clipboardHotkey = L"Alt+Shift+V";
         m.clipboardHistory = false;
-        m.aliases = {{L"aa", L"Visual Studio Code"}, {L"zz", L"tinycast:clipboard"}};
+        m.aliases = {{L"aa", L"Visual Studio Code"}, {L"zz", L"nanocast:clipboard"}};
         m.favorites = {L"Visual Studio Code", L"Calculator"};
         m.quicklinks = {{L"Search Google", L"https://www.google.com/search?q={query}"}, {L"Notes", L"C:\\Users\\me\\Notes"}};
         m.commands = {{L"Silent", L"notepad.exe {query}", L"command:Silent"},
                       {L"Say", L"!cmd.exe /d /c echo {query}", L"command:Say"}};
         m.hotkeys = {{L"Ctrl+Alt+G", L"quicklink:Search Google"},
-                     {L"Ctrl+Alt+L", L"tinycast:lock-screen"},
+                     {L"Ctrl+Alt+L", L"nanocast:lock-screen"},
                      {L"Ctrl+Alt+S", L"command:Say"},
                      {L"Ctrl+Alt+T", L"Windows Terminal"},
-                     {L"Ctrl+Alt+W", L"tinycast:window-left-half"}};
+                     {L"Ctrl+Alt+W", L"nanocast:window-left-half"}};
         m.snippets = {{L"Caf\u00e9", L"", L"line1\nline2"}, {L"Signature", L"!sig", L"Best,\nMe"}};
         m.notes = {{L"Caf\u00e9.md", "note", 1700000005}, {L"Hello.md", "# Hello\nworld\n", 1700000010}};
         m.ranking[L"server:index"] = ranking::Visit{t0 + 1000, t0, {L"term", L"win"}};
-        m.ranking[L"tinycast:clipboard"] = ranking::Visit{t0 + 2000, t0 + 5, {}};
+        m.ranking[L"nanocast:clipboard"] = ranking::Visit{t0 + 2000, t0 + 5, {}};
         auto png = testPng(2, 3, "image-payload");
         std::wstring hash = clip::hashBytes(png.data(), png.size());
         m.images[hash] = png;
@@ -400,8 +400,8 @@ int main() {
         m.commands = {{L"Say", L"!cmd.exe /d /c echo {query}", L"command:Say"}};
         m.hotkeys = {{L"Ctrl+Alt+G", L"quicklink:Search"},
                      {L"Ctrl+Alt+S", L"command:Say"},
-                     {L"Ctrl+Alt+L", L"tinycast:lock-screen"},
-                     {L"Ctrl+Alt+W", L"tinycast:window-left-half"},
+                     {L"Ctrl+Alt+L", L"nanocast:lock-screen"},
+                     {L"Ctrl+Alt+W", L"nanocast:window-left-half"},
                      {L"Ctrl+Alt+T", L"Windows Terminal"}};
         m.snippets = {{L"Meeting Notes", L"!sig", L"Line 1\nLine 2"}};
         m.notes = {{L"Upper.MD", "upper note", 1700000000}, {L"Hello.md", "# Hello", 1700000001}};
@@ -690,8 +690,8 @@ int main() {
             return false;
         };
         assert(hasHotkey(L"Ctrl+S", L"com.apple.Safari"));
-        assert(hasHotkey(L"Alt+I", L"tinycast:files"));
-        assert(hasHotkey(L"Ctrl+K", L"tinycast:lock-screen"));
+        assert(hasHotkey(L"Alt+I", L"nanocast:files"));
+        assert(hasHotkey(L"Ctrl+K", L"nanocast:lock-screen"));
         assert(hasHotkey(L"Ctrl+F", L"quicklink:Example"));
         assert(hasHotkey(L"Ctrl+T", L"command:Hi"));
         assert(m.snippets.size() == 1 && m.snippets[0].name == L"Signature" && m.snippets[0].keyword == L"!sig" &&
@@ -833,7 +833,7 @@ int main() {
         patch.quicklinks = std::vector<std::pair<std::wstring, std::wstring>>{{L"Google", L"https://google.com"}};
         patch.commands = std::vector<customcommands::Entry>{{L"Say", L"!cmd.exe /c echo hi", L"command:Say"}};
         patch.hotkeyLines = std::vector<std::pair<std::wstring, std::wstring>>{
-            {L"Ctrl+Alt+T", L"Windows Terminal"}, {L"Ctrl+Alt+C", L"tinycast:clipboard"}};
+            {L"Ctrl+Alt+T", L"Windows Terminal"}, {L"Ctrl+Alt+C", L"nanocast:clipboard"}};
         std::wstring updated = applySettingsIniText(original, patch);
         assert(updated.find(L"; top comment\r\n") == 0);
         assert(updated.find(L"; keep this comment\r\n") != std::wstring::npos);
@@ -848,7 +848,7 @@ int main() {
                updated.find(L"Google=https://google.com\r\n") != std::wstring::npos);
         assert(updated.find(L"Old=old.exe") == std::wstring::npos &&
                updated.find(L"Say=!cmd.exe /c echo hi\r\n") != std::wstring::npos);
-        assert(updated.find(L"[Hotkeys]\r\nCtrl+Alt+T=Windows Terminal\r\nCtrl+Alt+C=tinycast:clipboard\r\n") !=
+        assert(updated.find(L"[Hotkeys]\r\nCtrl+Alt+T=Windows Terminal\r\nCtrl+Alt+C=nanocast:clipboard\r\n") !=
                std::wstring::npos);
         assert(updated.find(L"[Other]\r\nx=y\r\n") != std::wstring::npos);
         assert(iniValue(updated, L"General", L"hotkey") == L"Ctrl+Shift+Space");
@@ -858,7 +858,7 @@ int main() {
         // Win32 profile APIs read back the UTF-16LE file the editor writes.
         wchar_t temp[MAX_PATH];
         GetTempPathW(MAX_PATH, temp);
-        std::wstring path = std::wstring(temp) + L"tinycast_backup_ini_" + std::to_wstring(GetCurrentProcessId()) + L".ini";
+        std::wstring path = std::wstring(temp) + L"nanocast_backup_ini_" + std::to_wstring(GetCurrentProcessId()) + L".ini";
         assert(writeFileTextAtomic(path, updated, true));
         wchar_t value[128] = L"";
         GetPrivateProfileStringW(L"General", L"hotkey", L"", value, 128, path.c_str());
@@ -870,7 +870,7 @@ int main() {
     {
         wchar_t temp[MAX_PATH];
         GetTempPathW(MAX_PATH, temp);
-        std::wstring dir = std::wstring(temp) + L"tinycast_backup_dir_" + std::to_wstring(GetCurrentProcessId());
+        std::wstring dir = std::wstring(temp) + L"nanocast_backup_dir_" + std::to_wstring(GetCurrentProcessId());
         auto cleanup = [&](const std::wstring& root) {
             auto removeFiles = [&](auto&& self, const std::wstring& folder, const wchar_t* pattern) -> void {
                 WIN32_FIND_DATAW fd;

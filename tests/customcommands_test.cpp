@@ -86,7 +86,7 @@ int main() {
     wchar_t temp[MAX_PATH];
     DWORD n = GetTempPathW(MAX_PATH, temp);
     assert(n > 0 && n < MAX_PATH);
-    std::wstring dir = std::wstring(temp) + L"tinycast-customcommands-" + std::to_wstring(GetCurrentProcessId());
+    std::wstring dir = std::wstring(temp) + L"nanocast-customcommands-" + std::to_wstring(GetCurrentProcessId());
     CreateDirectoryW(dir.c_str(), nullptr);
     auto touch = [&](const wchar_t* name) {
         HANDLE f = CreateFileW((dir + L"\\" + name).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
@@ -137,7 +137,7 @@ int main() {
     auto captured = captureOutput(L"cmd.exe /d /c echo hello", L"", 4096, 5000);
     assert(captured.started && !captured.timedOut && captured.exitCode == 0);
     assert(captured.lines.size() == 1 && captured.lines[0] == L"hello");
-    auto failedRun = captureOutput(L"Z:\\no\\such\\tinycast-missing.exe", L"", 4096, 1000);
+    auto failedRun = captureOutput(L"Z:\\no\\such\\nanocast-missing.exe", L"", 4096, 1000);
     assert(!failedRun.started && !failedRun.error.empty());
     auto timedOut = captureOutput(L"ping.exe -n 10 127.0.0.1", L"", 4096, 150);
     assert(timedOut.started && timedOut.timedOut);

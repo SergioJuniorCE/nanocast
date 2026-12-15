@@ -22,7 +22,7 @@ if (-not $signtool) {
 }
 if (-not $signtool) { throw 'signtool.exe not found; install the Windows SDK.' }
 
-$pfx = Join-Path ([IO.Path]::GetTempPath()) ("tinycast-sign-" + [guid]::NewGuid().ToString('N') + '.pfx')
+$pfx = Join-Path ([IO.Path]::GetTempPath()) ("nanocast-sign-" + [guid]::NewGuid().ToString('N') + '.pfx')
 try {
     [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($pfxBase64))
     foreach ($file in $Files) {

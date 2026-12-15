@@ -30,14 +30,14 @@ struct Action {
 };
 
 inline constexpr Action kActions[] = {
-    {Id::FixGrammar, L"tinycast:fix-grammar", L"Fix Grammar", Kind::Ai, false, false},
-    {Id::Rewrite, L"tinycast:rewrite", L"Rewrite", Kind::Ai, true, false},
-    {Id::Translate, L"tinycast:translate", L"Translate", Kind::Ai, true, false},
-    {Id::Summarize, L"tinycast:summarize", L"Summarize", Kind::Ai, true, true},
-    {Id::Uppercase, L"tinycast:uppercase", L"Uppercase", Kind::Local, false, false},
-    {Id::Lowercase, L"tinycast:lowercase", L"Lowercase", Kind::Local, false, false},
-    {Id::TitleCase, L"tinycast:title-case", L"Title Case", Kind::Local, false, false},
-    {Id::SentenceCase, L"tinycast:sentence-case", L"Sentence Case", Kind::Local, false, false},
+    {Id::FixGrammar, L"nanocast:fix-grammar", L"Fix Grammar", Kind::Ai, false, false},
+    {Id::Rewrite, L"nanocast:rewrite", L"Rewrite", Kind::Ai, true, false},
+    {Id::Translate, L"nanocast:translate", L"Translate", Kind::Ai, true, false},
+    {Id::Summarize, L"nanocast:summarize", L"Summarize", Kind::Ai, true, true},
+    {Id::Uppercase, L"nanocast:uppercase", L"Uppercase", Kind::Local, false, false},
+    {Id::Lowercase, L"nanocast:lowercase", L"Lowercase", Kind::Local, false, false},
+    {Id::TitleCase, L"nanocast:title-case", L"Title Case", Kind::Local, false, false},
+    {Id::SentenceCase, L"nanocast:sentence-case", L"Sentence Case", Kind::Local, false, false},
 };
 
 inline const Action* find(Id id) {

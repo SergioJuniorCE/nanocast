@@ -62,7 +62,7 @@ static void testParse() {
 static void testLoad() {
     wchar_t dir[MAX_PATH];
     GetTempPathW(MAX_PATH, dir);
-    std::wstring path = std::wstring(dir) + L"tinycast_snippets_test.ini";
+    std::wstring path = std::wstring(dir) + L"nanocast_snippets_test.ini";
     const char bytes[] = "\xEF\xBB\xBF[Hi]\nkeyword=!hi\n---\nCaf\xC3\xA9\n===\n";
     FILE* f = nullptr;
     assert(_wfopen_s(&f, path.c_str(), L"wb") == 0 && f);

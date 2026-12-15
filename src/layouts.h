@@ -348,7 +348,7 @@ inline std::wstring formatFraction(double v) {
 }
 
 inline std::wstring write(const std::vector<Layout>& all) {
-    std::wstring out = L"; Tinycast window layouts. One layout per [Name] section.\n"
+    std::wstring out = L"; NanoCast window layouts. One layout per [Name] section.\n"
                        L"; Each window has app (exe path) and/or appId, optional title, display,\n"
                        L"; work=left,top,right,bottom, rect=x0,y0,x1,y1 (fractions of the work area)\n"
                        L"; and state=normal|maximized|minimized.\n";

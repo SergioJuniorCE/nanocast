@@ -1,5 +1,5 @@
 // Helper-process side of shell icons: SHCreateItemFromParsingName/GetImage run here instead of in the
-// launcher so shell/XAML DLLs never load in the palette process. Started only as `tinycast.exe --icon-helper`
+// launcher so shell/XAML DLLs never load in the palette process. Started only as `nanocast.exe --icon-helper`
 // while icons are loading; exits on stdin EOF. AGPL-3.0, as Tinycast.
 #pragma once
 #include <windows.h>

@@ -1,6 +1,6 @@
 // AI chat history and Markdown styling spans. Pure logic plus UTF-8 file helpers.
 // Port of Tinycast's Features/AI chat session/title rules and Markdown block kinds.
-// AGPL-3.0, as Tinycast. One JSON file per conversation under %APPDATA%\Tinycast\chats.
+// AGPL-3.0, as Tinycast. One JSON file per conversation under %APPDATA%\NanoCast\chats.
 #pragma once
 #include <windows.h>
 #include <algorithm>

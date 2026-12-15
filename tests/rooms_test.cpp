@@ -514,7 +514,7 @@ int main() {
 
     wchar_t temp[MAX_PATH] = L"";
     GetTempPathW(MAX_PATH, temp);
-    std::wstring ledgerPath = std::wstring(temp) + L"tinycast-rooms-ledger-test.ini";
+    std::wstring ledgerPath = std::wstring(temp) + L"nanocast-rooms-ledger-test.ini";
     DeleteFileW(ledgerPath.c_str());
     Ledger ledger;
     assert(ledger.entries.empty());
@@ -527,7 +527,7 @@ int main() {
     assert(reloaded.entries.size() == 1 && reloaded.entries[0] == parked);
     ledger.forget({5}, ledgerPath);
     assert(Ledger::load(ledgerPath).entries.empty());
-    std::wstring badPath = std::wstring(temp) + L"tinycast-no-such-dir\\ledger.ini";
+    std::wstring badPath = std::wstring(temp) + L"nanocast-no-such-dir\\ledger.ini";
     Ledger unwritable;
     assert(!unwritable.record(parked, badPath));
     DeleteFileW(ledgerPath.c_str());

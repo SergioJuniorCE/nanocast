@@ -1,5 +1,5 @@
 // Raycast extensions: manifest scanning, render-tree mapping, line-delimited JSON protocol and the
-// helper-process pipe. AGPL-3.0, as Tinycast. The JavaScript runtime lives in tinycast-ext.exe.
+// helper-process pipe. AGPL-3.0, as Tinycast. The JavaScript runtime lives in nanocast-ext.exe.
 #pragma once
 #include <windows.h>
 #include <algorithm>
@@ -101,7 +101,7 @@ struct Preference {
 
 struct Command {
     std::wstring name;  // palette label, from commands[].title
-    std::wstring id;    // tinycast:ext/<extension>/<command>
+    std::wstring id;    // nanocast:ext/<extension>/<command>
     std::wstring extensionName, extensionTitle, commandName, mode;
     std::wstring description, subtitle, icon, extensionDir, entryFile;
     bool disabledByDefault = false;
@@ -175,7 +175,7 @@ inline std::optional<Manifest> parseManifest(const std::string& json, const std:
         cmd.icon = raycastimport::toWide(stringField(c, "icon"));
         cmd.extensionDir = dir;
         cmd.entryFile = dir + L"\\dist\\" + cmd.commandName + L".js";
-        cmd.id = L"tinycast:ext/" + m.name + L"/" + cmd.commandName;
+        cmd.id = L"nanocast:ext/" + m.name + L"/" + cmd.commandName;
         cmd.disabledByDefault = boolField(c, "disabledByDefault", false);
         cmd.keywords = stringArrayField(c, "keywords");
         cmd.preferences = parsePreferences(c);
@@ -208,7 +208,7 @@ inline std::optional<Manifest> loadManifest(const std::wstring& extensionDir) {
     return parseManifest(text, extensionDir);
 }
 
-// Builds the palette command list from %APPDATA%\Tinycast\extensions\<name> folders.
+// Builds the palette command list from %APPDATA%\NanoCast\extensions\<name> folders.
 inline std::vector<Command> scanExtensions(const std::wstring& root) {
     std::vector<Command> out;
     WIN32_FIND_DATAW data;
@@ -252,7 +252,7 @@ inline std::wstring helperExePath() {
     std::wstring file(path, n);
     size_t slash = file.find_last_of(L"\\/");
     file.resize(slash == std::wstring::npos ? 0 : slash + 1);
-    return file + L"tinycast-ext.exe";
+    return file + L"nanocast-ext.exe";
 }
 
 // Picks the preference default for Windows: platform-keyed objects use windows, then macOS.

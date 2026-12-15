@@ -1,4 +1,4 @@
-﻿// Tinycast for Windows: a launcher palette in plain Win32 + GDI, for the smallest footprint.
+﻿// NanoCast for Windows: a launcher palette in plain Win32 + GDI, for the smallest footprint.
 // AGPL-3.0, as a port of Tinycast.
 #include <windows.h>
 #include <windowsx.h>
@@ -267,82 +267,82 @@ static bool g_dictationOn;
 static bool dictationEnabled() { return g_dictationOn; }
 static void checkForUpdates();
 static const Command kCommands[] = {
-    {L"Clipboard History", L"tinycast:clipboard", match::text(L"Clipboard History"), &kClipboardScreen, nullptr, clipsEnabled},
-    {L"Lock Screen", L"tinycast:lock-screen", match::text(L"Lock Screen"), nullptr, sys::lockScreen, sys::always},
-    {L"Sleep", L"tinycast:sleep", match::text(L"Sleep"), nullptr, sys::sleep, sys::sleepEnabled},
-    {L"Hibernate", L"tinycast:hibernate", match::text(L"Hibernate"), nullptr, sys::hibernate, sys::hibernateEnabled},
-    {L"Shut Down", L"tinycast:shut-down", match::text(L"Shut Down"), nullptr, sys::shutDown, sys::always},
-    {L"Restart", L"tinycast:restart", match::text(L"Restart"), nullptr, sys::restart, sys::always},
-    {L"Sign Out", L"tinycast:sign-out", match::text(L"Sign Out"), nullptr, sys::signOut, sys::always},
-    {L"Empty Recycle Bin", L"tinycast:empty-recycle-bin", match::text(L"Empty Recycle Bin"), nullptr, sys::emptyRecycleBin, sys::always},
-    {L"Show Desktop", L"tinycast:show-desktop", match::text(L"Show Desktop"), nullptr, sys::showDesktop, sys::always},
-    {L"Toggle Mute", L"tinycast:toggle-mute", match::text(L"Toggle Mute"), nullptr, sys::toggleMute, sys::always},
-    {L"Turn Volume Up", L"tinycast:volume-up", match::text(L"Turn Volume Up"), nullptr, sys::volumeUp, sys::always},
-    {L"Turn Volume Down", L"tinycast:volume-down", match::text(L"Turn Volume Down"), nullptr, sys::volumeDown, sys::always},
-    {L"Toggle Dark Mode", L"tinycast:toggle-dark-mode", match::text(L"Toggle Dark Mode"), nullptr, sys::toggleDarkMode, sys::always},
-    {L"Open Windows Settings", L"tinycast:open-windows-settings", match::text(L"Open Windows Settings"), nullptr, sys::openWindowsSettings, sys::always},
-    {L"Turn Off Display", L"tinycast:turn-off-display", match::text(L"Turn Off Display"), nullptr, sys::turnOffDisplay, sys::always},
-    {L"Left Half", L"tinycast:window-left-half", match::text(L"Left Half"), nullptr, [] { windowlayout::perform(windowlayout::Command::LeftHalf); }, always},
-    {L"Right Half", L"tinycast:window-right-half", match::text(L"Right Half"), nullptr, [] { windowlayout::perform(windowlayout::Command::RightHalf); }, always},
-    {L"Top Half", L"tinycast:window-top-half", match::text(L"Top Half"), nullptr, [] { windowlayout::perform(windowlayout::Command::TopHalf); }, always},
-    {L"Bottom Half", L"tinycast:window-bottom-half", match::text(L"Bottom Half"), nullptr, [] { windowlayout::perform(windowlayout::Command::BottomHalf); }, always},
-    {L"Top Left Quarter", L"tinycast:window-top-left-quarter", match::text(L"Top Left Quarter"), nullptr, [] { windowlayout::perform(windowlayout::Command::TopLeftQuarter); }, always},
-    {L"Top Right Quarter", L"tinycast:window-top-right-quarter", match::text(L"Top Right Quarter"), nullptr, [] { windowlayout::perform(windowlayout::Command::TopRightQuarter); }, always},
-    {L"Bottom Left Quarter", L"tinycast:window-bottom-left-quarter", match::text(L"Bottom Left Quarter"), nullptr, [] { windowlayout::perform(windowlayout::Command::BottomLeftQuarter); }, always},
-    {L"Bottom Right Quarter", L"tinycast:window-bottom-right-quarter", match::text(L"Bottom Right Quarter"), nullptr, [] { windowlayout::perform(windowlayout::Command::BottomRightQuarter); }, always},
-    {L"First Third", L"tinycast:window-first-third", match::text(L"First Third"), nullptr, [] { windowlayout::perform(windowlayout::Command::FirstThird); }, always},
-    {L"Center Third", L"tinycast:window-center-third", match::text(L"Center Third"), nullptr, [] { windowlayout::perform(windowlayout::Command::CenterThird); }, always},
-    {L"Last Third", L"tinycast:window-last-third", match::text(L"Last Third"), nullptr, [] { windowlayout::perform(windowlayout::Command::LastThird); }, always},
-    {L"Maximize", L"tinycast:window-maximize", match::text(L"Maximize"), nullptr, [] { windowlayout::perform(windowlayout::Command::Maximize); }, always},
-    {L"Almost Maximize", L"tinycast:window-almost-maximize", match::text(L"Almost Maximize"), nullptr, [] { windowlayout::perform(windowlayout::Command::AlmostMaximize); }, always},
-    {L"Center", L"tinycast:window-center", match::text(L"Center"), nullptr, [] { windowlayout::perform(windowlayout::Command::Center); }, always},
-    {L"Reasonable Size", L"tinycast:window-reasonable-size", match::text(L"Reasonable Size"), nullptr, [] { windowlayout::perform(windowlayout::Command::ReasonableSize); }, always},
-    {L"Move to Next Display", L"tinycast:window-next-display", match::text(L"Move to Next Display"), nullptr, [] { windowlayout::perform(windowlayout::Command::NextDisplay); }, always},
-    {L"Move to Previous Display", L"tinycast:window-previous-display", match::text(L"Move to Previous Display"), nullptr, [] { windowlayout::perform(windowlayout::Command::PreviousDisplay); }, always},
-    {L"Restore Window", L"tinycast:window-restore", match::text(L"Restore Window"), nullptr, [] { windowlayout::perform(windowlayout::Command::Restore); }, always},
-    {L"Save Window Layout", L"tinycast:save-window-layout", match::text(L"Save Window Layout"), nullptr, saveWindowLayout, always},
-    {L"Restore Layout", L"tinycast:restore-layout", match::text(L"Restore Layout"), &kLayoutsScreen, nullptr, always},
-    {L"Switch Room", L"tinycast:switch-room", match::text(L"Switch Room"), &kRoomsScreen, nullptr, always},
-    {L"Create Room", L"tinycast:create-room", match::text(L"Create Room"), &kRoomsScreen, nullptr, always},
-    {L"Switch to Previous Room", L"tinycast:previous-room", match::text(L"Switch to Previous Room"), nullptr, enterPreviousRoom, always},
-    {L"Tidy Current Room", L"tinycast:tidy-current-room", match::text(L"Tidy Current Room"), nullptr, tidyCurrentRoom, always},
-    {L"Switch Windows", L"tinycast:window", match::text(L"Switch Windows"), &kWindowScreen, nullptr, always},
-    {L"Search Emoji", L"tinycast:emoji", match::text(L"Search Emoji"), &kEmojiScreen, nullptr, always},
-    {L"Search Files", L"tinycast:files", match::text(L"Search Files"), &kFilesScreen, nullptr, always},
-    {L"Search Menu Items", L"tinycast:menu-search", match::text(L"Search Menu Items"), &kMenuScreen, nullptr, always},
-    {L"Search Snippets", L"tinycast:snippets", match::text(L"Search Snippets"), &kSnippetsScreen, nullptr, always},
-    {L"Check for Updates", L"tinycast:check-updates", match::text(L"Check for Updates"), nullptr, checkForUpdates, always},
-    {L"Import from Raycast", L"tinycast:raycast-import", match::text(L"Import from Raycast"), nullptr, importRaycast, always},
-    {L"My Schedule", L"tinycast:calendar", match::text(L"My Schedule"), &kCalendarScreen, nullptr, always},
-    {L"Join Next Meeting", L"tinycast:join-next-meeting", match::text(L"Join Next Meeting"), nullptr, joinNextMeeting, always},
-    {L"Open Notes", L"tinycast:notes", match::text(L"Open Notes"), nullptr, [] { notesui::openLast(); }, always},
-    {L"New Note", L"tinycast:new-note", match::text(L"New Note"), nullptr, [] { notesui::newNote(); }, always},
-    {L"Search Notes", L"tinycast:search-notes", match::text(L"Search Notes"), &kNotesScreen, nullptr, always},
-    {L"Edit Aliases", L"tinycast:edit-aliases", match::text(L"Edit Aliases"), nullptr,
+    {L"Clipboard History", L"nanocast:clipboard", match::text(L"Clipboard History"), &kClipboardScreen, nullptr, clipsEnabled},
+    {L"Lock Screen", L"nanocast:lock-screen", match::text(L"Lock Screen"), nullptr, sys::lockScreen, sys::always},
+    {L"Sleep", L"nanocast:sleep", match::text(L"Sleep"), nullptr, sys::sleep, sys::sleepEnabled},
+    {L"Hibernate", L"nanocast:hibernate", match::text(L"Hibernate"), nullptr, sys::hibernate, sys::hibernateEnabled},
+    {L"Shut Down", L"nanocast:shut-down", match::text(L"Shut Down"), nullptr, sys::shutDown, sys::always},
+    {L"Restart", L"nanocast:restart", match::text(L"Restart"), nullptr, sys::restart, sys::always},
+    {L"Sign Out", L"nanocast:sign-out", match::text(L"Sign Out"), nullptr, sys::signOut, sys::always},
+    {L"Empty Recycle Bin", L"nanocast:empty-recycle-bin", match::text(L"Empty Recycle Bin"), nullptr, sys::emptyRecycleBin, sys::always},
+    {L"Show Desktop", L"nanocast:show-desktop", match::text(L"Show Desktop"), nullptr, sys::showDesktop, sys::always},
+    {L"Toggle Mute", L"nanocast:toggle-mute", match::text(L"Toggle Mute"), nullptr, sys::toggleMute, sys::always},
+    {L"Turn Volume Up", L"nanocast:volume-up", match::text(L"Turn Volume Up"), nullptr, sys::volumeUp, sys::always},
+    {L"Turn Volume Down", L"nanocast:volume-down", match::text(L"Turn Volume Down"), nullptr, sys::volumeDown, sys::always},
+    {L"Toggle Dark Mode", L"nanocast:toggle-dark-mode", match::text(L"Toggle Dark Mode"), nullptr, sys::toggleDarkMode, sys::always},
+    {L"Open Windows Settings", L"nanocast:open-windows-settings", match::text(L"Open Windows Settings"), nullptr, sys::openWindowsSettings, sys::always},
+    {L"Turn Off Display", L"nanocast:turn-off-display", match::text(L"Turn Off Display"), nullptr, sys::turnOffDisplay, sys::always},
+    {L"Left Half", L"nanocast:window-left-half", match::text(L"Left Half"), nullptr, [] { windowlayout::perform(windowlayout::Command::LeftHalf); }, always},
+    {L"Right Half", L"nanocast:window-right-half", match::text(L"Right Half"), nullptr, [] { windowlayout::perform(windowlayout::Command::RightHalf); }, always},
+    {L"Top Half", L"nanocast:window-top-half", match::text(L"Top Half"), nullptr, [] { windowlayout::perform(windowlayout::Command::TopHalf); }, always},
+    {L"Bottom Half", L"nanocast:window-bottom-half", match::text(L"Bottom Half"), nullptr, [] { windowlayout::perform(windowlayout::Command::BottomHalf); }, always},
+    {L"Top Left Quarter", L"nanocast:window-top-left-quarter", match::text(L"Top Left Quarter"), nullptr, [] { windowlayout::perform(windowlayout::Command::TopLeftQuarter); }, always},
+    {L"Top Right Quarter", L"nanocast:window-top-right-quarter", match::text(L"Top Right Quarter"), nullptr, [] { windowlayout::perform(windowlayout::Command::TopRightQuarter); }, always},
+    {L"Bottom Left Quarter", L"nanocast:window-bottom-left-quarter", match::text(L"Bottom Left Quarter"), nullptr, [] { windowlayout::perform(windowlayout::Command::BottomLeftQuarter); }, always},
+    {L"Bottom Right Quarter", L"nanocast:window-bottom-right-quarter", match::text(L"Bottom Right Quarter"), nullptr, [] { windowlayout::perform(windowlayout::Command::BottomRightQuarter); }, always},
+    {L"First Third", L"nanocast:window-first-third", match::text(L"First Third"), nullptr, [] { windowlayout::perform(windowlayout::Command::FirstThird); }, always},
+    {L"Center Third", L"nanocast:window-center-third", match::text(L"Center Third"), nullptr, [] { windowlayout::perform(windowlayout::Command::CenterThird); }, always},
+    {L"Last Third", L"nanocast:window-last-third", match::text(L"Last Third"), nullptr, [] { windowlayout::perform(windowlayout::Command::LastThird); }, always},
+    {L"Maximize", L"nanocast:window-maximize", match::text(L"Maximize"), nullptr, [] { windowlayout::perform(windowlayout::Command::Maximize); }, always},
+    {L"Almost Maximize", L"nanocast:window-almost-maximize", match::text(L"Almost Maximize"), nullptr, [] { windowlayout::perform(windowlayout::Command::AlmostMaximize); }, always},
+    {L"Center", L"nanocast:window-center", match::text(L"Center"), nullptr, [] { windowlayout::perform(windowlayout::Command::Center); }, always},
+    {L"Reasonable Size", L"nanocast:window-reasonable-size", match::text(L"Reasonable Size"), nullptr, [] { windowlayout::perform(windowlayout::Command::ReasonableSize); }, always},
+    {L"Move to Next Display", L"nanocast:window-next-display", match::text(L"Move to Next Display"), nullptr, [] { windowlayout::perform(windowlayout::Command::NextDisplay); }, always},
+    {L"Move to Previous Display", L"nanocast:window-previous-display", match::text(L"Move to Previous Display"), nullptr, [] { windowlayout::perform(windowlayout::Command::PreviousDisplay); }, always},
+    {L"Restore Window", L"nanocast:window-restore", match::text(L"Restore Window"), nullptr, [] { windowlayout::perform(windowlayout::Command::Restore); }, always},
+    {L"Save Window Layout", L"nanocast:save-window-layout", match::text(L"Save Window Layout"), nullptr, saveWindowLayout, always},
+    {L"Restore Layout", L"nanocast:restore-layout", match::text(L"Restore Layout"), &kLayoutsScreen, nullptr, always},
+    {L"Switch Room", L"nanocast:switch-room", match::text(L"Switch Room"), &kRoomsScreen, nullptr, always},
+    {L"Create Room", L"nanocast:create-room", match::text(L"Create Room"), &kRoomsScreen, nullptr, always},
+    {L"Switch to Previous Room", L"nanocast:previous-room", match::text(L"Switch to Previous Room"), nullptr, enterPreviousRoom, always},
+    {L"Tidy Current Room", L"nanocast:tidy-current-room", match::text(L"Tidy Current Room"), nullptr, tidyCurrentRoom, always},
+    {L"Switch Windows", L"nanocast:window", match::text(L"Switch Windows"), &kWindowScreen, nullptr, always},
+    {L"Search Emoji", L"nanocast:emoji", match::text(L"Search Emoji"), &kEmojiScreen, nullptr, always},
+    {L"Search Files", L"nanocast:files", match::text(L"Search Files"), &kFilesScreen, nullptr, always},
+    {L"Search Menu Items", L"nanocast:menu-search", match::text(L"Search Menu Items"), &kMenuScreen, nullptr, always},
+    {L"Search Snippets", L"nanocast:snippets", match::text(L"Search Snippets"), &kSnippetsScreen, nullptr, always},
+    {L"Check for Updates", L"nanocast:check-updates", match::text(L"Check for Updates"), nullptr, checkForUpdates, always},
+    {L"Import from Raycast", L"nanocast:raycast-import", match::text(L"Import from Raycast"), nullptr, importRaycast, always},
+    {L"My Schedule", L"nanocast:calendar", match::text(L"My Schedule"), &kCalendarScreen, nullptr, always},
+    {L"Join Next Meeting", L"nanocast:join-next-meeting", match::text(L"Join Next Meeting"), nullptr, joinNextMeeting, always},
+    {L"Open Notes", L"nanocast:notes", match::text(L"Open Notes"), nullptr, [] { notesui::openLast(); }, always},
+    {L"New Note", L"nanocast:new-note", match::text(L"New Note"), nullptr, [] { notesui::newNote(); }, always},
+    {L"Search Notes", L"nanocast:search-notes", match::text(L"Search Notes"), &kNotesScreen, nullptr, always},
+    {L"Edit Aliases", L"nanocast:edit-aliases", match::text(L"Edit Aliases"), nullptr,
      [] { listeditors::open(g_wnd, listeditors::Tab::Aliases); }, always},
-    {L"Edit Quicklinks", L"tinycast:edit-quicklinks", match::text(L"Edit Quicklinks"), nullptr,
+    {L"Edit Quicklinks", L"nanocast:edit-quicklinks", match::text(L"Edit Quicklinks"), nullptr,
      [] { listeditors::open(g_wnd, listeditors::Tab::Quicklinks); }, always},
-    {L"Tinycast Settings", L"tinycast:settings", match::text(L"Tinycast Settings"), nullptr, [] { settingsui::open(); }, always},
-    {L"Quick AI", L"tinycast:quick-ai", match::text(L"Quick AI"), &kQuickAIScreen, nullptr, aiEnabled},
-    {L"AI Chat", L"tinycast:ai-chat", match::text(L"AI Chat"), nullptr, [] { aiui::open(); }, aiEnabled},
-    {L"Set AI API Key", L"tinycast:set-ai-api-key", match::text(L"Set AI API Key"), nullptr, [] { aiui::promptApiKey(); }, aiEnabled},
-    {L"Define Word", L"tinycast:define-word", match::text(L"Define Word"), &kDictionaryScreen, nullptr, always},
-    {L"MCP Servers", L"tinycast:mcp", match::text(L"MCP Servers"), &kMcpScreen, nullptr, mcpEnabled},
-    {L"Start Dictation", L"tinycast:dictation", match::text(L"Start Dictation"), nullptr, toggleDictation, dictationEnabled},
-    {L"Export Backup", L"tinycast:export-backup", match::text(L"Export Backup"), nullptr, exportBackup, always},
-    {L"Restore Backup", L"tinycast:restore-backup", match::text(L"Restore Backup"), nullptr, restoreBackup, always},
-    {L"Fix Grammar", L"tinycast:fix-grammar", match::text(L"Fix Grammar"), nullptr, [] { runQuickAction(quickactions::Id::FixGrammar); }, quickEnabled},
-    {L"Rewrite", L"tinycast:rewrite", match::text(L"Rewrite"), nullptr, [] { runQuickAction(quickactions::Id::Rewrite); }, quickEnabled},
-    {L"Translate", L"tinycast:translate", match::text(L"Translate"), nullptr, [] { runQuickAction(quickactions::Id::Translate); }, quickEnabled},
-    {L"Summarize", L"tinycast:summarize", match::text(L"Summarize"), nullptr, [] { runQuickAction(quickactions::Id::Summarize); }, quickEnabled},
-    {L"Uppercase", L"tinycast:uppercase", match::text(L"Uppercase"), nullptr, [] { runQuickAction(quickactions::Id::Uppercase); }, quickEnabled},
-    {L"Lowercase", L"tinycast:lowercase", match::text(L"Lowercase"), nullptr, [] { runQuickAction(quickactions::Id::Lowercase); }, quickEnabled},
-    {L"Title Case", L"tinycast:title-case", match::text(L"Title Case"), nullptr, [] { runQuickAction(quickactions::Id::TitleCase); }, quickEnabled},
-    {L"Sentence Case", L"tinycast:sentence-case", match::text(L"Sentence Case"), nullptr, [] { runQuickAction(quickactions::Id::SentenceCase); }, quickEnabled},
-    {L"Camera", L"tinycast:camera", match::text(L"Camera"), nullptr, [] { cameraui::open(); }, cameraEnabled},
-    {L"Set Sync Folder", L"tinycast:set-sync-folder", match::text(L"Set Sync Folder"), nullptr, setSyncFolder, always},
-    {L"Sync Now", L"tinycast:sync-now", match::text(L"Sync Now"), nullptr, syncNow, always},
-    {L"Sync Status", L"tinycast:sync-status", match::text(L"Sync Status"), &kSyncScreen, nullptr, always},
+    {L"NanoCast Settings", L"nanocast:settings", match::text(L"NanoCast Settings"), nullptr, [] { settingsui::open(); }, always},
+    {L"Quick AI", L"nanocast:quick-ai", match::text(L"Quick AI"), &kQuickAIScreen, nullptr, aiEnabled},
+    {L"AI Chat", L"nanocast:ai-chat", match::text(L"AI Chat"), nullptr, [] { aiui::open(); }, aiEnabled},
+    {L"Set AI API Key", L"nanocast:set-ai-api-key", match::text(L"Set AI API Key"), nullptr, [] { aiui::promptApiKey(); }, aiEnabled},
+    {L"Define Word", L"nanocast:define-word", match::text(L"Define Word"), &kDictionaryScreen, nullptr, always},
+    {L"MCP Servers", L"nanocast:mcp", match::text(L"MCP Servers"), &kMcpScreen, nullptr, mcpEnabled},
+    {L"Start Dictation", L"nanocast:dictation", match::text(L"Start Dictation"), nullptr, toggleDictation, dictationEnabled},
+    {L"Export Backup", L"nanocast:export-backup", match::text(L"Export Backup"), nullptr, exportBackup, always},
+    {L"Restore Backup", L"nanocast:restore-backup", match::text(L"Restore Backup"), nullptr, restoreBackup, always},
+    {L"Fix Grammar", L"nanocast:fix-grammar", match::text(L"Fix Grammar"), nullptr, [] { runQuickAction(quickactions::Id::FixGrammar); }, quickEnabled},
+    {L"Rewrite", L"nanocast:rewrite", match::text(L"Rewrite"), nullptr, [] { runQuickAction(quickactions::Id::Rewrite); }, quickEnabled},
+    {L"Translate", L"nanocast:translate", match::text(L"Translate"), nullptr, [] { runQuickAction(quickactions::Id::Translate); }, quickEnabled},
+    {L"Summarize", L"nanocast:summarize", match::text(L"Summarize"), nullptr, [] { runQuickAction(quickactions::Id::Summarize); }, quickEnabled},
+    {L"Uppercase", L"nanocast:uppercase", match::text(L"Uppercase"), nullptr, [] { runQuickAction(quickactions::Id::Uppercase); }, quickEnabled},
+    {L"Lowercase", L"nanocast:lowercase", match::text(L"Lowercase"), nullptr, [] { runQuickAction(quickactions::Id::Lowercase); }, quickEnabled},
+    {L"Title Case", L"nanocast:title-case", match::text(L"Title Case"), nullptr, [] { runQuickAction(quickactions::Id::TitleCase); }, quickEnabled},
+    {L"Sentence Case", L"nanocast:sentence-case", match::text(L"Sentence Case"), nullptr, [] { runQuickAction(quickactions::Id::SentenceCase); }, quickEnabled},
+    {L"Camera", L"nanocast:camera", match::text(L"Camera"), nullptr, [] { cameraui::open(); }, cameraEnabled},
+    {L"Set Sync Folder", L"nanocast:set-sync-folder", match::text(L"Set Sync Folder"), nullptr, setSyncFolder, always},
+    {L"Sync Now", L"nanocast:sync-now", match::text(L"Sync Now"), nullptr, syncNow, always},
+    {L"Sync Status", L"nanocast:sync-status", match::text(L"Sync Status"), &kSyncScreen, nullptr, always},
 };
 static std::optional<calc::Result> g_answer;
 static std::wstring g_answerNote;
@@ -527,7 +527,7 @@ struct QuicklinkItem {
 static std::vector<QuicklinkItem> g_quicklinks;  // [Quicklinks]
 static std::vector<fallbacks::Entry> g_fallbackEntries;  // [Fallbacks] items, resolved on settings load
 static std::wstring g_fallbackSection;  // current "Use ... with..." header; rows point at its buffer
-static std::vector<customcommands::Entry> g_custom;  // [Commands] and %APPDATA%\Tinycast\scripts
+static std::vector<customcommands::Entry> g_custom;  // [Commands] and %APPDATA%\NanoCast\scripts
 static std::vector<match::SearchText> g_customText;
 static std::vector<windowsizes::Preset> g_windowSizes;  // [WindowSizes]
 static std::vector<match::SearchText> g_windowSizeText;
@@ -721,7 +721,7 @@ static void stopIconHelperLocked() {  // caller holds g_iconMu
     if (g_iconClient.running()) g_iconClient.terminate();
 }
 
-// Loads shell/file icons through `tinycast.exe --icon-helper` on a short-lived worker thread (exits when idle
+// Loads shell/file icons through `nanocast.exe --icon-helper` on a short-lived worker thread (exits when idle
 // for zero idle memory) so typing never blocks on shell I/O and shell DLLs stay out of the launcher process.
 static void iconWorker() {
     bool helperFailed = false;
@@ -1392,9 +1392,9 @@ static void show(const Screen* screen, bool direct) {
     if (screen == &kAppsScreen) startIndexing();  // picks up apps installed since the last show
 }
 
-// `internal` marks the write as Tinycast's own, so capture does not record it a second time.
+// `internal` marks the write as NanoCast's own, so capture does not record it a second time.
 static void copyText(const std::wstring& text, bool internal = false) {
-    static UINT marker = RegisterClipboardFormatW(L"TinycastInternal");
+    static UINT marker = RegisterClipboardFormatW(L"NanoCastInternal");
     if (!OpenClipboard(g_wnd)) return;
     EmptyClipboard();
     size_t bytes = (text.size() + 1) * sizeof(wchar_t);
@@ -1411,7 +1411,7 @@ static void copyText(const std::wstring& text, bool internal = false) {
 }
 
 static UINT internalMarker() {
-    static UINT marker = RegisterClipboardFormatW(L"TinycastInternal");
+    static UINT marker = RegisterClipboardFormatW(L"NanoCastInternal");
     return marker;
 }
 
@@ -1498,9 +1498,9 @@ static void saveClips(bool async = false) {
     else writeNow();
 }
 
-// Records the clipboard's files, text or image, unless an app marked it as private or it is Tinycast's own write.
+// Records the clipboard's files, text or image, unless an app marked it as private or it is NanoCast's own write.
 static void captureClipboard() {
-    static UINT marker = RegisterClipboardFormatW(L"TinycastInternal"),
+    static UINT marker = RegisterClipboardFormatW(L"NanoCastInternal"),
                 // Password managers and Windows' own clipboard history agree on these.
                 exclude = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing"),
                 ignore = RegisterClipboardFormatW(L"Clipboard Viewer Ignore"),
@@ -1650,7 +1650,7 @@ static void copyForPaste(const std::wstring& text, bool restore) {
     }
 }
 
-// Hand focus back while Tinycast still owns the foreground, since Windows refuses it once hidden. A paste only
+// Hand focus back while NanoCast still owns the foreground, since Windows refuses it once hidden. A paste only
 // goes to the window it was meant for: otherwise the text stays copied and nothing is typed.
 static bool pasteInto(HWND target, int leftArrows, int backspaces = 0) {
     bool back = IsWindow(target) && (GetForegroundWindow() == target || SetForegroundWindow(target));
@@ -1828,7 +1828,7 @@ static void quickPanelReplace() {
     if (pasteInto(g_previous, 0)) return;
     finishClipboardRestore();  // the paste never landed, so keep the reply instead
     copyText(result);
-    MessageBoxW(nullptr, L"The result couldn't replace the selection - copied instead.", L"Tinycast",
+    MessageBoxW(nullptr, L"The result couldn't replace the selection - copied instead.", L"NanoCast",
                 MB_ICONINFORMATION);
 }
 
@@ -1884,7 +1884,7 @@ static void tickQuickAction() {
     g_quickAction = nullptr;
     if (!copied || selection.empty()) {
         g_quickBusy = false;
-        MessageBoxW(nullptr, L"Select some text first.", L"Tinycast", MB_ICONINFORMATION);
+        MessageBoxW(nullptr, L"Select some text first.", L"NanoCast", MB_ICONINFORMATION);
         return;
     }
     if (!quickactions::acceptedSelection(selection)) {
@@ -1893,7 +1893,7 @@ static void tickQuickAction() {
                     selection.find_first_not_of(L" \t\r\n") == std::wstring::npos
                         ? L"Select some text first."
                         : L"That selection is too long to work on.",
-                    L"Tinycast", MB_ICONINFORMATION);
+                    L"NanoCast", MB_ICONINFORMATION);
         return;
     }
     if (action->kind == quickactions::Kind::Local) {
@@ -1917,12 +1917,12 @@ static void runQuickAction(quickactions::Id id) {
     if (!action) return;
     if (action->kind == quickactions::Kind::Ai && !g_quickTransform) return;
     if (!IsWindow(g_previous) || (GetForegroundWindow() != g_previous && !SetForegroundWindow(g_previous))) {
-        MessageBoxW(nullptr, L"Select text in another app first.", L"Tinycast", MB_ICONINFORMATION);
+        MessageBoxW(nullptr, L"Select text in another app first.", L"NanoCast", MB_ICONINFORMATION);
         return;
     }
     auto clipboard = quickClipboard();
     if (!quickactions::beginBorrow(clipboard, g_quickLease)) {
-        MessageBoxW(nullptr, L"Tinycast couldn't read the clipboard.", L"Tinycast", MB_ICONINFORMATION);
+        MessageBoxW(nullptr, L"NanoCast couldn't read the clipboard.", L"NanoCast", MB_ICONINFORMATION);
         return;
     }
     g_quickAction = action;
@@ -1933,7 +1933,7 @@ static void runQuickAction(quickactions::Id id) {
         g_quickCapturing = false;
         g_quickBusy = false;
         g_quickAction = nullptr;
-        MessageBoxW(nullptr, L"Tinycast couldn't copy the selection.", L"Tinycast", MB_ICONINFORMATION);
+        MessageBoxW(nullptr, L"NanoCast couldn't copy the selection.", L"NanoCast", MB_ICONINFORMATION);
         return;
     }
     g_quickWait.begin(g_quickLease.originalSequence, GetTickCount64());
@@ -2176,7 +2176,7 @@ static void appsCompute(const std::wstring& trimmed, const match::SearchText& qu
                 if (money->to == def.code) g_answerUnit = def.name;
         }
     }
-    if (g_answer) out.push_back({Row::Kind::Answer, 0});  // an answer leads, as in Tinycast
+    if (g_answer) out.push_back({Row::Kind::Answer, 0});  // an answer leads, as in NanoCast
     // Aliases and favorites name an app or command; resolved every pass, since g_apps is replaced in the background.
     auto resolveRow = [](const std::wstring& target) -> std::optional<Row> {
         if (int i = userlists::resolve(g_apps, target); i >= 0) return Row{Row::Kind::App, i};
@@ -2214,8 +2214,8 @@ static void appsCompute(const std::wstring& trimmed, const match::SearchText& qu
             if (add(resolveRow(*id), L"Recent")) ++recent;
         }
         int suggested = 0;
-        for (const wchar_t* id : {L"tinycast:clipboard", L"tinycast:files", L"tinycast:window", L"tinycast:quick-ai",
-                                  L"tinycast:emoji", L"tinycast:settings"})
+        for (const wchar_t* id : {L"nanocast:clipboard", L"nanocast:files", L"nanocast:window", L"nanocast:quick-ai",
+                                  L"nanocast:emoji", L"nanocast:settings"})
             if (suggested < kHomeSuggestions && add(resolveRow(id), L"Suggestions")) ++suggested;
         return;
     }
@@ -2460,7 +2460,7 @@ static void runCustom(const customcommands::Entry& entry, const std::wstring& ar
     } else {
         text += L"Error " + std::to_wstring(error);
     }
-    MessageBoxW(nullptr, text.c_str(), L"Tinycast", MB_ICONERROR);
+    MessageBoxW(nullptr, text.c_str(), L"NanoCast", MB_ICONERROR);
 }
 
 static void startScriptOutput(const customcommands::Entry& entry, const std::wstring& arg) {
@@ -3056,7 +3056,7 @@ static void joinNextMeeting() {
     auto result = calendarsource::load(now(), calendar::kSpanDays);
     auto pick = calendar::nextMeetingIndex(result.events, now(), calendar::kJoinLeadMinutes);
     if (!pick) {
-        MessageBoxW(nullptr, L"Nothing to join right now.", L"Tinycast", MB_ICONINFORMATION | MB_OK);
+        MessageBoxW(nullptr, L"Nothing to join right now.", L"NanoCast", MB_ICONINFORMATION | MB_OK);
         return;
     }
     ShellExecuteW(nullptr, L"open", result.events[*pick].link->url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -3136,7 +3136,7 @@ static void snippetsActivate(const Row& row, bool alternate) {
 static void saveWindowLayout() {
     g_layoutDraft = layouts::captureLayout(L"");
     if (g_layoutDraft.entries.empty()) {
-        MessageBoxW(nullptr, L"Tinycast could not find any open windows to save.", L"Tinycast", MB_ICONINFORMATION);
+        MessageBoxW(nullptr, L"NanoCast could not find any open windows to save.", L"NanoCast", MB_ICONINFORMATION);
         return;
     }
     show(&kSaveLayoutScreen, true);
@@ -3165,12 +3165,12 @@ static void saveLayoutNamed(const std::wstring& rawName) {
     std::wstring name = layouts::trim(rawName);
     if (name.empty()) return;
     if (layouts::findByName(g_layouts, name) >= 0) {
-        MessageBoxW(g_wnd, L"A window layout with this name already exists.", L"Tinycast", MB_ICONWARNING);
+        MessageBoxW(g_wnd, L"A window layout with this name already exists.", L"NanoCast", MB_ICONWARNING);
         SetFocus(g_edit);
         return;
     }
     if (g_layouts.size() >= layouts::kMaxLayouts) {
-        MessageBoxW(g_wnd, L"Too many saved window layouts.", L"Tinycast", MB_ICONWARNING);
+        MessageBoxW(g_wnd, L"Too many saved window layouts.", L"NanoCast", MB_ICONWARNING);
         SetFocus(g_edit);
         return;
     }
@@ -3181,7 +3181,7 @@ static void saveLayoutNamed(const std::wstring& rawName) {
         return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0;
     });
     if (!layouts::save(updated, g_layoutsPath)) {
-        MessageBoxW(g_wnd, L"Could not write layouts.ini.", L"Tinycast", MB_ICONERROR);
+        MessageBoxW(g_wnd, L"Could not write layouts.ini.", L"NanoCast", MB_ICONERROR);
         SetFocus(g_edit);
         return;
     }
@@ -3514,17 +3514,17 @@ static void toggleRoomPick(size_t rowIndex) {
 
 static void saveRoomsOrReport() {
     if (!rooms::saveRooms(g_rooms, g_roomsPath))
-        MessageBoxW(g_wnd, L"Could not write rooms.ini.", L"Tinycast", MB_ICONERROR);
+        MessageBoxW(g_wnd, L"Could not write rooms.ini.", L"NanoCast", MB_ICONERROR);
 }
 
 static void saveRoomPicker() {
     if (g_roomPicker.picks.empty()) {
-        trayBalloon(L"Tinycast", L"Pick at least one window or app for the room");
+        trayBalloon(L"NanoCast", L"Pick at least one window or app for the room");
         return;
     }
     std::wstring name = layouts::trim(g_roomPicker.name);
     if (name.empty()) {
-        trayBalloon(L"Tinycast", L"Type a name for the room first");
+        trayBalloon(L"NanoCast", L"Type a name for the room first");
         return;
     }
     int editingIndex = g_roomPicker.editing.empty() ? -1 : rooms::findByName(g_rooms, g_roomPicker.editing);
@@ -3603,7 +3603,7 @@ static void saveRoomPicker() {
     room.name = layouts::trim(name);
     rooms::Validation validation = rooms::validateRoom(g_rooms, room, g_roomPicker.editing);
     if (validation != rooms::Validation::Ok) {
-        trayBalloon(L"Tinycast", roomValidationMessage(validation));
+        trayBalloon(L"NanoCast", roomValidationMessage(validation));
         return;
     }
     std::wstring savedName = room.name;
@@ -3612,7 +3612,7 @@ static void saveRoomPicker() {
     std::stable_sort(g_rooms.begin(), g_rooms.end(),
                      [](const rooms::Room& a, const rooms::Room& b) { return _wcsicmp(a.name.c_str(), b.name.c_str()) < 0; });
     if (!rooms::saveRooms(g_rooms, g_roomsPath)) {
-        MessageBoxW(g_wnd, L"Could not write rooms.ini.", L"Tinycast", MB_ICONERROR);
+        MessageBoxW(g_wnd, L"Could not write rooms.ini.", L"NanoCast", MB_ICONERROR);
         return;
     }
     clearRoomPicker();
@@ -3639,7 +3639,7 @@ static void cycleRoomLayout(int index, bool backwards) {
                                         rooms::claimedHwnds(g_rooms, g_rooms[(size_t)index].name));
     auto next = rooms::nextLayout(g_rooms[(size_t)index].layoutOn(target.device), choices, backwards);
     if (!next) {
-        trayBalloon(L"Tinycast", L"Only one layout fits these windows here");
+        trayBalloon(L"NanoCast", L"Only one layout fits these windows here");
         return;
     }
     g_rooms[(size_t)index].layoutsByDisplay[layouts::folded(target.device)] = *next;
@@ -3660,7 +3660,7 @@ static void rememberRoomArrangement(int index) {
         else kept.push_back(room.windows[(size_t)i]);
     }
     if (arranged.empty()) {
-        trayBalloon(L"Tinycast", L"None of " + room.name + L"'s windows are open");
+        trayBalloon(L"NanoCast", L"None of " + room.name + L"'s windows are open");
         return;
     }
     auto displays = rooms::connectedDisplays();
@@ -3690,15 +3690,15 @@ static void rememberRoomArrangement(int index) {
     rooms::Room updated = learned.first;
     rooms::Validation validation = rooms::validateRoom(g_rooms, updated, room.name);
     if (validation != rooms::Validation::Ok) {
-        trayBalloon(L"Tinycast", roomValidationMessage(validation));
+        trayBalloon(L"NanoCast", roomValidationMessage(validation));
         return;
     }
     g_rooms[(size_t)index] = updated;
     if (!rooms::saveRooms(g_rooms, g_roomsPath)) {
-        MessageBoxW(g_wnd, L"Could not write rooms.ini.", L"Tinycast", MB_ICONERROR);
+        MessageBoxW(g_wnd, L"Could not write rooms.ini.", L"NanoCast", MB_ICONERROR);
         return;
     }
-    trayBalloon(L"Tinycast", room.name + L" \u2014 remembered as " + rooms::kindTitle(learned.second.kind));
+    trayBalloon(L"NanoCast", room.name + L" \u2014 remembered as " + rooms::kindTitle(learned.second.kind));
     if (IsWindowVisible(g_wnd)) InvalidateRect(g_wnd, nullptr, FALSE);
 }
 
@@ -3706,7 +3706,7 @@ static void deleteRoomAt(int index) {
     if (index < 0 || index >= (int)g_rooms.size()) return;
     std::wstring name = g_rooms[(size_t)index].name;
     std::wstring question = L"Delete \"" + name + L"\"?\n\nIts windows stay open. Its shortcut goes with it.";
-    if (MessageBoxW(g_wnd, question.c_str(), L"Tinycast", MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
+    if (MessageBoxW(g_wnd, question.c_str(), L"NanoCast", MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
     if (_wcsicmp(g_currentRoom.c_str(), name.c_str()) == 0) g_currentRoom.clear();
     g_rooms.erase(g_rooms.begin() + index);
     saveRoomsOrReport();
@@ -3729,14 +3729,14 @@ static void enterRoomAt(int index) {
     if (outcome.placed == 0) {
         std::wstring text = L"Couldn't Enter \"" + room.name +
                             L"\"\n\nNone of its windows are open. Open them, then choose them again.";
-        MessageBoxW(nullptr, text.c_str(), L"Tinycast", MB_ICONERROR | MB_OK);
+        MessageBoxW(nullptr, text.c_str(), L"NanoCast", MB_ICONERROR | MB_OK);
         return;
     }
     g_currentRoom = room.name;
     int found = rooms::findByName(g_rooms, room.name);
     if (found >= 0) {
         g_rooms[(size_t)found].lastEntered = (long long)time(nullptr);
-        if (!rooms::saveRooms(g_rooms, g_roomsPath)) trayBalloon(L"Tinycast", L"Could not write rooms.ini.");
+        if (!rooms::saveRooms(g_rooms, g_roomsPath)) trayBalloon(L"NanoCast", L"Could not write rooms.ini.");
     }
     if (!outcome.missing.empty()) {
         std::wstring missing;
@@ -3744,14 +3744,14 @@ static void enterRoomAt(int index) {
             if (!missing.empty()) missing += L", ";
             missing += name;
         }
-        trayBalloon(L"Tinycast", room.name + L" \u2014 " + missing + L" not open");
+        trayBalloon(L"NanoCast", room.name + L" \u2014 " + missing + L" not open");
     }
 }
 
 static void enterPreviousRoom() {
     int index = rooms::previous(g_rooms, g_currentRoom);
     if (index < 0) {
-        trayBalloon(L"Tinycast", L"No room to go back to");
+        trayBalloon(L"NanoCast", L"No room to go back to");
         return;
     }
     enterRoomAt(index);
@@ -3760,7 +3760,7 @@ static void enterPreviousRoom() {
 static void tidyCurrentRoom() {
     int index = g_currentRoom.empty() ? -1 : rooms::findByName(g_rooms, g_currentRoom);
     if (index < 0) {
-        trayBalloon(L"Tinycast", L"Enter a room first");
+        trayBalloon(L"NanoCast", L"Enter a room first");
         return;
     }
     enterRoomAt(index);
@@ -3793,7 +3793,7 @@ constexpr int kDictionarySuggestion = -1, kDictionaryHint = -2;
 static void dictionaryCompute(const std::wstring& trimmed, const match::SearchText&, std::vector<Row>& out) {
     if (!g_dictionary.isOpen()) {
         g_dictionaryWord.clear();
-        out.push_back({Row::Kind::Dictionary, kDictionaryHint, L"Dictionary data missing: dictionary.bin is not next to tinycast.exe"});
+        out.push_back({Row::Kind::Dictionary, kDictionaryHint, L"Dictionary data missing: dictionary.bin is not next to nanocast.exe"});
         return;
     }
     const auto& dict = g_dictionary.dict();
@@ -4043,7 +4043,7 @@ static void clearMcp() {
 
 static void mcpCompute(const std::wstring& trimmed, const match::SearchText&, std::vector<Row>& out) {
     if (g_mcpServers.empty()) {
-        out.push_back({Row::Kind::Mcp, kMcpHint, L"No MCP servers in %APPDATA%\\Tinycast\\mcp.json"});
+        out.push_back({Row::Kind::Mcp, kMcpHint, L"No MCP servers in %APPDATA%\\NanoCast\\mcp.json"});
         return;
     }
     if (g_mcpToolsView) {
@@ -4311,7 +4311,7 @@ static void openActions() {
             if (index < 0 || index >= (int)g_layouts.size()) return;
             g_layouts.erase(g_layouts.begin() + index);
             if (!layouts::save(g_layouts, g_layoutsPath))
-                MessageBoxW(g_wnd, L"Could not write layouts.ini.", L"Tinycast", MB_ICONERROR);
+                MessageBoxW(g_wnd, L"Could not write layouts.ini.", L"NanoCast", MB_ICONERROR);
             refilter();
         },
         [](void*, int i, actions::Id id) {
@@ -4334,7 +4334,7 @@ static void openActions() {
             std::wstring id = g_noteRows[g_rows[i].index].id;
             std::wstring title = g_noteRows[g_rows[i].index].displayTitle();
             std::wstring question = L"Move \"" + title + L"\" to the Recycle Bin?";
-            if (MessageBoxW(g_wnd, question.c_str(), L"Tinycast", MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
+            if (MessageBoxW(g_wnd, question.c_str(), L"NanoCast", MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
             if (notes::trashNote(g_notesDir, id)) {
                 g_noteCache.clear();
                 refilter();
@@ -4513,7 +4513,7 @@ static Glyph commandGlyph(const std::wstring& id) {
         {L"set-sync-folder", {0xE8B7, kTeal}}, {L"sync-now", {0xE895, kTeal}}, {L"sync-status", {0xE895, kTeal}},
     };
     std::wstring_view key(id);
-    if (key.starts_with(L"tinycast:")) key.remove_prefix(9);
+    if (key.starts_with(L"nanocast:")) key.remove_prefix(9);
     for (const auto& entry : kTable)
         if (key == entry.id) return entry.glyph;
     return {0xE756, kGrey};
@@ -4929,24 +4929,24 @@ static const wchar_t *kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\
                      *kApprovedKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
 
 static bool startsAtLogin() {
-    if (RegGetValueW(HKEY_CURRENT_USER, kRunKey, L"Tinycast", RRF_RT_REG_SZ, nullptr, nullptr, nullptr)) return false;
+    if (RegGetValueW(HKEY_CURRENT_USER, kRunKey, L"NanoCast", RRF_RT_REG_SZ, nullptr, nullptr, nullptr)) return false;
     BYTE approved[12];
     DWORD size = sizeof approved;
     // Settings' Startup page turns an entry off by setting the low bit of this value's first byte.
-    return RegGetValueW(HKEY_CURRENT_USER, kApprovedKey, L"Tinycast", RRF_RT_REG_BINARY, nullptr, approved, &size) ||
+    return RegGetValueW(HKEY_CURRENT_USER, kApprovedKey, L"NanoCast", RRF_RT_REG_BINARY, nullptr, approved, &size) ||
            !(approved[0] & 1);
 }
 
 static void setStartAtLogin(bool on) {
-    RegDeleteKeyValueW(HKEY_CURRENT_USER, kApprovedKey, L"Tinycast");  // drop a stale "off" from Settings
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, kApprovedKey, L"NanoCast");  // drop a stale "off" from Settings
     if (!on) {
-        RegDeleteKeyValueW(HKEY_CURRENT_USER, kRunKey, L"Tinycast");
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, kRunKey, L"NanoCast");
         return;
     }
     wchar_t exe[MAX_PATH];
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     std::wstring cmd = L"\"" + std::wstring(exe) + L"\"";
-    RegSetKeyValueW(HKEY_CURRENT_USER, kRunKey, L"Tinycast", REG_SZ, cmd.c_str(), DWORD((cmd.size() + 1) * sizeof(wchar_t)));
+    RegSetKeyValueW(HKEY_CURRENT_USER, kRunKey, L"NanoCast", REG_SZ, cmd.c_str(), DWORD((cmd.size() + 1) * sizeof(wchar_t)));
 }
 
 static void trayIcon(DWORD action) {  // NIM_ADD, NIM_MODIFY or NIM_DELETE
@@ -4958,7 +4958,7 @@ static void trayIcon(DWORD action) {  // NIM_ADD, NIM_MODIFY or NIM_DELETE
     static HICON icon;
     if (!icon) LoadIconMetric(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), LIM_SMALL, &icon);
     nid.hIcon = icon;
-    std::wstring tip = g_hotkey.empty() ? L"Tinycast (no hotkey: click to open)" : L"Tinycast (" + g_hotkey + L")";
+    std::wstring tip = g_hotkey.empty() ? L"NanoCast (no hotkey: click to open)" : L"NanoCast (" + g_hotkey + L")";
     wcsncpy_s(nid.szTip, tip.c_str(), _TRUNCATE);
     Shell_NotifyIconW(action, &nid);
 }
@@ -4974,7 +4974,7 @@ static bool tryHotkey(const std::wstring& text, int id = kLauncherHotkey) {
 
 static std::wstring hotkeyProblem(const wchar_t* text) {
     return std::wstring(L"The hotkey \"") + text +
-           (hotkey::parse(text) ? L"\" is taken by another app.\n" : L"\" in settings.ini is not one Tinycast can read.\n");
+           (hotkey::parse(text) ? L"\" is taken by another app.\n" : L"\" in settings.ini is not one NanoCast can read.\n");
 }
 
 static std::wstring setting(const wchar_t* key) {
@@ -5022,7 +5022,7 @@ static void applyBindings(std::wstring& problem) {
         problem += line;
     };
     auto parsed = bindings::parseSection(settingSection(L"Hotkeys"));
-    for (auto& line : parsed.invalid) add(L"[Hotkeys] line \"" + line + L"\" is not one Tinycast can read.\n");
+    for (auto& line : parsed.invalid) add(L"[Hotkeys] line \"" + line + L"\" is not one NanoCast can read.\n");
     auto commands = commandIds();
     for (auto& b : parsed.bindings) {
         int id = kFirstBindingHotkey + (int)g_bindingTargets.size();
@@ -5113,7 +5113,7 @@ static std::wstring linkArgument() {
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     std::wstring result;
     for (int i = 1; argv && i < argc; ++i)
-        if (_wcsnicmp(argv[i], L"tinycast:", 9) == 0) {
+        if (_wcsnicmp(argv[i], L"nanocast:", 9) == 0) {
             result = argv[i];
             break;
         }
@@ -5136,7 +5136,7 @@ static bool quitRequested() {
 
 // Installer helper: ask the running instance to use its normal tray Quit path and wait for it to exit.
 static void quitRunningInstance() {
-    if (HWND target = FindWindowW(L"TinycastPalette", nullptr)) {
+    if (HWND target = FindWindowW(L"NanoCastPalette", nullptr)) {
         PostMessageW(target, WM_COMMAND, MAKEWPARAM(2, 0), 0);
         for (int i = 0; i < 100 && IsWindow(target); ++i) Sleep(50);
     }
@@ -5145,7 +5145,7 @@ static void quitRunningInstance() {
 // Hands a deeplink to the running instance. The first instance may still be creating its window.
 static void forwardLink(const std::wstring& url) {
     for (int attempt = 0; attempt < 40; ++attempt) {
-        HWND target = FindWindowW(L"TinycastPalette", nullptr);
+        HWND target = FindWindowW(L"NanoCastPalette", nullptr);
         if (target) {
             std::wstring copy = url;
             COPYDATASTRUCT data{kLinkCopyData, static_cast<DWORD>((copy.size() + 1) * sizeof(wchar_t)), copy.data()};
@@ -5157,27 +5157,27 @@ static void forwardLink(const std::wstring& url) {
     }
 }
 
-// Per-user protocol handler, like the HKCU Run key: no admin needed and Settings shows it under Tinycast.
+// Per-user protocol handler, like the HKCU Run key: no admin needed and Settings shows it under NanoCast.
 static void registerProtocol() {
     wchar_t exe[MAX_PATH];
     if (!GetModuleFileNameW(nullptr, exe, MAX_PATH)) return;
     std::wstring command = deeplink::openCommand(exe);
-    const wchar_t* key = L"Software\\Classes\\tinycast";
+    const wchar_t* key = L"Software\\Classes\\nanocast";
     wchar_t current[2048] = L"";
     DWORD currentSize = sizeof current;
-    bool hasCommand = RegGetValueW(HKEY_CURRENT_USER, L"Software\\Classes\\tinycast\\shell\\open\\command", L"",
+    bool hasCommand = RegGetValueW(HKEY_CURRENT_USER, L"Software\\Classes\\nanocast\\shell\\open\\command", L"",
                                    RRF_RT_REG_SZ, nullptr, current, &currentSize) == ERROR_SUCCESS;
     wchar_t marker[8] = L"";
     DWORD markerSize = sizeof marker;
     bool hasProtocol =
         RegGetValueW(HKEY_CURRENT_USER, key, L"URL Protocol", RRF_RT_REG_SZ, nullptr, marker, &markerSize) == ERROR_SUCCESS;
     if (hasCommand && hasProtocol && _wcsicmp(current, command.c_str()) == 0) return;
-    RegSetKeyValueW(HKEY_CURRENT_USER, key, L"", REG_SZ, L"Tinycast Protocol", sizeof(L"Tinycast Protocol"));
+    RegSetKeyValueW(HKEY_CURRENT_USER, key, L"", REG_SZ, L"NanoCast Protocol", sizeof(L"NanoCast Protocol"));
     RegSetKeyValueW(HKEY_CURRENT_USER, key, L"URL Protocol", REG_SZ, L"", sizeof(L""));
     std::wstring icon = L"\"" + std::wstring(exe) + L"\",0";
     RegSetKeyValueW(HKEY_CURRENT_USER, key, L"DefaultIcon", REG_SZ, icon.c_str(),
                     static_cast<DWORD>((icon.size() + 1) * sizeof(wchar_t)));
-    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Classes\\tinycast\\shell\\open\\command", L"", REG_SZ,
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\Classes\\nanocast\\shell\\open\\command", L"", REG_SZ,
                     command.c_str(), static_cast<DWORD>((command.size() + 1) * sizeof(wchar_t)));
 }
 
@@ -5196,7 +5196,7 @@ static bool processElevated(DWORD pid) {
     return elevated;
 }
 
-// Never record keys in Tinycast itself, an elevated app, or a password field.
+// Never record keys in NanoCast itself, an elevated app, or a password field.
 // UI Automation's IsPassword covers browser and XAML password fields that the Win32 edit check misses.
 // shortcut: only asked when a keyword matches; create the object per check and release it, and CoFreeUnusedLibraries
 // when keyword expansion is turned off, so UIA is never held while snippets are off.
@@ -5395,12 +5395,12 @@ static void launchExtension(int index) {
     pushScreen(&kExtensionScreen);
 }
 
-// Picks up an MSI staged before Tinycast was killed, as long as it is still newer than this exe.
+// Picks up an MSI staged before NanoCast was killed, as long as it is still newer than this exe.
 static void loadPendingMsi() {
     if (g_updateDir.empty()) return;
     std::wstring markerPath = updates::pendingMsiMarkerPath(g_updateDir);
     std::wstring msiPath = updates::stagedMsiPath(g_updateDir);
-    auto version = updates::pendingMsiVersion(updates::readMarker(markerPath), updates::widen(TINYCAST_VERSION_STR),
+    auto version = updates::pendingMsiVersion(updates::readMarker(markerPath), updates::widen(NANOCAST_VERSION_STR),
                                               updates::fileExists(msiPath));
     if (version) {
         g_pendingMsiPath = msiPath;
@@ -5414,13 +5414,13 @@ static void loadPendingMsi() {
 // Manual Check for Updates after an automatic check already staged a release: offer to apply it.
 static void promptStagedUpdate() {
     if (!g_pendingMsiPath.empty()) {
-        std::wstring text = L"Tinycast " + g_stagedVersion +
-                            L" has been downloaded and will install when Tinycast quits.\n\nQuit and install now?";
-        if (MessageBoxW(nullptr, text.c_str(), L"Tinycast", MB_YESNO | MB_ICONINFORMATION) == IDYES) DestroyWindow(g_wnd);
+        std::wstring text = L"NanoCast " + g_stagedVersion +
+                            L" has been downloaded and will install when NanoCast quits.\n\nQuit and install now?";
+        if (MessageBoxW(nullptr, text.c_str(), L"NanoCast", MB_YESNO | MB_ICONINFORMATION) == IDYES) DestroyWindow(g_wnd);
     } else {
-        std::wstring text = L"Tinycast " + g_stagedVersion +
-                            L" is installed. The new version starts the next time you open Tinycast.\n\nRestart now?";
-        if (MessageBoxW(nullptr, text.c_str(), L"Tinycast", MB_YESNO | MB_ICONINFORMATION) == IDYES) {
+        std::wstring text = L"NanoCast " + g_stagedVersion +
+                            L" is installed. The new version starts the next time you open NanoCast.\n\nRestart now?";
+        if (MessageBoxW(nullptr, text.c_str(), L"NanoCast", MB_YESNO | MB_ICONINFORMATION) == IDYES) {
             g_restartAfterExit = true;
             DestroyWindow(g_wnd);
         }
@@ -5445,7 +5445,7 @@ static void startUpdateCheck(bool automatic) {
         if (done->answered || automatic) updates::writeLastCheck(checkPath, (long long)time(nullptr));
         if (done->answered) {
             auto release = updates::parseReleaseJson(updates::widen(body), msi);
-            auto running = updates::parseVersion(updates::widen(TINYCAST_VERSION_STR));
+            auto running = updates::parseVersion(updates::widen(NANOCAST_VERSION_STR));
             if (release && running && updates::isNewer(*release, *running)) {
                 done->newer = true;
                 done->release = std::move(*release);
@@ -5465,9 +5465,9 @@ static void checkForUpdates() {
     }
     if (g_updateBusy.load()) {
         MessageBoxW(nullptr,
-                    g_updateInstalling.load() ? L"Tinycast is already downloading an update."
-                                               : L"Tinycast is already checking for updates.",
-                    L"Tinycast", MB_ICONINFORMATION);
+                    g_updateInstalling.load() ? L"NanoCast is already downloading an update."
+                                               : L"NanoCast is already checking for updates.",
+                    L"NanoCast", MB_ICONINFORMATION);
         return;
     }
     startUpdateCheck(false);
@@ -5482,9 +5482,9 @@ static void beginInstall(const updates::Release& release, bool automatic) {
         if (automatic) return;
         std::wstring page = updates::releasePage(release);
         MessageBoxW(nullptr,
-                    L"Tinycast cannot replace its executable because its folder is not writable.\n\nOpening the "
+                    L"NanoCast cannot replace its executable because its folder is not writable.\n\nOpening the "
                     L"release page instead.",
-                    L"Tinycast", MB_ICONINFORMATION);
+                    L"NanoCast", MB_ICONINFORMATION);
         ShellExecuteW(nullptr, L"open", page.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         return;
     }
@@ -5678,7 +5678,7 @@ static void applySettings() {
     bool fellBack = *text && g_hotkey.empty();
     if (g_hotkey.empty() && !tryHotkey(L"Alt+Space") && !tryHotkey(L"Ctrl+Alt+Space"))
         problem += L"Alt+Space and Ctrl+Alt+Space are taken by other apps, so there is no hotkey: click the tray icon to "
-                   L"open Tinycast.";
+                   L"open NanoCast.";
     else if (fellBack)
         problem += L"Using " + g_hotkey + L" for now.";
     applyBindings(problem);
@@ -5735,7 +5735,7 @@ static void applySettings() {
     if (!problem.empty())
         MessageBoxW(nullptr,
                     (problem + L"\n\nChange it with Settings or Open settings.ini in the tray menu.").c_str(),
-                    L"Tinycast", MB_ICONWARNING);
+                    L"NanoCast", MB_ICONWARNING);
 }
 
 static void importRaycast() {
@@ -5747,7 +5747,7 @@ static void importRaycast() {
         saveClips();
     }
     if (!outcome.error.empty()) {
-        MessageBoxW(nullptr, outcome.error.c_str(), L"Tinycast", MB_ICONERROR);
+        MessageBoxW(nullptr, outcome.error.c_str(), L"NanoCast", MB_ICONERROR);
         return;
     }
     raycastui::showSummary(outcome.summary);
@@ -5760,15 +5760,15 @@ static std::optional<std::wstring> chooseBackupPath(bool save, std::wstring& err
         error = L"Couldn't open the file dialog.";
         return std::nullopt;
     }
-    COMDLG_FILTERSPEC types[] = {{L"Tinycast Backup", L"*.tinycast"}};
+    COMDLG_FILTERSPEC types[] = {{L"NanoCast Backup", L"*.tinycast"}};
     dialog->SetFileTypes(1, types);
     dialog->SetFileTypeIndex(1);
-    dialog->SetDefaultExtension(L"tinycast");
+    dialog->SetDefaultExtension(L"nanocast");
     if (save) {
         SYSTEMTIME st;
         GetLocalTime(&st);
         wchar_t name[64];
-        swprintf_s(name, L"Tinycast-%04u-%02u-%02u.tinycast", st.wYear, st.wMonth, st.wDay);
+        swprintf_s(name, L"NanoCast-%04u-%02u-%02u.tinycast", st.wYear, st.wMonth, st.wDay);
         dialog->SetFileName(name);
         dialog->SetOptions(FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
     } else {
@@ -5834,7 +5834,7 @@ static void restoreBackup() {
         prompt += L"• Replace launcher ranking (" + std::to_wstring(m.count("learning")) + L" records).\n";
     if (m.has("windowManagement") && m.count("windowManagement") > 0)
         prompt += L"• Window layouts, rooms and sizes aren't supported on Windows and will be skipped.\n";
-    prompt += L"\nYour current files will first be copied to %APPDATA%\\Tinycast\\backups\\<timestamp>\\.\n\nContinue?";
+    prompt += L"\nYour current files will first be copied to %APPDATA%\\NanoCast\\backups\\<timestamp>\\.\n\nContinue?";
     if (MessageBoxW(nullptr, prompt.c_str(), L"Restore Backup", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
         return;
     backup::ImportSummary summary;
@@ -5865,7 +5865,7 @@ static void setSyncFolder() {
     backup::iniSetGeneralKey(lines, L"syncFolder", *chosen);
     backup::iniSetGeneralKey(lines, L"syncEnabled", L"1");
     if (!backup::writeFileTextAtomic(g_settingsPath, backup::joinIniLines(lines), true)) {
-        MessageBoxW(nullptr, L"Couldn't write settings.ini.", L"Tinycast", MB_ICONERROR);
+        MessageBoxW(nullptr, L"Couldn't write settings.ini.", L"NanoCast", MB_ICONERROR);
         return;
     }
     applySettings();
@@ -5883,7 +5883,7 @@ static void startSyncPass(bool push, bool manual) {
         done->manual = manual;
         double t = now();
         sync::pull(dataDir, folder, t, identity, state, done->pull);
-        if (push && !sync::push(dataDir, folder, TINYCAST_VERSION_STR, t, identity, state, done->push)) {
+        if (push && !sync::push(dataDir, folder, NANOCAST_VERSION_STR, t, identity, state, done->push)) {
             state.lastError = done->push.error;
             sync::saveState(dataDir, state);
         }
@@ -6143,20 +6143,20 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         g_updateBusy = false;
         if (!done->automatic) {
             if (!done->answered) {
-                MessageBoxW(nullptr, L"Tinycast could not reach GitHub to check for updates.", L"Tinycast",
+                MessageBoxW(nullptr, L"NanoCast could not reach GitHub to check for updates.", L"NanoCast",
                             MB_ICONWARNING);
             } else if (!done->newer) {
                 MessageBoxW(nullptr,
-                            (L"Tinycast " + updates::widen(TINYCAST_VERSION_STR) + L" is up to date.").c_str(),
-                            L"Tinycast", MB_ICONINFORMATION);
+                            (L"NanoCast " + updates::widen(NANOCAST_VERSION_STR) + L" is up to date.").c_str(),
+                            L"NanoCast", MB_ICONINFORMATION);
             } else {
                 bool msi = updates::isMsiInstall(currentExePath(), localAppDataPath());
                 if (!g_stagedVersion.empty() && updates::releaseAlreadyStaged(g_stagedVersion, msi, done->release)) {
                     promptStagedUpdate();
                 } else {
-                    std::wstring text = L"Tinycast " + done->release.versionText + L" is available (you have " +
-                                        updates::widen(TINYCAST_VERSION_STR) + L").\n\nInstall it now?";
-                    if (MessageBoxW(nullptr, text.c_str(), L"Tinycast", MB_YESNO | MB_ICONINFORMATION) == IDYES)
+                    std::wstring text = L"NanoCast " + done->release.versionText + L" is available (you have " +
+                                        updates::widen(NANOCAST_VERSION_STR) + L").\n\nInstall it now?";
+                    if (MessageBoxW(nullptr, text.c_str(), L"NanoCast", MB_YESNO | MB_ICONINFORMATION) == IDYES)
                         beginInstall(done->release, false);
                 }
             }
@@ -6197,21 +6197,21 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         if (done->ok) {
-            std::wstring text = L"Tinycast " + done->version +
-                                L" is installed. The new version starts the next time you open Tinycast.\n\nRestart "
+            std::wstring text = L"NanoCast " + done->version +
+                                L" is installed. The new version starts the next time you open NanoCast.\n\nRestart "
                                 L"now?";
-            if (MessageBoxW(nullptr, text.c_str(), L"Tinycast", MB_YESNO | MB_ICONINFORMATION) == IDYES) {
+            if (MessageBoxW(nullptr, text.c_str(), L"NanoCast", MB_YESNO | MB_ICONINFORMATION) == IDYES) {
                 g_restartAfterExit = true;
                 DestroyWindow(h);
             }
         } else if (done->needsPage) {
             std::wstring text =
-                L"Tinycast could not install the update.\n\n" + done->error + L"\n\nOpening the release page instead.";
-            MessageBoxW(nullptr, text.c_str(), L"Tinycast", MB_ICONWARNING);
+                L"NanoCast could not install the update.\n\n" + done->error + L"\n\nOpening the release page instead.";
+            MessageBoxW(nullptr, text.c_str(), L"NanoCast", MB_ICONWARNING);
             ShellExecuteW(nullptr, L"open", done->releasePage.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         } else {
             std::wstring text = L"The update failed.\n\n" + done->error;
-            MessageBoxW(nullptr, text.c_str(), L"Tinycast", MB_ICONERROR);
+            MessageBoxW(nullptr, text.c_str(), L"NanoCast", MB_ICONERROR);
         }
         delete done;
         return 0;
@@ -6314,7 +6314,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             std::wstring().swap(g_quickResult);
             if (action)
                 MessageBoxW(nullptr, done->result.empty() ? L"The quick action failed." : done->result.c_str(),
-                            L"Tinycast", MB_ICONWARNING);
+                            L"NanoCast", MB_ICONWARNING);
         } else if (action && g_quickActionsOn) {
             deliverQuick(*action, done->result);
         } else {
@@ -6429,11 +6429,11 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     pasteInto(target, 0);
                 } else {
                     if (IsWindow(target)) SetForegroundWindow(target);
-                    MessageBoxW(nullptr, L"No speech was recorded.", L"Tinycast", MB_ICONINFORMATION);
+                    MessageBoxW(nullptr, L"No speech was recorded.", L"NanoCast", MB_ICONINFORMATION);
                 }
             } else if (done->error != dictation::Error::Cancelled) {
                 if (IsWindow(target)) SetForegroundWindow(target);
-                MessageBoxW(nullptr, dictation::message(done->error).c_str(), L"Tinycast", MB_ICONWARNING);
+                MessageBoxW(nullptr, dictation::message(done->error).c_str(), L"NanoCast", MB_ICONWARNING);
             } else if (IsWindow(target)) {
                 SetForegroundWindow(target);
             }
@@ -6452,7 +6452,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             AppendMenuW(menu, MF_STRING, 5, L"Reload settings");
             AppendMenuW(menu, MF_STRING, 7, L"Check for Updates");
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-            AppendMenuW(menu, MF_STRING, 2, L"Quit Tinycast");
+            AppendMenuW(menu, MF_STRING, 2, L"Quit NanoCast");
             POINT p;
             GetCursorPos(&p);
             SetForegroundWindow(h);
@@ -6593,7 +6593,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
         if (wcscmp(cmdLine, L"--dictation-helper") == 0) return dictationworker::runHelper();
         if (wcscmp(cmdLine, L"--icon-helper") == 0) return iconworker::runHelper();
     }
-    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"TinycastWin.SingleInstance");
+    HANDLE mutex = CreateMutexW(nullptr, TRUE, L"NanoCastWin.SingleInstance");
     bool alreadyRunning = GetLastError() == ERROR_ALREADY_EXISTS;
     std::wstring link = linkArgument();
     if (alreadyRunning) {
@@ -6607,7 +6607,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
 
     // Roaming AppData, not a cache: relearning a ranking takes weeks of use.
     if (wchar_t appData[MAX_PATH]; GetEnvironmentVariableW(L"APPDATA", appData, MAX_PATH) - 1u < MAX_PATH - 1u) {
-        std::wstring dir = std::wstring(appData) + L"\\Tinycast";
+        std::wstring dir = std::wstring(appData) + L"\\NanoCast";
         CreateDirectoryW(dir.c_str(), nullptr);
         g_dataDir = dir;
         if (wchar_t profile[MAX_PATH]; GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH) - 1u < MAX_PATH - 1u)
@@ -6632,7 +6632,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
         g_updateCheckPath = dir + L"\\" + updates::kCheckFileName;
         g_currencyPath = dir + L"\\currency-rates.txt";
         if (wchar_t local[MAX_PATH]; GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH) - 1u < MAX_PATH - 1u)
-            g_updateDir = std::wstring(local) + L"\\Tinycast\\update";
+            g_updateDir = std::wstring(local) + L"\\NanoCast\\update";
         g_scriptsDir = dir + L"\\scripts";
         CreateDirectoryW(g_scriptsDir.c_str(), nullptr);
         g_extensionsDir = dir + L"\\extensions";
@@ -6662,9 +6662,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
              [](const std::wstring& text) { return settingsHotkeyFree(text); }});
         // A first-run template, so Open settings.ini opens something that explains itself. Never overwrites.
         if (FILE* f; !_wfopen_s(&f, g_settingsPath.c_str(), L"wx")) {
-            fputs("; Tinycast settings. After editing, choose Reload settings in the tray menu.\n"
+            fputs("; NanoCast settings. After editing, choose Reload settings in the tray menu.\n"
                   "[General]\n"
-                  "; The key that opens Tinycast: modifiers Ctrl, Alt, Shift, Win, then one key such as a letter,\n"
+                  "; The key that opens NanoCast: modifiers Ctrl, Alt, Shift, Win, then one key such as a letter,\n"
                   "; digit, F1-F24, Space, Tab, Enter, Esc, Up, or a character like `. Unset: Alt+Space, or\n"
                   "; Ctrl+Alt+Space when another app holds Alt+Space.\n"
                   "; hotkey=Ctrl+Shift+Space\n"
@@ -6680,7 +6680,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
                   "; 0 skips confirmation for Shut Down, Restart, Sign Out and Empty Recycle Bin.\n"
                   "; confirmSystemCommands=0\n"
                   "; 1 turns on automatic updates (off by default): checks GitHub Releases at most twice a day,\n"
-                  "; downloads and verifies a newer Tinycast in the background, then installs it when Tinycast quits\n"
+                  "; downloads and verifies a newer NanoCast in the background, then installs it when NanoCast quits\n"
                   "; (MSI) or on next launch (zip). Check for Updates in the tray menu or launcher always works.\n"
                   "; checkUpdates=1\n"
                   "; The key that uninstalls the selected app, after asking. Modifiers work (Shift+Delete); empty turns it off.\n"
@@ -6690,7 +6690,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
                   "; 1 turns on Sync through a synced folder such as OneDrive (off by default). Set Sync Folder in\n"
                   "; the launcher picks and enables it; Sync Now and Sync Status are in the launcher too.\n"
                   "; syncEnabled=1\n"
-                  "; The synced folder. Each PC writes Tinycast\\<machine-id>.tinycast inside it.\n"
+                  "; The synced folder. Each PC writes NanoCast\\<machine-id>.tinycast inside it.\n"
                   "; syncFolder=C:\\Users\\me\\OneDrive\n"
                   "\n"
                   "; The launcher shows the desktop blurred behind it, unless Transparency effects or high contrast\n"
@@ -6704,7 +6704,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
                   "[Calculator]\n"
                   "; currency=1\n"
                   "\n"
-                  "; 1 turns on installed Raycast extensions in %APPDATA%\\Tinycast\\extensions (off by default).\n"
+                  "; 1 turns on installed Raycast extensions in %APPDATA%\\NanoCast\\extensions (off by default).\n"
                   "[Extensions]\n"
                   "; enabled=1\n"
                   "\n"
@@ -6714,14 +6714,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
                   "; enabled=1\n"
                   "\n"
                   "; Camera: live preview from the default webcam; Space or Enter takes a photo to the clipboard\n"
-                  "; and saves a PNG in Pictures\\Tinycast. Off by default.\n"
+                  "; and saves a PNG in Pictures\\NanoCast. Off by default.\n"
                   "[Camera]\n"
                   "; enabled=1\n"
                   "\n"
                   "; Custom commands: Name=command line. {query} becomes the text typed after the name, as one\n"
                   "; quoted argument. A leading ! captures stdout/stderr (last 64 KB, 15 s timeout) and shows it\n"
                   "; in the palette; otherwise the command runs hidden.\n"
-                  "; Scripts in %APPDATA%\\Tinycast\\scripts (*.cmd, *.bat, *.ps1, *.exe, *.lnk) are commands too.\n"
+                  "; Scripts in %APPDATA%\\NanoCast\\scripts (*.cmd, *.bat, *.ps1, *.exe, *.lnk) are commands too.\n"
                   "[Commands]\n"
                   "; Say=cmd.exe /d /c echo {query}\n"
                   "\n"
@@ -6736,7 +6736,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
                   "; A global hotkey for any app or command, one per line: hotkey=app name, app ID or command ID.\n"
                   "[Hotkeys]\n"
                   "; Ctrl+Alt+T=Windows Terminal\n"
-                  "; Ctrl+Alt+C=tinycast:clipboard\n"
+                  "; Ctrl+Alt+C=nanocast:clipboard\n"
                   "; Ctrl+Alt+L=layout:Office\n"
                   "\n"
                   "; Short names for an app or command: alias=app name or app ID.\n"
@@ -6758,7 +6758,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
                   "; items is a comma list of command IDs; empty uses the defaults: Ask Quick AI when AI is\n"
                   "; on, Search Snippets, Search Files, then quicklinks that use {query}.\n"
                   "[Fallbacks]\n"
-                  "; items=tinycast:quick-ai, tinycast:snippets, tinycast:files, quicklink:Search Google\n"
+                  "; items=nanocast:quick-ai, nanocast:snippets, nanocast:files, quicklink:Search Google\n"
                   "\n"
                   "; AI is off by default. API keys are never stored here: run Set AI API Key from the\n"
                   "; launcher, which saves them encrypted with Windows DPAPI in ai-keys.bin beside this file.\n"
@@ -6770,7 +6770,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
                   "; model=gpt-4o-mini\n"
                   "; baseUrl=https://api.openai.com/v1\n"
                   "\n"
-                  "; MCP servers: %APPDATA%\\Tinycast\\mcp.json (Claude Desktop's mcpServers format).\n"
+                  "; MCP servers: %APPDATA%\\NanoCast\\mcp.json (Claude Desktop's mcpServers format).\n"
                   "; 1 turns on the MCP Servers command (off by default). Servers run only when you connect one.\n"
                   "; AI chat can offer a server's tools when you enable it with MCP Tools in the chat window or\n"
                   "; add tools.<server-slug>=1 here (off by default per server). Servers start only when needed.\n"
@@ -6787,7 +6787,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
             fclose(f);
         }
         if (FILE* f; !_wfopen_s(&f, g_snippetsPath.c_str(), L"wx")) {
-            fputs("; Tinycast snippets. Each snippet starts with its name in [brackets], an optional\n"
+            fputs("; NanoCast snippets. Each snippet starts with its name in [brackets], an optional\n"
                   "; keyword= line, then --- on its own line, the text to paste, and === to end it.\n"
                   "; Placeholders: {clipboard}, {date}, {time}, {datetime}, {day}, {uuid}, {cursor},\n"
                   "; and {date format=\"yyyy-MM-dd\"} or {time offset=\"+1h\"}. For example:\n"
@@ -6809,9 +6809,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
     wc.lpfnWndProc = wndProc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    wc.lpszClassName = L"TinycastPalette";
+    wc.lpszClassName = L"NanoCastPalette";
     RegisterClassW(&wc);
-    g_wnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, wc.lpszClassName, L"Tinycast", WS_POPUP | WS_CLIPCHILDREN,
+    g_wnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, wc.lpszClassName, L"NanoCast", WS_POPUP | WS_CLIPCHILDREN,
                             0, 0, kWidth, kBar, nullptr, nullptr, inst, nullptr);
     g_edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, g_wnd,
                              (HMENU)1, inst, nullptr);

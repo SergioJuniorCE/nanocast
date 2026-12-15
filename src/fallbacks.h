@@ -8,9 +8,9 @@
 
 namespace fallbacks {
 
-inline constexpr wchar_t kQuickAIId[] = L"tinycast:quick-ai";
-inline constexpr wchar_t kSnippetsId[] = L"tinycast:snippets";
-inline constexpr wchar_t kFilesId[] = L"tinycast:files";
+inline constexpr wchar_t kQuickAIId[] = L"nanocast:quick-ai";
+inline constexpr wchar_t kSnippetsId[] = L"nanocast:snippets";
+inline constexpr wchar_t kFilesId[] = L"nanocast:files";
 
 enum class Kind { QuickAI, Snippets, Files, Quicklink };
 

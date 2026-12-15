@@ -227,7 +227,7 @@ int main() {
     assert(findByName(parsed, L"missing") == -1);
     assert(findById(parsed, L"layout:alpha") == 0);
     assert(findById(parsed, L"layout:ZETA") == 1);
-    assert(findById(parsed, L"tinycast:clipboard") == -1);
+    assert(findById(parsed, L"nanocast:clipboard") == -1);
     assert(summary(office) == L"2 windows \u00B7 2 displays");
     assert(summary(home) == L"1 windows");
     auto found = search(parsed, L"");

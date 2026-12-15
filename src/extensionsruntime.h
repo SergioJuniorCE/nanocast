@@ -1,4 +1,4 @@
-﻿// Minimal React + @raycast/api shim evaluated by tinycast-ext.exe inside QuickJS.
+﻿// Minimal React + @raycast/api shim evaluated by nanocast-ext.exe inside QuickJS.
 // AGPL-3.0, as Tinycast. Renders function components to the JSON tree extensions.h maps to rows.
 #pragma once
 
@@ -978,7 +978,7 @@ inline const char* extensionRuntimeJs() {
     cwd: () => config.environment.supportPath || ".",
   };
 
-  globalThis.__tinycast = {
+  globalThis.__nanocast = {
     start(configJson, code, filename, dirname) {
       try {
         config = JSON.parse(configJson);

@@ -76,7 +76,7 @@ int main() {
     assert(restored->convert(20, L"EUR", L"USD").value() == 25.0);
     assert(!restored->convert(1, L"RUB", L"USD"));
     assert(!currency::parseCache("not a cache"));
-    auto marker = currency::parseCache("tinycast-currency 1\nchecked 123\n");
+    auto marker = currency::parseCache("nanocast-currency 1\nchecked 123\n");
     assert(marker && marker->checked == 123 && !marker->usable());
 
     // Query parsing: order, connectors, symbols, names, case, arithmetic and pairs.

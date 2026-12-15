@@ -1306,8 +1306,8 @@ inline void mapPayload(const Json& root, double now, Parsed& out) {
             if (const Json* hk = command.get("macosHotkey"); hk && hk->type != Json::Type::Null) {
                 if (ext == "e:r:clipboard-history" || ext == "e:r:emoji-picker" || ext == "e:r:applications") {
                     std::optional<std::wstring> target;
-                    if (ext == "e:r:clipboard-history") target = L"tinycast:clipboard";
-                    else if (ext == "e:r:emoji-picker") target = L"tinycast:emoji";
+                    if (ext == "e:r:clipboard-history") target = L"nanocast:clipboard";
+                    else if (ext == "e:r:emoji-picker") target = L"nanocast:emoji";
                     else target = appNameFromCommand(command);
                     auto chord = hotkeyFromJson(hk);
                     if (!target || !chord) out.skippedHotkeys++;

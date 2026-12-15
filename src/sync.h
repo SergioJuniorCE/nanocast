@@ -1,5 +1,5 @@
 // Sync through a synced folder (OneDrive, Dropbox, ...), a Windows stand-in for upstream iCloud sync.
-// Each machine writes its own `<folder>\Tinycast\<machine-id>.tinycast` (upstream's backup format, built
+// Each machine writes its own `<folder>\NanoCast\<machine-id>.tinycast` (upstream's backup format, built
 // with backup.h) and pulls the other machines' files, merging the slices upstream syncs.
 // AGPL-3.0, as Tinycast.
 #pragma once
@@ -22,7 +22,7 @@ namespace sync {
 constexpr double kDebounceSeconds = 60;
 constexpr double kTombstoneDays = 90;
 constexpr double kTombstoneSeconds = kTombstoneDays * 86400;
-constexpr wchar_t kSubfolder[] = L"Tinycast";
+constexpr wchar_t kSubfolder[] = L"NanoCast";
 constexpr wchar_t kIdentityFile[] = L"sync-device.json";
 constexpr wchar_t kStateFile[] = L"sync-state.json";
 constexpr char kTombstonesEntry[] = "sync-tombstones.json";
@@ -413,7 +413,7 @@ inline bool push(const std::wstring& dataDir, const std::wstring& folder, const 
             it->second.data = backup::dumpJson(*json, true) + "\n";
         }
     }
-    // Older Tinycast versions ignore this extra bundle entry, so bundles without it still merge as before.
+    // Older NanoCast versions ignore this extra bundle entry, so bundles without it still merge as before.
     if (!state.tombstones.empty()) {
         backup::Json j = backup::Json::objectValue();
         j.object["version"] = backup::Json::intValue(1);

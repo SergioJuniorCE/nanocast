@@ -1,4 +1,4 @@
-// User-defined commands: [Commands] in settings.ini and scripts under %APPDATA%\Tinycast\scripts.
+// User-defined commands: [Commands] in settings.ini and scripts under %APPDATA%\NanoCast\scripts.
 // Pure parsing, quoting and placeholder logic (plus a small folder scan); running lives in main.cpp.
 // AGPL-3.0, as Tinycast.
 #pragma once

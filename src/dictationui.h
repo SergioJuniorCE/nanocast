@@ -51,7 +51,7 @@ public:
             wc.lpfnWndProc = wndProc;
             wc.hInstance = instance;
             wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-            wc.lpszClassName = L"TinycastDictationIndicator";
+            wc.lpszClassName = L"NanoCastDictationIndicator";
             registered = RegisterClassW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
         }
         if (!registered) return;
@@ -69,7 +69,7 @@ public:
                                   0, theme::uiFace());
         textFont_ = CreateFontW(-scale(16), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY,
                                 0, theme::uiFace());
-        hwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"TinycastDictationIndicator", L"Tinycast Dictation",
+        hwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"NanoCastDictationIndicator", L"NanoCast Dictation",
                                 WS_POPUP, x, y, width, height, nullptr, nullptr, instance, this);
         if (!hwnd_) {
             destroyResources();

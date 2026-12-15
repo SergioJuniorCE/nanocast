@@ -1,3 +1,3 @@
 #pragma once
-#define TINYCAST_VERSION 0,1,1,0
-#define TINYCAST_VERSION_STR "0.1.1"
+#define NANOCAST_VERSION 0,2,0,0
+#define NANOCAST_VERSION_STR "0.2.0"

@@ -153,13 +153,13 @@ inline Issues validate(const Values& values) {
     Issues issues;
     auto launcher = v.hotkey.empty() ? std::optional<hotkey::Hotkey>() : hotkey::parse(v.hotkey);
     auto clipboard = v.clipboardHotkey.empty() ? std::optional<hotkey::Hotkey>() : hotkey::parse(v.clipboardHotkey);
-    if (!v.hotkey.empty() && !launcher) issues.hotkey = L"Not a hotkey Tinycast can read.";
-    if (!v.clipboardHotkey.empty() && !clipboard) issues.clipboardHotkey = L"Not a hotkey Tinycast can read.";
+    if (!v.hotkey.empty() && !launcher) issues.hotkey = L"Not a hotkey NanoCast can read.";
+    if (!v.clipboardHotkey.empty() && !clipboard) issues.clipboardHotkey = L"Not a hotkey NanoCast can read.";
     if (v.clipboardHistory && launcher && clipboard && launcher->mods == clipboard->mods && launcher->vk == clipboard->vk) {
         issues.hotkey = L"Already used by Clipboard History.";
         issues.clipboardHotkey = L"Already used by the launcher hotkey.";
     }
-    if (!v.uninstallKey.empty() && !hotkey::parse(v.uninstallKey)) issues.uninstallKey = L"Not a key Tinycast can read.";
+    if (!v.uninstallKey.empty() && !hotkey::parse(v.uninstallKey)) issues.uninstallKey = L"Not a key NanoCast can read.";
     if (!v.aiBaseUrl.empty()) {
         URL_COMPONENTS uc{};
         std::wstring host, target, error;

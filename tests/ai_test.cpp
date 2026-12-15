@@ -383,7 +383,7 @@ static void testStatusDescription() {
 }
 
 static void testDpapiRoundTrip() {
-    std::wstring path = tempPath(L"tinycast-ai-test-keys.bin");
+    std::wstring path = tempPath(L"nanocast-ai-test-keys.bin");
     DeleteFileW(path.c_str());
     DeleteFileW((path + L".tmp").c_str());
     std::map<std::wstring, std::wstring> keys;

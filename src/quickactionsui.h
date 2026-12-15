@@ -55,7 +55,7 @@ public:
             wc.lpfnWndProc = wndProc;
             wc.hInstance = instance;
             wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-            wc.lpszClassName = L"TinycastQuickActionPanel";
+            wc.lpszClassName = L"NanoCastQuickActionPanel";
             registered = RegisterClassW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
         }
         if (!registered) return;
@@ -76,7 +76,7 @@ public:
                                   theme::uiFace());
 
         const RECT placed = quickactions::placePanel(anchor, SIZE{S(kPanelW), S(kPanelH)}, mi.rcWork, S(12));
-        hwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"TinycastQuickActionPanel", L"Tinycast",
+        hwnd_ = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"NanoCastQuickActionPanel", L"NanoCast",
                                 WS_POPUP, placed.left, placed.top, S(kPanelW), S(kPanelH), nullptr, nullptr, instance,
                                 this);
         if (!hwnd_) {

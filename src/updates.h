@@ -24,9 +24,9 @@
 
 namespace updates {
 
-constexpr const wchar_t* kApiUrl = L"https://api.github.com/repos/SergioJuniorCE/tinycast-win/releases/latest";
-constexpr const wchar_t* kReleasePage = L"https://github.com/SergioJuniorCE/tinycast-win/releases";
-constexpr const wchar_t* kUserAgent = L"Tinycast-Windows";
+constexpr const wchar_t* kApiUrl = L"https://api.github.com/repos/SergioJuniorCE/nanocast-win/releases/latest";
+constexpr const wchar_t* kReleasePage = L"https://github.com/SergioJuniorCE/nanocast-win/releases";
+constexpr const wchar_t* kUserAgent = L"NanoCast-Windows";
 constexpr long long kCheckIntervalSeconds = 12LL * 60 * 60;
 constexpr const wchar_t* kCheckFileName = L"update-check.txt";
 
@@ -368,7 +368,7 @@ struct RawAsset {
 };
 
 inline const RawAsset* pickAsset(const std::vector<RawAsset>& assets, const std::wstring& tag, const wchar_t* extension) {
-    const std::wstring preferred = L"tinycast-" + tag + L"-x64" + extension;
+    const std::wstring preferred = L"nanocast-" + tag + L"-x64" + extension;
     for (const auto& a : assets)
         if (equalsIgnoreCase(a.name, preferred)) return &a;
     for (const auto& a : assets)
@@ -459,7 +459,7 @@ inline std::optional<Release> parseReleaseJson(const std::wstring& json, bool pr
     return release;
 }
 
-// True when exePath is under <localAppData>\Programs\Tinycast, where the per-user MSI installs.
+// True when exePath is under <localAppData>\Programs\NanoCast, where the per-user MSI installs.
 inline bool isMsiInstall(const std::wstring& exePath, const std::wstring& localAppData) {
     if (exePath.empty() || localAppData.empty()) return false;
     auto normalize = [](std::wstring s) {
@@ -471,22 +471,22 @@ inline bool isMsiInstall(const std::wstring& exePath, const std::wstring& localA
     };
     std::wstring root = normalize(localAppData);
     while (!root.empty() && root.back() == L'\\') root.pop_back();
-    root += L"\\programs\\tinycast\\";
+    root += L"\\programs\\nanocast\\";
     return normalize(exePath).starts_with(root);
 }
 
-constexpr const wchar_t* kUpdateReadyTitle = L"Tinycast update ready";
+constexpr const wchar_t* kUpdateReadyTitle = L"NanoCast update ready";
 constexpr const wchar_t* kMsiFileName = L"download.msi";
 constexpr const wchar_t* kPendingMsiFileName = L"pending-msi.txt";
 
 // Balloon wording for hands-off updates staged by an automatic check.
 inline std::wstring autoMsiBalloonText(const std::wstring& version) {
-    return L"Version " + version + L" is ready and will install when Tinycast quits.";
+    return L"Version " + version + L" is ready and will install when NanoCast quits.";
 }
 
 inline std::wstring autoPortableBalloonText(const std::wstring& version) {
     return L"Version " + version +
-           L" is installed. The new version starts the next time you open Tinycast, or restart now.";
+           L" is installed. The new version starts the next time you open NanoCast, or restart now.";
 }
 
 // Marker for an MSI staged by an automatic update: install it only when the marker is newer than the
@@ -764,7 +764,7 @@ inline bool writeMarker(const std::wstring& path, const std::wstring& text) {
 }
 
 // Copies the zip's contents with the Shell's own zip folder. CopyHere can return before the files land,
-// so wait for tinycast.exe to appear and stop growing.
+// so wait for nanocast.exe to appear and stop growing.
 inline bool extractZip(const std::wstring& zipPath, const std::wstring& destDir) {
     if (!ensureDirectory(destDir)) return false;
     HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -800,7 +800,7 @@ inline bool extractZip(const std::wstring& zipPath, const std::wstring& destDir)
             HRESULT hr = dest->CopyHere(vItems, options);
             VariantClear(&vItems);
             if (SUCCEEDED(hr)) {
-                std::wstring exe = destDir + L"\\tinycast.exe";
+                std::wstring exe = destDir + L"\\nanocast.exe";
                 DWORD lastSize = 0;
                 int stable = 0;
                 for (int i = 0; i < 400; ++i) {
@@ -836,7 +836,7 @@ inline bool extractZip(const std::wstring& zipPath, const std::wstring& destDir)
 // Downloads the release asset to destPath and checks it against the release's SHA-256 file.
 inline bool downloadVerified(const Release& release, const std::wstring& destPath, std::wstring& error) {
     if (release.checksumUrl.empty()) {
-        error = L"This release has no SHA-256 checksum file, so Tinycast will not install it.";
+        error = L"This release has no SHA-256 checksum file, so NanoCast will not install it.";
         return false;
     }
     DeleteFileW(destPath.c_str());
@@ -868,11 +868,11 @@ inline bool downloadVerified(const Release& release, const std::wstring& destPat
 inline bool prepareAndSwap(const Release& release, const std::wstring& updateDir, const std::wstring& exePath,
                            std::wstring& error, bool& needsPage) {
     if (updateDir.empty() || exePath.empty()) {
-        error = L"Tinycast could not find its install or update folder.";
+        error = L"NanoCast could not find its install or update folder.";
         return false;
     }
     if (!folderWritable(folderOf(exePath))) {
-        error = L"The folder Tinycast runs from is not writable.";
+        error = L"The folder NanoCast runs from is not writable.";
         needsPage = true;
         return false;
     }
@@ -882,7 +882,7 @@ inline bool prepareAndSwap(const Release& release, const std::wstring& updateDir
     }
     const std::wstring zipPath = updateDir + L"\\download.zip";
     const std::wstring extractDir = updateDir + L"\\extracted";
-    const std::wstring stagedExe = updateDir + L"\\tinycast.exe";
+    const std::wstring stagedExe = updateDir + L"\\nanocast.exe";
     DeleteFileW(zipPath.c_str());
     DeleteFileW(stagedExe.c_str());
     removeTree(extractDir);
@@ -895,9 +895,9 @@ inline bool prepareAndSwap(const Release& release, const std::wstring& updateDir
         error = L"The update archive could not be extracted.";
         return false;
     }
-    if (!MoveFileExW((extractDir + L"\\tinycast.exe").c_str(), stagedExe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    if (!MoveFileExW((extractDir + L"\\nanocast.exe").c_str(), stagedExe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         removeTree(extractDir);
-        error = L"Could not stage the extracted Tinycast.exe.";
+        error = L"Could not stage the extracted NanoCast.exe.";
         return false;
     }
     removeTree(extractDir);
@@ -905,14 +905,14 @@ inline bool prepareAndSwap(const Release& release, const std::wstring& updateDir
     const std::wstring oldPath = exePath + L".old";
     if (!MoveFileExW(exePath.c_str(), oldPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         DeleteFileW(stagedExe.c_str());
-        error = L"Could not replace the running Tinycast.exe. The folder may not be writable.";
+        error = L"Could not replace the running NanoCast.exe. The folder may not be writable.";
         needsPage = true;
         return false;
     }
     if (!MoveFileExW(stagedExe.c_str(), exePath.c_str(), 0)) {
         MoveFileExW(oldPath.c_str(), exePath.c_str(), 0);
         DeleteFileW(stagedExe.c_str());
-        error = L"Could not put the new Tinycast.exe in place.";
+        error = L"Could not put the new NanoCast.exe in place.";
         needsPage = true;
         return false;
     }
@@ -924,7 +924,7 @@ inline bool prepareAndSwap(const Release& release, const std::wstring& updateDir
 inline bool prepareMsiUpdate(const Release& release, const std::wstring& updateDir, std::wstring& msiPath,
                              std::wstring& error) {
     if (updateDir.empty()) {
-        error = L"Tinycast could not find its update folder.";
+        error = L"NanoCast could not find its update folder.";
         return false;
     }
     if (!ensureDirectory(updateDir)) {

@@ -492,7 +492,7 @@ inline std::optional<Rates> parseEcbXml(const std::string& xml) {
 }
 
 inline std::string serializeRates(const Rates& rates) {
-    std::string out = "tinycast-currency 1\n";
+    std::string out = "nanocast-currency 1\n";
     out += "checked " + std::to_string(rates.checked) + "\n";
     if (!rates.date.empty()) out += "date " + detail::narrowAscii(rates.date) + "\n";
     for (const Rate& rate : rates.rates) {
@@ -518,7 +518,7 @@ inline std::optional<Rates> parseCache(const std::string& text) {
         start = end + 1;
         if (line.empty()) continue;
         if (!header) {
-            if (line != "tinycast-currency 1") return std::nullopt;
+            if (line != "nanocast-currency 1") return std::nullopt;
             header = true;
             continue;
         }

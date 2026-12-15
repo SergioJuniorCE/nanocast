@@ -1,4 +1,4 @@
-# Live smoke test for `tinycast.exe --icon-helper`: binary-safe framed pipe over redirected stdio.
+# Live smoke test for `nanocast.exe --icon-helper`: binary-safe framed pipe over redirected stdio.
 # PowerShell 5.1 compatible. Usage: powershell -NoProfile -ExecutionPolicy Bypass -File tests\smoke-icon-helper.ps1 [-Exe path]
 param(
     [string]$Exe = ""
@@ -6,7 +6,7 @@ param(
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
-if (-not $Exe) { $Exe = Join-Path $repoRoot 'build\tinycast.exe' }
+if (-not $Exe) { $Exe = Join-Path $repoRoot 'build\nanocast.exe' }
 elseif (-not [System.IO.Path]::IsPathRooted($Exe)) { $Exe = Join-Path (Get-Location).Path $Exe }
 $Exe = [System.IO.Path]::GetFullPath($Exe)
 if (-not (Test-Path -LiteralPath $Exe)) {
@@ -245,7 +245,7 @@ function Test-ScenarioB {
     $h = $null
     try {
         $h = Start-Helper
-        $bogus = 'C:\Windows\System32\tinycast-no-such-file-12345.exe'
+        $bogus = 'C:\Windows\System32\nanocast-no-such-file-12345.exe'
         Write-Request $h 48 $bogus
         $frame = Read-Frame $h $script:StartTimeoutMs 'bogus response'
         if ($null -eq $frame) { throw 'stdout closed before bogus response' }

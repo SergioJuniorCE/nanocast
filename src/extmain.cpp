@@ -1,4 +1,4 @@
-// tinycast-ext.exe: the QuickJS extension host. One process per extension command, line-delimited
+// nanocast-ext.exe: the QuickJS extension host. One process per extension command, line-delimited
 // JSON on stdin/stdout. AGPL-3.0, as Tinycast; QuickJS is MIT (third_party/quickjs).
 #include <windows.h>
 #include <winhttp.h>
@@ -180,10 +180,10 @@ static std::string performFetch(const std::string& method, const std::string& ur
 
     std::wstring wmethod = raycastimport::toWide(method.empty() ? "GET" : method);
     HandleCloser session, connect, request;
-    session.handle = WinHttpOpen(L"Tinycast/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
+    session.handle = WinHttpOpen(L"NanoCast/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
                                  WINHTTP_NO_PROXY_BYPASS, 0);
     if (!session.handle)
-        session.handle = WinHttpOpen(L"Tinycast/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
+        session.handle = WinHttpOpen(L"NanoCast/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME,
                                      WINHTTP_NO_PROXY_BYPASS, 0);
     if (!session.handle) return errorJson("Could not open WinHTTP.");
     WinHttpSetTimeouts(session.handle, timeoutMs, timeoutMs, timeoutMs, timeoutMs);
@@ -301,9 +301,9 @@ static JSValue nativeFetch(JSContext* ctx, JSValueConst, int argc, JSValueConst*
     return JS_NewStringLen(ctx, output.data(), output.size());
 }
 
-static bool callTinycast(JSContext* ctx, const char* method, int argc, JSValueConst* argv) {
+static bool callNanoCast(JSContext* ctx, const char* method, int argc, JSValueConst* argv) {
     JSValue global = JS_GetGlobalObject(ctx);
-    JSValue api = JS_GetPropertyStr(ctx, global, "__tinycast");
+    JSValue api = JS_GetPropertyStr(ctx, global, "__nanocast");
     JSValue fn = JS_GetPropertyStr(ctx, api, method);
     JSValue result = JS_Call(ctx, fn, api, argc, argv);
     bool ok = !JS_IsException(result);
@@ -315,9 +315,9 @@ static bool callTinycast(JSContext* ctx, const char* method, int argc, JSValueCo
     return ok;
 }
 
-static double callTinycastNumber(JSContext* ctx, const char* method, double fallback) {
+static double callNanoCastNumber(JSContext* ctx, const char* method, double fallback) {
     JSValue global = JS_GetGlobalObject(ctx);
-    JSValue api = JS_GetPropertyStr(ctx, global, "__tinycast");
+    JSValue api = JS_GetPropertyStr(ctx, global, "__nanocast");
     JSValue fn = JS_GetPropertyStr(ctx, api, method);
     JSValue result = JS_Call(ctx, fn, api, 0, nullptr);
     double out = fallback;
@@ -334,7 +334,7 @@ static void pump(JSContext* ctx, JSRuntime* rt) {
     for (int round = 0; round < 100; ++round) {
         bool did = false;
         JSValue global = JS_GetGlobalObject(ctx);
-        JSValue api = JS_GetPropertyStr(ctx, global, "__tinycast");
+        JSValue api = JS_GetPropertyStr(ctx, global, "__nanocast");
         JSValue fn = JS_GetPropertyStr(ctx, api, "flushRender");
         JSValue result = JS_Call(ctx, fn, api, 0, nullptr);
         if (JS_IsException(result)) {
@@ -431,7 +431,7 @@ int wmain(int argc, wchar_t** argv) {
     g_stdout = GetStdHandle(STD_OUTPUT_HANDLE);
     HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
     if (argc < 4) {
-        emitError("Usage: tinycast-ext.exe <extensionDir> <commandName> <supportDir>");
+        emitError("Usage: nanocast-ext.exe <extensionDir> <commandName> <supportDir>");
         return 2;
     }
     std::wstring extensionDir = argv[1];
@@ -511,7 +511,7 @@ int wmain(int argc, wchar_t** argv) {
     JS_FreeValue(ctx, global);
 
     const char* runtime = extensionRuntimeJs();
-    JSValue evaluated = JS_Eval(ctx, runtime, strlen(runtime), "<tinycast-runtime>", JS_EVAL_TYPE_GLOBAL);
+    JSValue evaluated = JS_Eval(ctx, runtime, strlen(runtime), "<nanocast-runtime>", JS_EVAL_TYPE_GLOBAL);
     if (JS_IsException(evaluated)) {
         emitError("Extension runtime failed: " + exceptionText(ctx));
         JS_FreeContext(ctx);
@@ -528,7 +528,7 @@ int wmain(int argc, wchar_t** argv) {
         JS_NewStringLen(ctx, filename.data(), filename.size()),
         JS_NewStringLen(ctx, dirname.data(), dirname.size()),
     };
-    callTinycast(ctx, "start", 4, startArgs);
+    callNanoCast(ctx, "start", 4, startArgs);
     for (auto& arg : startArgs) JS_FreeValue(ctx, arg);
     pump(ctx, rt);
 
@@ -599,11 +599,11 @@ int wmain(int argc, wchar_t** argv) {
             if (type == "search") {
                 std::string text = extensions::stringField(message, "text");
                 JSValue arg = JS_NewStringLen(ctx, text.data(), text.size());
-                callTinycast(ctx, "search", 1, &arg);
+                callNanoCast(ctx, "search", 1, &arg);
                 JS_FreeValue(ctx, arg);
                 pump(ctx, rt);
             } else if (type == "back") {
-                callTinycast(ctx, "back", 0, nullptr);
+                callNanoCast(ctx, "back", 0, nullptr);
                 pump(ctx, rt);
             } else if (type == "action") {
                 std::string handler = extensions::stringField(message, "handler");
@@ -613,16 +613,16 @@ int wmain(int argc, wchar_t** argv) {
                     JS_NewStringLen(ctx, handler.data(), handler.size()),
                     JS_NewStringLen(ctx, argsJson.data(), argsJson.size()),
                 };
-                callTinycast(ctx, "action", 2, actionArgs);
+                callNanoCast(ctx, "action", 2, actionArgs);
                 JS_FreeValue(ctx, actionArgs[0]);
                 JS_FreeValue(ctx, actionArgs[1]);
                 pump(ctx, rt);
             }
         }
         if (eof && batch.empty()) break;
-        callTinycast(ctx, "runTimers", 0, nullptr);
+        callNanoCast(ctx, "runTimers", 0, nullptr);
         pump(ctx, rt);
-        double delay = callTinycastNumber(ctx, "nextTimerDelay", -1);
+        double delay = callNanoCastNumber(ctx, "nextTimerDelay", -1);
         timeout = delay < 0 ? INFINITE : (DWORD)delay;
     }
     if (reader.joinable()) reader.join();

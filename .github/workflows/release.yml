@@ -24,14 +24,14 @@ jobs:
         env:
           SIGN_PFX_BASE64: ${{ secrets.SIGN_PFX_BASE64 }}
           SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
-        run: ./installer/sign.ps1 -Files @('build/tinycast.exe', 'build/tinycast-ext.exe')
+        run: ./installer/sign.ps1 -Files @('build/nanocast.exe', 'build/nanocast-ext.exe')
       - name: Package
         shell: pwsh
         run: |
           $tag = $env:GITHUB_REF_NAME
-          Compress-Archive -Path build/tinycast.exe, build/tinycast-ext.exe, build/dictionary.bin, LICENSE, res/WORDNET-LICENSE.txt, README.md -DestinationPath "tinycast-$tag-x64.zip"
-          $hash = (Get-FileHash -Algorithm SHA256 "tinycast-$tag-x64.zip").Hash.ToLowerInvariant()
-          "$hash  tinycast-$tag-x64.zip" | Set-Content -Encoding ascii "tinycast-$tag-x64.zip.sha256"
+          Compress-Archive -Path build/nanocast.exe, build/nanocast-ext.exe, build/dictionary.bin, LICENSE, res/WORDNET-LICENSE.txt, README.md -DestinationPath "nanocast-$tag-x64.zip"
+          $hash = (Get-FileHash -Algorithm SHA256 "nanocast-$tag-x64.zip").Hash.ToLowerInvariant()
+          "$hash  nanocast-$tag-x64.zip" | Set-Content -Encoding ascii "nanocast-$tag-x64.zip.sha256"
       - name: Build MSI
         shell: pwsh
         env:
@@ -43,10 +43,10 @@ jobs:
           $tag = $env:GITHUB_REF_NAME
           # shortcut: MSI ProductVersion is numeric only, so prerelease tag suffixes drop to the base triple.
           $version = ($tag -replace '^v', '') -replace '-.*$', ''
-          ./installer/build-msi.ps1 -Version $version -OutputPath "tinycast-$tag-x64.msi"
-          ./installer/sign.ps1 "tinycast-$tag-x64.msi"
-          $hash = (Get-FileHash -Algorithm SHA256 "tinycast-$tag-x64.msi").Hash.ToLowerInvariant()
-          "$hash  tinycast-$tag-x64.msi" | Set-Content -Encoding ascii "tinycast-$tag-x64.msi.sha256"
+          ./installer/build-msi.ps1 -Version $version -OutputPath "nanocast-$tag-x64.msi"
+          ./installer/sign.ps1 "nanocast-$tag-x64.msi"
+          $hash = (Get-FileHash -Algorithm SHA256 "nanocast-$tag-x64.msi").Hash.ToLowerInvariant()
+          "$hash  nanocast-$tag-x64.msi" | Set-Content -Encoding ascii "nanocast-$tag-x64.msi.sha256"
       - name: Create release
         shell: pwsh
         env:
@@ -54,20 +54,17 @@ jobs:
         # shortcut: artifacts are unsigned unless SIGN_PFX_BASE64 and SIGN_PFX_PASSWORD secrets are set.
         run: |
           $tag = $env:GITHUB_REF_NAME
-          gh release create $tag "tinycast-$tag-x64.zip" "tinycast-$tag-x64.zip.sha256" "tinycast-$tag-x64.msi" "tinycast-$tag-x64.msi.sha256" --generate-notes
+          gh release create $tag "nanocast-$tag-x64.zip" "nanocast-$tag-x64.zip.sha256" "nanocast-$tag-x64.msi" "nanocast-$tag-x64.msi.sha256" --generate-notes
       - name: Update winget manifest
         if: ${{ env.WINGET_TOKEN != '' }}
         shell: pwsh
         run: |
           $tag = $env:GITHUB_REF_NAME
           $version = ($tag -replace '^v', '') -replace '-.*$', ''
-          $msiUrl = "https://github.com/SergioJuniorCE/tinycast-win/releases/download/$tag/tinycast-$tag-x64.msi"
-          $wingetcreate = Join-Path $env:USERPROFILE '.dotnet\tools\wingetcreate.exe'
-          if (-not (Test-Path $wingetcreate)) {
-            dotnet tool install --global Microsoft.WingetCreate
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          & $wingetcreate update SergioJuniorCE.Tinycast --version $version --urls $msiUrl --submit --token $env:WINGET_TOKEN
+          $msiUrl = "https://github.com/SergioJuniorCE/nanocast-win/releases/download/$tag/nanocast-$tag-x64.msi"
+          $wingetcreate = Join-Path $env:RUNNER_TEMP 'wingetcreate.exe'
+          Invoke-WebRequest -UseBasicParsing 'https://github.com/microsoft/winget-create/releases/latest/download/wingetcreate.exe' -OutFile $wingetcreate
+          & $wingetcreate update SergioJuniorCE.NanoCast --version $version --urls $msiUrl --submit --token $env:WINGET_TOKEN
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Skip winget update
         if: ${{ env.WINGET_TOKEN == '' }}

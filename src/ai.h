@@ -29,7 +29,7 @@
 
 namespace ai {
 
-constexpr const wchar_t* kUserAgent = L"Tinycast-Windows";
+constexpr const wchar_t* kUserAgent = L"NanoCast-Windows";
 constexpr const wchar_t* kCancelled = L"Cancelled";
 constexpr int kMaxOutputTokens = 32000;
 
@@ -172,7 +172,7 @@ inline bool storeKeys(const std::wstring& path, const std::map<std::wstring, std
     }
     DATA_BLOB in{(DWORD)payload.size(), (BYTE*)payload.data()};
     DATA_BLOB out{};
-    if (!CryptProtectData(&in, L"Tinycast AI keys", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
+    if (!CryptProtectData(&in, L"NanoCast AI keys", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &out))
         return false;
     std::string file = "TCK1";
     file.append((const char*)out.pbData, out.cbData);

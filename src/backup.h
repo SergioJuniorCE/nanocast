@@ -1294,7 +1294,7 @@ inline bool packArchive(const Bundle& bundle, std::vector<uint8_t>& out, std::st
 
 inline bool unpackArchive(const std::vector<uint8_t>& in, Bundle& out, std::string& error) {
     if (in.size() < 12 || memcmp(in.data(), "pbze", 4) != 0) {
-        error = "This file isn't a Tinycast backup, or it's damaged.";
+        error = "This file isn't a NanoCast backup, or it's damaged.";
         return false;
     }
     std::string plain;
@@ -1327,7 +1327,7 @@ inline bool unpackArchive(const std::vector<uint8_t>& in, Bundle& out, std::stri
     out.clear();
     ArchiveResult r = decodeArchive((const uint8_t*)plain.data(), plain.size(), out, error);
     if (r != ArchiveResult::Ok) {
-        if (error.empty()) error = "This file isn't a Tinycast backup, or it's damaged.";
+        if (error.empty()) error = "This file isn't a NanoCast backup, or it's damaged.";
         return false;
     }
     return true;
@@ -1372,22 +1372,22 @@ inline bool readManifest(const Bundle& bundle, Manifest& manifest, std::string& 
     manifest = Manifest{};
     auto it = bundle.find("manifest.json");
     if (it == bundle.end()) {
-        error = "This file isn't a Tinycast backup, or it's damaged.";
+        error = "This file isn't a NanoCast backup, or it's damaged.";
         return false;
     }
     auto json = parseJson(it->second.data);
     if (!json || json->kind != Json::Kind::Object) {
-        error = "This file isn't a Tinycast backup, or it's damaged.";
+        error = "This file isn't a NanoCast backup, or it's damaged.";
         return false;
     }
     const Json* fmt = json->get("format");
     if (!fmt || fmt->kind != Json::Kind::Number) {
-        error = "This file isn't a Tinycast backup, or it's damaged.";
+        error = "This file isn't a NanoCast backup, or it's damaged.";
         return false;
     }
     manifest.format = (int)fmt->i();
     if (manifest.format != kFormat) {
-        error = "This backup was made by a different version of Tinycast (format " +
+        error = "This backup was made by a different version of NanoCast (format " +
                 std::to_string(manifest.format) + ", expected " + std::to_string(kFormat) +
                 "). Export again from the Mac that has your setup.";
         return false;
@@ -1555,11 +1555,11 @@ inline Json wideJson(const std::wstring& s) { return Json::stringValue(utf8(s));
 // Upstream command ids for the commands Windows shares, and the reverse Windows targets.
 inline std::optional<std::wstring> upstreamCommandForWindows(const std::wstring& id) {
     static const std::pair<const wchar_t*, const wchar_t*> map[] = {
-        {L"tinycast:clipboard", L"command:clipboard-history"},
-        {L"tinycast:snippets", L"command:search-snippets"},
-        {L"tinycast:emoji", L"command:search-emoji"},
-        {L"tinycast:files", L"command:search-files"},
-        {L"tinycast:window", L"command:switch-windows"},
+        {L"nanocast:clipboard", L"command:clipboard-history"},
+        {L"nanocast:snippets", L"command:search-snippets"},
+        {L"nanocast:emoji", L"command:search-emoji"},
+        {L"nanocast:files", L"command:search-files"},
+        {L"nanocast:window", L"command:switch-windows"},
     };
     for (auto& [win, up] : map)
         if (id == win) return up;
@@ -1567,13 +1567,13 @@ inline std::optional<std::wstring> upstreamCommandForWindows(const std::wstring&
 }
 
 inline std::optional<std::wstring> windowsTargetForUpstreamCommand(const std::wstring& id) {
-    if (id.starts_with(L"tinycast:")) return id;
+    if (id.starts_with(L"nanocast:")) return id;
     static const std::pair<const wchar_t*, const wchar_t*> map[] = {
-        {L"command:clipboard-history", L"tinycast:clipboard"},
-        {L"command:search-snippets", L"tinycast:snippets"},
-        {L"command:search-emoji", L"tinycast:emoji"},
-        {L"command:search-files", L"tinycast:files"},
-        {L"command:switch-windows", L"tinycast:window"},
+        {L"command:clipboard-history", L"nanocast:clipboard"},
+        {L"command:search-snippets", L"nanocast:snippets"},
+        {L"command:search-emoji", L"nanocast:emoji"},
+        {L"command:search-files", L"nanocast:files"},
+        {L"command:switch-windows", L"nanocast:window"},
     };
     for (auto& [up, win] : map)
         if (id == up) return win;
@@ -1582,18 +1582,18 @@ inline std::optional<std::wstring> windowsTargetForUpstreamCommand(const std::ws
 
 inline std::optional<std::wstring> upstreamSystemForWindows(const std::wstring& id) {
     static const std::pair<const wchar_t*, const wchar_t*> map[] = {
-        {L"tinycast:lock-screen", L"lock-screen"},
-        {L"tinycast:sleep", L"sleep"},
-        {L"tinycast:shut-down", L"shut-down"},
-        {L"tinycast:restart", L"restart"},
-        {L"tinycast:sign-out", L"log-out"},
-        {L"tinycast:empty-recycle-bin", L"empty-trash"},
-        {L"tinycast:show-desktop", L"show-desktop"},
-        {L"tinycast:toggle-mute", L"toggle-mute"},
-        {L"tinycast:volume-up", L"volume-up"},
-        {L"tinycast:volume-down", L"volume-down"},
-        {L"tinycast:toggle-dark-mode", L"toggle-system-appearance"},
-        {L"tinycast:turn-off-display", L"sleep-displays"},
+        {L"nanocast:lock-screen", L"lock-screen"},
+        {L"nanocast:sleep", L"sleep"},
+        {L"nanocast:shut-down", L"shut-down"},
+        {L"nanocast:restart", L"restart"},
+        {L"nanocast:sign-out", L"log-out"},
+        {L"nanocast:empty-recycle-bin", L"empty-trash"},
+        {L"nanocast:show-desktop", L"show-desktop"},
+        {L"nanocast:toggle-mute", L"toggle-mute"},
+        {L"nanocast:volume-up", L"volume-up"},
+        {L"nanocast:volume-down", L"volume-down"},
+        {L"nanocast:toggle-dark-mode", L"toggle-system-appearance"},
+        {L"nanocast:turn-off-display", L"sleep-displays"},
     };
     for (auto& [win, up] : map)
         if (id == win) return up;
@@ -1602,18 +1602,18 @@ inline std::optional<std::wstring> upstreamSystemForWindows(const std::wstring& 
 
 inline std::optional<std::wstring> windowsSystemForUpstream(const std::wstring& id) {
     static const std::pair<const wchar_t*, const wchar_t*> map[] = {
-        {L"lock-screen", L"tinycast:lock-screen"},
-        {L"sleep", L"tinycast:sleep"},
-        {L"shut-down", L"tinycast:shut-down"},
-        {L"restart", L"tinycast:restart"},
-        {L"log-out", L"tinycast:sign-out"},
-        {L"empty-trash", L"tinycast:empty-recycle-bin"},
-        {L"show-desktop", L"tinycast:show-desktop"},
-        {L"toggle-mute", L"tinycast:toggle-mute"},
-        {L"volume-up", L"tinycast:volume-up"},
-        {L"volume-down", L"tinycast:volume-down"},
-        {L"toggle-system-appearance", L"tinycast:toggle-dark-mode"},
-        {L"sleep-displays", L"tinycast:turn-off-display"},
+        {L"lock-screen", L"nanocast:lock-screen"},
+        {L"sleep", L"nanocast:sleep"},
+        {L"shut-down", L"nanocast:shut-down"},
+        {L"restart", L"nanocast:restart"},
+        {L"log-out", L"nanocast:sign-out"},
+        {L"empty-trash", L"nanocast:empty-recycle-bin"},
+        {L"show-desktop", L"nanocast:show-desktop"},
+        {L"toggle-mute", L"nanocast:toggle-mute"},
+        {L"volume-up", L"nanocast:volume-up"},
+        {L"volume-down", L"nanocast:volume-down"},
+        {L"toggle-system-appearance", L"nanocast:toggle-dark-mode"},
+        {L"sleep-displays", L"nanocast:turn-off-display"},
     };
     for (auto& [up, win] : map)
         if (id == up) return win;
@@ -1626,7 +1626,7 @@ inline std::optional<std::wstring> upstreamWindowForWindows(const std::wstring& 
                                    L"first-third", L"center-third", L"last-third", L"maximize", L"almost-maximize",
                                    L"center", L"reasonable-size", L"next-display", L"previous-display", L"restore"};
     for (auto* up : ids) {
-        std::wstring win = std::wstring(L"tinycast:window-") + up;
+        std::wstring win = std::wstring(L"nanocast:window-") + up;
         if (id == win) return std::wstring(up);
     }
     return std::nullopt;
@@ -1638,7 +1638,7 @@ inline std::optional<std::wstring> windowsWindowForUpstream(const std::wstring& 
                                    L"first-third", L"center-third", L"last-third", L"maximize", L"almost-maximize",
                                    L"center", L"reasonable-size", L"next-display", L"previous-display", L"restore"};
     for (auto* win : ids)
-        if (id == win) return std::wstring(L"tinycast:window-") + win;
+        if (id == win) return std::wstring(L"nanocast:window-") + win;
     return std::nullopt;
 }
 
@@ -1903,7 +1903,7 @@ inline bool buildBundle(const Model& model, const std::string& appVersion, doubl
             ok = true;
             return true;
         }
-        if (target.starts_with(L"tinycast:")) {
+        if (target.starts_with(L"nanocast:")) {
             if (auto sys = upstreamSystemForWindows(target)) {
                 systemHotkeyMap[utf8(*sys)] = std::move(binding);
             } else if (auto win = upstreamWindowForWindows(target)) {
@@ -3151,7 +3151,7 @@ inline bool exportToFile(const std::wstring& dataDir, const std::wstring& outPat
     Model model;
     if (!gatherFromDisk(dataDir, now, true, model, error)) return false;
     Bundle bundle;
-    if (!buildBundle(model, TINYCAST_VERSION_STR, now, bundle, summary)) {
+    if (!buildBundle(model, NANOCAST_VERSION_STR, now, bundle, summary)) {
         error = L"Couldn't build the backup.";
         return false;
     }
@@ -3360,7 +3360,7 @@ inline bool applyRestoreDisk(const std::wstring& dataDir, const PreparedRestore&
 // ---- Human-readable summaries ----
 
 inline std::wstring exportSummaryText(const ExportSummary& s) {
-    std::wstring out = L"Saved a Tinycast backup (format 2).\n\n";
+    std::wstring out = L"Saved a NanoCast backup (format 2).\n\n";
     out += L"Settings & Shortcuts\n";
     out += L"Clipboard History: " + std::to_wstring(s.manifest.count("clipboard")) + L" clips\n";
     out += L"Snippets: " + std::to_wstring(s.manifest.count("snippets")) + L"\n";

@@ -18,7 +18,7 @@ struct Facts {
     bool appWindow = false;   // WS_EX_APPWINDOW overrides toolWindow
     bool owned = false;       // an owned dialog or popup, or not the root owner's last active popup
     bool hasTitle = false;
-    bool self = false;        // Tinycast's own window
+    bool self = false;        // NanoCast's own window
 };
 
 inline bool eligible(const Facts& f) {

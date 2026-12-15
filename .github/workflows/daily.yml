@@ -37,7 +37,7 @@ jobs:
         if: steps.check.outputs.changed == 'true'
         shell: pwsh
         run: |
-          $match = Select-String -Path res/version.h -Pattern 'TINYCAST_VERSION_STR "(\d+)\.(\d+)\.(\d+)"'
+          $match = Select-String -Path res/version.h -Pattern 'NANOCAST_VERSION_STR "(\d+)\.(\d+)\.(\d+)"'
           $major = [int]$match.Matches[0].Groups[1].Value
           $minor = [int]$match.Matches[0].Groups[2].Value
           # shortcut: run_number wraps at 65535 (the MSI build limit); switch to a date-based field if the workflow is recreated.
@@ -46,8 +46,8 @@ jobs:
           $version = "$major.$minor.$build"
           # Keep the exe's version metadata in step with the MSI ProductVersion.
           $text = Get-Content res/version.h -Raw
-          $text = $text -replace 'TINYCAST_VERSION \d+,\d+,\d+,\d+', "TINYCAST_VERSION $major,$minor,$build,0"
-          $text = $text -replace 'TINYCAST_VERSION_STR "[^"]+"', "TINYCAST_VERSION_STR `"$version`""
+          $text = $text -replace 'NANOCAST_VERSION \d+,\d+,\d+,\d+', "NANOCAST_VERSION $major,$minor,$build,0"
+          $text = $text -replace 'NANOCAST_VERSION_STR "[^"]+"', "NANOCAST_VERSION_STR `"$version`""
           Set-Content -Encoding ascii res/version.h $text -NoNewline
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
       - name: Build and test
@@ -61,12 +61,12 @@ jobs:
           dotnet tool install --global wix --version 5.*
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $version = '${{ steps.version.outputs.version }}'
-          Compress-Archive -Path build/tinycast.exe, build/tinycast-ext.exe, build/dictionary.bin, LICENSE, res/WORDNET-LICENSE.txt, README.md -DestinationPath "tinycast-nightly-x64.zip"
-          $hash = (Get-FileHash -Algorithm SHA256 "tinycast-nightly-x64.zip").Hash.ToLowerInvariant()
-          "$hash  tinycast-nightly-x64.zip" | Set-Content -Encoding ascii "tinycast-nightly-x64.zip.sha256"
-          ./installer/build-msi.ps1 -Version $version -OutputPath "tinycast-nightly-x64.msi"
-          $hash = (Get-FileHash -Algorithm SHA256 "tinycast-nightly-x64.msi").Hash.ToLowerInvariant()
-          "$hash  tinycast-nightly-x64.msi" | Set-Content -Encoding ascii "tinycast-nightly-x64.msi.sha256"
+          Compress-Archive -Path build/nanocast.exe, build/nanocast-ext.exe, build/dictionary.bin, LICENSE, res/WORDNET-LICENSE.txt, README.md -DestinationPath "nanocast-nightly-x64.zip"
+          $hash = (Get-FileHash -Algorithm SHA256 "nanocast-nightly-x64.zip").Hash.ToLowerInvariant()
+          "$hash  nanocast-nightly-x64.zip" | Set-Content -Encoding ascii "nanocast-nightly-x64.zip.sha256"
+          ./installer/build-msi.ps1 -Version $version -OutputPath "nanocast-nightly-x64.msi"
+          $hash = (Get-FileHash -Algorithm SHA256 "nanocast-nightly-x64.msi").Hash.ToLowerInvariant()
+          "$hash  nanocast-nightly-x64.msi" | Set-Content -Encoding ascii "nanocast-nightly-x64.msi.sha256"
       - name: Publish nightly
         if: steps.check.outputs.changed == 'true'
         shell: pwsh
@@ -76,8 +76,8 @@ jobs:
           $version = '${{ steps.version.outputs.version }}'
           $notes = "Nightly build $version from commit $sha."
           if ($previous) {
-            $notes += "`n`nChanges since previous nightly: https://github.com/SergioJuniorCE/tinycast-win/compare/$previous...$sha"
+            $notes += "`n`nChanges since previous nightly: https://github.com/SergioJuniorCE/nanocast-win/compare/$previous...$sha"
           }
           gh release delete nightly --yes --cleanup-tag 2>$null
           if ($LASTEXITCODE -ne 0) { git push origin :refs/tags/nightly 2>$null }
-          gh release create nightly "tinycast-nightly-x64.zip" "tinycast-nightly-x64.zip.sha256" "tinycast-nightly-x64.msi" "tinycast-nightly-x64.msi.sha256" --prerelease --target $sha --title "Tinycast nightly $version" --notes $notes
+          gh release create nightly "nanocast-nightly-x64.zip" "nanocast-nightly-x64.zip.sha256" "nanocast-nightly-x64.msi" "nanocast-nightly-x64.msi.sha256" --prerelease --target $sha --title "NanoCast nightly $version" --notes $notes

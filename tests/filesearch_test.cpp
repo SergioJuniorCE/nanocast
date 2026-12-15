@@ -60,7 +60,7 @@ int main() {
 
     // Optional live check against the Windows Search index; unavailable or empty index still passes.
     wchar_t live[MAX_PATH] = L"";
-    if (GetEnvironmentVariableW(L"TINYCAST_LIVE_SEARCH", live, MAX_PATH) > 0 && live[0]) {
+    if (GetEnvironmentVariableW(L"NANOCAST_LIVE_SEARCH", live, MAX_PATH) > 0 && live[0]) {
         wchar_t profile[MAX_PATH] = L"";
         GetEnvironmentVariableW(L"USERPROFILE", profile, MAX_PATH);
         auto found = queryIndex(live, profile, 10);

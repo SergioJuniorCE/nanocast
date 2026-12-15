@@ -1,12 +1,12 @@
 # Regenerates src/emoji_data.h from pinned Unicode emoji-test.txt and CLDR English annotations.
-# Sources are downloaded once to %TEMP%\tinycast-emoji-cache and never committed.
+# Sources are downloaded once to %TEMP%\nanocast-emoji-cache and never committed.
 $ErrorActionPreference = 'Stop'
 
 $EmojiVersion = '16.0'
 $CldrVersion = '46.0.0'
 $EmojiUrl = "https://unicode.org/Public/emoji/$EmojiVersion/emoji-test.txt"
 $CldrBase = "https://raw.githubusercontent.com/unicode-org/cldr-json/$CldrVersion/cldr-json"
-$Cache = Join-Path $env:TEMP "tinycast-emoji-cache-$EmojiVersion-$CldrVersion"
+$Cache = Join-Path $env:TEMP "nanocast-emoji-cache-$EmojiVersion-$CldrVersion"
 $Out = Join-Path $PSScriptRoot '..\src\emoji_data.h'
 New-Item -ItemType Directory -Force $Cache | Out-Null
 

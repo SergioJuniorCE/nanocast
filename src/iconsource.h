@@ -1,4 +1,4 @@
-// Palette side of icon extraction: starts `tinycast.exe --icon-helper` on demand while icon requests are
+// Palette side of icon extraction: starts `nanocast.exe --icon-helper` on demand while icon requests are
 // pending and closes it (stdin EOF, then terminate) when the queue drains or the palette hides.
 // AGPL-3.0, as Tinycast.
 #pragma once

@@ -53,29 +53,29 @@ int main() {
         const Action& a = kActions[i];
         assert(a.name && *a.name);
         assert(a.id && *a.id);
-        assert(std::wcsncmp(a.id, L"tinycast:", 9) == 0);
+        assert(std::wcsncmp(a.id, L"nanocast:", 9) == 0);
         assert(a.run && a.enabled);
         for (size_t j = i + 1; j < kCount; ++j) {
             assert(std::wcscmp(a.id, kActions[j].id) != 0);
             assert(std::wcscmp(a.name, kActions[j].name) != 0);
         }
     }
-    assert(find(L"tinycast:lock-screen"));
-    assert(find(L"tinycast:sleep"));
-    assert(find(L"tinycast:hibernate"));
-    assert(find(L"tinycast:empty-recycle-bin"));
-    assert(find(L"tinycast:show-desktop"));
-    assert(find(L"tinycast:toggle-mute"));
-    assert(find(L"tinycast:volume-up"));
-    assert(find(L"tinycast:volume-down"));
-    assert(find(L"tinycast:toggle-dark-mode"));
-    assert(find(L"tinycast:open-windows-settings"));
-    assert(find(L"tinycast:turn-off-display"));
+    assert(find(L"nanocast:lock-screen"));
+    assert(find(L"nanocast:sleep"));
+    assert(find(L"nanocast:hibernate"));
+    assert(find(L"nanocast:empty-recycle-bin"));
+    assert(find(L"nanocast:show-desktop"));
+    assert(find(L"nanocast:toggle-mute"));
+    assert(find(L"nanocast:volume-up"));
+    assert(find(L"nanocast:volume-down"));
+    assert(find(L"nanocast:toggle-dark-mode"));
+    assert(find(L"nanocast:open-windows-settings"));
+    assert(find(L"nanocast:turn-off-display"));
 
     // Only destructive actions confirm, and each confirmation has copy; the others never ask.
     auto confirms = [](const wchar_t* id) {
-        return std::wcscmp(id, L"tinycast:shut-down") == 0 || std::wcscmp(id, L"tinycast:restart") == 0 ||
-               std::wcscmp(id, L"tinycast:sign-out") == 0 || std::wcscmp(id, L"tinycast:empty-recycle-bin") == 0;
+        return std::wcscmp(id, L"nanocast:shut-down") == 0 || std::wcscmp(id, L"nanocast:restart") == 0 ||
+               std::wcscmp(id, L"nanocast:sign-out") == 0 || std::wcscmp(id, L"nanocast:empty-recycle-bin") == 0;
     };
     for (const Action& a : kActions) {
         assert(a.confirms == confirms(a.id));

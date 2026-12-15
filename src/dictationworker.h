@@ -1,5 +1,5 @@
 // Helper-process side of dictation: Windows speech recognition through the raw WinRT ABI, events framed on
-// stdout, control frames on stdin. Started only as `tinycast.exe --dictation-helper` while dictating.
+// stdout, control frames on stdin. Started only as `nanocast.exe --dictation-helper` while dictating.
 // AGPL-3.0, as Tinycast. No microphone is opened until start(); the worker thread owns every COM object.
 #pragma once
 #include <windows.h>

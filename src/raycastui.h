@@ -192,7 +192,7 @@ inline LRESULT CALLBACK passwordProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 inline std::optional<std::wstring> promptPassword(HWND owner) {
     static bool registered = false;
-    const wchar_t* cls = L"TinycastRaycastPassword";
+    const wchar_t* cls = L"NanoCastRaycastPassword";
     HINSTANCE inst = GetModuleHandleW(nullptr);
     if (!registered) {
         WNDCLASSW wc{};
@@ -308,7 +308,7 @@ inline Outcome run(const std::wstring& settingsPath, const std::wstring& snippet
     TextEncoding settingsEncoding = TextEncoding::Utf8, snippetsEncoding = TextEncoding::Utf8;
     if (!readTextFile(settingsPath, settingsText, settingsExists, settingsEncoding) ||
         !readTextFile(snippetsPath, snippetsText, snippetsExists, snippetsEncoding)) {
-        out.error = L"Tinycast's settings or snippets file could not be read.";
+        out.error = L"NanoCast's settings or snippets file could not be read.";
         return out;
     }
     raycastimport::Summary& summary = out.summary;
@@ -374,7 +374,7 @@ inline std::wstring summaryText(const raycastimport::Summary& summary) {
 }
 
 inline void showSummary(const raycastimport::Summary& summary) {
-    MessageBoxW(nullptr, summaryText(summary).c_str(), L"Tinycast", MB_ICONINFORMATION | MB_OK);
+    MessageBoxW(nullptr, summaryText(summary).c_str(), L"NanoCast", MB_ICONINFORMATION | MB_OK);
 }
 
 }  // namespace raycastui

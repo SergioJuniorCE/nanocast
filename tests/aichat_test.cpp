@@ -11,7 +11,7 @@ static std::wstring tempDir() {
     wchar_t dir[MAX_PATH];
     DWORD n = GetTempPathW(MAX_PATH, dir);
     assert(n > 0 && n < MAX_PATH);
-    std::wstring path = std::wstring(dir) + L"tinycast-aichat-test-" + std::to_wstring(GetCurrentProcessId());
+    std::wstring path = std::wstring(dir) + L"nanocast-aichat-test-" + std::to_wstring(GetCurrentProcessId());
     ensureDirectory(path);
     return path;
 }
