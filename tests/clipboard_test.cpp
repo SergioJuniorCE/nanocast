@@ -205,6 +205,65 @@ int main() {
     assert(restoredOrder.size() == 3 && restoredOrder[0] == 1);
     DeleteFileW(imagePath(clipsDir, h1).c_str());
 
+    // Long text keeps only a preview resident; full text lives in an encrypted blob and loads on demand.
+    std::wstring longText = L"start " + std::wstring(1000, L'x') + L" tail-marker";
+    History longH;
+    longH.dir = clipsDir;
+    assert(longH.add(longText, 10));
+    const Entry& le = longH.entries[0];
+    assert(le.onDisk && le.length == longText.size() && le.text.size() == kPreviewChars && le.hash.size() == 64);
+    assert(GetFileAttributesW(imagePath(clipsDir, le.hash).c_str()) != INVALID_FILE_ATTRIBUTES);
+    std::wstring loaded;
+    assert(longH.loadText(le, loaded) && loaded == longText);
+    assert(search(longH, L"start", 10).size() == 1 && search(longH, L"tail-marker", 10).empty());
+    assert(longH.add(longText, 11));  // dedupe by hash promotes instead of adding a second row
+    assert(longH.entries.size() == 1 && longH.entries[0].copiedAt == 11);
+    std::wstring longPath = tempPath(L"tinycast_clipboard_long.bin");
+    assert(save(longH, longPath));
+    History longBack = load(longPath, clipsDir);
+    DeleteFileW(longPath.c_str());
+    assert(longBack.entries.size() == 1 && longBack.entries[0].onDisk &&
+           longBack.entries[0].text == longText.substr(0, kPreviewChars) &&
+           longBack.entries[0].length == longText.size());
+    assert(longBack.loadText(longBack.entries[0], loaded) && loaded == longText);
+    std::wstring longHash = longBack.entries[0].hash;
+    longBack.remove(0);
+    assert(GetFileAttributesW(imagePath(clipsDir, longHash).c_str()) == INVALID_FILE_ATTRIBUTES);
+
+    // Short text stays inline and creates no blob.
+    History shortH;
+    shortH.dir = clipsDir;
+    assert(shortH.add(L"short text", 1));
+    assert(!shortH.entries[0].onDisk && shortH.entries[0].text == L"short text" &&
+           shortH.entries[0].length == 10);
+    assert(GetFileAttributesW(imagePath(clipsDir, shortH.entries[0].hash).c_str()) == INVALID_FILE_ATTRIBUTES);
+
+    // Old TCB2 files with full text migrate long entries to blobs on load; Clear removes the blob.
+    std::vector<BYTE> tcb2 = {'T', 'C', 'B', '2'};
+    auto put2 = [&](const void* p, size_t n) { tcb2.insert(tcb2.end(), (const BYTE*)p, (const BYTE*)p + n); };
+    double ts = 42, pin = 0;
+    UINT8 textKind = (UINT8)Kind::Text;
+    UINT32 n = (UINT32)longText.size();
+    put2(&ts, sizeof ts);
+    put2(&pin, sizeof pin);
+    put2(&textKind, sizeof textKind);
+    put2(&n, sizeof n);
+    put2(longText.data(), longText.size() * sizeof(wchar_t));
+    std::vector<BYTE> tcb2Enc;
+    assert(protectData(tcb2, tcb2Enc));
+    std::wstring tcb2Path = tempPath(L"tinycast_clipboard_tcb2.bin");
+    assert(writeBytesAtomic(tcb2Path, tcb2Enc.data(), tcb2Enc.size()));
+    History migrated = load(tcb2Path, clipsDir);
+    DeleteFileW(tcb2Path.c_str());
+    assert(migrated.entries.size() == 1 && migrated.entries[0].onDisk &&
+           migrated.entries[0].text.size() == kPreviewChars && migrated.entries[0].length == longText.size() &&
+           migrated.entries[0].copiedAt == 42);
+    std::wstring migratedHash = migrated.entries[0].hash;
+    assert(GetFileAttributesW(imagePath(clipsDir, migratedHash).c_str()) != INVALID_FILE_ATTRIBUTES);
+    assert(migrated.loadText(migrated.entries[0], loaded) && loaded == longText);
+    migrated.clear();
+    assert(GetFileAttributesW(imagePath(clipsDir, migratedHash).c_str()) == INVALID_FILE_ATTRIBUTES);
+
     // DIB -> PNG -> DIB through WIC, so paste can hand apps a CF_DIB.
     HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     assert(SUCCEEDED(hr));

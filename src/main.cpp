@@ -1576,7 +1576,12 @@ static void useClip(int i, bool copyOnly) {
     saveClipsSoon();
     bool copied = true;
     switch (entry.kind) {
-    case clip::Kind::Text: copyText(entry.text, true); break;
+    case clip::Kind::Text: {
+        std::wstring text;
+        if (!g_clips.loadText(entry, text)) copied = false;
+        else copyText(text, true);
+        break;
+    }
     case clip::Kind::Files: copied = copyFiles(entry.paths, true); break;
     case clip::Kind::Image: copied = copyImage(entry.hash); break;
     }
@@ -2929,15 +2934,21 @@ static std::wstring snippetUUID() {
     return buf;
 }
 
-static snippets::Context snippetContext(std::wstring& currentClipboard) {
+static snippets::Context snippetContext(std::wstring& currentClipboard, std::vector<std::wstring>& loaded) {
     snippets::Context ctx;
     if (auto clip = readClipboardText()) {
         currentClipboard = std::move(*clip);
         ctx.clipboardHistory.push_back(currentClipboard);
     }
-    for (auto& entry : g_clips.entries)
-        if (entry.kind == clip::Kind::Text && (ctx.clipboardHistory.empty() || ctx.clipboardHistory.back() != std::wstring_view(entry.text)))
-            ctx.clipboardHistory.push_back(entry.text);
+    for (auto& entry : g_clips.entries) {
+        if (entry.kind != clip::Kind::Text) continue;
+        std::wstring text;
+        if (!g_clips.loadText(entry, text)) continue;
+        if (ctx.clipboardHistory.empty() || ctx.clipboardHistory.back() != std::wstring_view(text)) {
+            loaded.push_back(std::move(text));
+            ctx.clipboardHistory.push_back(loaded.back());
+        }
+    }
     GetLocalTime(&ctx.now);
     ctx.makeUUID = &snippetUUID;
     return ctx;
@@ -2971,7 +2982,8 @@ static void snippetsDescribe(const Row& row, RowView& view) {
 static void snippetsActivate(const Row& row, bool alternate) {
     if (row.kind != Row::Kind::Snippet || row.index < 0 || row.index >= (int)g_snippets.size()) return;
     std::wstring currentClipboard;
-    auto ctx = snippetContext(currentClipboard);
+    std::vector<std::wstring> clipTexts;
+    auto ctx = snippetContext(currentClipboard, clipTexts);
     auto expanded = snippets::expand(g_snippets[row.index], ctx);
     if (alternate) {  // Ctrl+Enter copies the expanded text, like the clipboard screen
         copyText(expanded.text);
@@ -5481,7 +5493,7 @@ static void restoreBackup() {
     }
     applySettings();
     g_visits = ranking::load(g_rankingPath, now());
-    g_clips = clip::load(g_clipsPath);
+    g_clips = clip::load(g_clipsPath, g_clipsDir);
     g_clips.dir = g_clipsDir;
     g_clipsDirty = false;
     g_snippetsDirty = true;
@@ -5615,7 +5627,8 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (index >= 0 && index < (int)g_snippets.size() && IsWindow(target) &&
                 !foregroundBlocked(foreground, focus, threadId) && foreground == target) {
                 std::wstring currentClipboard;
-                auto ctx = snippetContext(currentClipboard);
+                std::vector<std::wstring> clipTexts;
+                auto ctx = snippetContext(currentClipboard, clipTexts);
                 auto expanded = snippets::expand(g_snippets[index], ctx);
                 int arrows =
                     expanded.cursorOffsetFromEnd ? (int)(std::min)(*expanded.cursorOffsetFromEnd, (size_t)200) : 0;
@@ -5957,7 +5970,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             applySettings();
             g_snippetsDirty = true;
             if (done->pull.clipsChanged) {
-                g_clips = clip::load(g_clipsPath);
+                g_clips = clip::load(g_clipsPath, g_clipsDir);
                 g_clips.dir = g_clipsDir;
                 g_clipsDirty = false;
             }
@@ -6245,7 +6258,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
         g_clipsPath = dir + L"\\clipboard.bin";
         g_clipsDir = dir + L"\\clips";
         CreateDirectoryW(g_clipsDir.c_str(), nullptr);
-        g_clips = clip::load(g_clipsPath);
+        g_clips = clip::load(g_clipsPath, g_clipsDir);
         g_clips.dir = g_clipsDir;
         g_snippetsPath = dir + L"\\snippets.ini";
         g_layoutsPath = dir + L"\\layouts.ini";
