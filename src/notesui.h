@@ -47,7 +47,8 @@ struct State {
     HWND findEdit = nullptr, findPrev = nullptr, findNext = nullptr, findClose = nullptr, findLabel = nullptr;
     HWND renameEdit = nullptr, renameOk = nullptr, renameCancel = nullptr;
     HMODULE richLib = nullptr;
-    HBRUSH bgBrush = nullptr, fieldBrush = nullptr;
+    HBRUSH bgBrush = nullptr, fieldBrush = nullptr, markerBrush = nullptr;
+    HPEN markerPen = nullptr, checkPen = nullptr;
     HFONT uiFont = nullptr;
     UINT dpi = 96;
     std::wstring id, source, styledSource;
@@ -220,11 +221,15 @@ inline void styleLine(int index) {
     case notes::LineKind::Type::Bullet:
     case notes::LineKind::Type::Ordered:
     case notes::LineKind::Type::Task:
-        // shortcut: RichEdit has no block decoration pass, so list markers stay visible in a dim colour;
-        // hide them and draw bullets/checkboxes if the editor grows its own paint pass.
         if (line.markerRange) {
             TextStyle ms = base;
-            ms.color = kSub;
+            if (line.kind.type == notes::LineKind::Type::Ordered) {
+                ms.color = kSub;
+            } else {
+                // Keep the Markdown marker in place for layout, but paint the decoration over it.
+                ms.color = kBg;
+                ms.back = kBg;
+            }
             runs.push_back({*line.markerRange, ms});
         }
         if (line.kind.type == notes::LineKind::Type::Task && line.kind.checked) {
@@ -330,6 +335,80 @@ inline void styleLines(const std::vector<char>& dirty) {
 
 inline std::vector<char> fullDirty() {
     return std::vector<char>(g ? g->md.lines.size() : 0, 1);
+}
+
+// ---- List decoration -----------------------------------------------------
+
+inline int charPosX(int index) {
+    LRESULT pos = SendMessageW(g->edit, EM_POSFROMCHAR, (WPARAM)index, 0);
+    return (short)LOWORD(pos);
+}
+
+inline int charPosY(int index) {
+    LRESULT pos = SendMessageW(g->edit, EM_POSFROMCHAR, (WPARAM)index, 0);
+    return (short)HIWORD(pos);
+}
+
+inline bool checkboxRect(const notes::Line& line, RECT& out) {
+    if (!g || !g->edit || !line.checkboxRange) return false;
+    int x = charPosX(line.checkboxRange->location);
+    int y = charPosY(line.range.location);
+    int box = S(13), lineH = S(20);
+    out = {x, y + (lineH - box) / 2, x + box, y + (lineH + box) / 2};
+    return true;
+}
+
+inline void paintDecorations(HWND h) {
+    if (!g || !g->edit || h != g->edit || g->styling || g->md.lines.empty()) return;
+    RECT rc{};
+    GetClientRect(h, &rc);
+    if (rc.right <= rc.left || rc.bottom <= rc.top) return;
+    POINTL top{0, 0}, bottom{rc.right - 1, rc.bottom - 1};
+    int firstChar = (int)SendMessageW(h, EM_CHARFROMPOS, 0, (LPARAM)&top);
+    int lastChar = (int)SendMessageW(h, EM_CHARFROMPOS, 0, (LPARAM)&bottom);
+    auto first = g->md.lineIndex(firstChar);
+    auto last = g->md.lineIndex(lastChar);
+    if (!first || !last) return;
+    HDC dc = GetDC(h);
+    if (!dc) return;
+    int saved = SaveDC(dc);
+    SetBkMode(dc, TRANSPARENT);
+    int lineH = S(20);
+    for (int i = *first; i <= *last && i < (int)g->md.lines.size(); ++i) {
+        const notes::Line& line = g->md.lines[(size_t)i];
+        if (line.kind.type == notes::LineKind::Type::Bullet) {
+            int y = charPosY(line.range.location);
+            int indent = line.range.location;
+            while (indent < line.contentRange.location && notes::isSpaceOrTab(g->source[(size_t)indent])) ++indent;
+            int x = charPosX(indent) + S(3);
+            int radius = (std::max)(2, S(2));
+            int cy = y + lineH / 2;
+            HBRUSH oldBrush = (HBRUSH)SelectObject(dc, g->markerBrush);
+            HPEN oldPen = (HPEN)SelectObject(dc, GetStockObject(NULL_PEN));
+            Ellipse(dc, x - radius, cy - radius, x + radius + 1, cy + radius + 1);
+            SelectObject(dc, oldPen);
+            SelectObject(dc, oldBrush);
+        } else if (line.kind.type == notes::LineKind::Type::Task) {
+            RECT box{};
+            if (!checkboxRect(line, box)) continue;
+            HBRUSH oldBrush = (HBRUSH)SelectObject(dc, line.kind.checked ? g->markerBrush : g->bgBrush);
+            HPEN oldPen = (HPEN)SelectObject(dc, g->markerPen);
+            RoundRect(dc, box.left, box.top, box.right, box.bottom, S(3), S(3));
+            if (line.kind.checked) {
+                SelectObject(dc, g->checkPen);
+                POINT points[3] = {
+                    {box.left + (box.right - box.left) / 4, box.top + (box.bottom - box.top) * 5 / 10},
+                    {box.left + (box.right - box.left) * 4 / 10, box.top + (box.bottom - box.top) * 7 / 10},
+                    {box.left + (box.right - box.left) * 3 / 4, box.top + (box.bottom - box.top) / 3},
+                };
+                Polyline(dc, points, 3);
+            }
+            SelectObject(dc, oldPen);
+            SelectObject(dc, oldBrush);
+        }
+    }
+    RestoreDC(dc, saved);
+    ReleaseDC(h, dc);
 }
 
 // The edited lines and one on each side, widened over later lines whose kind or depth changed.
@@ -825,6 +904,11 @@ inline LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
             }
         }
         return DefSubclassProc(h, m, w, l);
+    case WM_PAINT: {
+        LRESULT result = DefSubclassProc(h, m, w, l);
+        paintDecorations(h);
+        return result;
+    }
     case WM_PASTE:
         pastePlainText();
         return 0;
@@ -832,7 +916,14 @@ inline LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
         POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
         POINTL ptl{pt.x, pt.y};
         int index = (int)SendMessageW(h, EM_CHARFROMPOS, 0, (LPARAM)&ptl);
-        if (index >= 0) {
+        if (index >= 0 && g) {
+            auto lineIndex = g->md.lineIndex(index);
+            if (lineIndex && g->md.lines[(size_t)*lineIndex].kind.type == notes::LineKind::Type::Task) {
+                RECT box{};
+                if (checkboxRect(g->md.lines[(size_t)*lineIndex], box) && PtInRect(&box, pt) &&
+                    toggleTaskAt(g->md.lines[(size_t)*lineIndex].checkboxRange->location))
+                    return 0;
+            }
             if (toggleTaskAt(index)) return 0;
             if (openLinkAt(index)) return 0;
         }
@@ -1143,6 +1234,9 @@ inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (state->richLib) FreeLibrary(state->richLib);
         if (state->bgBrush) DeleteObject(state->bgBrush);
         if (state->fieldBrush) DeleteObject(state->fieldBrush);
+        if (state->markerBrush) DeleteObject(state->markerBrush);
+        if (state->markerPen) DeleteObject(state->markerPen);
+        if (state->checkPen) DeleteObject(state->checkPen);
         if (state->uiFont) DeleteObject(state->uiFont);
         delete state;
         return 0;
@@ -1163,6 +1257,9 @@ inline bool ensureWindow() {
     }
     state->bgBrush = CreateSolidBrush(kBg);
     state->fieldBrush = CreateSolidBrush(theme::kFieldBg);
+    state->markerBrush = CreateSolidBrush(kSub);
+    state->markerPen = CreatePen(PS_SOLID, 1, kSub);
+    state->checkPen = CreatePen(PS_SOLID, (std::max)(1, S(2)), kBg);
     HINSTANCE inst = GetModuleHandleW(nullptr);
     if (!g_classRegistered) {
         WNDCLASSEXW wc{sizeof wc};
