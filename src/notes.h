@@ -1070,6 +1070,23 @@ inline std::optional<Document> createNote(const std::wstring& dir, const std::ws
     return std::nullopt;
 }
 
+inline std::optional<std::wstring> renameNote(const std::wstring& dir, const std::wstring& oldId,
+                                              const std::wstring& rawTitle) {
+    if (!validNoteId(oldId)) return std::nullopt;
+    auto base = validatedTitle(rawTitle);
+    if (!base) return std::nullopt;
+    std::wstring oldPath = joinPath(dir, oldId);
+    if (GetFileAttributesW(oldPath.c_str()) == INVALID_FILE_ATTRIBUTES) return std::nullopt;
+    auto existing = list(dir);
+    std::vector<std::wstring> ids;
+    ids.reserve(existing.size());
+    for (auto& s : existing) ids.push_back(s.id);
+    std::wstring candidate = chooseUniqueName(*base, ids, oldId);
+    if (candidate == oldId) return oldId;
+    if (!MoveFileExW(oldPath.c_str(), joinPath(dir, candidate).c_str(), MOVEFILE_WRITE_THROUGH)) return std::nullopt;
+    return candidate;
+}
+
 inline bool trashNote(const std::wstring& dir, const std::wstring& id) {
     if (!validNoteId(id)) return false;
     std::wstring full = joinPath(dir, id);

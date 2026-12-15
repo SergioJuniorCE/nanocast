@@ -251,6 +251,50 @@ static void testStorage() {
     RemoveDirectoryW(root.c_str());
 }
 
+static void testRename() {
+    wchar_t temp[MAX_PATH];
+    GetTempPathW(MAX_PATH, temp);
+    std::wstring root = std::wstring(temp) + L"tinycast_notes_rename_" + std::to_wstring(GetCurrentProcessId());
+    std::wstring dir = root + L"\\notes";
+    for (const wchar_t* name : {L"Untitled.md", L"Other.md", L"New Name.md", L"Other 2.md", L"Case.md", L"case.md"})
+        DeleteFileW((dir + L"\\" + name).c_str());
+    RemoveDirectoryW(dir.c_str());
+    RemoveDirectoryW(root.c_str());
+    assert(ensureDirectory(dir));
+
+    auto first = createNote(dir, L"Untitled", L"body one");
+    auto other = createNote(dir, L"Other", L"body two");
+    auto cased = createNote(dir, L"Case", L"body case");
+    assert(first && other && cased);
+
+    auto renamed = renameNote(dir, first->id, L"New Name");
+    assert(renamed && *renamed == L"New Name.md");
+    assert(!readNote(dir, first->id));
+    auto moved = readNote(dir, *renamed);
+    assert(moved && *moved == L"body one");
+
+    auto collided = renameNote(dir, other->id, L"New Name");
+    assert(collided && *collided == L"New Name 2.md");
+    auto collidedText = readNote(dir, *collided);
+    assert(collidedText && *collidedText == L"body two");
+
+    assert(renameNote(dir, *renamed, L"   ") == std::nullopt);
+    assert(renameNote(dir, *renamed, L"a/b") == std::nullopt);
+    assert(renameNote(dir, L"missing.md", L"Fine") == std::nullopt);
+    assert(renameNote(dir, L"../x.md", L"Fine") == std::nullopt);
+    assert(readNote(dir, *renamed));
+
+    assert(renameNote(dir, *renamed, L"New Name.md") == *renamed);  // unchanged
+    assert(renameNote(dir, cased->id, L"case") == L"case.md");
+    auto casedText = readNote(dir, L"case.md");
+    assert(casedText && *casedText == L"body case");
+
+    for (const wchar_t* name : {L"New Name.md", L"New Name 2.md", L"case.md"})
+        DeleteFileW((dir + L"\\" + name).c_str());
+    RemoveDirectoryW(dir.c_str());
+    RemoveDirectoryW(root.c_str());
+}
+
 static void testSearch() {
     Summary alpha;
     alpha.id = L"Untitled.md";
@@ -474,6 +518,7 @@ int main() {
     testTitle();
     testNaming();
     testStorage();
+    testRename();
     testSearch();
     testFind();
     testReveal();

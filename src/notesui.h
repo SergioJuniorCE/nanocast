@@ -39,11 +39,13 @@ inline constexpr const wchar_t* kFmtLabels[kFmtCount] = {L"B", L"I", L"H", L"Lis
                                                          L"Code", L"Link"};
 inline constexpr int kFmtWidths[kFmtCount] = {28, 28, 28, 46, 74, 50, 44};
 inline constexpr int kFindEdit = 108, kFindPrev = 109, kFindNext = 110, kFindClose = 111, kFindLabel = 112;
+inline constexpr int kRenameEdit = 113, kRenameOk = 114, kRenameCancel = 115;
 
 struct State {
     HWND hwnd = nullptr, edit = nullptr;
     HWND fmt[kFmtCount]{};
     HWND findEdit = nullptr, findPrev = nullptr, findNext = nullptr, findClose = nullptr, findLabel = nullptr;
+    HWND renameEdit = nullptr, renameOk = nullptr, renameCancel = nullptr;
     HMODULE richLib = nullptr;
     HBRUSH bgBrush = nullptr, fieldBrush = nullptr;
     HFONT uiFont = nullptr;
@@ -54,7 +56,7 @@ struct State {
     std::wstring findQuery;
     std::vector<notes::Range> findMatches;
     int findIndex = -1;
-    bool findVisible = false;
+    bool findVisible = false, renameVisible = false;
     bool dirty = false, loading = false, styling = false, suppress = false, swallowChar = false;
 };
 
@@ -583,6 +585,7 @@ inline void runFormatCommand(int id) {
 // ---- Find bar ------------------------------------------------------------
 
 inline void layoutEdit();
+inline void cancelRename();
 
 inline std::wstring controlText(HWND control) {
     if (!control) return L"";
@@ -648,6 +651,7 @@ inline void stepFind(bool backward) {
 
 inline void openFind() {
     if (!g || !g->findEdit) return;
+    if (g->renameVisible) cancelRename();
     if (!g->findVisible) {
         g->findVisible = true;
         ShowWindow(g->findEdit, SW_SHOW);
@@ -679,6 +683,70 @@ inline void closeFind() {
     ShowWindow(g->findClose, SW_HIDE);
     SetFocus(g->edit);
     layoutEdit();
+}
+
+// ---- Rename bar ----------------------------------------------------------
+
+inline void confirmRename();
+inline void cancelRename();
+
+inline void openRename() {
+    if (!g || !g->renameEdit) return;
+    if (g->findVisible) closeFind();
+    if (!g->renameVisible) {
+        g->renameVisible = true;
+        ShowWindow(g->renameEdit, SW_SHOW);
+        ShowWindow(g->renameOk, SW_SHOW);
+        ShowWindow(g->renameCancel, SW_SHOW);
+        std::wstring title = g->id.size() > 3 ? g->id.substr(0, g->id.size() - 3) : g->id;
+        SetWindowTextW(g->renameEdit, title.c_str());
+        layoutEdit();
+    }
+    SetFocus(g->renameEdit);
+    SendMessageW(g->renameEdit, EM_SETSEL, 0, -1);
+}
+
+inline void cancelRename() {
+    if (!g || !g->renameVisible) return;
+    g->renameVisible = false;
+    ShowWindow(g->renameEdit, SW_HIDE);
+    ShowWindow(g->renameOk, SW_HIDE);
+    ShowWindow(g->renameCancel, SW_HIDE);
+    SetFocus(g->edit);
+    layoutEdit();
+}
+
+inline void confirmRename() {
+    if (!g || !g->renameVisible) return;
+    auto renamed = notes::renameNote(g_dir, g->id, controlText(g->renameEdit));
+    if (!renamed) {
+        MessageBoxW(g->hwnd, L"That title cannot be used, or the note could not be renamed.", L"Tinycast Notes",
+                    MB_ICONWARNING | MB_OK);
+        return;
+    }
+    if (*renamed != g->id) {
+        g->id = *renamed;
+        saveLastId(g->id);
+        updateTitle();
+    }
+    cancelRename();
+}
+
+inline LRESULT CALLBACK renameProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
+    if (!g) return DefSubclassProc(h, m, w, l);
+    if (m == WM_KEYDOWN) {
+        if (w == VK_RETURN) {
+            confirmRename();
+            return 0;
+        }
+        if (w == VK_ESCAPE) {
+            cancelRename();
+            return 0;
+        }
+    } else if (m == WM_CHAR) {
+        if (w == VK_RETURN || w == VK_ESCAPE) return 0;
+    }
+    return DefSubclassProc(h, m, w, l);
 }
 
 inline void pastePlainText() {
@@ -817,6 +885,9 @@ inline LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
             }
         } else if (ctrl && shift && !alt) {
             switch (vk) {
+            case 'R':
+                openRename();
+                return 0;
             case 'Z':
                 SendMessageW(h, EM_REDO, 0, 0);
                 syncFromEdit();
@@ -920,6 +991,17 @@ inline void layoutEdit() {
         fx += nextW + gap;
         if (g->findClose) MoveWindow(g->findClose, fx, findY, closeW, barH, TRUE);
         top = findY + barH + S(8);
+    } else if (g->renameVisible) {
+        int renameY = my + barH + gap;
+        int okW = S(44), cancelW = S(56);
+        int editW = (std::max)(S(60), w - okW - cancelW - gap * 2);
+        int rx = mx;
+        if (g->renameEdit) MoveWindow(g->renameEdit, rx, renameY, editW, barH, TRUE);
+        rx += editW + gap;
+        if (g->renameOk) MoveWindow(g->renameOk, rx, renameY, okW, barH, TRUE);
+        rx += okW + gap;
+        if (g->renameCancel) MoveWindow(g->renameCancel, rx, renameY, cancelW, barH, TRUE);
+        top = renameY + barH + S(8);
     }
     int h = (std::max)(0, (int)(rc.bottom - rc.top) - top - mb);
     MoveWindow(g->edit, mx, top, w, h, TRUE);
@@ -1016,6 +1098,14 @@ inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
             if (id == kFindClose) {
                 closeFind();
+                return 0;
+            }
+            if (id == kRenameOk) {
+                confirmRename();
+                return 0;
+            }
+            if (id == kRenameCancel) {
+                cancelRename();
                 return 0;
             }
             for (int fmtId : kFmtIds)
@@ -1145,9 +1235,18 @@ inline bool ensureWindow() {
                                       (HMENU)(INT_PTR)kFindNext, inst, nullptr);
     state->findClose = CreateWindowExW(0, L"BUTTON", L"x", WS_CHILD | BS_PUSHBUTTON, 0, 0, 10, 10, state->hwnd,
                                        (HMENU)(INT_PTR)kFindClose, inst, nullptr);
-    for (HWND control : {state->findEdit, state->findLabel, state->findPrev, state->findNext, state->findClose})
+    state->renameEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                        WS_CHILD | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0, 10, 10, state->hwnd,
+                                        (HMENU)(INT_PTR)kRenameEdit, inst, nullptr);
+    state->renameOk = CreateWindowExW(0, L"BUTTON", L"Rename", WS_CHILD | BS_PUSHBUTTON, 0, 0, 10, 10, state->hwnd,
+                                      (HMENU)(INT_PTR)kRenameOk, inst, nullptr);
+    state->renameCancel = CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | BS_PUSHBUTTON, 0, 0, 10, 10,
+                                          state->hwnd, (HMENU)(INT_PTR)kRenameCancel, inst, nullptr);
+    for (HWND control : {state->findEdit, state->findLabel, state->findPrev, state->findNext, state->findClose,
+                         state->renameEdit, state->renameOk, state->renameCancel})
         if (control && state->uiFont) SendMessageW(control, WM_SETFONT, (WPARAM)state->uiFont, FALSE);
     if (state->findEdit) SetWindowSubclass(state->findEdit, findProc, 2, 0);
+    if (state->renameEdit) SetWindowSubclass(state->renameEdit, renameProc, 3, 0);
     SetWindowSubclass(state->edit, editProc, 1, 0);
     SendMessageW(state->edit, EM_SETBKGNDCOLOR, 0, (LPARAM)kBg);
     SendMessageW(state->edit, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(0, 0));
