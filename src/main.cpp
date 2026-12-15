@@ -368,7 +368,12 @@ constexpr UINT_PTR kSaveTimer = 1, kRetryTimer = 2, kFilesTimer = 3, kClipRestor
 static int g_sel, g_scroll;
 static UINT g_dpi;
 static HFONT g_barFont, g_rowFont;
-static HBRUSH g_bgBrush;
+static HBRUSH g_bgBrush, g_selBrush;
+static HPEN g_selPen;
+static HDC g_backDc, g_iconDc;
+static HBITMAP g_backBmp;
+static HGDIOBJ g_backOld;
+static int g_backW, g_backH, g_editHeight, g_winWidth, g_winHeight;
 struct IconRequest {
     std::wstring key, parsingName;
     int size = 0;
@@ -429,9 +434,11 @@ struct QuicklinkItem {
 };
 static std::vector<QuicklinkItem> g_quicklinks;  // [Quicklinks]
 static std::vector<customcommands::Entry> g_custom;  // [Commands] and %APPDATA%\Tinycast\scripts
+static std::vector<match::SearchText> g_customText;
 static std::wstring g_rankingPath, g_settingsPath, g_query, g_scriptsDir, g_layoutsPath, g_dataDir;  // g_query: the current query, folded
 static std::wstring g_pendingLink;  // an app deeplink waiting for the first app index
 static std::vector<extensions::Command> g_extCommands;
+static std::vector<match::SearchText> g_extCommandText;
 static extensions::Session g_ext;
 static std::wstring g_extensionsDir, g_extensionDataDir;
 static std::wstring g_updateCheckPath, g_updateDir, g_updateNotified;
@@ -595,17 +602,32 @@ static void clearIcons() {
     clearFileIcons();
 }
 
+// Releases offscreen paint buffers when hidden so idle private memory stays flat.
+static void releaseBackBuffer() {
+    if (g_backDc) {
+        if (g_backOld) SelectObject(g_backDc, g_backOld);
+        if (g_backBmp) DeleteObject(g_backBmp);
+        DeleteDC(g_backDc);
+        g_backDc = nullptr;
+        g_backBmp = nullptr;
+        g_backOld = nullptr;
+        g_backW = g_backH = 0;
+    }
+    if (g_iconDc) {
+        DeleteDC(g_iconDc);
+        g_iconDc = nullptr;
+    }
+}
+
 static void layout() {
     int rows = listview::visibleCount((int)g_rows.size(), kMaxRows);
+    int width = S(kWidth);
     int height = S(kBar) + (rows ? S(kPad) * 2 + rows * S(kRow) : 0);
-    SetWindowPos(g_wnd, nullptr, 0, 0, S(kWidth), height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
-    HDC dc = GetDC(g_edit);
-    HGDIOBJ old = SelectObject(dc, g_barFont);
-    TEXTMETRICW tm;
-    GetTextMetricsW(dc, &tm);
-    SelectObject(dc, old);
-    ReleaseDC(g_edit, dc);
-    MoveWindow(g_edit, S(20), (S(kBar) - tm.tmHeight) / 2, S(kWidth) - S(40), tm.tmHeight, TRUE);
+    if (width != g_winWidth || height != g_winHeight) {
+        g_winWidth = width;
+        g_winHeight = height;
+        SetWindowPos(g_wnd, nullptr, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
     InvalidateRect(g_wnd, nullptr, FALSE);
 }
 
@@ -620,6 +642,16 @@ static void applyDpi(UINT dpi) {
     g_barFont = font(20);
     g_rowFont = font(15);
     SendMessageW(g_edit, WM_SETFONT, (WPARAM)g_barFont, FALSE);
+    HDC dc = GetDC(g_edit);
+    HGDIOBJ old = SelectObject(dc, g_barFont);
+    TEXTMETRICW tm{};
+    GetTextMetricsW(dc, &tm);
+    SelectObject(dc, old);
+    ReleaseDC(g_edit, dc);
+    g_editHeight = tm.tmHeight;
+    MoveWindow(g_edit, S(20), (S(kBar) - g_editHeight) / 2, S(kWidth) - S(40), g_editHeight, TRUE);
+    g_winWidth = g_winHeight = 0;
+    releaseBackBuffer();
     clearIcons();
     layout();
 }
@@ -684,6 +716,7 @@ static void hide() {
     unloadDictionary();
     clearMcp();
     ShowWindow(g_wnd, SW_HIDE);
+    releaseBackBuffer();
     clearWindowSnapshot();  // the snapshot lives only while the palette shows
     std::vector<layouts::Entry>().swap(g_layoutDraft.entries);
     clearMenuSnapshot();
@@ -1397,17 +1430,25 @@ static void appsCompute(const std::wstring& trimmed, const match::SearchText& qu
         }
     }
     double t = now();
-    std::vector<std::pair<ranking::Candidate, Row>> scored;
+    const int qLength = (int)query.units.size();
+    const int qLetters = match::countLetters(query.units);
+    struct ScoredRow {
+        ranking::Candidate cand;
+        Row row;
+        int order;
+    };
+    std::vector<ScoredRow> scored;
+    int nextOrder = 0;
     auto consider = [&](const std::wstring& name, const std::wstring& id, const match::SearchText& text, Row row) {
-        int length = (int)query.units.size();
-        auto o = match::match(query, text);
+        auto o = match::matchView(query.units, qLetters, text.units, text.humps.data(), text.humps.size());
         auto found = aliases.find(&id);
         const match::SearchText* alias = found == aliases.end() ? nullptr : &found->second;
         auto hit = alias ? ranking::aliasHit(alias->units, query.units) : ranking::AliasHit::None;
         // An alias that is neither an exact nor a prefix hit still counts as one more title, as upstream's alternates do.
         std::optional<match::Outcome> alt;
-        if (alias && hit == ranking::AliasHit::None) alt = match::match(query, *alias);
-        bool titleHit = o && match::accepts(*o, length), altHit = alt && match::accepts(*alt, length);
+        if (alias && hit == ranking::AliasHit::None)
+            alt = match::matchView(query.units, qLetters, alias->units, alias->humps.data(), alias->humps.size());
+        bool titleHit = o && match::accepts(*o, qLength), altHit = alt && match::accepts(*alt, qLength);
         if (hit == ranking::AliasHit::None && !titleHit && !altHit) return;
         long long title = (std::max)(o ? o->value() : LLONG_MIN, alt ? alt->value() : LLONG_MIN);
         bool titleExact = (o && o->exact) || (alt && alt->exact);
@@ -1417,7 +1458,7 @@ static void appsCompute(const std::wstring& trimmed, const match::SearchText& qu
             c.frecency = ranking::frecency(v->second.anchor, t);
             c.term = ranking::termHit(ranking::recentTerms(v->second, t), query.units);
         }
-        scored.push_back({c, row});
+        scored.push_back({c, row, nextOrder++});
     };
     for (int i = 0; i < (int)g_apps.size(); ++i)
         consider(g_apps[i].name, g_apps[i].id, g_apps[i].text, {Row::Kind::App, i});
@@ -1428,16 +1469,23 @@ static void appsCompute(const std::wstring& trimmed, const match::SearchText& qu
     }
     for (int i = 0; i < (int)g_extCommands.size(); ++i) {
         const auto& command = g_extCommands[(size_t)i];
-        consider(command.name, command.id, match::text(command.name), {Row::Kind::ExtensionCommand, i});
+        consider(command.name, command.id, g_extCommandText[(size_t)i], {Row::Kind::ExtensionCommand, i});
     }
     for (int i = 0; i < (int)g_quicklinks.size(); ++i)
         consider(g_quicklinks[i].name, g_quicklinks[i].id, g_quicklinks[i].text, {Row::Kind::Quicklink, i});
     for (int i = 0; i < (int)g_custom.size(); ++i)
-        consider(g_custom[i].name, g_custom[i].id, match::text(g_custom[i].name), {Row::Kind::Custom, i});
+        consider(g_custom[i].name, g_custom[i].id, g_customText[(size_t)i], {Row::Kind::Custom, i});
     size_t length = query.units.size();
-    std::stable_sort(scored.begin(), scored.end(),
-                     [&](auto& a, auto& b) { return ranking::compare(a.first, b.first, length) < 0; });
-    for (int i = 0; i < (int)scored.size() && i < kMaxAppRows; ++i) out.push_back(scored[i].second);
+    auto less = [&](const ScoredRow& a, const ScoredRow& b) {
+        int c = ranking::compare(a.cand, b.cand, length);
+        return c != 0 ? c < 0 : a.order < b.order;
+    };
+    // Only the first kMaxAppRows rows are shown; partial_sort with original order matches stable_sort identically.
+    if (scored.size() > (size_t)kMaxAppRows)
+        std::partial_sort(scored.begin(), scored.begin() + kMaxAppRows, scored.end(), less);
+    else
+        std::sort(scored.begin(), scored.end(), less);
+    for (int i = 0; i < (int)scored.size() && i < kMaxAppRows; ++i) out.push_back(scored[i].row);
     if (g_aiOn && !trimmed.empty()) out.push_back({Row::Kind::QuickAI, -1, trimmed});
 }
 
@@ -2754,66 +2802,66 @@ static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
 static void paint(HDC dc, const RECT& rc) {
     FillRect(dc, &rc, g_bgBrush);
     if (g_rows.empty()) return;
-    HPEN line = CreatePen(PS_SOLID, 1, kSel);
-    HGDIOBJ oldPen = SelectObject(dc, line);
+    HGDIOBJ oldPen = SelectObject(dc, g_selPen);
     MoveToEx(dc, 0, S(kBar), nullptr);
     LineTo(dc, rc.right, S(kBar));
-    HBRUSH sel = CreateSolidBrush(kSel);
-    HPEN selPen = CreatePen(PS_SOLID, 1, kSel);
-    SelectObject(dc, g_rowFont);
+    HGDIOBJ oldBrush = SelectObject(dc, g_selBrush);
+    HGDIOBJ oldFont = SelectObject(dc, g_rowFont);
     SetBkMode(dc, TRANSPARENT);
-    HDC iconDc = CreateCompatibleDC(dc);
+    if (!g_iconDc) g_iconDc = CreateCompatibleDC(dc);
     RowView view;
     int visible = listview::visibleCount((int)g_rows.size(), kMaxRows);
     for (int i = 0; i < visible && g_scroll + i < (int)g_rows.size(); ++i) {
         int row = g_scroll + i;
         int top = S(kBar) + S(kPad) + i * S(kRow);
-        if (row == g_sel) {
-            SelectObject(dc, sel);
-            SelectObject(dc, selPen);
-            RoundRect(dc, S(kPad), top, rc.right - S(kPad), top + S(kRow), S(10), S(10));
-        }
+        if (row == g_sel) RoundRect(dc, S(kPad), top, rc.right - S(kPad), top + S(kRow), S(10), S(10));
         view.sub.clear();
         g_screens.back()->describe(g_rows[row], view);
         // The detail takes the width it needs, up to half the row, so the title keeps the rest.
-        RECT measure{0, 0, 0, 0};
-        DrawTextW(dc, view.detail.c_str(), -1, &measure, DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX);
-        int detailLeft = (std::max)(rc.right - S(20) - (int)measure.right, rc.right / 2);
+        int detailLeft = rc.right - S(20);
+        if (!view.detail.empty()) {
+            RECT measure{0, 0, 0, 0};
+            DrawTextW(dc, view.detail.c_str(), (int)view.detail.size(), &measure, DT_SINGLELINE | DT_CALCRECT | DT_NOPREFIX);
+            detailLeft = (std::max)(rc.right - S(20) - (int)measure.right, rc.right / 2);
+        }
         RECT name{S(56), top, detailLeft - S(12), top + S(kRow)}, kind{detailLeft, top, rc.right - S(20), top + S(kRow)};
         if (view.lead) {
             SetTextColor(dc, kSub);
             RECT equals{S(20), top, S(56), top + S(kRow)};
             DrawTextW(dc, view.lead, -1, &equals, DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-        } else if (view.icon) {
+        } else if (view.icon && g_iconDc) {
             BITMAP bm;
             GetObjectW(view.icon, sizeof bm, &bm);
-            HGDIOBJ old = SelectObject(iconDc, view.icon);
+            HGDIOBJ old = SelectObject(g_iconDc, view.icon);
             BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-            AlphaBlend(dc, S(20), top + (S(kRow) - S(kIcon)) / 2, S(kIcon), S(kIcon), iconDc, 0, 0, bm.bmWidth,
+            AlphaBlend(dc, S(20), top + (S(kRow) - S(kIcon)) / 2, S(kIcon), S(kIcon), g_iconDc, 0, 0, bm.bmWidth,
                        bm.bmHeight, blend);
-            SelectObject(iconDc, old);
+            SelectObject(g_iconDc, old);
         }
         SetTextColor(dc, kText);
         if (view.sub.empty()) {
-            DrawTextW(dc, view.title.c_str(), -1, &name, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            DrawTextW(dc, view.title.c_str(), (int)view.title.size(), &name,
+                      DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
         } else {
             RECT titleRect{name.left, top + S(2), name.right, top + S(kRow) / 2 + S(2)};
             RECT subRect{name.left, top + S(kRow) / 2 - S(2), name.right, top + S(kRow)};
-            DrawTextW(dc, view.title.c_str(), -1, &titleRect, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            DrawTextW(dc, view.title.c_str(), (int)view.title.size(), &titleRect,
+                      DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
             SetTextColor(dc, kSub);
-            DrawTextW(dc, view.sub.c_str(), -1, &subRect, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+            DrawTextW(dc, view.sub.c_str(), (int)view.sub.size(), &subRect,
+                      DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
             SetTextColor(dc, kText);
         }
-        SetTextColor(dc, kSub);
-        DrawTextW(dc, view.detail.c_str(), -1, &kind,
-                  DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX |
-                      (view.detail.find(L'\\') != std::wstring::npos ? DT_PATH_ELLIPSIS : DT_END_ELLIPSIS));
+        if (!view.detail.empty()) {
+            SetTextColor(dc, kSub);
+            DrawTextW(dc, view.detail.c_str(), (int)view.detail.size(), &kind,
+                      DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX |
+                          (view.detail.find(L'\\') != std::wstring::npos ? DT_PATH_ELLIPSIS : DT_END_ELLIPSIS));
+        }
     }
-    DeleteDC(iconDc);
+    SelectObject(dc, oldFont);
+    SelectObject(dc, oldBrush);
     SelectObject(dc, oldPen);
-    DeleteObject(line);
-    DeleteObject(selPen);
-    DeleteObject(sel);
 }
 
 // The registry is the only record, so Settings > Apps > Startup and this menu always agree.
@@ -3327,6 +3375,9 @@ static void applySettings() {
     g_layouts = layouts::load(g_layoutsPath);
     g_custom = customcommands::parseSection(settingSection(L"Commands"));
     if (!g_scriptsDir.empty()) customcommands::appendScripts(g_custom, g_scriptsDir);
+    g_customText.clear();
+    g_customText.reserve(g_custom.size());
+    for (const auto& c : g_custom) g_customText.push_back(match::text(c.name));
     g_cameraOn = camera::enabledFromSection(settingSection(L"Camera"));
     g_clipsOn = _wcsicmp(setting(L"clipboardHistory").c_str(), L"off") != 0;  // on unless switched off
     if (g_clipsOn != listening)
@@ -3354,6 +3405,9 @@ static void applySettings() {
                             _wcsicmp(extensionsSwitch, L"true") == 0;
         if (extensionsOn) g_extCommands = extensions::scanExtensions(g_extensionsDir);
     }
+    g_extCommandText.clear();
+    g_extCommandText.reserve(g_extCommands.size());
+    for (const auto& c : g_extCommands) g_extCommandText.push_back(match::text(c.name));
 
     UnregisterHotKey(g_wnd, kLauncherHotkey);
     UnregisterHotKey(g_wnd, kClipboardHotkey);
@@ -4033,14 +4087,29 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         HDC dc = BeginPaint(h, &ps);
         RECT rc;
         GetClientRect(h, &rc);
-        HDC mem = CreateCompatibleDC(dc);
-        HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
-        HGDIOBJ old = SelectObject(mem, bmp);
-        paint(mem, rc);
-        BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, old);
-        DeleteObject(bmp);
-        DeleteDC(mem);
+        if (rc.right > 0 && rc.bottom > 0) {
+            if (!g_backDc) g_backDc = CreateCompatibleDC(dc);
+            if (g_backDc && (!g_backBmp || rc.right != g_backW || rc.bottom != g_backH)) {
+                if (g_backBmp) {
+                    if (g_backOld) SelectObject(g_backDc, g_backOld);
+                    DeleteObject(g_backBmp);
+                    g_backBmp = nullptr;
+                    g_backOld = nullptr;
+                }
+                g_backBmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+                if (g_backBmp) {
+                    g_backOld = SelectObject(g_backDc, g_backBmp);
+                    g_backW = rc.right;
+                    g_backH = rc.bottom;
+                }
+            }
+            if (g_backDc && g_backBmp) {
+                paint(g_backDc, rc);
+                BitBlt(dc, 0, 0, rc.right, rc.bottom, g_backDc, 0, 0, SRCCOPY);
+            } else {
+                paint(dc, rc);
+            }
+        }
         EndPaint(h, &ps);
         return 0;
     }
@@ -4064,6 +4133,10 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         notesui::flush();
         clearMcp();
         clearIcons();
+        releaseBackBuffer();
+        if (g_selBrush) DeleteObject(g_selBrush);
+        if (g_selPen) DeleteObject(g_selPen);
+        if (g_bgBrush) DeleteObject(g_bgBrush);
         trayIcon(NIM_DELETE);
         PostQuitMessage(0);
         return 0;
@@ -4244,6 +4317,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     }
 
     g_bgBrush = CreateSolidBrush(kBg);
+    g_selBrush = CreateSolidBrush(kSel);
+    g_selPen = CreatePen(PS_SOLID, 1, kSel);
     WNDCLASSW wc{};
     wc.lpfnWndProc = wndProc;
     wc.hInstance = inst;
