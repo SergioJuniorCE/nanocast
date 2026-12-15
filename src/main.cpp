@@ -350,6 +350,7 @@ static HHOOK g_snippetKeyHook, g_snippetMouseHook;
 static HWND g_snippetTarget, g_snippetLastForeground, g_snippetLastFocus;
 static int g_snippetPending = -1;
 static size_t g_snippetPendingDelete = 0;
+static bool g_uiaTouched;
 static std::optional<std::wstring> g_clipRestoreText;
 static DWORD g_clipRestoreSeq;
 static bool g_clipRestorePending;
@@ -3364,6 +3365,31 @@ static bool processElevated(DWORD pid) {
 }
 
 // Never record keys in Tinycast itself, an elevated app, or a password field.
+// UI Automation's IsPassword covers browser and XAML password fields that the Win32 edit check misses.
+// shortcut: only asked when a keyword matches; create the object per check and release it, and CoFreeUnusedLibraries
+// when keyword expansion is turned off, so UIA is never held while snippets are off.
+static bool uiaPassword() {
+    IUIAutomation* uia = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&uia))) || !uia)
+        return false;
+    g_uiaTouched = true;
+    IUIAutomation2* timed = nullptr;
+    if (SUCCEEDED(uia->QueryInterface(IID_PPV_ARGS(&timed))) && timed) {
+        timed->put_ConnectionTimeout(200);
+        timed->put_TransactionTimeout(200);
+        timed->Release();
+    }
+    bool password = false;
+    IUIAutomationElement* element = nullptr;
+    if (SUCCEEDED(uia->GetFocusedElement(&element)) && element) {
+        BOOL value = FALSE;
+        if (SUCCEEDED(element->get_CurrentIsPassword(&value))) password = value != FALSE;
+        element->Release();
+    }
+    uia->Release();
+    return password;
+}
+
 static bool foregroundBlocked(HWND& foreground, HWND& focus, DWORD& threadId) {
     foreground = GetForegroundWindow();
     focus = nullptr;
@@ -3439,7 +3465,7 @@ static LRESULT CALLBACK snippetKeyProc(int code, WPARAM w, LPARAM l) {
                         g_snippetKeywords.process(snippets::KeywordMatcher::resetInput(), now());  // dead key
                     }
                 }
-                if (match && g_wnd) {
+                if (match && g_wnd && !uiaPassword()) {
                     g_snippetPending = match->snippet;
                     g_snippetPendingDelete = match->deletionCount;
                     g_snippetTarget = foreground;
@@ -3482,6 +3508,10 @@ static void applySnippetKeywords(bool enabled) {
         g_snippetKeyHook = g_snippetMouseHook = nullptr;
         g_snippetKeywords.reset();
         g_snippetLastForeground = g_snippetLastFocus = nullptr;
+        if (g_uiaTouched) {
+            CoFreeUnusedLibraries();
+            g_uiaTouched = false;
+        }
     }
 }
 
