@@ -6,7 +6,7 @@ Goal: everything a Raycast user reaches for daily, at a fraction of Raycast's me
 
 ## Rules every feature follows
 
-1. **Memory budget.** Idle with every Phase 1 feature on: **at most 8 MB private** (today, with all of Phase 1: about 5.2 MB).
+1. **Memory budget.** Idle with every Phase 1 feature on: **at most 8 MB private** (cold idle with all of Phase 1: about 4.9 MB; after shell icon extraction warms, hidden idle is about 9.5–9.9 MB, so moving icon extraction off-process is open work).
    Measure before and after every feature and put the numbers in its commit.
 2. **Nothing heavy stays resident.** A feature that needs more than about 1 MB loads when it is used and
    frees that memory when its screen closes. Runtimes (JavaScript, AI clients, speech models) run in a
@@ -63,7 +63,7 @@ column is the size of the Swift feature folder, as a rough guide to the work.
 | Window sizes and script output | `[WindowSizes]` presets as commands; `!` custom commands show their output in the palette |
 | Settings window | Sidebar with General, Hotkeys, Features, AI, Advanced; toggles, keycap hotkey fields; aliases and quicklinks editors; API key prompt |
 | Design | Raycast-like palette with an acrylic backdrop (`[Appearance] blur`): section headers, rounded selection, footer with actions, icons for every row, Favorites/Recent/Suggestions home, Raycast-style Ctrl+K popover (icons, groups, keycaps, search), empty and loading states, calculator answer card, hotkey keycaps on rows, Tab to Quick AI; secondary windows share `ui.h` controls |
-| Performance | Icons load off the UI thread; per-keystroke date, unit, notes, clipboard and emoji search made 3–4000x faster ; caches, buffers and COM DLLs released on hide |
+| Performance | Icons load off the UI thread; per-keystroke date, unit, notes, clipboard and emoji search made 3–4000x faster ; caches, buffers and COM DLLs released on hide. `tools/memory-soak.ps1` (shows on screen) cycles the palette 25 times: no per-cycle leak (cold hidden idle 4.9 MB private, warm hidden idles 9.5–9.9 MB, open ~9.5–10.1 MB, peak 10.1 MB, +0.38 MB drift, flat GDI/USER handles, clipboard blobs and helper count). Warm hidden idle is the ~4.5 MB of shell icon DLLs loading in-process |
 | Installer and releases | Per-user WiX MSI, winget manifests (`SergioJuniorCE.Tinycast`), `v*` tag releases with zip + MSI + SHA-256, daily `nightly` prerelease |
 
 ## Phase 1: daily-driver parity
@@ -101,4 +101,4 @@ Done (see above), each off by default. Left over:
 1. Try everything on a real desktop: paste targets, keyword expansion, Ctrl+K menus, notes, menu search, calendar, backup, AI with a real key and MCP tools, dictation, camera, sync between two PCs, the MSI install/upgrade/uninstall.
 2. [v0.1.1](https://github.com/SergioJuniorCE/tinycast-win/releases/tag/v0.1.1) is out (zip + MSI). `installer/winget/` is updated to v0.1.1 and passes `winget validate`; next is sending the first winget submission, then adding a code-signing certificate through the optional `SIGN_PFX_BASE64` / `SIGN_PFX_PASSWORD` secrets in `release.yml` (SmartScreen warns on unsigned downloads).
 3. Try popular Raycast store extensions against the new API (fetch, timers, Detail, Form, navigation, Grid).
-5. Re-measure a real session after the memory fixes (icons, WIC DLLs, heap and buffers freed on hide). Long clipboard text now lives in encrypted blobs (256-char preview in memory).
+5. Move shell icon extraction out of the launcher process so hidden idle after icons are used returns under the 8 MB private budget (today it stays at ~9.5–9.9 MB because shell/XAML DLLs load in-process).
