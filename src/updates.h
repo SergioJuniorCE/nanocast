@@ -475,6 +475,48 @@ inline bool isMsiInstall(const std::wstring& exePath, const std::wstring& localA
     return normalize(exePath).starts_with(root);
 }
 
+constexpr const wchar_t* kUpdateReadyTitle = L"Tinycast update ready";
+constexpr const wchar_t* kMsiFileName = L"download.msi";
+constexpr const wchar_t* kPendingMsiFileName = L"pending-msi.txt";
+
+// Balloon wording for hands-off updates staged by an automatic check.
+inline std::wstring autoMsiBalloonText(const std::wstring& version) {
+    return L"Version " + version + L" is ready and will install when Tinycast quits.";
+}
+
+inline std::wstring autoPortableBalloonText(const std::wstring& version) {
+    return L"Version " + version +
+           L" is installed. The new version starts the next time you open Tinycast, or restart now.";
+}
+
+// Marker for an MSI staged by an automatic update: install it only when the marker is newer than the
+// running exe and the file is still there, so a finished or stale install never loops.
+inline std::optional<Version> pendingMsiVersion(const std::wstring& markerText, const std::wstring& runningVersionText,
+                                                bool msiExists) {
+    if (!msiExists) return std::nullopt;
+    auto marked = parseVersion(markerText);
+    auto running = parseVersion(runningVersionText);
+    if (!marked || !running || !(*running < *marked)) return std::nullopt;
+    return *marked;
+}
+
+// True when the release needs no second download because a newer (or equal) version is already staged.
+// A portable exe that was swapped once must not be swapped again from the same running process.
+inline bool releaseAlreadyStaged(const std::wstring& stagedVersionText, bool msi, const Release& release) {
+    if (stagedVersionText.empty()) return false;
+    if (!msi) return true;
+    auto staged = parseVersion(stagedVersionText);
+    return staged && !(*staged < release.version);
+}
+
+inline std::wstring stagedMsiPath(const std::wstring& updateDir) {
+    return updateDir.empty() ? L"" : updateDir + L"\\" + kMsiFileName;
+}
+
+inline std::wstring pendingMsiMarkerPath(const std::wstring& updateDir) {
+    return updateDir.empty() ? L"" : updateDir + L"\\" + kPendingMsiFileName;
+}
+
 // Win32 side: WinHTTP, BCrypt SHA-256, Shell extraction and the exe swap. Runs on worker threads.
 
 constexpr const wchar_t* kGitHubHeaders =
@@ -691,6 +733,36 @@ inline void removeOldExe(const std::wstring& exePath) {
     if (!exePath.empty()) DeleteFileW((exePath + L".old").c_str());
 }
 
+inline bool fileExists(const std::wstring& path) {
+    if (path.empty()) return false;
+    DWORD attrs = GetFileAttributesW(path.c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+inline std::wstring readMarker(const std::wstring& path) {
+    if (path.empty()) return L"";
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return L"";
+    char buf[64] = {};
+    DWORD got = 0;
+    bool ok = ReadFile(f, buf, (DWORD)sizeof buf - 1, &got, nullptr);
+    CloseHandle(f);
+    return ok ? widen(std::string(buf, got)) : L"";
+}
+
+inline bool writeMarker(const std::wstring& path, const std::wstring& text) {
+    if (path.empty()) return false;
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    std::string bytes;
+    for (wchar_t c : text) bytes += c < 0x80 ? (char)c : '?';
+    DWORD written = 0;
+    bool ok = WriteFile(f, bytes.data(), (DWORD)bytes.size(), &written, nullptr) && written == bytes.size();
+    CloseHandle(f);
+    return ok;
+}
+
 // Copies the zip's contents with the Shell's own zip folder. CopyHere can return before the files land,
 // so wait for tinycast.exe to appear and stop growing.
 inline bool extractZip(const std::wstring& zipPath, const std::wstring& destDir) {
@@ -859,7 +931,7 @@ inline bool prepareMsiUpdate(const Release& release, const std::wstring& updateD
         error = L"Could not create the update folder.";
         return false;
     }
-    msiPath = updateDir + L"\\download.msi";
+    msiPath = stagedMsiPath(updateDir);
     return downloadVerified(release, msiPath, error);
 }
 
