@@ -159,6 +159,18 @@ docs/         README screenshots
 ROADMAP.md    feature parity matrix, rules and what remains
 ```
 
+### Headless UI renders
+
+`nanocast.exe` can paint the palette offscreen into a PNG and dump its layout as JSON, with no window, tray icon, or hotkeys — it skips the single-instance mutex, so it works while NanoCast is already running:
+
+```cmd
+nanocast.exe --list-scenes
+nanocast.exe --scene apps --snap palette.png --tree palette.json --settle
+nanocast.exe --query "10 km to miles" --snap calc.png --scale 1.5
+```
+
+Scenes: `home`, `apps`, `calculator`, `fallback`, `actions` (Ctrl+K popover). Flags: `--snap`, `--tree`, `--scene`, `--query`, `--actions`, `--select`, `--dpi`/`--scale`, `--settle`. Renders use the solid palette background (the acrylic blur is a desktop compositing effect), and `--actions` paints the popover offscreen. `--script` input replay is not implemented yet.
+
 ## Credits and license
 
 NanoCast for Windows is an independent fork, **not affiliated with or endorsed by the Tinycast project**. It is licensed under **AGPL-3.0**, the same license as [Tinycast](https://github.com/abue-ammar/tinycast), because features and logic are ported from it.
