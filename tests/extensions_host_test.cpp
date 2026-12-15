@@ -123,6 +123,7 @@ static std::wstring testSupportDir() {
     std::wstring dir = std::wstring(temp, n) + L"tinycast-ext-test-" + std::to_wstring(GetCurrentProcessId());
     DeleteFileW((dir + L"\\storage.json").c_str());
     DeleteFileW((dir + L"\\preferences.json").c_str());
+    DeleteFileW((dir + L"\\cache.json").c_str());
     RemoveDirectoryW(dir.c_str());
     return dir;
 }
@@ -182,10 +183,11 @@ public:
     }
 
     std::string seen;
+    int limit = 4;
 
 private:
     void serve() {
-        for (int index = 0; index < 4 && !stop; ++index) {
+        for (int index = 0; index < limit && !stop; ++index) {
             SOCKET client = accept(listenSocket, nullptr, nullptr);
             if (client == INVALID_SOCKET) return;
             std::string request;
@@ -594,6 +596,236 @@ int main() {
         assert(view.rows.size() == 2);
         assert(view.rows[0].iconPath == L"tests\\fixtures\\raycast-api\\assets\\icon.png" && view.rows[0].iconText.empty());
         assert(view.rows[1].iconPath.empty() && view.rows[1].iconText == L"G");
+        child.close();
+        RemoveDirectoryW(support.c_str());
+    }
+
+    // Node/Web APIs used by real store bundles: URL, Buffer, crypto, fs/path, events, text codecs.
+    {
+        std::wstring support = testSupportDir();
+        Child child;
+        assert(child.start(commandForExt(L"tests\\fixtures\\raycast-api", L"compat", support)));
+        Event event;
+        child.readEvent(event);
+        assert(event.type == Event::Type::Render);
+        RenderView view = mapTree(event.tree, L"tests\\fixtures\\raycast-api");
+        assert(view.valid && view.rows.size() == 13);
+        assert(view.rows[0].title == L"url:https:|example.test:8080|/b|?x=1|#h");
+        assert(view.rows[1].title == L"urlparams:a=b+c&n=1&n=2|1|1,2|true");
+        assert(view.rows[2].title == L"buffer:aGk=|hi|YQBiAA==|abc|true");
+        assert(view.rows[3].title == L"cryptorand:true|true|true|5");
+        assert(view.rows[4].title == L"sha1:a9993e364706816aba3e25717850c26c9cd0d89d|a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert(view.rows[5].title == L"text:h\u00e9llo \U0001f600|11");
+        assert(view.rows[6].title == L"clone:2|3|true|1970-01-01T00:00:00.000Z");
+        assert(view.rows[7].title == L"path:C:\\ext\\assets\\test.txt|c|.txt");
+        assert(view.rows[8].title == L"fs:compat-asset");
+        assert(view.rows[9].title == L"outside:ENOENT");
+        assert(view.rows[10].title == L"events:function|ab");
+        assert(view.rows[11].title == L"promisify:function");
+        assert(view.rows[12].title == L"os:Windows_NT|win32");
+        child.close();
+        RemoveDirectoryW(support.c_str());
+    }
+
+    // React compatibility: jsx-runtime, stable setters, context, external stores, refs/memo/classes,
+    // error boundaries and Cache.
+    {
+        std::wstring support = testSupportDir();
+        Child child;
+        assert(child.start(commandForExt(L"tests\\fixtures\\raycast-api", L"react", support)));
+        Event event;
+        RenderView view;
+        bool settled = false;
+        for (int i = 0; i < 6 && !settled; ++i) {
+            child.readEvent(event);
+            assert(event.type == Event::Type::Render);
+            view = mapTree(event.tree);            if (view.rows.size() == 12 && view.rows[3].title == L"sync:s1:cached") settled = true;
+        }
+        assert(settled);
+        assert(view.rows[0].title == L"id::r1:");
+        assert(view.rows[1].title == L"hook:1");
+        assert(view.rows[2].title == L"reducer:2");
+        assert(view.rows[3].title == L"sync:s1:cached");
+        assert(view.rows[4].title == L"memocb:42:cb");
+        assert(view.rows[5].title == L"ctx:default");
+        assert(view.rows[6].title == L"ctx:provided");
+        assert(view.rows[7].title == L"fwd:x:r1");
+        assert(view.rows[8].title == L"memo:7");
+        assert(view.rows[9].title == L"class:1:c");
+        assert(view.rows[10].title == L"boundary:boom");
+        assert(view.rows[11].title == L"children:2:true:b");
+        child.close();
+        DeleteFileW((support + L"\\cache.json").c_str());
+        RemoveDirectoryW(support.c_str());
+    }
+
+    // Dropdown default selection, Action.Push/back, EmptyView mapping and search re-render.
+    {
+        std::wstring support = testSupportDir();
+        Child child;
+        assert(child.start(commandForExt(L"tests\\fixtures\\raycast-api", L"dropdown", support)));
+        Event event;
+        RenderView view;
+        bool ready = false;
+        for (int i = 0; i < 6 && !ready; ++i) {
+            child.readEvent(event);
+            assert(event.type == Event::Type::Render);
+            view = mapTree(event.tree);
+            if (view.searchable && view.rows.size() >= 3) ready = true;
+        }
+        assert(ready);
+        assert(view.valid && view.kind == RenderView::Kind::List);
+        assert(view.rows[0].header && view.rows[0].title == L"Results");
+        assert(view.rows[1].title == L"topic:front:search:");
+        assert(view.rows[1].actions.size() == 1 && view.rows[1].actions[0].title == L"Open Details");
+        assert(view.rows[2].title == L"second");
+        assert(!view.canGoBack);
+
+        assert(child.send(requestAction(view.rows[1].actions[0].handler)));
+        bool detail = false;
+        for (int i = 0; i < 4 && !detail; ++i) {
+            child.readEvent(event);
+            assert(event.type == Event::Type::Render);
+            view = mapTree(event.tree);
+            if (view.kind == RenderView::Kind::Detail) detail = true;
+        }
+        assert(detail && view.canGoBack);
+        assert(view.rows.size() == 1 && view.rows[0].title == L"front");
+        assert(view.detailActions.size() == 1 && view.detailActions[0].title == L"Pop Detail");
+
+        assert(child.send(requestBack()));
+        bool back = false;
+        for (int i = 0; i < 4 && !back; ++i) {
+            child.readEvent(event);
+            assert(event.type == Event::Type::Render);
+            view = mapTree(event.tree);
+            if (view.kind == RenderView::Kind::List && !view.canGoBack && view.rows.size() >= 3) back = true;
+        }
+        assert(back && view.rows[1].title == L"topic:front:search:");
+
+        assert(child.send(requestSearch("hidden")));
+        bool empty = false;
+        for (int i = 0; i < 4 && !empty; ++i) {
+            child.readEvent(event);
+            assert(event.type == Event::Type::Render);
+            view = mapTree(event.tree);
+            if (view.rows.size() == 1 && view.rows[0].title == L"Nothing here") empty = true;
+        }
+        assert(empty);
+        assert(view.rows[0].subtitle == L"Try again");
+        assert(view.rows[0].actions.size() == 1 && view.rows[0].actions[0].title == L"Reset" &&
+               !view.rows[0].actions[0].handler.empty());
+
+        assert(child.send(requestAction(view.rows[0].actions[0].handler)));
+        bool reset = false;
+        for (int i = 0; i < 4 && !reset; ++i) {
+            child.readEvent(event);
+            assert(event.type == Event::Type::Render);
+            view = mapTree(event.tree);
+            if (view.rows.size() >= 3 && view.rows[1].title == L"topic:front:search:") reset = true;
+        }
+        assert(reset);
+        child.close();
+        RemoveDirectoryW(support.c_str());
+    }
+
+    // Grid search handlers are wired to the helper's search message too.
+    {
+        std::wstring support = testSupportDir();
+        Child child;
+        assert(child.start(commandForExt(L"tests\\fixtures\\raycast-api", L"gridsearch", support)));
+        Event event;
+        child.readEvent(event);
+        assert(event.type == Event::Type::Render);
+        RenderView view = mapTree(event.tree);
+        assert(view.valid && view.kind == RenderView::Kind::Grid && view.searchable);
+        assert(!view.searchHandler.empty() && view.columns == 2);
+        assert(view.rows.size() == 3 && view.rows[0].title == L"alpha" && view.rows[1].title == L"beta");
+        assert(child.send(requestSearch("be")));
+        child.readEvent(event);
+        assert(event.type == Event::Type::Render);
+        view = mapTree(event.tree);
+        assert(view.rows.size() == 1 && view.rows[0].title == L"beta");
+        child.close();
+        RemoveDirectoryW(support.c_str());
+    }
+
+    // Uncontrolled Form fields keep typed values across re-renders and reach onSubmit.
+    {
+        std::wstring support = testSupportDir();
+        Child child;
+        assert(child.start(commandForExt(L"tests\\fixtures\\raycast-api", L"uncontrolled", support)));
+        Event event;
+        child.readEvent(event);
+        assert(event.type == Event::Type::Render);
+        RenderView view = mapTree(event.tree);
+        assert(view.valid && view.kind == RenderView::Kind::Form && view.fields.size() == 5);
+        assert(view.fields[0].value == L"start" && view.fields[2].value == L"" && view.fields[3].value == L"true" &&
+               view.fields[4].value == L"red");
+        for (const auto& field : view.fields) {
+            assert(!field.handler.empty());
+        }
+        auto edit = [&](size_t index, const char* args, const wchar_t* expected) {
+            assert(child.send(requestAction(view.fields[index].handler, args)));
+            Event renderEvent;
+            child.readEvent(renderEvent);
+            assert(renderEvent.type == Event::Type::Render);
+            view = mapTree(renderEvent.tree);
+            assert(view.fields[index].value == expected);
+        };
+        edit(0, "[\"Alice\"]", L"Alice");
+        edit(1, "[\"hello\"]", L"hello");
+        assert(view.fields[0].value == L"Alice");
+        edit(2, "[\"line1\\nline2\"]", L"line1\nline2");
+        assert(view.fields[0].value == L"Alice" && view.fields[1].value == L"hello");
+        edit(3, "[false]", L"false");
+        edit(4, "[\"blue\"]", L"blue");
+        assert(view.formActions.size() == 1 && !view.formActions[0].handler.empty());
+        assert(child.send(requestAction(view.formActions[0].handler)));
+        child.readEvent(event);
+        assert(event.type == Event::Type::Toast);
+        assert(event.title == L"Submitted");
+        assert(event.message ==
+               L"{\"name\":\"Alice\",\"note\":\"hello\",\"bio\":\"line1\\nline2\",\"agree\":false,\"color\":\"blue\"}");
+        child.close();
+        RemoveDirectoryW(support.c_str());
+    }
+
+    // node:http/node:url bridge for rss-parser-style requests against loopback HTTP.
+    {
+        LoopbackServer server;
+        server.limit = 1;
+        assert(server.start());
+        std::wstring support = testSupportDir();
+        Child child;
+        assert(child.start(commandForExt(L"tests\\fixtures\\raycast-api", L"http", support)));
+        Event event;
+        RenderView view;
+        bool done = false;
+        for (int i = 0; i < 5 && !done; ++i) {
+            child.readEvent(event, 8000);
+            assert(event.type == Event::Type::Render);
+            view = mapTree(event.tree);
+            if (view.rows.size() == 1 && view.rows[0].title.rfind(L"http:", 0) == 0) done = true;
+        }
+        assert(done && view.rows[0].title == L"http:200:pong:hello-get");
+        std::string seen = server.seen;
+        for (auto& c : seen) c = (char)tolower((unsigned char)c);
+        assert(seen.find("x-from: bridge") != std::string::npos);
+        child.close();
+        server.join();
+        RemoveDirectoryW(support.c_str());
+    }
+
+    // Uncaught render errors surface as a clean Error event and the helper stays responsive.
+    {
+        std::wstring support = testSupportDir();
+        Child child;
+        assert(child.start(commandForExt(L"tests\\fixtures\\raycast-api", L"fail", support)));
+        Event event;
+        child.readEvent(event);
+        assert(event.type == Event::Type::Error);
+        assert(event.message.find(L"sync-fail") != std::wstring::npos);
         child.close();
         RemoveDirectoryW(support.c_str());
     }
