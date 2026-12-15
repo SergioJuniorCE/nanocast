@@ -11,7 +11,7 @@
 [![Win32 + GDI](https://img.shields.io/badge/Win32%20%2B%20GDI-no%20runtime-2b2b2b)](#how-it-stays-small)
 [![Idle memory](https://img.shields.io/badge/idle-~5%20MB%20private-3fb950)](#how-it-stays-small)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
-[![Release](https://img.shields.io/badge/release-v0.2.0-brightgreen)](https://github.com/SergioJuniorCE/nanocast/releases/tag/v0.2.0)
+[![Release](https://img.shields.io/badge/release-v0.2.1-brightgreen)](https://github.com/SergioJuniorCE/nanocast/releases/tag/v0.2.1)
 
 </div>
 
@@ -87,8 +87,8 @@ Requires **Windows 10 or 11, x64**. Grab the latest release from the [Releases p
 
 | Download | Notes |
 |---|---|
-| [`nanocast-v0.2.0-x64.msi`](https://github.com/SergioJuniorCE/nanocast/releases/download/v0.2.0/nanocast-v0.2.0-x64.msi) | **Recommended.** Per-user install to `%LOCALAPPDATA%\Programs\NanoCast`, no elevation. Adds Start Menu entry and cleans up its "start at login" value on uninstall. |
-| [`nanocast-v0.2.0-x64.zip`](https://github.com/SergioJuniorCE/nanocast/releases/download/v0.2.0/nanocast-v0.2.0-x64.zip) | Portable. Extract anywhere writable and run `nanocast.exe`. |
+| [`nanocast-v0.2.1-x64.msi`](https://github.com/SergioJuniorCE/nanocast/releases/download/v0.2.1/nanocast-v0.2.1-x64.msi) | **Recommended.** Per-user install to `%LOCALAPPDATA%\Programs\NanoCast`, no elevation. Adds Start Menu entry and cleans up its "start at login" value on uninstall. |
+| [`nanocast-v0.2.1-x64.zip`](https://github.com/SergioJuniorCE/nanocast/releases/download/v0.2.1/nanocast-v0.2.1-x64.zip) | Portable. Extract anywhere writable and run `nanocast.exe`. |
 
 Each asset has a matching `.sha256` file. NanoCast lives in the tray: left-click opens the palette, right-click opens its menu (Reload settings, Check for Updates, Open settings.ini, Start at login, Quit). A rolling `nightly` prerelease is rebuilt from `main`; stable installs never receive prereleases.
 
@@ -96,13 +96,13 @@ Each asset has a matching `.sha256` file. NanoCast lives in the tray: left-click
 
 ### winget
 
-Manifests live in `installer/winget/` for the package ID `SergioJuniorCE.NanoCast`, updated to v0.2.0 with the release URL and SHA-256. To submit or update them, run:
+Manifests live in `installer/winget/` for the package ID `SergioJuniorCE.NanoCast`, updated to v0.2.1 with the release URL and SHA-256. The first submission is open as [winget-pkgs#507642](https://github.com/microsoft/winget-pkgs/pull/507642) (waiting on the CLA). Later releases update it with:
 
 ```
 wingetcreate submit installer/winget/
 ```
 
-Once accepted, add a `WINGET_TOKEN` repository secret (a GitHub token with `public_repo` scope); later release tags then run `wingetcreate update --submit` automatically.
+Once the package is accepted, add a `WINGET_TOKEN` repository secret (a GitHub token with `public_repo` scope); later release tags then run `wingetcreate update --submit` automatically.
 
 ### Code signing
 
@@ -161,7 +161,7 @@ ROADMAP.md    feature parity matrix, rules and what remains
 
 ### Headless UI renders
 
-`nanocast.exe` on `main` can paint the palette offscreen into a PNG and dump its layout as JSON, with no window, tray icon, or hotkeys — it skips the single-instance mutex, so it works while NanoCast is already running. (This landed after v0.2.0 and ships in the next release.)
+`nanocast.exe` can paint the palette offscreen into a PNG and dump its layout as JSON, with no window, tray icon, or hotkeys — it skips the single-instance mutex, so it works while NanoCast is already running. (Added in v0.2.1.)
 
 ```cmd
 nanocast.exe --list-scenes
