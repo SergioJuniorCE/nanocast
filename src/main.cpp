@@ -978,7 +978,7 @@ static void hide() {
     cancelFiles();
     cancelCalendar();
     quickai::reset(g_quickAI);
-    clearFileIcons();
+    clearIcons();  // reload on the next open; app and extension icons must not outlive the palette
     unloadDictionary();
     clearMcp();
     ShowWindow(g_wnd, SW_HIDE);
