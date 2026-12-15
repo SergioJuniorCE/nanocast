@@ -188,6 +188,33 @@ int main() {
     assert(!isMsiInstall(L"", local));
     assert(!isMsiInstall(local + L"\\Programs\\Tinycast\\tinycast.exe", L""));
 
+    // Hands-off automatic updates: balloon wording, staged marker gating, and no duplicate installs.
+    assert(autoMsiBalloonText(L"0.2.0") == L"Version 0.2.0 is ready and will install when Tinycast quits.");
+    assert(autoPortableBalloonText(L"0.2.0") ==
+           L"Version 0.2.0 is installed. The new version starts the next time you open Tinycast, or restart now.");
+    auto pending = pendingMsiVersion(L"0.2.0\n", L"0.1.1", true);
+    assert(pending && *pending == *parseVersion(L"0.2.0"));
+    pending = pendingMsiVersion(L" v0.2.0 ", L"0.1.1", true);
+    assert(pending && *pending == *parseVersion(L"0.2.0"));
+    assert(!pendingMsiVersion(L"0.2.0", L"0.1.1", false));  // MSI file is gone
+    assert(!pendingMsiVersion(L"0.1.1", L"0.1.1", true));   // already running it: never loop
+    assert(!pendingMsiVersion(L"0.1.0", L"0.1.1", true));   // stale marker
+    assert(!pendingMsiVersion(L"", L"0.1.1", true));
+    assert(!pendingMsiVersion(L"junk", L"0.1.1", true));
+    assert(!pendingMsiVersion(L"0.2.0", L"junk", true));
+    assert(!releaseAlreadyStaged(L"", true, r));
+    assert(!releaseAlreadyStaged(L"", false, r));
+    assert(releaseAlreadyStaged(L"0.2.0", true, r));
+    assert(releaseAlreadyStaged(L"0.3.0", true, r));
+    assert(!releaseAlreadyStaged(L"0.1.9", true, r));
+    assert(releaseAlreadyStaged(L"0.1.9", false, r));  // portable never swaps twice in one process
+    assert(releaseAlreadyStaged(L"0.2.0", false, r));
+    assert(!releaseAlreadyStaged(L"junk", true, r));
+    assert(releaseAlreadyStaged(L"junk", false, r));
+    assert(stagedMsiPath(L"C:\\x\\update") == L"C:\\x\\update\\download.msi");
+    assert(pendingMsiMarkerPath(L"C:\\x\\update") == L"C:\\x\\update\\pending-msi.txt");
+    assert(stagedMsiPath(L"").empty());
+
     // Unusable releases: draft, prerelease, beta tag, bad tag, no zip, malformed JSON.
     auto withTag = [](const wchar_t* tag, const wchar_t* flags, const wchar_t* assets) {
         return std::wstring(L"{\"tag_name\":\"") + tag + L"\"," + flags + L",\"assets\":" + assets + L"}";
