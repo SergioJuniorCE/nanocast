@@ -1,6 +1,6 @@
 // Window management: pure rect math ported from Tinycast's WindowPlacementEngine, plus the Win32
 // movement glue and bounded per-window restore memory. AGPL-3.0, as Tinycast.
-// shortcut: no gap setting, repeat cycling, custom sizes, fullscreen toggle or spaces; add them with
+// shortcut: no gap setting, repeat cycling, fullscreen toggle or spaces; add them with
 // the matching WindowPlacementEngine / WindowActionMemory features when the launcher exposes settings for them.
 #pragma once
 #include <windows.h>
@@ -324,7 +324,7 @@ inline bool isDesktopOrShell(HWND hwnd) {
     return false;
 }
 
-inline void perform(Command command) {
+inline void performImpl(Command command, const Rect* explicitTarget) {
     static Memory<HWND> memory;
     HWND foreground = GetForegroundWindow();
     if (!foreground) return;
@@ -356,20 +356,33 @@ inline void perform(Command command) {
     else restore = current;
     if (command == Command::Restore && !record) return;
     std::optional<Command> lastTile = record && !drifted ? record->tile : std::nullopt;
-    auto result = placement({command, current, screens, restore, lastTile});
-    if (!result) return;
+    Rect targetVisible;
+    std::optional<Command> tile;
+    if (explicitTarget) {
+        targetVisible = *explicitTarget;
+    } else {
+        auto result = placement({command, current, screens, restore, lastTile});
+        if (!result) return;
+        targetVisible = result->rect;
+        tile = result->tile;
+    }
 
     RECT windowRect{}, extended{};
     GetWindowRect(hwnd, &windowRect);
     if (FAILED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &extended, sizeof extended)) ||
         extended.right <= extended.left || extended.bottom <= extended.top)
         extended = windowRect;
-    Rect target = windowRectFor(result->rect, fromRECT(windowRect), fromRECT(extended));
+    Rect target = windowRectFor(targetVisible, fromRECT(windowRect), fromRECT(extended));
     RECT targetRect = toRECT(target);
     if (!SetWindowPos(hwnd, nullptr, targetRect.left, targetRect.top, width(target), height(target),
                       SWP_NOZORDER | SWP_NOACTIVATE))
         return;
-    memory.commit(hwnd, *restore, visibleBounds(hwnd), result->tile);
+    memory.commit(hwnd, *restore, visibleBounds(hwnd), tile);
 }
+
+inline void perform(Command command) { performImpl(command, nullptr); }
+
+// Moves the foreground window to a visible-frame rect (used by custom [WindowSizes] presets).
+inline void performRect(const Rect& target) { performImpl(Command::Center, &target); }
 
 }  // namespace windowlayout

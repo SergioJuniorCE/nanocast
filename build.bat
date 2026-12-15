@@ -50,6 +50,8 @@ cl %FLAGS% /Fe:build\listeditors_test.exe tests\listeditors_test.cpp || exit /b 
 build\listeditors_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\windowlist_test.exe tests\windowlist_test.cpp || exit /b 1
 build\windowlist_test.exe || exit /b 1
+cl %FLAGS% /Fe:build\windowsizes_test.exe tests\windowsizes_test.cpp || exit /b 1
+build\windowsizes_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\layouts_test.exe tests\layouts_test.cpp || exit /b 1
 build\layouts_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\customcommands_test.exe tests\customcommands_test.cpp || exit /b 1

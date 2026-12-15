@@ -63,6 +63,7 @@
 #include "userlists.h"
 #include "windowlayout.h"
 #include "windowlist.h"
+#include "windowsizes.h"
 #include "updates.h"
 #include "../res/version.h"
 #include "layouts.h"
@@ -87,7 +88,7 @@ struct App {
 };
 
 struct Row {
-    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji, File, Snippet, Layout, Menu, Calendar, Note, Dictionary, ExtensionCommand, Extension, QuickAI, Mcp, Sync } kind;
+    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji, File, Snippet, Layout, Menu, Calendar, Note, Dictionary, ExtensionCommand, Extension, QuickAI, Mcp, Sync, WindowSize } kind;
     int index;
     std::wstring argument;  // quicklink argument typed after its name
 };
@@ -137,6 +138,7 @@ static void clipboardActivate(const Row&, bool);
 static void windowCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
 static void windowDescribe(const Row&, RowView&);
 static void windowActivate(const Row&, bool);
+static void runWindowSize(int index);
 static void clearWindowSnapshot();
 static void emojiCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
 static void emojiDescribe(const Row&, RowView&);
@@ -444,6 +446,8 @@ struct QuicklinkItem {
 static std::vector<QuicklinkItem> g_quicklinks;  // [Quicklinks]
 static std::vector<customcommands::Entry> g_custom;  // [Commands] and %APPDATA%\Tinycast\scripts
 static std::vector<match::SearchText> g_customText;
+static std::vector<windowsizes::Preset> g_windowSizes;  // [WindowSizes]
+static std::vector<match::SearchText> g_windowSizeText;
 static std::wstring g_rankingPath, g_settingsPath, g_query, g_scriptsDir, g_layoutsPath, g_dataDir;  // g_query: the current query, folded
 static std::wstring g_pendingLink;  // an app deeplink waiting for the first app index
 static std::vector<extensions::Command> g_extCommands;
@@ -708,6 +712,7 @@ static const wchar_t* groupLabel(Row::Kind kind) {
     case Row::Kind::QuickAI: return L"Quick AI";
     case Row::Kind::Mcp: return L"MCP";
     case Row::Kind::Sync: return L"Sync";
+    case Row::Kind::WindowSize: return L"Commands";
     }
     return L"";
 }
@@ -1563,6 +1568,8 @@ static void appsCompute(const std::wstring& trimmed, const match::SearchText& qu
             if (userlists::matches(g_quicklinks[i], target)) return Row{Row::Kind::Quicklink, i};
         for (int i = 0; i < (int)g_custom.size(); ++i)
             if (userlists::matches(g_custom[i], target)) return Row{Row::Kind::Custom, i};
+        for (int i = 0; i < (int)g_windowSizes.size(); ++i)
+            if (userlists::matches(g_windowSizes[i], target)) return Row{Row::Kind::WindowSize, i};
         return std::nullopt;
     };
     if (query.units.empty()) {
@@ -1577,6 +1584,7 @@ static void appsCompute(const std::wstring& trimmed, const match::SearchText& qu
                                      : row->kind == Row::Kind::ExtensionCommand ? g_extCommands[row->index].id
                                      : row->kind == Row::Kind::Quicklink      ? g_quicklinks[row->index].id
                                      : row->kind == Row::Kind::Custom         ? g_custom[row->index].id
+                                     : row->kind == Row::Kind::WindowSize     ? g_windowSizes[row->index].id
                                                                               : kCommands[row->index].id;
             aliases.try_emplace(&id, match::text(a.name));
         }
@@ -1640,6 +1648,8 @@ static void appsCompute(const std::wstring& trimmed, const match::SearchText& qu
         consider(g_quicklinks[i].name, g_quicklinks[i].id, g_quicklinks[i].text, {Row::Kind::Quicklink, i});
     for (int i = 0; i < (int)g_custom.size(); ++i)
         consider(g_custom[i].name, g_custom[i].id, g_customText[(size_t)i], {Row::Kind::Custom, i});
+    for (int i = 0; i < (int)g_windowSizes.size(); ++i)
+        consider(g_windowSizes[i].name, g_windowSizes[i].id, g_windowSizeText[(size_t)i], {Row::Kind::WindowSize, i});
     size_t length = query.units.size();
     auto less = [&](const ScoredRow& a, const ScoredRow& b) {
         int c = ranking::compare(a.cand, b.cand, length);
@@ -1682,6 +1692,10 @@ static void appsDescribe(const Row& row, RowView& view) {
     case Row::Kind::Custom:
         view.title = g_custom[row.index].name;
         view.detail = L"Command";
+        break;
+    case Row::Kind::WindowSize:
+        view.title = g_windowSizes[row.index].name;
+        view.detail = L"Window size";
         break;
     case Row::Kind::QuickAI:
         if (row.index == -1 && !row.argument.empty()) {
@@ -1840,6 +1854,10 @@ static void appsActivate(const Row& row, bool) {
         else openQuicklink(q, row.argument);
         break;
     }
+    case Row::Kind::WindowSize:
+        recordVisit(g_windowSizes[row.index].id);
+        runWindowSize(row.index);
+        break;
     }
 }
 
@@ -2061,6 +2079,25 @@ static void windowActivate(const Row& row, bool) {
     // While the palette still owns the foreground, since Windows refuses it once hidden.
     SetForegroundWindow(target);
     hide();
+}
+
+static void performWindowSize(int index) {
+    if (index < 0 || index >= (int)g_windowSizes.size()) return;
+    HWND foreground = GetForegroundWindow();
+    if (!foreground) return;
+    HMONITOR monitor = MonitorFromWindow(foreground, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO info{sizeof info};
+    if (!monitor || !GetMonitorInfoW(monitor, &info)) return;
+    windowlayout::Rect work{info.rcWork.left, info.rcWork.top, info.rcWork.right, info.rcWork.bottom};
+    windowlayout::performRect(windowsizes::resolve(g_windowSizes[index], work));
+}
+
+static void runWindowSize(int index) {
+    if (IsWindowVisible(g_wnd)) {
+        if (IsWindow(g_previous)) SetForegroundWindow(g_previous);
+        hide();
+    }
+    performWindowSize(index);
 }
 
 static void clearMenuSnapshot() {
@@ -2812,6 +2849,7 @@ static void actionsMenu() {
         target.filePath = &g_files[row.index].path;
         break;
     case Row::Kind::Custom: target.kind = actions::Kind::ClipboardCommand; break;
+    case Row::Kind::WindowSize: target.kind = actions::Kind::ClipboardCommand; break;
     case Row::Kind::Window: target.kind = actions::Kind::Window; break;
     case Row::Kind::Emoji: target.kind = actions::Kind::Emoji; break;
     case Row::Kind::Layout:
@@ -3206,6 +3244,7 @@ static std::vector<std::wstring> commandIds() {
     for (const auto& c : g_extCommands) ids.push_back(c.id);
     for (const QuicklinkItem& q : g_quicklinks) ids.push_back(q.id);
     for (const auto& c : g_custom) ids.push_back(c.id);
+    for (const auto& w : g_windowSizes) ids.push_back(w.id);
     for (const auto& l : g_layouts) ids.push_back(layouts::id(l.name));
     return ids;
 }
@@ -3256,6 +3295,8 @@ static void fireTarget(const bindings::Resolved& target) {
             }
         for (int i = 0; i < (int)g_custom.size(); ++i)
             if (g_custom[i].id == target.command) launchCustom(i, L"");
+        for (int i = 0; i < (int)g_windowSizes.size(); ++i)
+            if (g_windowSizes[i].id == target.command) runWindowSize(i);
         for (const auto& l : g_layouts)
             if (layouts::id(l.name) == target.command) runLayout(l);
     }
@@ -3666,6 +3707,10 @@ static void applySettings() {
     g_customText.clear();
     g_customText.reserve(g_custom.size());
     for (const auto& c : g_custom) g_customText.push_back(match::text(c.name));
+    g_windowSizes = windowsizes::parseSection(settingSection(L"WindowSizes"));
+    g_windowSizeText.clear();
+    g_windowSizeText.reserve(g_windowSizes.size());
+    for (const auto& w : g_windowSizes) g_windowSizeText.push_back(match::text(w.name));
     g_cameraOn = camera::enabledFromSection(settingSection(L"Camera"));
     g_clipsOn = _wcsicmp(setting(L"clipboardHistory").c_str(), L"off") != 0;  // on unless switched off
     if (g_clipsOn != listening)
@@ -4554,6 +4599,14 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                   "; Scripts in %APPDATA%\\Tinycast\\scripts (*.cmd, *.bat, *.ps1, *.exe, *.lnk) are commands too.\n"
                   "[Commands]\n"
                   "; Say=cmd.exe /d /c echo {query}\n"
+                  "\n"
+                  "; Named window sizes and positions, shown as commands. Name=left,top,width,height or\n"
+                  "; Name=width,height (centered). Numbers are pixels; numbers ending in % are percentages\n"
+                  "; of the work area on the window's display.\n"
+                  "[WindowSizes]\n"
+                  "; Left 60%=0%,0%,60%,100%\n"
+                  "; Editor=10%,10%,80%,80%\n"
+                  "; Terminal=960,540\n"
                   "\n"
                   "; A global hotkey for any app or command, one per line: hotkey=app name, app ID or command ID.\n"
                   "[Hotkeys]\n"
