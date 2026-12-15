@@ -23,7 +23,7 @@ Tinycast for Windows is an independent, unofficial Windows port of [Tinycast](ht
 
 | | |
 |---|---|
-| **~5 MB** private memory at idle | **~9.5 MB** with the palette open and icons loaded |
+| **~5 MB** private memory at idle | **~5.3 MB** with the palette open and icons loaded |
 | **2.7 MB** main executable | **No** Electron, no .NET, no JS runtime in the launcher process |
 | **46** built-in C++ test programs | **AGPL-3.0**, same license as Tinycast |
 
@@ -128,8 +128,8 @@ Everything lives in `%APPDATA%\Tinycast\`. On first run Tinycast writes a commen
 
 Memory is the reason this project exists, so the roadmap sets rules every feature follows:
 
-1. **Idle budget:** at most **8 MB private** with every daily-driver feature enabled (measured today: about 5 MB).
-2. **Nothing heavy stays resident.** Extension JavaScript runs in a throwaway helper process; `dictionary.bin` is memory-mapped only while Define Word is open; `msftedit.dll` loads only while Notes is open; images decode only for the visible view.
+1. **Idle budget:** at most **8 MB private** with every daily-driver feature enabled (measured: about 5 MB cold and about 5.3 MB after the palette has loaded icons and hidden).
+2. **Nothing heavy stays resident.** Shell icon extraction runs in an on-demand `tinycast.exe --icon-helper` child that exits once the icons are loaded or the palette hides, so its ~5.4 MB of shell DLLs never stay in the launcher; extension JavaScript runs in a throwaway helper process; `dictionary.bin` is memory-mapped only while Define Word is open; `msftedit.dll` loads only while Notes is open; images decode only for the visible view.
 3. **Use what Windows already has:** Windows Search for files, DPAPI for keys, UI Automation for menu search, `shell:AppsFolder` for apps, Media Foundation for the camera, SAPI for dictation.
 4. **Icons, decoded images, COM/WIC libraries, heap blocks, and temporary buffers are released when the palette hides**, so a long session does not grow.
 5. **Long clipboard text** lives in encrypted blobs on disk with only a ~256-character preview in memory.
