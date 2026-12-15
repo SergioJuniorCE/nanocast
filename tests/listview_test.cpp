@@ -1,7 +1,7 @@
 #undef NDEBUG
 #include <cassert>
 #include <cstdio>
-#include "../src/listview.h"
+#include "../tinygui/listview.h"
 
 using namespace listview;
 
