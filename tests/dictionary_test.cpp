@@ -1,4 +1,5 @@
 #undef NDEBUG
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <cwchar>
@@ -19,8 +20,13 @@ struct Builder {
         uint8_t pos = 0;
         std::string def, examples, synonyms;
     };
+    struct ExceptionSpec {
+        std::string form;
+        std::vector<std::string> lemmas;
+    };
     std::vector<EntrySpec> entries;
     std::vector<SenseSpec> senses;
+    std::vector<ExceptionSpec> exceptions;
 
     static void putU16(std::vector<uint8_t>& b, size_t off, uint16_t v) {
         b[off] = (uint8_t)(v & 0xFF);
@@ -47,7 +53,6 @@ struct Builder {
         for (size_t i = 0; i < entries.size(); ++i) {
             const auto& e = entries[i];
             uint32_t keyOff = append(e.key);
-            uint32_t sensesOff = (uint32_t)b.size();
             for (uint32_t id : e.senseIds) {
                 uint32_t at = (uint32_t)b.size();
                 b.resize(b.size() + 4);
@@ -55,24 +60,52 @@ struct Builder {
             }
             size_t ie = indexOff + i * kIndexSize;
             putU32(b, ie, keyOff);
-            putU32(b, ie + 4, sensesOff);
-            putU16(b, ie + 8, (uint16_t)e.key.size());
-            putU16(b, ie + 10, (uint16_t)e.senseIds.size());
+            putU16(b, ie + 4, (uint16_t)e.key.size());
+            putU16(b, ie + 6, (uint16_t)e.senseIds.size());
         }
         for (size_t i = 0; i < senses.size(); ++i) {
             const auto& s = senses[i];
-            uint32_t defOff = append(s.def);
-            uint32_t exOff = append(s.examples);
-            uint32_t synOff = append(s.synonyms);
-            size_t r = senseOff + i * kSenseSize;
             assert(s.def.size() <= kMaxFieldLength && s.examples.size() <= kMaxFieldLength &&
                    s.synonyms.size() <= kMaxFieldLength);
-            putU32(b, r, defOff);
-            putU32(b, r + 4, exOff);
-            putU32(b, r + 8, synOff);
+            uint32_t defOff = append(s.def);
+            append(s.examples);
+            append(s.synonyms);
+            size_t r = senseOff + i * kSenseSize;
             uint32_t packed = (uint32_t)s.def.size() | ((uint32_t)s.examples.size() << 10) |
                               ((uint32_t)s.synonyms.size() << 20) | ((uint32_t)s.pos << 30);
-            putU32(b, r + 12, packed);
+            putU32(b, r, defOff);
+            putU32(b, r + 4, packed);
+        }
+        uint32_t excOff = 0;
+        if (!exceptions.empty()) {
+            excOff = (uint32_t)b.size();
+            size_t strStart = b.size() + 4 + exceptions.size() * 8;
+            std::vector<uint8_t> strings;
+            std::vector<std::pair<uint32_t, uint32_t>> records;
+            uint32_t cursor = (uint32_t)strStart;
+            for (const auto& ex : exceptions) {
+                uint32_t formOff = cursor;
+                strings.insert(strings.end(), ex.form.begin(), ex.form.end());
+                strings.push_back(0);
+                cursor += (uint32_t)ex.form.size() + 1;
+                std::string joined;
+                for (size_t i = 0; i < ex.lemmas.size(); ++i) {
+                    if (i) joined += '\n';
+                    joined += ex.lemmas[i];
+                }
+                uint32_t lemmaOff = cursor;
+                strings.insert(strings.end(), joined.begin(), joined.end());
+                strings.push_back(0);
+                cursor += (uint32_t)joined.size() + 1;
+                records.push_back({formOff, lemmaOff});
+            }
+            b.resize(strStart, 0);
+            putU32(b, excOff, (uint32_t)exceptions.size());
+            for (size_t i = 0; i < records.size(); ++i) {
+                putU32(b, excOff + 4 + i * 8, records[i].first);
+                putU32(b, excOff + 4 + i * 8 + 4, records[i].second);
+            }
+            b.insert(b.end(), strings.begin(), strings.end());
         }
         std::memcpy(b.data(), kMagic, 4);
         putU32(b, 4, kVersion);
@@ -81,7 +114,7 @@ struct Builder {
         putU32(b, 16, (uint32_t)indexOff);
         putU32(b, 20, (uint32_t)senseOff);
         putU32(b, 24, (uint32_t)b.size());
-        putU32(b, 28, 0);
+        putU32(b, 28, excOff);
         return b;
     }
 };
@@ -104,6 +137,85 @@ std::vector<uint8_t> tinyDictionary() {
         {"wise", {5}},
     };
     return b.build();
+}
+
+std::vector<uint8_t> lemmaDictionary() {
+    Builder b;
+    b.senses = {
+        {0, "a small rodent", "", "mouse"},
+        {1, "move fast on foot", "", "run"},
+        {0, "a small feline", "", "cat"},
+        {0, "a container", "", "box"},
+        {0, "a large town", "", "city"},
+        {1, "move by walking", "", "walk"},
+        {1, "create something", "", "make"},
+        {2, "having little weight", "", "light"},
+    };
+    b.entries = {
+        {"box", {3}}, {"cat", {2}}, {"city", {4}}, {"light", {7}},
+        {"make", {6}}, {"mouse", {0}}, {"run", {1}}, {"running", {1}}, {"walk", {5}},
+    };
+    b.exceptions = {
+        {"mice", {"mouse"}},
+        {"ran", {"run"}},
+        {"running", {"run"}},
+    };
+    return b.build();
+}
+
+bool hasCandidate(const std::vector<std::wstring>& candidates, const std::wstring& word) {
+    return std::find(candidates.begin(), candidates.end(), word) != candidates.end();
+}
+
+void testLemmatizer() {
+    assert(hasCandidate(suffixLemmas(L"cats"), L"cat"));
+    assert(hasCandidate(suffixLemmas(L"boxes"), L"box"));
+    assert(hasCandidate(suffixLemmas(L"cities"), L"city"));
+    assert(hasCandidate(suffixLemmas(L"tried"), L"try"));
+    assert(hasCandidate(suffixLemmas(L"running"), L"run"));
+    assert(hasCandidate(suffixLemmas(L"making"), L"make"));
+    assert(hasCandidate(suffixLemmas(L"walked"), L"walk"));
+    assert(hasCandidate(suffixLemmas(L"stopped"), L"stop"));
+    assert(hasCandidate(suffixLemmas(L"wolves"), L"wolf"));
+    assert(hasCandidate(suffixLemmas(L"knives"), L"knife"));
+    assert(hasCandidate(suffixLemmas(L"nicer"), L"nice"));
+    assert(hasCandidate(suffixLemmas(L"bigger"), L"big"));
+    assert(suffixLemmas(L"cat").empty());
+    assert(suffixLemmas(L"is").empty());
+
+    auto bytes = lemmaDictionary();
+    Dictionary d;
+    assert(d.openView(bytes.data(), bytes.size()));
+    uint32_t entry = 99;
+    std::string_view key;
+    assert(d.find(L"mouse", entry) && entry == 5);
+    assert(d.find(L"running", entry) && entry == 7);
+    assert(!d.find(L"mice", entry));
+    std::vector<std::wstring> exc;
+    assert(d.exceptionLemmas(L"MiCe", exc) && exc.size() == 1 && exc[0] == L"mouse");
+    assert(d.resolve(L"mice", entry) && d.key(entry, key) && key == "mouse");
+    assert(d.resolve(L"MiCe", entry) && d.key(entry, key) && key == "mouse");
+    assert(d.resolve(L"running", entry) && entry == 6 && d.key(entry, key) && key == "run");
+    assert(d.resolve(L"ran", entry) && d.key(entry, key) && key == "run");
+    assert(d.resolve(L"cats", entry) && entry == 1);
+    assert(d.resolve(L"Cats", entry) && entry == 1);
+    assert(d.resolve(L"boxes", entry) && entry == 0);
+    assert(d.resolve(L"cities", entry) && entry == 2);
+    assert(d.resolve(L"walked", entry) && entry == 8);
+    assert(d.resolve(L"making", entry) && entry == 4);
+    assert(!d.resolve(L"zzz", entry));
+    assert(!d.resolve(L"", entry));
+
+    // Verb forms win over an exact noun entry; words like "news" keep their exact entry.
+    Builder b;
+    b.senses = {{0, "a thing", "", ""}};
+    b.entries = {{"make", {0}}, {"making", {0}}, {"news", {0}}, {"run", {0}}, {"running", {0}}};
+    auto verbBytes = b.build();
+    Dictionary verbs;
+    assert(verbs.openView(verbBytes.data(), verbBytes.size()));
+    assert(verbs.resolve(L"running", entry) && entry == 3);
+    assert(verbs.resolve(L"making", entry) && entry == 0);
+    assert(verbs.resolve(L"news", entry) && entry == 2);
 }
 
 }  // namespace
@@ -173,7 +285,7 @@ int main() {
     corrupt[0] = 'X';
     assert(!bad.openView(corrupt.data(), corrupt.size()));
     corrupt = bytes;
-    corrupt[4] = 2;  // version
+    corrupt[4] = (uint8_t)(kVersion + 1);  // version
     assert(!bad.openView(corrupt.data(), corrupt.size()));
     corrupt = bytes;
     corrupt.resize(corrupt.size() - 1);  // fileSize mismatch
@@ -196,8 +308,8 @@ int main() {
     corrupt[e0 + 1] = 0xFF;
     corrupt[e0 + 2] = 0xFF;
     corrupt[e0 + 3] = 0xFF;
-    corrupt[e0 + 8] = 0xFF;
-    corrupt[e0 + 9] = 0xFF;
+    corrupt[e0 + 4] = 0xFF;
+    corrupt[e0 + 5] = 0xFF;
     assert(bad.openView(corrupt.data(), corrupt.size()));
     assert(!bad.key(0, key));
     assert(!bad.find(L"cat", entry));
@@ -219,7 +331,9 @@ int main() {
         auto c = bytes;
         // Point sense 0 of "dog" at a non-existent sense record id.
         size_t entry1 = kHeaderSize + kIndexSize;
-        uint32_t sensesOff = readU32(c.data() + entry1 + 4);
+        uint32_t keyOff = readU32(c.data() + entry1);
+        uint16_t keyLen = readU16(c.data() + entry1 + 4);
+        uint32_t sensesOff = keyOff + keyLen;
         c[sensesOff] = 0xEE;
         c[sensesOff + 1] = 0xEE;
         c[sensesOff + 2] = 0xEE;
@@ -233,7 +347,7 @@ int main() {
     {
         uint32_t off = readU32(corrupt.data() + 20);
         // Max out the packed 10-bit lengths in the first sense record; they run past the end of the file.
-        for (int i = 0; i < 4; ++i) corrupt[off + 12 + i] = 0xFF;
+        for (int i = 0; i < 4; ++i) corrupt[off + 4 + i] = 0xFF;
     }
     assert(bad.openView(corrupt.data(), corrupt.size()));
     assert(!bad.senseAt(1, 0, s));
@@ -277,5 +391,6 @@ int main() {
     }
     DeleteFileW(path.c_str());
 
+    testLemmatizer();
     std::puts("dictionary_test: all passed");
 }

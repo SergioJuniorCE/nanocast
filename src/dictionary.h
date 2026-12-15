@@ -1,13 +1,15 @@
 // WordNet dictionary file reader: compact sorted index, memory-mapped on demand.
 // AGPL-3.0, as Tinycast. Dictionary data is WordNet 3.1 (Princeton license, see res/WORDNET-LICENSE.txt).
-// Format matches res/make-dictionary.ps1: 32-byte header, sorted 12-byte index entries, 16-byte sense
-// records (three offsets plus packed lengths and part of speech) and UTF-8 string blobs. All reads are
-// bounds-checked so a corrupt file cannot crash the app.
+// Format version 2 matches res/make-dictionary.ps1: 32-byte header, sorted 8-byte index entries,
+// 8-byte sense records and UTF-8 string blobs, plus an optional trailing exception table for
+// inflection -> lemma resolution. All reads are bounds-checked so a corrupt file cannot crash the app.
 #pragma once
 #include <windows.h>
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <cwchar>
+#include <cwctype>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -15,10 +17,10 @@
 namespace dictionary {
 
 inline constexpr char kMagic[4] = {'T', 'C', 'D', 'B'};
-inline constexpr uint32_t kVersion = 1;
+inline constexpr uint32_t kVersion = 2;
 inline constexpr size_t kHeaderSize = 32;
-inline constexpr size_t kIndexSize = 12;
-inline constexpr size_t kSenseSize = 16;
+inline constexpr size_t kIndexSize = 8;
+inline constexpr size_t kSenseSize = 8;
 inline constexpr uint32_t kMaxFieldLength = 1023;  // 10-bit lengths in the packed sense word
 
 inline uint16_t readU16(const uint8_t* p) {
@@ -32,6 +34,70 @@ inline uint32_t readU32(const uint8_t* p) {
 inline wchar_t foldChar(wchar_t c) {
     return c >= L'A' && c <= L'Z' ? (wchar_t)(c - L'A' + L'a') : c;
 }
+
+inline std::wstring foldWord(const std::wstring& word) {
+    std::wstring out = word;
+    for (auto& c : out) c = (wchar_t)towlower(c);
+    return out;
+}
+
+// Simple English inflection candidates, in priority order. Dictionary::resolve checks WordNet's
+// exception table first and then tries these against the index.
+inline std::vector<std::wstring> suffixLemmas(const std::wstring& word) {
+    std::vector<std::wstring> out;
+    std::wstring w = foldWord(word);
+    if (w.size() < 3) return out;
+    auto add = [&](const std::wstring& candidate) {
+        if (candidate.size() < 2 || candidate == w) return;
+        if (std::find(out.begin(), out.end(), candidate) == out.end()) out.push_back(candidate);
+    };
+    auto ends = [&](const wchar_t* suffix) {
+        size_t n = wcslen(suffix);
+        return w.size() > n && w.compare(w.size() - n, n, suffix) == 0;
+    };
+    auto strip = [&](size_t n) { return w.substr(0, w.size() - n); };
+    if (ends(L"ies")) add(strip(3) + L"y");
+    if (ends(L"ied")) add(strip(3) + L"y");
+    if (ends(L"ves")) {
+        add(strip(3) + L"f");
+        add(strip(3) + L"fe");
+    }
+    if (ends(L"ing")) {
+        std::wstring stem = strip(3);
+        add(stem + L"e");
+        add(stem);
+        if (stem.size() >= 2 && stem.back() == stem[stem.size() - 2]) add(stem.substr(0, stem.size() - 1));
+    }
+    if (ends(L"ed")) {
+        std::wstring stem = strip(2);
+        add(stem + L"e");
+        add(stem);
+        if (stem.size() >= 2 && stem.back() == stem[stem.size() - 2]) add(stem.substr(0, stem.size() - 1));
+    }
+    if (ends(L"er")) {
+        std::wstring stem = strip(2);
+        add(stem + L"e");
+        add(stem);
+        if (stem.size() >= 2 && stem.back() == stem[stem.size() - 2]) add(stem.substr(0, stem.size() - 1));
+    }
+    if (ends(L"est")) {
+        std::wstring stem = strip(3);
+        add(stem + L"e");
+        add(stem);
+        if (stem.size() >= 2 && stem.back() == stem[stem.size() - 2]) add(stem.substr(0, stem.size() - 1));
+    }
+    bool sibilant = w.size() >= 4 && (w.compare(w.size() - 4, 4, L"sses") == 0 ||
+                                      w.compare(w.size() - 3, 3, L"xes") == 0 ||
+                                      w.compare(w.size() - 3, 3, L"zes") == 0 ||
+                                      w.compare(w.size() - 4, 4, L"ches") == 0 ||
+                                      w.compare(w.size() - 4, 4, L"shes") == 0);
+    if (sibilant) add(strip(2));
+    if (w.back() == L's' && !(w.size() >= 2 && w[w.size() - 2] == L's')) add(strip(1));
+    if (ends(L"es")) add(strip(2));
+    return out;
+}
+
+inline std::wstring utf8ToWide(std::string_view s);
 
 struct Sense {
     uint8_t pos = 0;                 // 0 noun, 1 verb, 2 adjective, 3 adverb
@@ -48,6 +114,7 @@ public:
         if (readU32(data + 4) != kVersion) return false;
         uint32_t entries = readU32(data + 8), senses = readU32(data + 12);
         uint32_t indexOff = readU32(data + 16), senseOff = readU32(data + 20), fileSize = readU32(data + 24);
+        uint32_t excOff = readU32(data + 28);
         if (fileSize != size) return false;
         if (indexOff < kHeaderSize || indexOff > size) return false;
         if (entries > (size - indexOff) / kIndexSize) return false;
@@ -55,19 +122,27 @@ public:
             if (senseOff < kHeaderSize || senseOff > size) return false;
             if (senses > (size - senseOff) / kSenseSize) return false;
         }
+        uint32_t excCount = 0;
+        if (excOff != 0) {
+            if (excOff < kHeaderSize || (uint64_t)excOff + 4 > size) return false;
+            excCount = readU32(data + excOff);
+            if (excCount > (size - excOff - 4) / 8) return false;
+        }
         data_ = data;
         size_ = size;
         entryCount_ = entries;
         senseCount_ = senses;
         indexOffset_ = indexOff;
         senseOffset_ = senseOff;
+        exceptionOffset_ = excOff;
+        exceptionCount_ = excCount;
         return true;
     }
 
     void reset() {
         data_ = nullptr;
         size_ = 0;
-        entryCount_ = senseCount_ = indexOffset_ = senseOffset_ = 0;
+        entryCount_ = senseCount_ = indexOffset_ = senseOffset_ = exceptionOffset_ = exceptionCount_ = 0;
     }
 
     bool valid() const { return data_ != nullptr; }
@@ -99,15 +174,18 @@ public:
         uint64_t recOff = (uint64_t)senseOffset_ + (uint64_t)record * kSenseSize;
         if (recOff > size_ || size_ - recOff < kSenseSize) return false;
         const uint8_t* r = data_ + recOff;
-        uint32_t defOff = readU32(r), exOff = readU32(r + 4), synOff = readU32(r + 8);
-        uint32_t packed = readU32(r + 12);
+        uint32_t defOff = readU32(r);
+        uint32_t packed = readU32(r + 4);
         uint16_t defLen = (uint16_t)(packed & 0x3FF), exLen = (uint16_t)((packed >> 10) & 0x3FF),
                  synLen = (uint16_t)((packed >> 20) & 0x3FF);
         uint8_t pos = (uint8_t)(packed >> 30);
         if (pos > 3) return false;
         if (!slice(defOff, defLen, out.definition)) return false;
-        if (!slice(exOff, exLen, out.examples)) return false;
-        if (!slice(synOff, synLen, out.synonyms)) return false;
+        uint64_t exOff = (uint64_t)defOff + defLen;
+        uint64_t synOff = exOff + exLen;
+        if (exOff > size_ || synOff > size_) return false;
+        if (!slice((uint32_t)exOff, exLen, out.examples)) return false;
+        if (!slice((uint32_t)synOff, synLen, out.synonyms)) return false;
         out.pos = pos;
         return true;
     }
@@ -127,6 +205,49 @@ public:
             return true;
         }
         return false;
+    }
+
+    // Lemmas listed in WordNet's exception files for this exact inflected form (case-insensitive).
+    bool exceptionLemmas(const std::wstring& form, std::vector<std::wstring>& out) const {
+        if (!data_ || exceptionCount_ == 0 || form.empty()) return false;
+        uint32_t lo = 0, hi = exceptionCount_;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2;
+            int c = compareExceptionForm(mid, form);
+            if (c < 0) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo >= exceptionCount_ || compareExceptionForm(lo, form) != 0) return false;
+        uint32_t formOff = 0, lemmaOff = 0;
+        if (!readException(lo, formOff, lemmaOff)) return false;
+        std::string_view blob;
+        if (!cString(lemmaOff, blob)) return false;
+        bool added = false;
+        for (size_t start = 0; start < blob.size();) {
+            size_t nl = blob.find('\n', start);
+            size_t end = nl == std::string_view::npos ? blob.size() : nl;
+            if (end > start) {
+                out.push_back(utf8ToWide(blob.substr(start, end - start)));
+                added = true;
+            }
+            start = nl == std::string_view::npos ? blob.size() : nl + 1;
+        }
+        return added;
+    }
+
+    // Exception lemmas first (so "running" resolves to "run" even when "running" is also a headword),
+    // then the exact word, then simple suffix rules.
+    bool resolve(const std::wstring& query, uint32_t& entryOut) const {
+        if (query.empty()) return false;
+        std::vector<std::wstring> candidates;
+        exceptionLemmas(query, candidates);
+        for (auto& candidate : suffixLemmas(query)) {
+            if (std::find(candidates.begin(), candidates.end(), candidate) == candidates.end())
+                candidates.push_back(candidate);
+        }
+        for (auto& candidate : candidates)
+            if (find(candidate, entryOut)) return true;
+        return find(query, entryOut);
     }
 
     // Entries whose folded key starts with the folded prefix, in sorted order.
@@ -154,10 +275,45 @@ private:
         if (off > size_ || size_ - off < kIndexSize) return false;
         const uint8_t* e = data_ + off;
         keyOff = readU32(e);
-        sensesOff = readU32(e + 4);
-        keyLen = readU16(e + 8);
-        senseCount = readU16(e + 10);
+        keyLen = readU16(e + 4);
+        senseCount = readU16(e + 6);
+        uint64_t senses = (uint64_t)keyOff + keyLen;
+        if (senses > size_) return false;
+        sensesOff = (uint32_t)senses;
         return true;
+    }
+
+    bool readException(uint32_t index, uint32_t& formOff, uint32_t& lemmaOff) const {
+        if (!data_ || exceptionOffset_ == 0 || index >= exceptionCount_) return false;
+        uint64_t off = (uint64_t)exceptionOffset_ + 4 + (uint64_t)index * 8;
+        if (off > size_ || size_ - off < 8) return false;
+        const uint8_t* e = data_ + off;
+        formOff = readU32(e);
+        lemmaOff = readU32(e + 4);
+        return true;
+    }
+
+    bool cString(uint32_t off, std::string_view& out) const {
+        if (!data_ || off >= size_) return false;
+        const char* start = (const char*)data_ + off;
+        const void* nul = std::memchr(start, 0, size_ - off);
+        if (!nul) return false;
+        out = std::string_view(start, (size_t)((const char*)nul - start));
+        return true;
+    }
+
+    int compareExceptionForm(uint32_t index, const std::wstring& query) const {
+        uint32_t formOff = 0, lemmaOff = 0;
+        if (!readException(index, formOff, lemmaOff)) return -1;
+        std::string_view key;
+        if (!cString(formOff, key)) return -1;
+        size_t n = (std::min)(key.size(), query.size());
+        for (size_t i = 0; i < n; ++i) {
+            wchar_t a = foldChar((wchar_t)(unsigned char)key[i]), b = foldChar(query[i]);
+            if (a != b) return a < b ? -1 : 1;
+        }
+        if (key.size() != query.size()) return key.size() < query.size() ? -1 : 1;
+        return 0;
     }
 
     bool slice(uint32_t off, uint32_t len, std::string_view& out) const {
@@ -196,6 +352,7 @@ private:
     const uint8_t* data_ = nullptr;
     size_t size_ = 0;
     uint32_t entryCount_ = 0, senseCount_ = 0, indexOffset_ = 0, senseOffset_ = 0;
+    uint32_t exceptionOffset_ = 0, exceptionCount_ = 0;
 };
 
 inline std::wstring utf8ToWide(std::string_view s) {
