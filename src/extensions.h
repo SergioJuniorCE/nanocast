@@ -426,7 +426,8 @@ inline void collectActions(const raycastimport::Json& node, std::vector<Action>&
         out.push_back(std::move(action));
         return;
     }
-    if (type->string == "ActionPanel" || type->string == "ActionPanel.Section" || type->string == "__slot") {
+    if (type->string == "ActionPanel" || type->string == "ActionPanel.Section" ||
+        type->string == "ActionPanel.Submenu" || type->string == "__slot") {
         if (const auto* children = node.get("children"); children && children->type == raycastimport::Json::Type::Array)
             for (const auto& child : children->array) collectActions(child, out);
         return;
@@ -473,6 +474,19 @@ inline std::wstring resolveExtensionAsset(const std::wstring& extensionDir, cons
     return L"";
 }
 
+inline bool isRemoteOrDataUrl(const std::wstring& text) {
+    if (text.starts_with(L"data:") || text.starts_with(L"//")) return true;
+    size_t colon = text.find(L':');
+    if (colon == std::wstring::npos || colon == 0) return false;
+    for (size_t i = 0; i < colon; ++i) {
+        wchar_t c = text[i];
+        if (!((c >= L'a' && c <= L'z') || (c >= L'A' && c <= L'Z') || (c >= L'0' && c <= L'9') || c == L'+' ||
+              c == L'-' || c == L'.'))
+            return false;
+    }
+    return true;
+}
+
 inline void mapIcon(const raycastimport::Json* icon, const std::wstring& extensionDir, RowItem& item) {
     if (!icon) return;
     if (icon->type == raycastimport::Json::Type::String) {
@@ -484,6 +498,8 @@ inline void mapIcon(const raycastimport::Json* icon, const std::wstring& extensi
                 return;
             }
         }
+        // Remote SVG/data icons need a network image loader; never render the URL as a glyph.
+        if (isRemoteOrDataUrl(text)) return;
         item.iconText = text;
         return;
     }
@@ -662,6 +678,36 @@ inline void mapGridChild(const raycastimport::Json& node, const std::vector<Acti
     }
 }
 
+inline const raycastimport::Json* findEmptyView(const raycastimport::Json& node) {
+    if (node.type != raycastimport::Json::Type::Object) return nullptr;
+    const auto* type = node.get("type");
+    if (type && type->type == raycastimport::Json::Type::String &&
+        (type->string == "List.EmptyView" || type->string == "Grid.EmptyView"))
+        return &node;
+    if (const auto* children = node.get("children"); children && children->type == raycastimport::Json::Type::Array)
+        for (const auto& child : children->array)
+            if (const auto* found = findEmptyView(child)) return found;
+    return nullptr;
+}
+
+inline bool hasRealRows(const std::vector<RowItem>& rows) {
+    for (const auto& row : rows)
+        if (!row.header) return true;
+    return false;
+}
+
+inline void mapEmptyView(const raycastimport::Json* emptyView, const std::vector<Action>& fallbackActions,
+                         const std::wstring& extensionDir, std::vector<RowItem>& rows) {
+    if (!emptyView || hasRealRows(rows)) return;
+    RowItem item;
+    item.title = nodeText(nodeProp(*emptyView, "title"));
+    item.subtitle = nodeText(nodeProp(*emptyView, "description"));
+    mapIcon(nodeProp(*emptyView, "icon"), extensionDir, item);
+    if (const auto* actions = nodeProp(*emptyView, "actions")) collectActions(*actions, item.actions);
+    if (item.actions.empty()) item.actions = fallbackActions;
+    if (!item.title.empty() || !item.subtitle.empty()) rows.push_back(std::move(item));
+}
+
 inline void mapListChild(const raycastimport::Json& node, const std::vector<Action>& listActions,
                          std::vector<RowItem>& out, const std::wstring& extensionDir = L"") {
     if (node.type != raycastimport::Json::Type::Object) return;
@@ -775,6 +821,7 @@ inline RenderView mapTree(const raycastimport::Json& tree, const std::wstring& e
             listChildren && listChildren->type == raycastimport::Json::Type::Array)
             for (const auto& child : listChildren->array)
                 mapListChild(child, view.listActions, view.rows, extensionDir);
+        mapEmptyView(findEmptyView(*root), view.listActions, extensionDir, view.rows);
         return view;
     }
     if (rootType->string == "Grid") {
@@ -800,6 +847,7 @@ inline RenderView mapTree(const raycastimport::Json& tree, const std::wstring& e
             gridChildren && gridChildren->type == raycastimport::Json::Type::Array)
             for (const auto& child : gridChildren->array)
                 mapGridChild(child, view.listActions, view.rows, extensionDir);
+        mapEmptyView(findEmptyView(*root), view.listActions, extensionDir, view.rows);
         return view;
     }
     if (rootType->string == "Form") {
@@ -812,6 +860,7 @@ inline RenderView mapTree(const raycastimport::Json& tree, const std::wstring& e
             field.type = kindName;
             field.id = nodeText(nodeProp(node, "id"));
             field.title = nodeText(nodeProp(node, "title"));
+            if (field.title.empty()) field.title = nodeText(nodeProp(node, "label"));
             if (field.id.empty()) field.id = field.title;
             if (field.title.empty()) field.title = field.id;
             field.placeholder = nodeText(nodeProp(node, "placeholder"));

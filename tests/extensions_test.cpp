@@ -306,6 +306,38 @@ int main() {
     assert(normalizeNewlines(L"line one\r\n\r\nline three") == L"line one\n\nline three");
     assert(normalizeNewlines(L"") == L"");
 
+    // EmptyView renders a placeholder row with its actions only when the view has no items.
+    auto emptyTree = parseTree(R"JSON({"children":[{"type":"__screen","props":{"active":true},"children":[{"type":"List","props":{},"children":[
+      {"type":"List.EmptyView","props":{"title":"Nothing here","description":"Try again","actions":{
+        "id":3,"type":"ActionPanel","props":{},"children":[
+          {"id":4,"type":"Action","props":{"title":"Reset","onAction":{"$fn":"4:onAction"}},"children":[]}
+        ]
+      }},"children":[]}
+    ]}]}]})JSON");
+    auto emptyView = mapTree(emptyTree);
+    assert(emptyView.valid && emptyView.rows.size() == 1);
+    assert(emptyView.rows[0].title == L"Nothing here" && emptyView.rows[0].subtitle == L"Try again");
+    assert(emptyView.rows[0].actions.size() == 1 && emptyView.rows[0].actions[0].title == L"Reset");
+    assert(emptyView.rows[0].actions[0].handler == "4:onAction");
+    auto filledTree = parseTree(R"JSON({"children":[{"type":"__screen","props":{"active":true},"children":[{"type":"List","props":{},"children":[
+      {"type":"List.Item","props":{"title":"Real item"},"children":[]},
+      {"type":"List.EmptyView","props":{"title":"Nothing here"},"children":[]}
+    ]}]}]})JSON");
+    auto filledView = mapTree(filledTree);
+    assert(filledView.rows.size() == 1 && filledView.rows[0].title == L"Real item");
+
+    // Glyph icons stay as text; remote/data image URLs are never rendered as glyphs.
+    auto iconTree = parseTree(R"JSON({"children":[{"type":"__screen","props":{"active":true},"children":[{"type":"List","props":{},"children":[
+      {"type":"List.Item","props":{"title":"Emoji","icon":"\ud83d\ude00"},"children":[]},
+      {"type":"List.Item","props":{"title":"Remote","icon":"https://example.test/a.jpg"},"children":[]},
+      {"type":"List.Item","props":{"title":"Data","icon":{"source":"data:image/svg+xml,<svg/>"}},"children":[]}
+    ]}]}]})JSON");
+    auto iconView = mapTree(iconTree, L"C:\\ext");
+    assert(iconView.rows.size() == 3);
+    assert(iconView.rows[0].iconText == L"\U0001f600");
+    assert(iconView.rows[1].iconText.empty() && iconView.rows[1].iconPath.empty());
+    assert(iconView.rows[2].iconText.empty() && iconView.rows[2].iconPath.empty());
+
     // Support folder names cannot escape the data directory.
     assert(supportDirFor(L"C:\\data", L"a/b:c") == L"C:\\data\\a_b_c");
     assert(sanitizeName(L"..") == L"extension");

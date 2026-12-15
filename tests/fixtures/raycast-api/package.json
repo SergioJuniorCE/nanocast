@@ -10,7 +10,14 @@
     { "name": "form", "title": "Fixture Form", "mode": "view" },
     { "name": "nav", "title": "Fixture Navigation", "mode": "view" },
     { "name": "grid", "title": "Fixture Grid", "mode": "view" },
-    { "name": "icon", "title": "Fixture Icons", "mode": "view" }
+    { "name": "icon", "title": "Fixture Icons", "mode": "view" },
+    { "name": "compat", "title": "Fixture Node and Web APIs", "mode": "view" },
+    { "name": "react", "title": "Fixture React Features", "mode": "view" },
+    { "name": "dropdown", "title": "Fixture Dropdown and Push", "mode": "view" },
+    { "name": "gridsearch", "title": "Fixture Grid Search", "mode": "view" },
+    { "name": "uncontrolled", "title": "Fixture Uncontrolled Form", "mode": "view" },
+    { "name": "http", "title": "Fixture HTTP Bridge", "mode": "view" },
+    { "name": "fail", "title": "Fixture Render Failure", "mode": "view" }
   ],
   "preferences": [
     { "name": "saved", "type": "textfield", "default": "fallback" },
