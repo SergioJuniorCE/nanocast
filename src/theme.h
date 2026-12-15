@@ -1,8 +1,7 @@
-// Shared dark palette, fonts and small drawing pieces (icon tiles, keycaps, popup menu items) for the
+// Shared dark palette, fonts and small drawing pieces (icon tiles, keycaps) for the
 // palette and secondary windows. Drawing uses the stock DC brush and pen, so it creates no GDI objects.
 #pragma once
 #include <windows.h>
-#include <cwctype>
 #pragma comment(lib, "user32")
 #pragma comment(lib, "gdi32")
 
@@ -99,88 +98,6 @@ inline void keycap(HDC dc, const RECT& r, const wchar_t* text, int radius) {
     SetTextColor(dc, kText);
     RECT t = r;
     DrawTextW(dc, text, -1, &t, DT_SINGLELINE | DT_VCENTER | DT_CENTER | DT_NOPREFIX);
-}
-
-// Popup menus in the palette's style: owner-drawn items whose item data is the label, '&' marking its key.
-// The owner window forwards WM_MEASUREITEM, WM_DRAWITEM and WM_MENUCHAR to the three functions below.
-inline void appendItem(HMENU menu, UINT_PTR id, const wchar_t* label) {
-    AppendMenuW(menu, MF_OWNERDRAW, id, reinterpret_cast<const wchar_t*>(label));
-}
-
-inline void styleMenu(HMENU menu) {
-    static const HBRUSH bg = CreateSolidBrush(kBg);  // one for the process; menus outlive any paint
-    MENUINFO mi{sizeof mi};
-    mi.fMask = MIM_BACKGROUND;
-    mi.hbrBack = bg;
-    SetMenuInfo(menu, &mi);
-}
-
-inline wchar_t mnemonic(const wchar_t* label) {
-    for (const wchar_t* p = label; p && *p; ++p)
-        if (*p == L'&') {
-            if (p[1] != L'&') return (wchar_t)towupper(p[1]);
-            ++p;
-        }
-    return 0;
-}
-
-inline int menuScale(int v, UINT dpi) { return MulDiv(v, (int)dpi, 96); }
-
-inline void measureItem(MEASUREITEMSTRUCT* m, HFONT font, UINT dpi) {
-    auto label = reinterpret_cast<const wchar_t*>(m->itemData);
-    SIZE sz{};
-    if (HDC dc = GetDC(nullptr)) {
-        HGDIOBJ of = SelectObject(dc, font);
-        RECT r{};
-        DrawTextW(dc, label, -1, &r, DT_SINGLELINE | DT_CALCRECT | DT_HIDEPREFIX);
-        sz.cx = r.right;
-        SelectObject(dc, of);
-        ReleaseDC(nullptr, dc);
-    }
-    int width = menuScale(12, dpi) + sz.cx + menuScale(32, dpi) + menuScale(20, dpi) + menuScale(8, dpi);
-    m->itemWidth = (UINT)(width > menuScale(220, dpi) ? width : menuScale(220, dpi));
-    m->itemHeight = (UINT)menuScale(32, dpi);
-}
-
-inline void drawItem(const DRAWITEMSTRUCT* d, HFONT font, HFONT keyFont, UINT dpi) {
-    HDC dc = d->hDC;
-    RECT r = d->rcItem;
-    SetDCBrushColor(dc, kBg);
-    FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
-    if (d->itemState & ODS_SELECTED)
-        roundRect(dc, {r.left + menuScale(4, dpi), r.top, r.right - menuScale(4, dpi), r.bottom}, menuScale(8, dpi), kSel, kSel);
-    SetBkMode(dc, TRANSPARENT);
-    auto label = reinterpret_cast<const wchar_t*>(d->itemData);
-    int keyW = menuScale(20, dpi), keyH = menuScale(20, dpi);
-    RECT key{r.right - menuScale(12, dpi) - keyW, r.top + (r.bottom - r.top - keyH) / 2, 0, 0};
-    key.right = key.left + keyW;
-    key.bottom = key.top + keyH;
-    if (wchar_t k = mnemonic(label)) {
-        HGDIOBJ of = SelectObject(dc, keyFont);
-        wchar_t text[2] = {k, 0};
-        keycap(dc, key, text, menuScale(8, dpi));
-        SelectObject(dc, of);
-    }
-    HGDIOBJ of = SelectObject(dc, font);
-    SetTextColor(dc, (d->itemState & ODS_DISABLED) ? kSub : kText);
-    RECT t{r.left + menuScale(16, dpi), r.top, key.left - menuScale(12, dpi), r.bottom};
-    DrawTextW(dc, label, -1, &t, DT_SINGLELINE | DT_VCENTER | DT_HIDEPREFIX | DT_END_ELLIPSIS);
-    SelectObject(dc, of);
-}
-
-// Owner-drawn items get no mnemonic handling from Windows: the '&' key runs its item, else a first letter selects.
-inline LRESULT menuChar(HMENU menu, wchar_t ch) {
-    ch = (wchar_t)towupper(ch);
-    int count = GetMenuItemCount(menu), first = -1;
-    for (int i = 0; i < count; ++i) {
-        MENUITEMINFOW mi{sizeof mi};
-        mi.fMask = MIIM_FTYPE | MIIM_DATA;
-        if (!GetMenuItemInfoW(menu, (UINT)i, TRUE, &mi) || !(mi.fType & MFT_OWNERDRAW) || !mi.dwItemData) continue;
-        auto label = reinterpret_cast<const wchar_t*>(mi.dwItemData);
-        if (mnemonic(label) == ch) return MAKELRESULT(i, MNC_EXECUTE);
-        if (first < 0 && towupper(label[0]) == ch) first = i;
-    }
-    return first >= 0 ? MAKELRESULT(first, MNC_SELECT) : MAKELRESULT(0, MNC_IGNORE);
 }
 
 }  // namespace theme

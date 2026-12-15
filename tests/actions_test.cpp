@@ -46,23 +46,42 @@ int main() {
     checkList(itemsFor(Kind::Clip, false, false, true), {Id::Paste, Id::Copy, Id::TogglePin, Id::DeleteEntry}, 4);
     checkList(itemsFor(Kind::Calendar, false, false, false, true), {Id::JoinMeeting, Id::CopyMeetingLink}, 2);
     assert(itemsFor(Kind::Calendar).empty());
-    auto plain = [](const wchar_t* label) {
-        std::wstring out;
-        for (; *label; ++label)
-            if (*label != L'&') out += *label;
-        return out;
-    };
+    using actionmenu::plain;
     assert(plain(itemsFor(Kind::Layout)[0].label) == L"Delete layout");
     assert(plain(itemsFor(Kind::Clip)[2].label) == L"Pin");
     assert(plain(itemsFor(Kind::Clip, false, false, true)[2].label) == L"Unpin");
 
-    // An app's available shell verbs decide which two entries exist; store apps have neither.
+    // The Ctrl+K popover: '&' is hidden from search, "&&" is a literal ampersand.
+    assert(plain(L"Copy && &paste") == L"Copy & paste");
+    {
+        using namespace actionmenu;
+        std::vector<Entry> app;
+        for (const Item& item : itemsFor(Kind::App, true, true))
+            app.push_back({glyph(item.id), item.label, keys(item.id), group(item.id)});
+        assert(filter(app, L"") == (std::vector<int>{0, 1, 2, 3, 4, 5}));
+        assert(filter(app, L"copy") == (std::vector<int>{3, 4}));
+        assert(filter(app, L"file loc") == (std::vector<int>{2}));  // "Open &file location"
+        assert(filter(app, L"zzz").empty());
 
-    // The owner-drawn menu shows and answers the '&' letter; "&&" is a literal ampersand.
-    assert(theme::mnemonic(L"Open &file location") == L'F');
-    assert(theme::mnemonic(L"Copy && &paste") == L'P');
-    assert(theme::mnemonic(L"Copy && paste") == 0);
-    assert(theme::mnemonic(L"No key") == 0);
+        // Run | copy | destructive: two dividers between the six 32 px rows.
+        Layout l = layout(app, filter(app, L""), 96);
+        assert(l.tops == (std::vector<int>{0, 32, 64, 105, 137, 178}) && l.content == 210);
+        assert(height(l.content, 420, 96) == 30 + 210 + 6 + 1 + 40);
+        assert(height(5000, 420, 96) == 420);
+        assert(layout(app, {}, 96).content == 32);  // room for "No actions"
+        assert(layout(app, filter(app, L""), 144).content == 316);
+
+        assert(scrollFor(0, 300, 32, 200) == 132);  // below the view: scroll down to it
+        assert(scrollFor(150, 100, 32, 200) == 100);  // above: scroll up to it
+        assert(scrollFor(40, 100, 32, 200) == 40);  // in view: stay
+
+        // Keycaps only for what Enter and Ctrl+Enter really run.
+        assert(std::wcscmp(keys(Id::Open), L"\uE751") == 0 && std::wcscmp(keys(Id::Copy), L"Ctrl \uE751") == 0);
+        assert(!keys(Id::CopyName) && !keys(Id::Uninstall));
+        assert(glyph(Id::RunAsAdmin) == 0xEA18 && group(Id::Uninstall) > group(Id::CopyName));
+    }
+
+    // An app's available shell verbs decide which two entries exist; store apps have neither.
     assert(itemsFor(Kind::App).size() == 4);
     assert(itemsFor(Kind::App, true, true).size() == 6);
 

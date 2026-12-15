@@ -14,7 +14,7 @@
 #include <utility>
 #include <vector>
 #include "raycastimport.h"
-#include "theme.h"
+#include "actionmenu.h"
 
 namespace extensions {
 
@@ -1236,19 +1236,19 @@ public:
 };
 
 // Ctrl+K popup over a row's actions, drawn in the palette's style. Returns the chosen index or -1.
-inline int showActionMenu(HWND owner, POINT at, const std::vector<Action>& actions) {
-    if (actions.empty()) return -1;
-    HMENU menu = CreatePopupMenu();
-    if (!menu) return -1;
+// `at` is the menu's bottom-right corner, in screen pixels; Enter on the row runs the primary action.
+inline int showActionMenu(HWND owner, POINT at, const wchar_t* title, const std::vector<Action>& actions) {
+    const Action* primary = primaryAction(actions);
+    std::vector<actionmenu::Entry> entries;
+    std::vector<int> index;
     for (size_t i = 0; i < actions.size(); ++i) {
         if (actions[i].title.empty()) continue;
-        theme::appendItem(menu, (UINT_PTR)(i + 1), actions[i].title.c_str());
+        wchar_t glyph = actions[i].title.rfind(L"Copy", 0) == 0 ? 0xE8C8 : 0xE76C;  // Copy, else ChevronRight
+        entries.push_back({glyph, actions[i].title.c_str(), &actions[i] == primary ? L"\uE751" : nullptr, 0});
+        index.push_back((int)i);
     }
-    theme::styleMenu(menu);
-    int cmd = (int)TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, at.x, at.y, owner, nullptr);
-    DestroyMenu(menu);
-    if (cmd < 1 || cmd > (int)actions.size()) return -1;
-    return cmd - 1;
+    int chosen = actionmenu::show(owner, at, title, entries);
+    return chosen < 0 ? -1 : index[(size_t)chosen];
 }
 
 }  // namespace extensions

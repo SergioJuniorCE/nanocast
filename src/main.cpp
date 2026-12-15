@@ -455,6 +455,7 @@ static HBRUSH g_bgBrush;
 static COLORREF g_paletteBg = kBg;  // black under acrylic: DWM adds painted colour on top of the tinted blur
 static HPEN g_divPen, g_borderPen;
 static bool g_drawBorder;
+static bool g_actionsOpen;  // the Ctrl+K menu is up
 static HDC g_backDc, g_iconDc;
 static HBITMAP g_backBmp;
 static HGDIOBJ g_backOld;
@@ -1025,23 +1026,6 @@ static const wchar_t* primaryLabel(const Row& row) {
         return L"Open";
     default: return L"Open";
     }
-}
-
-static int rowTop(int row) {
-    listview::Slot slots[2 * kMaxRows];
-    int height = 0;
-    int count = makeSlots(slots, barHeight() + S(kPad), height);
-    if (g_gridActive) {
-        if (row >= 0 && row < (int)g_gridLayout.rowOf.size()) {
-            int visual = g_gridLayout.rowOf[(size_t)row];
-            int index = visual - g_scroll;
-            if (visual >= 0 && index >= 0 && index < count) return slots[index].top;
-        }
-        return barHeight() + S(kPad);
-    }
-    for (int i = 0; i < count; ++i)
-        if (!slots[i].header && slots[i].row == row) return slots[i].top;
-    return barHeight() + S(kPad);
 }
 
 static int gridHitRow(int x, int y) {
@@ -3902,6 +3886,15 @@ static void beginFormEdit(int fieldIndex) {
     SetFocus(edit);
 }
 
+// Where the actions popover's bottom-right corner sits: just inside the palette, above the footer.
+static POINT actionsAnchor() {
+    RECT rc;
+    GetClientRect(g_wnd, &rc);
+    POINT at{rc.right - S(8), rc.bottom - S(kFooter) - S(8)};
+    ClientToScreen(g_wnd, &at);
+    return at;
+}
+
 static void extensionActivate(const Row& row, bool) {
     if (row.kind != Row::Kind::Extension || row.index < 0 || row.index >= (int)g_ext.view.rows.size()) return;
     const extensions::RowItem& item = g_ext.view.rows[(size_t)row.index];
@@ -3920,18 +3913,14 @@ static void extensionActivate(const Row& row, bool) {
         }
         if (field.type == L"dropdown") {
             if (field.options.empty() || field.handler.empty()) return;
-            std::vector<extensions::Action> choices;
-            for (const auto& option : field.options) {
-                extensions::Action choice;
-                choice.title = option.title;
-                choices.push_back(std::move(choice));
-            }
-            POINT at{S(kWidth) - S(kPad), rowTop(g_sel)};
-            ClientToScreen(g_wnd, &at);
-            int chosen = extensions::showActionMenu(g_wnd, at, choices);
-            if (chosen >= 0 && chosen < (int)field.options.size()) {
-                std::string arg = "[" + extensions::jsonQuote(raycastimport::toUtf8(field.options[(size_t)chosen].value)) + "]";
-                g_ext.host.send(extensions::requestAction(field.handler, arg));
+            const extensions::FormField dropdown = field;  // the extension may re-render while the menu is open
+            std::vector<actionmenu::Entry> choices;
+            for (const auto& option : dropdown.options)  // a check marks the current value
+                choices.push_back({option.value == dropdown.value ? L'' : L' ', option.title.c_str(), nullptr, 0});
+            int chosen = actionmenu::show(g_wnd, actionsAnchor(), dropdown.title.c_str(), choices);
+            if (chosen >= 0) {
+                std::string arg = "[" + extensions::jsonQuote(raycastimport::toUtf8(dropdown.options[(size_t)chosen].value)) + "]";
+                g_ext.host.send(extensions::requestAction(dropdown.handler, arg));
             }
             return;
         }
@@ -4107,24 +4096,27 @@ static void goBack() {  // back out of a pushed screen, unless its own hotkey op
     enterScreen(g_screens.back());
 }
 
-// Ctrl+K: the selected row's secondary actions, in a native menu at the row's right edge.
-static void actionsMenu() {
+// Ctrl+K: the selected row's secondary actions, in a popover above the footer's right end.
+static void openActions() {
     if (g_sel < 0 || g_sel >= (int)g_rows.size()) return;
     const Row& row = g_rows[g_sel];
+    RowView view;
+    g_screens.back()->describe(row, view);
+    POINT at = actionsAnchor();
     if (row.kind == Row::Kind::Extension) {
         if (row.index < 0 || row.index >= (int)g_ext.view.rows.size()) return;
         const extensions::RowItem& item = g_ext.view.rows[(size_t)row.index];
         if (item.header || item.actions.empty()) return;
-        POINT at{S(kWidth) - S(kPad), rowTop(g_sel)};
-        ClientToScreen(g_wnd, &at);
-        int chosen = extensions::showActionMenu(g_wnd, at, item.actions);
-        if (chosen >= 0 && chosen < (int)item.actions.size() && !item.actions[(size_t)chosen].handler.empty())
-            g_ext.host.send(extensions::requestAction(item.actions[(size_t)chosen].handler));
+        auto actions = item.actions;  // the extension may replace its rows while the menu is open
+        int chosen = extensions::showActionMenu(g_wnd, at, view.title.c_str(), actions);
+        if (chosen >= 0 && !actions[(size_t)chosen].handler.empty())
+            g_ext.host.send(extensions::requestAction(actions[(size_t)chosen].handler));
         if (IsWindowVisible(g_wnd)) SetFocus(g_edit);
         return;
     }
     actions::Target target;
     target.row = g_sel;
+    target.title = view.title.c_str();
     std::wstring noteText;
     std::wstring dictionaryDefinition;
     std::wstring toolName;
@@ -4205,8 +4197,6 @@ static void actionsMenu() {
         target.pinned = g_clips.entries[row.index].isPinned();
         break;
     }
-    POINT at{S(kWidth) - S(kPad), rowTop(g_sel)};
-    ClientToScreen(g_wnd, &at);
     actions::show(g_wnd, at, target, {
         nullptr,
         [](void*, int i, bool alternate) { g_screens.back()->activate(g_rows[i], alternate); },
@@ -4269,6 +4259,14 @@ static void actionsMenu() {
         [](void*) { hide(); },
     });
     if (IsWindowVisible(g_wnd)) SetFocus(g_edit);
+}
+
+static void actionsMenu() {
+    g_actionsOpen = true;  // the footer's Actions button reads as pressed while its menu is up
+    InvalidateRect(g_wnd, nullptr, FALSE);
+    openActions();
+    g_actionsOpen = false;
+    InvalidateRect(g_wnd, nullptr, FALSE);
 }
 
 // The uninstallKey on an app row: asks, then runs the app's uninstaller (the same path as Ctrl+K > Uninstall).
@@ -4814,6 +4812,19 @@ static void paint(HDC dc, const RECT& rc) {
         DrawTextW(dc, label, -1, &lr, DT_SINGLELINE | DT_VCENTER | DT_RIGHT | DT_NOPREFIX);
         return (int)lr.left;
     };
+    if (g_actionsOpen) {  // a pill behind "Actions" and its keycaps, measured the way they are painted below
+        auto capW = [&](const wchar_t* t) {
+            SIZE sz{};
+            GetTextExtentPoint32W(dc, t, lstrlenW(t), &sz);
+            return (std::max)((int)sz.cx + S(10), S(20));
+        };
+        SelectObject(dc, g_smallFont);
+        SIZE label{};
+        GetTextExtentPoint32W(dc, L"Actions", 7, &label);
+        int right = rc.right - S(16), left = right - capW(L"K") - S(4) - capW(L"Ctrl") - S(8) - label.cx;
+        theme::roundRect(dc, {left - S(10), footerMid - S(14), right + S(6), footerMid + S(14)}, S(12), theme::kSel,
+                         theme::kSel);
+    }
     int x = paintKeycap(dc, rc.right - S(16), footerMid, L"K", g_smallFont, true) - S(4);
     x = paintKeycap(dc, x, footerMid, L"Ctrl", g_smallFont, true) - S(8);
     x = labelLeftOf(x, L"Actions", g_smallFont, kSub) - S(12);
@@ -6342,20 +6353,6 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (delta) scrollList(delta > 0 ? -kScrollRows : kScrollRows);
         return 0;
     }
-    case WM_MEASUREITEM: {  // the Ctrl+K menus' owner-drawn items (theme::appendItem)
-        auto* item = (MEASUREITEMSTRUCT*)l;
-        if (item->CtlType != ODT_MENU || !item->itemData) break;
-        theme::measureItem(item, g_subFont, g_dpi);
-        return TRUE;
-    }
-    case WM_DRAWITEM: {
-        auto* item = (DRAWITEMSTRUCT*)l;
-        if (item->CtlType != ODT_MENU || !item->itemData) break;
-        theme::drawItem(item, g_subFont, g_smallFont, g_dpi);
-        return TRUE;
-    }
-    case WM_MENUCHAR:
-        return theme::menuChar((HMENU)l, LOWORD(w));
     case WM_DPICHANGED:
         applyDpi(HIWORD(w));
         return 0;
