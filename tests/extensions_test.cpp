@@ -260,6 +260,19 @@ int main() {
     assert(markdown[2].style == MarkdownLine::Style::Bullet && markdown[2].text == L"\u2022 point");
     assert(markdown[3].style == MarkdownLine::Style::Code && markdown[3].text == L"x = 1;");
 
+    // Grid columns prop: default 5, explicit value kept, invalid falls back to default.
+    auto gridDefault = mapTree(parseTree(R"JSON({"children":[{"type":"__screen","props":{"active":true},"children":[{"type":"Grid","props":{},"children":[]}]}]})JSON"));
+    assert(gridDefault.valid && gridDefault.kind == RenderView::Kind::Grid && gridDefault.columns == 5);
+    auto gridTwo = mapTree(parseTree(R"JSON({"children":[{"type":"__screen","props":{"active":true},"children":[{"type":"Grid","props":{"columns":2},"children":[]}]}]})JSON"));
+    assert(gridTwo.valid && gridTwo.columns == 2);
+    auto gridZero = mapTree(parseTree(R"JSON({"children":[{"type":"__screen","props":{"active":true},"children":[{"type":"Grid","props":{"columns":0},"children":[]}]}]})JSON"));
+    assert(gridZero.valid && gridZero.columns == 5);
+
+    // TextArea values from Win32 edit controls use CRLF; extensions receive LF only.
+    assert(normalizeNewlines(L"a\r\nb\rc\nd") == L"a\nb\nc\nd");
+    assert(normalizeNewlines(L"line one\r\n\r\nline three") == L"line one\n\nline three");
+    assert(normalizeNewlines(L"") == L"");
+
     // Support folder names cannot escape the data directory.
     assert(supportDirFor(L"C:\\data", L"a/b:c") == L"C:\\data\\a_b_c");
     assert(sanitizeName(L"..") == L"extension");

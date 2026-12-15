@@ -47,6 +47,7 @@
 #include "dictationworker.h"
 #include "dictationui.h"
 #include "hotkey.h"
+#include "gridview.h"
 #include "listview.h"
 #include "listeditorsui.h"
 #include "match.h"
@@ -135,7 +136,7 @@ constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2, WM_FILES_DONE
 constexpr ULONG_PTR kLinkCopyData = 0x544C4E4B;  // "TLNK"
 constexpr int kWidth = 680, kBar = 60, kRow = 44, kPad = 8, kMaxRows = 8, kIcon = 24, kHeader = 28, kFooter = 40,
               kEmpty = 112, kMaxAppRows = 50;  // kEmpty: the "No results" panel's height
-constexpr int kScrollRows = 3, kHomeRecent = 5, kHomeSuggestions = 4;
+constexpr int kScrollRows = 3, kHomeRecent = 5, kHomeSuggestions = 4, kGridPage = 4, kGridImage = 96, kGridGap = 10;
 constexpr COLORREF kBg = theme::kBg, kSel = theme::kSel, kText = theme::kText, kSub = theme::kSub;
 
 static void appsCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
@@ -215,6 +216,8 @@ static void dictionaryDescribe(const Row&, RowView&);
 static void dictionaryActivate(const Row&, bool);
 static const Screen kDictionaryScreen{L"Define a word\u2026", dictionaryCompute, dictionaryDescribe, dictionaryActivate};
 static const Screen kExtensionScreen{L"Search\u2026", extensionCompute, extensionDescribe, extensionActivate};
+static void stopFormEdit();
+static LRESULT CALLBACK editProc(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
 static void runQuickAction(quickactions::Id id);
 static void mcpCompute(const std::wstring&, const match::SearchText&, std::vector<Row>&);
 static void mcpDescribe(const Row&, RowView&);
@@ -224,7 +227,7 @@ static const Screen kMcpScreen{L"Search MCP…", mcpCompute, mcpDescribe, mcpAct
 static const Screen kSyncScreen{L"Sync status", syncCompute, syncDescribe, syncActivate};
 static const Screen kScriptOutputScreen{L"Search script output…", scriptCompute, scriptDescribe, scriptActivate};
 
-static HWND g_wnd, g_edit;
+static HWND g_wnd, g_edit, g_editArea;
 static std::vector<App> g_apps;
 static std::vector<Row> g_rows;
 static std::vector<const Screen*> g_screens;
@@ -480,6 +483,8 @@ static std::wstring g_pendingLink;  // an app deeplink waiting for the first app
 static std::vector<extensions::Command> g_extCommands;
 static std::vector<match::SearchText> g_extCommandText;
 static extensions::Session g_ext;
+static gridview::Layout g_gridLayout;
+static bool g_gridActive;
 static int g_formField = -1;  // Form field currently edited in the search box, -1 when none
 static std::wstring g_extensionsDir, g_extensionDataDir;
 static std::wstring g_updateCheckPath, g_updateDir, g_updateNotified;
@@ -518,6 +523,36 @@ struct SyncDone {
 };
 
 static int S(int v) { return MulDiv(v, g_dpi, 96); }
+
+static bool gridActive() {
+    return !g_screens.empty() && g_screens.back() == &kExtensionScreen && g_ext.status().empty() &&
+           g_ext.view.kind == extensions::RenderView::Kind::Grid;
+}
+
+static int gridColumns() { return g_ext.view.columns < 1 ? 1 : g_ext.view.columns; }
+
+static int gridCellWidth() {
+    int gap = S(kGridGap), columns = gridColumns();
+    int available = S(kWidth) - S(40) - gap * (columns - 1);
+    return (std::max)(S(16), available / columns);
+}
+
+static int gridImageSize() { return (std::min)(gridCellWidth(), S(kGridImage)); }
+
+static int gridTileHeight() { return S(8) + gridImageSize() + S(4) + S(22) + S(4); }
+
+static int editAreaHeight() { return g_editHeight * 4 + S(8); }
+static int barHeight() { return g_editArea ? S(kPad) * 2 + editAreaHeight() : S(kBar); }
+
+static void positionEdit() {
+    if (g_editArea) {
+        int height = editAreaHeight();
+        int bar = barHeight();
+        MoveWindow(g_editArea, S(20), (bar - height) / 2, S(kWidth) - S(40), height, TRUE);
+    } else {
+        MoveWindow(g_edit, S(20), (S(kBar) - g_editHeight) / 2, S(kWidth) - S(40), g_editHeight, TRUE);
+    }
+}
 
 static double now() {
     return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
@@ -711,8 +746,9 @@ static void clearExtensionIcons() {
     g_extIcons.clear();
 }
 
-// Decodes an extension PNG/JPEG asset to a premultiplied 32bpp bitmap for AlphaBlend.
+// Decodes an extension PNG/JPEG asset scaled to fit a square premultiplied 32bpp bitmap for AlphaBlend.
 static HBITMAP decodeExtensionIcon(const std::wstring& path, int size) {
+    if (size <= 0) return nullptr;
     IWICImagingFactory* factory = nullptr;
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory))))
         return nullptr;
@@ -726,26 +762,40 @@ static HBITMAP decodeExtensionIcon(const std::wstring& path, int size) {
         SUCCEEDED(decoder->GetFrame(0, &frame)) && SUCCEEDED(factory->CreateFormatConverter(&converter)) &&
         SUCCEEDED(converter->Initialize(frame, GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0,
                                         WICBitmapPaletteTypeCustom)) &&
-        SUCCEEDED(factory->CreateBitmapScaler(&scaler)) &&
-        SUCCEEDED(scaler->Initialize(converter, (UINT)size, (UINT)size, WICBitmapInterpolationModeHighQualityCubic))) {
-        std::vector<BYTE> pixels((size_t)size * size * 4);
-        if (SUCCEEDED(scaler->CopyPixels(nullptr, (UINT)size * 4, (UINT)pixels.size(), pixels.data()))) {
-            BITMAPINFO info{};
-            info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-            info.bmiHeader.biWidth = size;
-            info.bmiHeader.biHeight = -size;
-            info.bmiHeader.biPlanes = 1;
-            info.bmiHeader.biBitCount = 32;
-            info.bmiHeader.biCompression = BI_RGB;
-            void* bits = nullptr;
-            HDC screen = GetDC(nullptr);
-            HBITMAP bmp = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
-            ReleaseDC(nullptr, screen);
-            if (bmp && bits) {
-                memcpy(bits, pixels.data(), pixels.size());
-                result = bmp;
-            } else if (bmp) {
-                DeleteObject(bmp);
+        SUCCEEDED(factory->CreateBitmapScaler(&scaler))) {
+        UINT sourceW = 0, sourceH = 0;
+        if (SUCCEEDED(frame->GetSize(&sourceW, &sourceH)) && sourceW > 0 && sourceH > 0) {
+            double scale = (std::min)((double)size / sourceW, (double)size / sourceH);
+            UINT targetW = (std::max)(1u, (UINT)(sourceW * scale + 0.5));
+            UINT targetH = (std::max)(1u, (UINT)(sourceH * scale + 0.5));
+            targetW = (std::min)(targetW, (UINT)size);
+            targetH = (std::min)(targetH, (UINT)size);
+            if (SUCCEEDED(scaler->Initialize(converter, targetW, targetH, WICBitmapInterpolationModeHighQualityCubic))) {
+                std::vector<BYTE> pixels((size_t)targetW * targetH * 4);
+                if (SUCCEEDED(scaler->CopyPixels(nullptr, targetW * 4, (UINT)pixels.size(), pixels.data()))) {
+                    BITMAPINFO info{};
+                    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                    info.bmiHeader.biWidth = size;
+                    info.bmiHeader.biHeight = -size;
+                    info.bmiHeader.biPlanes = 1;
+                    info.bmiHeader.biBitCount = 32;
+                    info.bmiHeader.biCompression = BI_RGB;
+                    void* bits = nullptr;
+                    HDC screen = GetDC(nullptr);
+                    HBITMAP bmp = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+                    ReleaseDC(nullptr, screen);
+                    if (bmp && bits) {
+                        memset(bits, 0, (size_t)size * size * 4);
+                        int offsetX = ((int)size - (int)targetW) / 2;
+                        int offsetY = ((int)size - (int)targetH) / 2;
+                        for (UINT y = 0; y < targetH; ++y)
+                            memcpy((BYTE*)bits + ((size_t)(offsetY + (int)y) * size + offsetX) * 4,
+                                   pixels.data() + (size_t)y * targetW * 4, (size_t)targetW * 4);
+                        result = bmp;
+                    } else if (bmp) {
+                        DeleteObject(bmp);
+                    }
+                }
             }
         }
     }
@@ -757,11 +807,12 @@ static HBITMAP decodeExtensionIcon(const std::wstring& path, int size) {
     return result;
 }
 
-static HBITMAP extensionIconFor(const std::wstring& path) {
-    if (auto it = g_extIcons.find(path); it != g_extIcons.end()) return it->second;
+static HBITMAP extensionIconFor(const std::wstring& path, int size) {
+    std::wstring key = path + L"|" + std::to_wstring(size);
+    if (auto it = g_extIcons.find(key); it != g_extIcons.end()) return it->second;
     if (g_extIcons.size() >= 64) clearExtensionIcons();
-    HBITMAP bmp = decodeExtensionIcon(path, S(kIcon));
-    g_extIcons[path] = bmp;
+    HBITMAP bmp = decodeExtensionIcon(path, size);
+    g_extIcons[key] = bmp;
     return bmp;
 }
 
@@ -834,6 +885,20 @@ static int makeSlots(listview::Slot* slots, int startY, int& height) {
         height = 0;
         return 0;
     }
+    if (g_gridActive) {
+        int y = startY, written = 0, total = (int)g_gridLayout.rows.size();
+        for (int i = g_scroll; i < total && i < g_scroll + kGridPage; ++i) {
+            const gridview::VisualRow& row = g_gridLayout.rows[(size_t)i];
+            int slotHeight = row.header ? S(kHeader) : gridTileHeight();
+            if (written < 2 * kMaxRows) {
+                if (slots) slots[written] = {row.first, y, slotHeight, row.header};
+                ++written;
+            }
+            y += slotHeight;
+        }
+        height = y - startY;
+        return written;
+    }
     return listview::layoutSlots(g_scroll, (int)g_rows.size(), kMaxRows, S(kRow), S(kHeader), startY, sameGroup,
                                  slots, 2 * kMaxRows, height);
 }
@@ -858,16 +923,47 @@ static const wchar_t* primaryVerb(const Row& row) {
 static int rowTop(int row) {
     listview::Slot slots[2 * kMaxRows];
     int height = 0;
-    int count = makeSlots(slots, S(kBar) + S(kPad), height);
+    int count = makeSlots(slots, barHeight() + S(kPad), height);
+    if (g_gridActive) {
+        if (row >= 0 && row < (int)g_gridLayout.rowOf.size()) {
+            int visual = g_gridLayout.rowOf[(size_t)row];
+            int index = visual - g_scroll;
+            if (visual >= 0 && index >= 0 && index < count) return slots[index].top;
+        }
+        return barHeight() + S(kPad);
+    }
     for (int i = 0; i < count; ++i)
         if (!slots[i].header && slots[i].row == row) return slots[i].top;
-    return S(kBar) + S(kPad);
+    return barHeight() + S(kPad);
+}
+
+static int gridHitRow(int x, int y) {
+    if (!g_gridActive) return -1;
+    listview::Slot slots[2 * kMaxRows];
+    int height = 0;
+    int count = makeSlots(slots, barHeight() + S(kPad), height);
+    int cellWidth = gridCellWidth(), gap = S(kGridGap);
+    for (int i = 0; i < count; ++i) {
+        if (slots[i].header || y < slots[i].top || y >= slots[i].top + slots[i].height) continue;
+        int relative = x - S(20);
+        if (relative < 0) return -1;
+        int column = relative / (cellWidth + gap);
+        if (relative - column * (cellWidth + gap) >= cellWidth) return -1;
+        if (slots[i].row < 0 || slots[i].row >= (int)g_gridLayout.rowOf.size()) return -1;
+        int visual = g_gridLayout.rowOf[(size_t)slots[i].row];
+        if (visual < 0) return -1;
+        const gridview::VisualRow& row = g_gridLayout.rows[(size_t)visual];
+        if (column >= row.count) return -1;
+        return row.first + column;
+    }
+    return -1;
 }
 
 static void layout() {
-    int rows = listview::visibleCount((int)g_rows.size(), kMaxRows);
+    int rows = g_gridActive ? (int)g_gridLayout.rows.size()
+                            : listview::visibleCount((int)g_rows.size(), kMaxRows);
     int width = S(kWidth);
-    int height = S(kBar) + S(kFooter);
+    int height = barHeight() + S(kFooter);
     if (rows) {
         listview::Slot slots[2 * kMaxRows];
         int content = 0;
@@ -901,6 +997,7 @@ static void applyDpi(UINT dpi) {
     g_codeFont = CreateFontW(-S(14), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
                              L"Consolas");
     SendMessageW(g_edit, WM_SETFONT, (WPARAM)g_barFont, FALSE);
+    if (g_editArea) SendMessageW(g_editArea, WM_SETFONT, (WPARAM)g_barFont, FALSE);
     HDC dc = GetDC(g_edit);
     HGDIOBJ old = SelectObject(dc, g_barFont);
     TEXTMETRICW tm{};
@@ -908,7 +1005,7 @@ static void applyDpi(UINT dpi) {
     SelectObject(dc, old);
     ReleaseDC(g_edit, dc);
     g_editHeight = tm.tmHeight;
-    MoveWindow(g_edit, S(20), (S(kBar) - g_editHeight) / 2, S(kWidth) - S(40), g_editHeight, TRUE);
+    positionEdit();
     g_winWidth = g_winHeight = 0;
     releaseBackBuffer();
     clearIcons();
@@ -933,6 +1030,19 @@ static void refilter() {
     listview::groupBySection(g_rows, [](const Row& a, const Row& b) {
         return lstrcmpW(groupLabel(a), groupLabel(b)) == 0;
     });
+    g_gridActive = gridActive();
+    g_gridLayout = gridview::Layout{};
+    if (g_gridActive && !g_rows.empty()) {
+        g_gridLayout = gridview::build((int)g_rows.size(), g_ext.view.columns, [](int i) {
+            const Row& row = g_rows[(size_t)i];
+            return row.kind == Row::Kind::Extension && row.index >= 0 &&
+                   row.index < (int)g_ext.view.rows.size() && g_ext.view.rows[(size_t)row.index].header;
+        });
+        if (g_sel >= 0 && g_sel < (int)g_rows.size() && g_gridLayout.rowOf[(size_t)g_sel] < 0) {
+            int first = gridview::firstCell(g_gridLayout);
+            if (first >= 0) g_sel = first;
+        }
+    }
     layout();
 }
 
@@ -973,12 +1083,16 @@ static bool loadDictionary() {
 }
 
 static void hide() {
+    stopFormEdit();
     g_formField = -1;
     g_ext.close();
+    g_gridLayout = gridview::Layout{};
+    g_gridActive = false;
     cancelFiles();
     cancelCalendar();
     quickai::reset(g_quickAI);
     clearFileIcons();
+    clearExtensionIcons();
     unloadDictionary();
     clearMcp();
     ShowWindow(g_wnd, SW_HIDE);
@@ -998,6 +1112,7 @@ static void hide() {
 }
 
 static void enterScreen(const Screen* screen) {
+    stopFormEdit();
     g_formField = -1;
     quickai::reset(g_quickAI);
     if (screen != &kFilesScreen) {
@@ -3029,31 +3144,78 @@ static void extensionDescribe(const Row& row, RowView& view) {
     view.title = item.title;
     view.sub = item.subtitle;
     view.detail = item.detail;
-    if (!item.iconPath.empty()) view.icon = extensionIconFor(item.iconPath);
-    else if (!item.iconText.empty()) view.lead = item.iconText.c_str();
+    if (!item.iconPath.empty()) {
+        int size = g_ext.view.kind == extensions::RenderView::Kind::Grid ? gridImageSize() : S(kIcon);
+        view.icon = extensionIconFor(item.iconPath, size);
+    } else if (!item.iconText.empty()) {
+        view.lead = item.iconText.c_str();
+    }
     if (!item.runs.empty()) {
         view.runs = &item.runs;
         view.mdStyle = item.mdStyle;
     }
 }
 
+static std::wstring editText(HWND edit) {
+    int length = GetWindowTextLengthW(edit);
+    if (length <= 0) return L"";
+    std::wstring text((size_t)length + 1, L'\0');
+    int copied = GetWindowTextW(edit, text.data(), length + 1);
+    text.resize((size_t)(copied > 0 ? copied : 0));
+    return text;
+}
+
 static void stopFormEdit() {
-    if (g_formField < 0) return;
+    if (g_formField < 0 && !g_editArea) return;
     g_formField = -1;
+    bool hadArea = g_editArea != nullptr;
     g_switchingScreen = true;
     SetWindowTextW(g_edit, L"");
+    if (hadArea) {
+        SetWindowTextW(g_editArea, L"");
+        DestroyWindow(g_editArea);
+        g_editArea = nullptr;
+        ShowWindow(g_edit, SW_SHOW);
+    }
     g_switchingScreen = false;
+    if (hadArea) {
+        positionEdit();
+        layout();
+        SetFocus(g_edit);
+    }
 }
 
 static void beginFormEdit(int fieldIndex) {
     if (fieldIndex < 0 || fieldIndex >= (int)g_ext.view.fields.size()) return;
+    stopFormEdit();
     g_formField = fieldIndex;
-    const std::wstring& value = g_ext.view.fields[(size_t)fieldIndex].value;
+    const extensions::FormField& field = g_ext.view.fields[(size_t)fieldIndex];
+    const std::wstring& value = field.value;
+    HWND edit = g_edit;
+    if (field.type == L"textarea") {
+        if (!g_editArea) {
+            g_editArea = CreateWindowExW(0, L"EDIT", L"",
+                                         WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL, 0, 0, 0,
+                                         0, g_wnd, (HMENU)20, GetModuleHandleW(nullptr), nullptr);
+            if (g_editArea) {
+                SendMessageW(g_editArea, WM_SETFONT, (WPARAM)g_barFont, FALSE);
+                SendMessageW(g_editArea, EM_LIMITTEXT, 32767, 0);
+                SetWindowSubclass(g_editArea, editProc, 0, 0);
+                ShowWindow(g_edit, SW_HIDE);
+            }
+        }
+        if (g_editArea) edit = g_editArea;
+    }
     g_switchingScreen = true;
-    SetWindowTextW(g_edit, value.c_str());
+    SetWindowTextW(edit, value.c_str());
     g_switchingScreen = false;
-    SendMessageW(g_edit, EM_SETSEL, (WPARAM)value.size(), (LPARAM)value.size());
-    SetFocus(g_edit);
+    LRESULT length = GetWindowTextLengthW(edit);
+    SendMessageW(edit, EM_SETSEL, (WPARAM)length, (LPARAM)length);
+    if (edit == g_editArea) {
+        positionEdit();
+        layout();
+    }
+    SetFocus(edit);
 }
 
 static void extensionActivate(const Row& row, bool) {
@@ -3203,24 +3365,47 @@ static void mcpActivate(const Row& row, bool) {
 
 static void selectRow(int row) {
     g_sel = row;
-    g_scroll = listview::reveal(g_scroll, g_sel, (int)g_rows.size(), kMaxRows);
+    if (g_gridActive) {
+        int visual = row >= 0 && row < (int)g_gridLayout.rowOf.size() ? g_gridLayout.rowOf[(size_t)row] : -1;
+        if (visual >= 0)
+            g_scroll = listview::reveal(g_scroll, visual, (int)g_gridLayout.rows.size(), kGridPage);
+    } else {
+        g_scroll = listview::reveal(g_scroll, g_sel, (int)g_rows.size(), kMaxRows);
+    }
     layout();
 }
 
+static void moveGrid(int dx, int dy) {
+    if (!g_gridActive || g_rows.empty()) return;
+    int next = gridview::move(g_gridLayout, g_sel, dx, dy);
+    if (next != g_sel) selectRow(next);
+}
+
 static void moveSelection(int delta) {
+    if (g_gridActive) {
+        moveGrid(0, delta > 0 ? 1 : -1);
+        return;
+    }
     int n = (int)g_rows.size();
     if (!n) return;
     selectRow(listview::wrap(g_sel, delta, n));
 }
 
 static void movePage(int delta) {
+    if (g_gridActive) {
+        moveGrid(0, delta > 0 ? kGridPage : -kGridPage);
+        return;
+    }
     int n = (int)g_rows.size();
     if (!n) return;
     selectRow(listview::pageMove(g_sel, delta, n));
 }
 
 static void scrollList(int delta) {
-    g_scroll = listview::scrollBy(g_scroll, delta, (int)g_rows.size(), kMaxRows);
+    if (g_gridActive)
+        g_scroll = listview::scrollBy(g_scroll, delta, (int)g_gridLayout.rows.size(), kGridPage);
+    else
+        g_scroll = listview::scrollBy(g_scroll, delta, (int)g_rows.size(), kMaxRows);
     g_hover = -1;  // another row slides under the pointer; the next mouse move finds it
     layout();
 }
@@ -3404,10 +3589,14 @@ static bool uninstallSelectedApp(HWND edit) {
 static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
     if (m == WM_KEYDOWN && g_formField >= 0) {
         if (w == VK_RETURN) {
-            stopFormEdit();
-            const extensions::Action* action = extensions::primaryAction(g_ext.view.formActions);
-            if (action && !action->handler.empty()) g_ext.host.send(extensions::requestAction(action->handler));
-            return 0;
+            bool textarea = h == g_editArea;
+            if (!textarea || GetKeyState(VK_CONTROL) < 0) {
+                stopFormEdit();
+                const extensions::Action* action = extensions::primaryAction(g_ext.view.formActions);
+                if (action && !action->handler.empty()) g_ext.host.send(extensions::requestAction(action->handler));
+                return 0;
+            }
+            return DefSubclassProc(h, m, w, l);
         }
         if (w == VK_ESCAPE) {
             stopFormEdit();
@@ -3425,6 +3614,14 @@ static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
                 useClip(index, false);
                 return 0;
             }
+        }
+        if (g_gridActive && g_formField < 0) {
+            if (w == VK_LEFT) return moveGrid(-1, 0), 0;
+            if (w == VK_RIGHT) return moveGrid(1, 0), 0;
+            if (w == VK_UP) return moveGrid(0, -1), 0;
+            if (w == VK_DOWN) return moveGrid(0, 1), 0;
+            if (w == VK_NEXT) return moveGrid(0, kGridPage), 0;
+            if (w == VK_PRIOR) return moveGrid(0, -kGridPage), 0;
         }
         switch (w) {
         case VK_DOWN: moveSelection(1); return 0;
@@ -3446,7 +3643,16 @@ static LRESULT CALLBACK editProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, D
         if (delta) scrollList(delta > 0 ? -kScrollRows : kScrollRows);
         return 0;
     }
-    if (m == WM_CHAR && (w == VK_RETURN || w == VK_ESCAPE)) return 0;  // no beep
+    if (m == WM_CHAR) {
+        if (w == VK_RETURN) {
+            if (h == g_editArea) {
+                if (GetKeyState(VK_CONTROL) < 0) return 0;
+                return DefSubclassProc(h, m, w, l);
+            }
+            return 0;  // no beep in the single-line search box
+        }
+        if (w == VK_ESCAPE) return 0;
+    }
     if (m == WM_CHAR && w == 0x7F) {  // Ctrl+Backspace: the plain EDIT control inserts a box instead
         DWORD caret;
         SendMessageW(h, EM_GETSEL, 0, (LPARAM)&caret);
@@ -3581,13 +3787,21 @@ static EmptyState emptyState() {
     return {0xE946, L"Nothing here yet", L""};
 }
 
+static std::wstring headerLabel(const Row& row) {
+    if (row.kind == Row::Kind::Extension && row.index >= 0 && row.index < (int)g_ext.view.rows.size()) {
+        const extensions::RowItem& item = g_ext.view.rows[(size_t)row.index];
+        if (item.header) return item.title;
+    }
+    return groupLabel(row);
+}
+
 static void paint(HDC dc, const RECT& rc) {
     FillRect(dc, &rc, g_bgBrush);
     SetBkMode(dc, TRANSPARENT);
     HGDIOBJ oldPen = SelectObject(dc, g_divPen);
     HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
     HGDIOBJ oldFont = SelectObject(dc, g_rowFont);
-    int barBottom = S(kBar), footerTop = rc.bottom - S(kFooter);
+    int barBottom = barHeight(), footerTop = rc.bottom - S(kFooter);
     if (g_drawBorder) {
         SelectObject(dc, g_borderPen);
         Rectangle(dc, 0, 0, rc.right, rc.bottom);
@@ -3612,8 +3826,59 @@ static void paint(HDC dc, const RECT& rc) {
                 SelectObject(dc, g_smallFont);
                 SetTextColor(dc, kSub);
                 RECT header{S(20), slot.top, rc.right - S(20), slot.top + slot.height};
-                DrawTextW(dc, groupLabel(g_rows[(size_t)slot.row]), -1, &header,
+                DrawTextW(dc, headerLabel(g_rows[(size_t)slot.row]).c_str(), -1, &header,
                           DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX);
+                continue;
+            }
+            if (g_gridActive) {
+                if (slot.row < 0 || slot.row >= (int)g_gridLayout.rowOf.size()) continue;
+                int visual = g_gridLayout.rowOf[(size_t)slot.row];
+                if (visual < 0) continue;
+                const gridview::VisualRow& tileRow = g_gridLayout.rows[(size_t)visual];
+                int cellWidth = gridCellWidth(), gap = S(kGridGap), imageSize = gridImageSize();
+                int tileHeight = gridTileHeight(), imageTop = slot.top + S(8);
+                for (int c = 0; c < tileRow.count; ++c) {
+                    int row = tileRow.first + c;
+                    if (row < 0 || row >= (int)g_rows.size()) continue;
+                    int left = S(20) + c * (cellWidth + gap), right = left + cellWidth;
+                    if (row == g_sel || row == g_hover)
+                        theme::roundRect(dc, {left + S(2), slot.top + S(2), right - S(2), slot.top + tileHeight - S(2)},
+                                         S(12), row == g_sel ? kSel : theme::kHover,
+                                         row == g_sel ? kSel : theme::kHover);
+                    view.title.clear();
+                    view.detail.clear();
+                    view.sub.clear();
+                    view.icon = nullptr;
+                    view.lead = nullptr;
+                    view.runs = nullptr;
+                    view.mdStyle = extensions::MarkdownLine::Style::Paragraph;
+                    g_screens.back()->describe(g_rows[(size_t)row], view);
+                    int imageLeft = left + (cellWidth - imageSize) / 2;
+                    RECT imageRect{imageLeft, imageTop, imageLeft + imageSize, imageTop + imageSize};
+                    if (view.icon && g_iconDc) {
+                        BITMAP bm;
+                        GetObjectW(view.icon, sizeof bm, &bm);
+                        HGDIOBJ old = SelectObject(g_iconDc, view.icon);
+                        BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+                        AlphaBlend(dc, imageLeft, imageTop, imageSize, imageSize, g_iconDc, 0, 0, bm.bmWidth,
+                                   bm.bmHeight, blend);
+                        SelectObject(g_iconDc, old);
+                    } else if (view.lead) {
+                        theme::roundRect(dc, imageRect, S(12), theme::kFieldBg, theme::kFieldBg);
+                        SelectObject(dc, g_barFont);
+                        SetTextColor(dc, kText);
+                        DrawTextW(dc, view.lead, -1, &imageRect,
+                                  DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+                    } else {
+                        Glyph glyph = rowGlyph(g_rows[(size_t)row]);
+                        theme::tile(dc, imageRect, glyph.code, glyph.tint, g_emptyIconFont, S(12));
+                    }
+                    SelectObject(dc, g_rowFont);
+                    SetTextColor(dc, kText);
+                    RECT titleRect{left + S(4), imageTop + imageSize + S(4), right - S(4), slot.top + tileHeight - S(4)};
+                    DrawTextW(dc, view.title.c_str(), (int)view.title.size(), &titleRect,
+                              DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+                }
                 continue;
             }
             int row = slot.row, top = slot.top;
@@ -3711,10 +3976,12 @@ static void paint(HDC dc, const RECT& rc) {
                               (view.detail.find(L'\\') != std::wstring::npos ? DT_PATH_ELLIPSIS : DT_END_ELLIPSIS));
             }
         }
-        if ((int)g_rows.size() > kMaxRows) {  // a thin thumb in the right margin shows where the visible slice sits
+        int scrollCount = g_gridActive ? (int)g_gridLayout.rows.size() : (int)g_rows.size();
+        int scrollPage = g_gridActive ? kGridPage : kMaxRows;
+        if (scrollCount > scrollPage) {  // a thin thumb in the right margin shows where the visible slice sits
             int trackTop = barBottom + S(kPad), trackH = footerTop - S(kPad) - trackTop;
-            int thumbH = (std::max)(S(24), trackH * kMaxRows / (int)g_rows.size());
-            int thumbTop = trackTop + (trackH - thumbH) * g_scroll / ((int)g_rows.size() - kMaxRows);
+            int thumbH = (std::max)(S(24), trackH * scrollPage / scrollCount);
+            int thumbTop = trackTop + (trackH - thumbH) * g_scroll / (scrollCount - scrollPage);
             theme::roundRect(dc, {rc.right - S(6), thumbTop, rc.right - S(2), thumbTop + thumbH}, S(4), theme::kThumb,
                              theme::kThumb);
         }
@@ -4783,14 +5050,15 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_COMMAND:
         if (HIWORD(w) == EN_CHANGE && !g_switchingScreen) {
+            HWND changed = (HWND)l;
             if (g_formField >= 0 && g_formField < (int)g_ext.view.fields.size() && !g_screens.empty() &&
-                g_screens.back() == &kExtensionScreen) {
-                wchar_t buf[1024];
-                GetWindowTextW(g_edit, buf, 1024);
+                g_screens.back() == &kExtensionScreen && changed == (g_editArea ? g_editArea : g_edit)) {
+                std::wstring text = editText(changed);
                 const extensions::FormField& field = g_ext.view.fields[(size_t)g_formField];
+                if (field.type == L"textarea") text = extensions::normalizeNewlines(text);
                 if (!field.handler.empty())
                     g_ext.host.send(extensions::requestAction(
-                        field.handler, "[" + extensions::jsonQuote(raycastimport::toUtf8(std::wstring(buf))) + "]"));
+                        field.handler, "[" + extensions::jsonQuote(raycastimport::toUtf8(text)) + "]"));
                 return 0;
             }
             refilter();
@@ -4975,9 +5243,10 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             int prevSel = g_sel;
             bool keepForm = g_formField >= 0 && g_ext.view.kind == extensions::RenderView::Kind::Form;
             g_ext.onRender(event.tree);
-            if (g_ext.view.kind != extensions::RenderView::Kind::Form ||
-                g_formField >= (int)g_ext.view.fields.size())
-                g_formField = -1;
+            if (g_formField >= 0 &&
+                (g_ext.view.kind != extensions::RenderView::Kind::Form ||
+                 g_formField >= (int)g_ext.view.fields.size()))
+                stopFormEdit();
             if (IsWindowVisible(h) && !g_screens.empty() && g_screens.back() == &kExtensionScreen) refilter();
             if (keepForm && g_ext.view.kind == extensions::RenderView::Kind::Form && g_sel != prevSel && g_sel == 0 &&
                 prevSel < (int)g_rows.size()) {
@@ -5012,8 +5281,8 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
             break;
         case extensions::Event::Type::Done:
+            stopFormEdit();
             g_ext.close();
-            g_formField = -1;
             break;
         case extensions::Event::Type::Log:
         case extensions::Event::Type::Unknown:
@@ -5186,10 +5455,15 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             TRACKMOUSEEVENT track{sizeof track, TME_LEAVE, h, 0};
             g_trackingMouse = TrackMouseEvent(&track) != FALSE;
         }
-        listview::Slot slots[2 * kMaxRows];
-        int content = 0;
-        int count = makeSlots(slots, S(kBar) + S(kPad), content);
-        int row = listview::hitSlot(slots, count, GET_Y_LPARAM(l));
+        int row = -1;
+        if (g_gridActive) {
+            row = gridHitRow(GET_X_LPARAM(l), GET_Y_LPARAM(l));
+        } else {
+            listview::Slot slots[2 * kMaxRows];
+            int content = 0;
+            int count = makeSlots(slots, barHeight() + S(kPad), content);
+            row = listview::hitSlot(slots, count, GET_Y_LPARAM(l));
+        }
         if (row != g_hover) {
             g_hover = row;
             InvalidateRect(h, nullptr, FALSE);
@@ -5204,10 +5478,15 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_LBUTTONDOWN: {
-        listview::Slot slots[2 * kMaxRows];
-        int content = 0;
-        int count = makeSlots(slots, S(kBar) + S(kPad), content);
-        int row = listview::hitSlot(slots, count, GET_Y_LPARAM(l));
+        int row = -1;
+        if (g_gridActive) {
+            row = gridHitRow(GET_X_LPARAM(l), GET_Y_LPARAM(l));
+        } else {
+            listview::Slot slots[2 * kMaxRows];
+            int content = 0;
+            int count = makeSlots(slots, barHeight() + S(kPad), content);
+            row = listview::hitSlot(slots, count, GET_Y_LPARAM(l));
+        }
         if (row >= 0 && row < (int)g_rows.size() && !g_screens.empty()) g_screens.back()->activate(g_rows[row], false);
         return 0;
     }

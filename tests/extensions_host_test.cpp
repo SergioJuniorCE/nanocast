@@ -477,7 +477,7 @@ int main() {
         assert(view.fields.size() == 4);
         assert(view.fields[0].type == L"textfield" && view.fields[0].title == L"Name" && view.fields[0].value == L"start");
         assert(!view.fields[0].handler.empty());
-        assert(view.fields[1].type == L"textarea" && view.fields[1].title == L"Bio");
+        assert(view.fields[1].type == L"textarea" && view.fields[1].title == L"Bio" && !view.fields[1].handler.empty());
         assert(view.fields[2].type == L"checkbox" && view.fields[2].value == L"false");
         assert(view.fields[3].type == L"dropdown" && view.fields[3].value == L"red");
         assert(view.fields[3].options.size() == 2 && view.fields[3].options[1].value == L"blue" &&
@@ -492,6 +492,12 @@ int main() {
         assert(event.type == Event::Type::Render);
         view = mapTree(event.tree);
         assert(view.fields[0].value == L"Alice" && view.rows[0].subtitle == L"Alice");
+
+        assert(child.send(requestAction(view.fields[1].handler, "[\"line one\\nline two\"]")));
+        child.readEvent(event);
+        assert(event.type == Event::Type::Render);
+        view = mapTree(event.tree);
+        assert(view.fields[1].value == L"line one\nline two" && view.rows[1].subtitle == L"line one\nline two");
 
         assert(child.send(requestAction(view.fields[2].handler, "[true]")));
         child.readEvent(event);
@@ -509,7 +515,8 @@ int main() {
         child.readEvent(event);
         assert(event.type == Event::Type::Toast);
         assert(event.title == L"Saved");
-        assert(event.message == L"{\"name\":\"Alice\",\"bio\":\"\",\"agree\":true,\"color\":\"blue\"}");
+        assert(event.message ==
+               L"{\"name\":\"Alice\",\"bio\":\"line one\\nline two\",\"agree\":true,\"color\":\"blue\"}");
         child.close();
         RemoveDirectoryW(support.c_str());
     }
@@ -563,6 +570,7 @@ int main() {
         assert(event.type == Event::Type::Render);
         RenderView view = mapTree(event.tree, L"tests\\fixtures\\raycast-api");
         assert(view.valid && view.kind == RenderView::Kind::Grid);
+        assert(view.columns == 2);
         assert(view.rows.size() == 3);
         assert(view.rows[0].header && view.rows[0].title == L"Tiles");
         assert(view.rows[1].title == L"First tile" && view.rows[1].subtitle == L"One" && view.rows[1].iconText == L"G");

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <optional>
 #include <string>
@@ -332,6 +333,7 @@ struct RenderView {
     Kind kind = Kind::List;
     bool valid = false;
     bool searchable = false;  // List has onSearchTextChange, or filtering is false
+    int columns = 5;          // Grid columns prop; Raycast's default is 5
     std::string searchHandler;
     std::vector<Action> listActions;
     std::vector<RowItem> rows;
@@ -736,6 +738,11 @@ inline RenderView mapTree(const raycastimport::Json& tree, const std::wstring& e
     if (rootType->string == "Grid") {
         view.kind = RenderView::Kind::Grid;
         if (rootProps) {
+            if (const auto* columns = rootProps->get("columns");
+                columns && columns->type == raycastimport::Json::Type::Number) {
+                int value = std::atoi(columns->number.c_str());
+                if (value > 0) view.columns = value;
+            }
             const auto* filter = rootProps->get("filtering");
             if (filter && filter->type == raycastimport::Json::Type::Bool && !filter->boolean) view.searchable = true;
             const auto* search = rootProps->get("onSearchTextChange");
@@ -900,6 +907,21 @@ inline RenderView mapTree(const raycastimport::Json& tree, const std::wstring& e
 inline std::wstring lowerWide(std::wstring text) {
     for (auto& c : text) c = (wchar_t)towlower(c);
     return text;
+}
+
+// Edit controls return CRLF; Raycast strings use bare LF.
+inline std::wstring normalizeNewlines(const std::wstring& text) {
+    std::wstring out;
+    out.reserve(text.size());
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] != L'\r') {
+            out += text[i];
+            continue;
+        }
+        if (i + 1 < text.size() && text[i + 1] == L'\n') ++i;
+        out += L'\n';
+    }
+    return out;
 }
 
 inline bool itemMatches(const RowItem& item, const std::wstring& queryLower) {
