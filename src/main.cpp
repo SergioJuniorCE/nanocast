@@ -47,6 +47,7 @@
 #include "dictationworker.h"
 #include "dictationui.h"
 #include "hotkey.h"
+#include "idletrim.h"
 #include "listview.h"
 #include "listeditorsui.h"
 #include "match.h"
@@ -1003,6 +1004,7 @@ static void hide() {
         g_snippetsDirty = true;
     }
     CoFreeUnusedLibrariesEx(0, 0);  // WIC and shell handlers stay loaded while their COM objects are cached
+    idletrim::release();
 }
 
 static void enterScreen(const Screen* screen) {

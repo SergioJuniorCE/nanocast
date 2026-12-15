@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <string>
 #include <vector>
+#include "idletrim.h"
 #include "notes.h"
 #include "theme.h"
 #include "ui.h"
@@ -1116,6 +1117,7 @@ inline void closeRequested() {
     HWND h = g->hwnd;
     DestroyWindow(h);
     unregisterIfClosed();
+    idletrim::release();
 }
 
 inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {

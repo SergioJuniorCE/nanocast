@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <string>
 #include <vector>
+#include "idletrim.h"
 #include "listeditors.h"
 #include "quicklinks.h"
 #include "theme.h"
@@ -463,6 +464,7 @@ inline void closeWindow() {
         UnregisterClassW(kWindowClass, GetModuleHandleW(nullptr));
         g_classRegistered = false;
     }
+    idletrim::release();
 }
 
 inline LRESULT CALLBACK msgHook(int code, WPARAM w, LPARAM l) {

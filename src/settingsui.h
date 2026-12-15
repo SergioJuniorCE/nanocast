@@ -16,6 +16,7 @@
 #include <optional>
 #include <string>
 #include <vector>
+#include "idletrim.h"
 #include "settings.h"
 #include "theme.h"
 #include "ui.h"
@@ -182,6 +183,7 @@ inline void closeRequested() {
     if (!g || !g->hwnd) return;
     DestroyWindow(g->hwnd);
     unregisterIfClosed();
+    idletrim::release();
 }
 
 inline void updateBaseUrlCue() {

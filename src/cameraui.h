@@ -20,6 +20,7 @@
 #include <vector>
 #include "camera.h"
 #include "clipimage.h"
+#include "idletrim.h"
 #include "theme.h"
 #include "ui.h"
 #pragma comment(lib, "mf")
@@ -545,6 +546,7 @@ inline void closeRequested() {
     if (!g || !g->hwnd) return;
     DestroyWindow(g->hwnd);
     unregisterIfClosed();
+    idletrim::release();
 }
 
 inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {

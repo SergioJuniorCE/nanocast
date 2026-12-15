@@ -18,6 +18,7 @@
 #include <vector>
 #include "ai.h"
 #include "aichat.h"
+#include "idletrim.h"
 #include "mcp.h"
 #include "theme.h"
 #include "ui.h"
@@ -975,6 +976,7 @@ inline void closeRequested() {
     HWND h = g->hwnd;
     DestroyWindow(h);
     unregisterIfClosed();
+    idletrim::release();
 }
 
 inline void unregisterIfClosed() {
