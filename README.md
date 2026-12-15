@@ -59,7 +59,7 @@ Tinycast for Windows is an independent, unofficial Windows port of [Tinycast](ht
 
 ### Automation and extensibility
 
-- **Raycast extensions** via an on-demand `tinycast-ext.exe` helper (quickjs-ng, one process per command): List, Detail (Markdown), Form (with multi-line `TextArea`), Grid (tiles with 2D arrow keys, images, emoji icons), ActionPanel, navigation, toast, clipboard, LocalStorage, stored preferences, `fetch`, timers, PNG/JPEG icons.
+- **Raycast extensions** via an on-demand `tinycast-ext.exe` helper (quickjs-ng, one process per command): List, Detail (Markdown), Form (with multi-line `TextArea`), Grid (tiles with 2D arrow keys, `aspectRatio`/`fit`/`inset` props, images, emoji icons), ActionPanel, navigation, toast, clipboard, LocalStorage, stored preferences, `fetch`, timers, PNG/JPEG icons.
 - **Quicklinks** (`{query}`, `{clipboard}`, `{date}` placeholders), **custom commands** (`!` captures stdout/stderr into the palette), and a `scripts` folder.
 - **Deeplinks** (`tinycast://commands/...`, `open?query=`, `apps/...`), app uninstall from Ctrl+K, and `.rayconfig` import (quicklinks, snippets, aliases, hotkeys, clipboard).
 - **Backup / export** in upstream's `.tinycast` format, with automatic snapshots before a restore, and **Sync** through OneDrive/Dropbox-style folders with per-machine files and deletion tombstones.
