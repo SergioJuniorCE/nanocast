@@ -448,6 +448,7 @@ static HFONT g_barFont, g_rowFont, g_subFont, g_smallFont, g_iconFont, g_keyIcon
 static HBRUSH g_bgBrush;
 static HPEN g_divPen, g_borderPen;
 static bool g_drawBorder;
+static bool g_actionsOpen;  // the Ctrl+K menu is up
 static HDC g_backDc, g_iconDc;
 static HBITMAP g_backBmp;
 static HGDIOBJ g_backOld;
@@ -4023,7 +4024,7 @@ static void goBack() {  // back out of a pushed screen, unless its own hotkey op
 }
 
 // Ctrl+K: the selected row's secondary actions, in a popover above the footer's right end.
-static void actionsMenu() {
+static void openActions() {
     if (g_sel < 0 || g_sel >= (int)g_rows.size()) return;
     const Row& row = g_rows[g_sel];
     RowView view;
@@ -4185,6 +4186,14 @@ static void actionsMenu() {
         [](void*) { hide(); },
     });
     if (IsWindowVisible(g_wnd)) SetFocus(g_edit);
+}
+
+static void actionsMenu() {
+    g_actionsOpen = true;  // the footer's Actions button reads as pressed while its menu is up
+    InvalidateRect(g_wnd, nullptr, FALSE);
+    openActions();
+    g_actionsOpen = false;
+    InvalidateRect(g_wnd, nullptr, FALSE);
 }
 
 // The uninstallKey on an app row: asks, then runs the app's uninstaller (the same path as Ctrl+K > Uninstall).
@@ -4643,6 +4652,13 @@ static void paint(HDC dc, const RECT& rc) {
         return lr.left - S(16);
     };
     int right = rc.right - S(20);
+    if (g_actionsOpen) {  // a pill behind "Actions" and its keycap, sized as the two are below
+        SIZE key{}, label{};
+        GetTextExtentPoint32W(dc, L"Ctrl K", 6, &key);
+        GetTextExtentPoint32W(dc, L"Actions", 7, &label);
+        int left = right - (std::max)((int)key.cx + S(12), S(24)) - S(8) - label.cx - S(10);
+        theme::roundRect(dc, {left, footerTop + S(6), right + S(6), rc.bottom - S(6)}, S(12), theme::kSel, theme::kSel);
+    }
     int actionsLeft = labelLeftOf(keycap(right, L"Ctrl K", g_smallFont), L"Actions");
     if (g_sel >= 0 && g_sel < (int)g_rows.size())
         labelLeftOf(keycap(actionsLeft, L"\uE751", g_keyIconFont), primaryVerb(g_rows[(size_t)g_sel]));  // Return key glyph
