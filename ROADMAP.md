@@ -54,7 +54,7 @@ column is the size of the Swift feature folder, as a rough guide to the work.
 | AI chat + Quick AI | OpenAI-compatible and Anthropic streaming over WinHTTP; keys encrypted with DPAPI; chat window; "Ask Quick AI" row. `[AI] enabled=1` |
 | Quick actions | Fix Grammar, Rewrite, Translate, Summarize through AI; case changes locally. `[QuickActions] enabled=1` |
 | MCP | stdio and Streamable HTTP client, `mcp.json`; MCP Servers screen lists tools. `[MCP] enabled=1` |
-| Dictation | Windows speech recognition, floating indicator, pasted into the previous app. `[Dictation] enabled=1` |
+| Dictation | Windows speech recognition in a `tinycast.exe --dictation-helper` child process; floating indicator, pasted into the previous app. `[Dictation] enabled=1` |
 | Camera | Media Foundation preview; photo to clipboard and `Pictures\Tinycast`. `[Camera] enabled=1` |
 | Sync | One `.tinycast` file per machine in a synced folder (OneDrive, Dropbox); `syncEnabled`, `syncFolder` |
 
@@ -83,7 +83,6 @@ Done (see above), each off by default. Left over:
 |---|---|---|
 | **Extensions: rest of the API** | `fetch`, timers, `Detail`, `Form`, `Grid`, navigation, stored preferences, real icons; then try popular store extensions | L |
 | **AI tools + MCP in chat** | Tool calling in `ai.h`, MCP tools offered to AI chat | M |
-| **Dictation in a child process** | Windows keeps about 2.7 MB of speech DLLs loaded after the first dictation; a helper process would return it | S |
 | **Follow-ups** | Quick actions: floating Replace/Copy panel instead of a message box. Camera: full-resolution capture. Sync: deletions (no tombstones yet), folder change notifications instead of a 30 s poll | M |
 
 ## Not planned
