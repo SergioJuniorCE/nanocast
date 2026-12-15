@@ -56,7 +56,7 @@ column is the size of the Swift feature folder, as a rough guide to the work.
 | Fallback commands | `Use "<query>" with...` section after root search results: Ask Quick AI when AI is on, Search Snippets, Search Files and argument quicklinks in fixed order; `[Fallbacks] items=` overrides |
 | Quick actions | Fix Grammar, Rewrite, Translate, Summarize through AI; case changes locally; result in a floating Replace/Copy panel. `[QuickActions] enabled=1` |
 | MCP | stdio and Streamable HTTP client, `mcp.json`; MCP Servers screen lists tools. `[MCP] enabled=1` |
-| Dictation | Windows speech recognition in a `tinycast.exe --dictation-helper` child process; floating indicator, pasted into the previous app. `[Dictation] enabled=1` |
+| Dictation | Windows speech recognition in a `tinycast.exe --dictation-helper` child process; floating indicator, pasted into the previous app. `[Dictation] enabled=1`; `tests/smoke-dictation.ps1` drives the helper pipe headlessly (live recognition still needs a microphone) |
 | Camera | Media Foundation preview; full-resolution photo to clipboard and `Pictures\Tinycast`. `[Camera] enabled=1` |
 | Sync | One `.tinycast` file per machine in a synced folder (OneDrive, Dropbox); `syncEnabled`, `syncFolder`; tombstones for deletions (90-day expiry; pinned clips sync too) and a folder-change watcher with a 10 min fallback poll |
 | Clipboard extras | Ctrl+1–0 for pinned items; image thumbnails |
@@ -85,7 +85,7 @@ Done (see above), each off by default. Left over:
 | Feature | Windows approach | Effort |
 |---|---|---|
 | **Extensions: real store extensions** | Try popular Raycast store extensions | M |
-| **Follow-ups** | Quick actions panel and camera on real hardware; dictation helper smoke test | S |
+| **Follow-ups** | Quick actions panel and camera on real hardware; live dictation with a microphone and speech recognition enabled | S |
 
 ## Not planned
 
