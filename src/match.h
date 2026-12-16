@@ -1,7 +1,12 @@
 // Port of Tinycast's Features/Launcher/Model/LauncherMatch.swift and FuzzyMatch.normalized.
 // Tinycast is AGPL-3.0; so is this port. Pure: no UI, no I/O.
 #pragma once
+#ifdef _WIN32
 #include <windows.h>
+#else
+#include <glib.h>
+#endif
+#include <cwctype>
 #include <algorithm>
 #include <climits>
 #include <optional>
@@ -19,6 +24,7 @@ inline std::wstring normalized(const std::wstring& s) {
         return r;
     }
     // KD decomposes accents off their letters and folds fullwidth forms.
+#ifdef _WIN32
     std::wstring d(NormalizeString(NormalizationKD, s.c_str(), (int)s.size(), nullptr, 0) + 1, L'\0');
     int n = NormalizeString(NormalizationKD, s.c_str(), (int)s.size(), d.data(), (int)d.size());
     if (n <= 0) d = s; else d.resize(n);
@@ -34,6 +40,19 @@ inline std::wstring normalized(const std::wstring& s) {
     n = LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, kept.c_str(), (int)kept.size(), out.data(),
                       (int)out.size(), nullptr, nullptr, 0);
     out.resize(n > 0 ? n : 0);
+#else
+    static_assert(sizeof(wchar_t) == sizeof(gunichar));
+    std::wstring out;
+    gunichar parts[G_UNICHAR_MAX_DECOMPOSITION_LENGTH];
+    for (wchar_t ch : s) {
+        auto n = g_unichar_fully_decompose(ch, true, parts, G_N_ELEMENTS(parts));
+        for (size_t i = 0; i < n; ++i) {
+            auto type = g_unichar_type(parts[i]);
+            if (type != G_UNICODE_NON_SPACING_MARK && type != G_UNICODE_FORMAT)
+                out += static_cast<wchar_t>(g_unichar_tolower(parts[i]));
+        }
+    }
+#endif
     return out;
 }
 
