@@ -37,6 +37,8 @@ cl %FLAGS% /Fe:build\currency_test.exe tests\currency_test.cpp || exit /b 1
 build\currency_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\weather_test.exe tests\weather_test.cpp || exit /b 1
 build\weather_test.exe || exit /b 1
+cl %FLAGS% /Fe:build\websearch_test.exe tests\websearch_test.cpp || exit /b 1
+build\websearch_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\snippets_test.exe tests\snippets_test.cpp || exit /b 1
 build\snippets_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\dates_test.exe tests\dates_test.cpp || exit /b 1

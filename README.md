@@ -180,3 +180,4 @@ NanoCast for Windows is an independent fork, **not affiliated with or endorsed b
 - [QuickJS-ng](https://github.com/quickjs-ng/quickjs) (MIT) — JavaScript runtime for the extension helper.
 - WordNet 3.1, © Princeton University — dictionary data under the [WordNet license](res/WORDNET-LICENSE.txt).
 - European Central Bank — daily reference currency rates.
+- [GeoNames](https://www.geonames.org/) (CC BY 4.0) — city and time zone data for `hora <city>`.

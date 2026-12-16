@@ -4,8 +4,8 @@
 // the machine's zone.
 // shortcut: nationality-specific holidays on the Chinese, Islamic and Hebrew calendars are not derived
 // (they need ICU's calendar data); fixed and Easter-derived holidays are. Add them through icu.dll if asked.
-// shortcut: the zone alias table covers common cities, airports, abbreviations and countries, not upstream's full
-// CountryZoneData.generated.swift; extend kZones when a missing place is asked for.
+// City names use the generated zone_cities.h table (GeoNames, IANA tzdb and CLDR); kZones' curated
+// aliases and common country/airport names take precedence.
 // shortcut: "to months" / "to years" unit conversions are not parsed (calendar units have no fixed length), and
 // only the time units in targetUnitByName convert a difference; add them with CalcUnits if unit conversion needs it.
 #pragma once
@@ -24,8 +24,10 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 #include "calc.h"
+#include "zone_cities.h"
 
 namespace dates {
 
@@ -499,6 +501,41 @@ inline bool parseCanonicalOffsetKey(const std::wstring& key, int& offsetSeconds)
     return true;
 }
 
+// Resolve a generated city name (folded ASCII) to its Windows zone; binary search over sorted entries.
+inline std::optional<ZoneRef> resolveCityZone(const std::wstring& folded) {
+    std::string key;
+    key.reserve(folded.size());
+    for (wchar_t c : folded) {
+        if (c > 0x7f) return std::nullopt;
+        key += (char)(c >= L'A' && c <= L'Z' ? c - L'A' + L'a' : c);
+    }
+    if (key.empty()) return std::nullopt;
+    const std::string_view wanted(key);
+    size_t lo = 0, hi = zonecities::kNameCount;
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        const uint32_t start = zonecities::kNameOffsets[mid];
+        const uint32_t end = zonecities::kNameOffsets[mid + 1];
+        const std::string_view name = zonecities::slice(start, end - start - 1);
+        if (wanted < name) {
+            hi = mid;
+        } else if (name < wanted) {
+            lo = mid + 1;
+        } else {
+            std::wstring label;
+            label.reserve(key.size());
+            bool capital = true;
+            for (char ch : key) {
+                if (capital && ch >= 'a' && ch <= 'z') label += (wchar_t)(ch - 'a' + 'A');
+                else label += (wchar_t)ch;
+                capital = ch == ' ' || ch == '-';
+            }
+            return ZoneRef{zonecities::kZoneKeys[zonecities::kNameZones[mid]], label};
+        }
+    }
+    return std::nullopt;
+}
+
 // Resolve a lower-case, folded place name to a zone reference. Offsets like "utc+5:30" work first.
 inline std::optional<ZoneRef> resolveZone(const std::wstring& phrase) {
     std::wstring p = foldLower(trim(phrase));
@@ -517,6 +554,7 @@ inline std::optional<ZoneRef> resolveZone(const std::wstring& phrase) {
             a = *end ? end + 1 : end;
         }
     }
+    if (auto city = resolveCityZone(p)) return city;
     return std::nullopt;
 }
 
@@ -594,7 +632,9 @@ class WindowsTimeZones final : public TimeZones {
 public:
     ZoneRef home() const override {
         DYNAMIC_TIME_ZONE_INFORMATION info{};
-        if (GetDynamicTimeZoneInformation(&info) == 0 || !info.TimeZoneKeyName[0]) return {L"UTC", L"UTC"};
+        // TIME_ZONE_ID_UNKNOWN (0) is valid for zones without DST; only INVALID means failure.
+        if (GetDynamicTimeZoneInformation(&info) == TIME_ZONE_ID_INVALID || !info.TimeZoneKeyName[0])
+            return {L"UTC", L"UTC"};
         std::wstring key = info.TimeZoneKeyName;
         return {key, labelForKey(key)};
     }
@@ -2686,6 +2726,14 @@ inline bool endsInZoneOrDuration(const std::wstring& tail) {
     return zoneAliasEndsWith(folded);
 }
 
+// Multi-word generated city names reach the parser as their last word alone; try the trailing phrase too.
+inline bool endsInZonePhrase(const std::vector<std::wstring>& words) {
+    const size_t maxLength = (std::min)((size_t)6, words.size());
+    for (size_t length = 2; length <= maxLength; ++length)
+        if (resolveZone(joinWords(words, words.size() - length, words.size(), L" "))) return true;
+    return false;
+}
+
 inline std::vector<std::wstring> withoutFillers(std::vector<std::wstring> words) {
     if (words.size() <= 2) return words;
     if (words[0] == L"local" && words[1] == L"time") {
@@ -2701,9 +2749,11 @@ inline std::vector<std::wstring> withoutFillers(std::vector<std::wstring> words)
 }
 
 inline std::optional<std::wstring> currentTimeQuery(const std::vector<std::wstring>& words) {
-    if (!words.empty() && (words[0] == L"time" || words[0] == L"timezone")) {
+    if (!words.empty() && (words[0] == L"time" || words[0] == L"timezone" || words[0] == L"hora")) {
         std::vector<std::wstring> place(words.begin() + 1, words.end());
-        if (words[0] == L"timezone" && !place.empty() && place[0] == L"in") place.erase(place.begin());
+        if (!place.empty() && (((words[0] == L"timezone" || words[0] == L"hora") && place[0] == L"in") ||
+                               (words[0] == L"hora" && (place[0] == L"en" || place[0] == L"de"))))
+            place.erase(place.begin());
         if (resolveZone(joinWords(place))) return L"time in " + joinWords(place);
     }
     auto toIt = std::find(words.begin(), words.end(), L"to");
@@ -3152,7 +3202,7 @@ inline std::optional<calc::Result> evaluateTimeZone(const std::wstring& rawIn, c
     const bool startsClock = tzParseClock(lowerWords[0]).has_value() ||
                              (lowerWords.size() >= 2 && tzParseClock(lowerWords[0] + lowerWords[1]).has_value());
     if (!hasConnector && !startsClock) return std::nullopt;
-    if (!endsInZoneOrDuration(lowerWords.back())) return std::nullopt;
+    if (!endsInZoneOrDuration(lowerWords.back()) && !endsInZonePhrase(lowerWords)) return std::nullopt;
     const std::wstring query = lowerText(raw);
     if (query.empty()) return std::nullopt;
     if (auto diff = offsetBetweenQuery(query, zones, ctx, home)) return diff;

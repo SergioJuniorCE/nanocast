@@ -30,6 +30,7 @@
 #include "calc.h"
 #include "currency.h"
 #include "weather.h"
+#include "websearch.h"
 #include "calendar.h"
 #include "calendarsource.h"
 #include "camera.h"
@@ -103,7 +104,7 @@ struct App {
 };
 
 struct Row {
-    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji, File, Snippet, Layout, Room, RoomPick, Menu, Calendar, Note, Dictionary, ExtensionCommand, Extension, QuickAI, Mcp, Sync, WindowSize, ScriptOutput } kind;
+    enum class Kind { App, Command, Answer, Clip, Quicklink, Window, Custom, Emoji, File, Snippet, Layout, Room, RoomPick, Menu, Calendar, Note, Dictionary, ExtensionCommand, Extension, QuickAI, Mcp, Sync, WindowSize, ScriptOutput, Google } kind;
     int index;
     std::wstring argument;  // quicklink argument typed after its name
     const wchar_t* section = nullptr;  // overrides the kind's section header, as the home view's Recent does
@@ -1035,6 +1036,7 @@ static const wchar_t* groupLabel(const Row& row) {
     case Row::Kind::Sync: return L"Sync";
     case Row::Kind::WindowSize: return L"Commands";
     case Row::Kind::ScriptOutput: return L"Script Output";
+    case Row::Kind::Google: return L"Google";
     }
     return L"";
 }
@@ -1102,6 +1104,7 @@ static const wchar_t* primaryLabel(const Row& row) {
     case Row::Kind::ExtensionCommand:
     case Row::Kind::WindowSize: return L"Open Command";
     case Row::Kind::Quicklink: return L"Open Quicklink";
+    case Row::Kind::Google: return L"Search Google";
     case Row::Kind::File: return L"Open File";
     case Row::Kind::Note: return L"Open Note";
     case Row::Kind::Extension:
@@ -2169,37 +2172,59 @@ static std::optional<calc::Result> answerCurrency(const currency::Query& query, 
     return currency::moneyResult(*output, query.to);
 }
 
-static weather::Current g_weather;
-static ULONGLONG g_weatherExpires;
+struct WeatherDone {
+    std::wstring key;
+    weather::Current current;
+};
+struct WeatherEntry {
+    weather::Current current;
+    ULONGLONG expires = 0;
+};
+static std::unordered_map<std::wstring, WeatherEntry> g_weatherCache;
 static std::atomic_bool g_weatherBusy{false};
 
-static calc::Result answerWeather() {
-    if (GetTickCount64() >= g_weatherExpires && !g_weatherBusy.exchange(true)) {
-        std::thread([wnd = g_wnd] {
+static const weather::Current* cachedWeather(const std::wstring& key) {
+    auto found = g_weatherCache.find(key);
+    if (found == g_weatherCache.end() || GetTickCount64() >= found->second.expires) return nullptr;
+    return &found->second.current;
+}
+
+static calc::Result answerWeather(const weather::Query& request) {
+    const ULONGLONG now = GetTickCount64();
+    if (auto found = g_weatherCache.find(request.location);
+        found != g_weatherCache.end() && now < found->second.expires) {
+        const weather::Current& current = found->second.current;
+        if (current.conditions.empty()) return {L"Weather unavailable", L""};
+        return {current.conditions, current.location + L": " + current.conditions};
+    }
+    if (!g_weatherBusy.exchange(true)) {
+        std::thread([wnd = g_wnd, request] {
             wchar_t measure[4]{};
             GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_IMEASURE, measure, 4);
-            std::wstring url = L"https://wttr.in/?format=%25l%7C%25C%7C%25t&";
-            url += measure[0] == L'1' ? L"u" : L"m";
+            auto* done = new WeatherDone{request.location, {}};
             std::string body;
-            auto* current = new weather::Current;
-            if (updates::httpFetch(url, nullptr, &body, L"", 1024))
-                *current = weather::parse(updates::widen(body));
-            if (!PostMessageW(wnd, WM_WEATHER_DONE, 0, (LPARAM)current)) {
-                delete current;
+            if (updates::httpFetch(weather::url(request, measure[0] == L'1' ? L'u' : L'm'), nullptr, &body, L"", 1024))
+                done->current = weather::parse(updates::widen(body));
+            if (!PostMessageW(wnd, WM_WEATHER_DONE, 0, (LPARAM)done)) {
+                delete done;
                 g_weatherBusy = false;
             }
         }).detach();
     }
     if (g_weatherBusy) return {L"Fetching weather...", L""};
-    if (g_weather.conditions.empty()) return {L"Weather unavailable", L""};
-    return {g_weather.conditions, g_weather.location + L": " + g_weather.conditions};
+    return {L"Weather unavailable", L""};
 }
 
 static void appsCompute(const std::wstring& trimmed, const match::SearchText& query, std::vector<Row>& out) {
     g_answerNote.clear();
     g_answerUnit = nullptr;
-    if (weather::matches(query.units)) {
-        g_answer = answerWeather();
+    if (auto term = websearch::googleTerm(trimmed)) {
+        g_answer.reset();
+        out.push_back({Row::Kind::Google, 0, *term});
+        return;
+    }
+    if (auto request = weather::parseQuery(query.units)) {
+        g_answer = answerWeather(*request);
         g_answerUnit = L"Current weather";
         g_answerNote = L"wttr.in";
     } else g_answer = dates::evaluate(trimmed);
@@ -2389,6 +2414,11 @@ static void appsDescribe(const Row& row, RowView& view) {
         view.title = g_quicklinks[row.index].name;
         view.detail = L"Quicklink";
         if (!row.argument.empty()) view.sub = singleLine(row.argument);
+        break;
+    case Row::Kind::Google:
+        view.title = L"Search Google";
+        view.detail = L"Google";
+        view.sub = singleLine(row.argument);
         break;
     case Row::Kind::Custom:
         view.title = g_custom[row.index].name;
@@ -2589,6 +2619,10 @@ static void appsActivate(const Row& row, bool) {
     case Row::Kind::Dictionary:
     case Row::Kind::Extension:
     case Row::Kind::ScriptOutput:
+        break;
+    case Row::Kind::Google:
+        ShellExecuteW(nullptr, L"open", websearch::googleUrl(row.argument).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        hide();
         break;
     case Row::Kind::QuickAI:
         if (row.index == -1) {
@@ -4266,6 +4300,7 @@ static bool buildActionsTarget(int rowIndex, actions::Target& target, std::wstri
     case Row::Kind::QuickAI: return false;
     case Row::Kind::Sync: return false;
     case Row::Kind::ScriptOutput: return false;
+    case Row::Kind::Google: return false;
     case Row::Kind::Calendar: {
         if (row.index < 0 || row.index >= (int)g_calendarRows.size()) return false;
         const CalendarDisplayRow& display = g_calendarRows[row.index];
@@ -4594,6 +4629,7 @@ static Glyph rowGlyph(const Row& row) {
     case Row::Kind::ExtensionCommand: return {0xEA86, kBlue};
     case Row::Kind::Answer: return {0xE8EF, kOrange};
     case Row::Kind::Quicklink: return {0xE71B, kBlue};
+    case Row::Kind::Google: return {0xE721, kBlue};
     case Row::Kind::QuickAI: return commandGlyph(L"quick-ai");
     case Row::Kind::Clip:
         if (row.index >= 0 && row.index < (int)g_clips.entries.size()) {
@@ -4739,9 +4775,14 @@ static void paintAnswerCard(HDC dc, const RECT& card, bool selected) {
         SetTextColor(dc, kSub);
         DrawTextW(dc, label, -1, &chip, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
     };
-    if (weather::matches(g_query))
-        half(card.left, mid, g_answer->copy.empty() ? L"Local weather" : g_weather.location.c_str(), L"Approximate location by IP");
-    else half(card.left, mid, expression, L"Expression");
+    if (auto request = weather::parseQuery(g_query)) {
+        const weather::Current* current = cachedWeather(request->location);
+        const bool local = request->location.empty();
+        std::wstring fallback = local ? L"Local weather" : request->location;
+        half(card.left, mid,
+             current && !current->conditions.empty() ? current->location.c_str() : fallback.c_str(),
+             local ? L"Approximate location by IP" : L"Location");
+    } else half(card.left, mid, expression, L"Expression");
     half(mid + S(8), card.right + S(8), g_answer->display.c_str(), g_answerUnit ? g_answerUnit : L"Answer");
     if (!g_answerNote.empty()) {
         SetTextColor(dc, theme::kFaint);
@@ -6192,11 +6233,12 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_WEATHER_DONE: {
-        auto* current = (weather::Current*)l;
-        g_weather = std::move(*current);
-        delete current;
+        auto* done = (WeatherDone*)l;
+        const ULONGLONG ttl = done->current.conditions.empty() ? 15000 : 600000;
+        if (g_weatherCache.size() >= 32) g_weatherCache.clear();
+        g_weatherCache[done->key] = WeatherEntry{std::move(done->current), GetTickCount64() + ttl};
+        delete done;
         g_weatherBusy = false;
-        g_weatherExpires = GetTickCount64() + (g_weather.conditions.empty() ? 15000 : 600000);
         if (IsWindowVisible(h) && !g_screens.empty() && g_screens.back() == &kAppsScreen && weather::matches(g_query))
             refilter();
         return 0;
@@ -6807,6 +6849,7 @@ static const wchar_t* shotRowKindName(Row::Kind kind) {
     case Row::Kind::Sync: return L"Sync";
     case Row::Kind::WindowSize: return L"WindowSize";
     case Row::Kind::ScriptOutput: return L"ScriptOutput";
+    case Row::Kind::Google: return L"Google";
     }
     return L"Row";
 }
