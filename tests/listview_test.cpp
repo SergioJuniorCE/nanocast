@@ -2,6 +2,7 @@
 #include <cassert>
 #include <cstdio>
 #include "../slate/listview.h"
+#include "../src/selection.h"
 
 using namespace listview;
 
@@ -36,6 +37,13 @@ int main() {
     assert(wrap(0, -8, 5) == 2);
     assert(wrap(3, 8, 1) == 0);
     assert(wrap(0, 0, 0) == 0);
+
+    // A hidden selection (-1) enters at the first row going down and the last going up, then wraps as usual.
+    assert(selection::move(-1, 1, 4) == 0);
+    assert(selection::move(-1, -1, 4) == 3);
+    assert(selection::move(-1, 1, 0) == 0);
+    assert(selection::move(0, -1, 4) == 3);
+    assert(selection::move(3, 1, 4) == 0);
 
     // Page keys stop at the first and last row.
     assert(pageMove(0, 8, 20) == 8);

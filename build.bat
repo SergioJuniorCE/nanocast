@@ -7,13 +7,20 @@ cd /d "%~dp0"
 if not exist build mkdir build
 if not exist build\qjs mkdir build\qjs
 
+set SKIP_TESTS=0
+if /i "%~1"=="notest" set SKIP_TESTS=1
+if /i "%~1"=="--no-test" set SKIP_TESTS=1
+
 set FLAGS=/nologo /std:c++20 /EHsc /W4 /MT /utf-8 /DUNICODE /D_UNICODE /Islate /Fobuild\
 set QJSFLAGS=/nologo /std:c11 /O1 /MT /W0 /DWIN32_LEAN_AND_MEAN /D_WIN32_WINNT=0x0601 /D_GNU_SOURCE /DQUICKJS_NG_BUILD /experimental:c11atomics /Ithird_party\quickjs /Fobuild\qjs\
+if %SKIP_TESTS%==1 if exist build\qjs\quickjs.obj if exist build\qjs\libregexp.obj if exist build\qjs\libunicode.obj if exist build\qjs\dtoa.obj goto :qjs_done
 cl %QJSFLAGS% /c third_party\quickjs\quickjs.c || exit /b 1
 cl %QJSFLAGS% /c third_party\quickjs\libregexp.c || exit /b 1
 cl %QJSFLAGS% /c third_party\quickjs\libunicode.c || exit /b 1
 cl %QJSFLAGS% /c third_party\quickjs\dtoa.c || exit /b 1
+:qjs_done
 cl %FLAGS% /O1 /Ithird_party\quickjs /Fe:build\nanocast-ext.exe src\extmain.cpp build\qjs\quickjs.obj build\qjs\libregexp.obj build\qjs\libunicode.obj build\qjs\dtoa.obj /link /SUBSYSTEM:CONSOLE /STACK:8388608 || exit /b 1
+if %SKIP_TESTS%==1 goto :build_app
 cl %FLAGS% /Fe:build\match_test.exe tests\match_test.cpp || exit /b 1
 build\match_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\ranking_test.exe tests\ranking_test.cpp || exit /b 1
@@ -111,7 +118,10 @@ cl %FLAGS% /Fe:build\sync_test.exe tests\sync_test.cpp || exit /b 1
 build\sync_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\shot_test.exe tests\shot_test.cpp || exit /b 1
 build\shot_test.exe || exit /b 1
+:build_app
 rc /nologo /fo build\nanocast.res res\nanocast.rc || exit /b 1
 cl %FLAGS% /O1 /bigobj /Fe:build\nanocast.exe src\main.cpp build\nanocast.res /link /SUBSYSTEM:WINDOWS || exit /b 1
+if %SKIP_TESTS%==1 if exist build\dictionary.bin goto :dict_done
 powershell -NoProfile -ExecutionPolicy Bypass -File res\make-dictionary.ps1 || exit /b 1
+:dict_done
 echo Built build\nanocast.exe
