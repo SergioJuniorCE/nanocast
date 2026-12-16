@@ -37,10 +37,22 @@ struct Installation {
     HANDLE process = nullptr;
     std::wstring tag;
     DWORD result = ERROR_SUCCESS;
-    // SupportedTopicLanguages can keep the pre-install list for this process.
-    // Keep DISM confirmations in memory only. A fresh launcher queries Windows again.
-    std::vector<std::wstring> installed;
     ~Installation() { if (process) CloseHandle(process); }
+
+    // The recognizer can become ready before DISM finishes, or retain its pre-install list.
+    enum class Status { Ready, Installed, Installing, RestartRequired, Failed, Unknown };
+    Status statusFor(const std::wstring& locale, const std::optional<std::vector<std::wstring>>& recognized) const {
+        auto contains = [&](const std::vector<std::wstring>& tags) {
+            for (const auto& item : tags)
+                if (!_wcsicmp(item.c_str(), locale.c_str())) return true;
+            return false;
+        };
+        if (recognized && contains(*recognized)) return Status::Ready;
+        if (contains(installed)) return Status::Installed;
+        if (process) return Status::Installing;
+        if (tag.empty() || _wcsicmp(tag.c_str(), locale.c_str())) return Status::Unknown;
+        return result == ERROR_SUCCESS_REBOOT_REQUIRED ? Status::RestartRequired : Status::Failed;
+    }
 
     DWORD start(HWND owner, const std::wstring& locale) {
         auto capability = dictationlanguages::speechCapability(locale);
@@ -74,6 +86,10 @@ struct Installation {
         process = nullptr;
         return true;
     }
+
+private:
+    // Keep DISM confirmations in memory only. A fresh launcher queries Windows again.
+    std::vector<std::wstring> installed;
 };
 
 }  // namespace speechpacks

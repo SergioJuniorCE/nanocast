@@ -16,6 +16,8 @@ int wmain(int argc, wchar_t** argv) {
     int failures = 0;
     for (bool close : {false, true}) {
         assert(ensureWindow());
+        assert(GetDlgItem(g->hwnd, kShowWelcome) == g->showWelcome);
+        assert(GetDlgItem(g->hwnd, kSpeechPack) == g->speechPack);
         selectTab(kPageFeatures);
         const std::wstring tag = close ? L"es-MX" : L"es-ES";
         SetWindowTextW(g->dictationLanguage, tag.c_str());
@@ -49,6 +51,9 @@ int wmain(int argc, wchar_t** argv) {
         const DWORD expected = close ? ERROR_SUCCESS_REBOOT_REQUIRED : ERROR_SUCCESS;
         assert(g_install.result == expected);
         if (!close) {
+            // The timer must update the button without another user action or refresh.
+            assert(windowText(g->speechPack) == L"Installed");
+            assert(!IsWindowEnabled(g->speechPack));
             // The WinRT list can remain stale in the process that started DISM.
             g->availableSpeech.emplace();
             updateSpeechPack(false);
@@ -60,7 +65,9 @@ int wmain(int argc, wchar_t** argv) {
             assert(ensureWindow());
             selectTab(kPageFeatures);
             SetWindowTextW(g->dictationLanguage, tag.c_str());
-            updateSpeechPack(true);
+            g->availableSpeech.emplace();
+            updateSpeechPack(false);
+            assert(windowText(g->speechPack) == L"Restart needed");
         }
         if (g) {
             assert(windowText(g->speechPack) != L"Installing...");

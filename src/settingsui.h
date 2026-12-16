@@ -291,29 +291,25 @@ inline void updateSpeechPack(bool refresh) {
         EnableWindow(g->speechPack, enabled);
         InvalidateRect(g->hwnd, nullptr, FALSE);
     };
-    // The recognizer can become ready before DISM finishes, or retain a stale list.
-    if (g->availableSpeech) {
-        for (const auto& installed : *g->availableSpeech) {
-            if (!_wcsicmp(tag.c_str(), installed.c_str())) return status(L"Installed", L"Ready for dictation.");
-        }
-    }
-    for (const auto& installed : g_install.installed)
-        if (!_wcsicmp(tag.c_str(), installed.c_str())) return status(L"Installed", L"Windows confirmed installation.");
-    if (g_install.process && !g_packTimer)
-        return status(L"Check again", L"Automatic status checks are unavailable.", true);
-    if (g_install.process)
+    using Status = speechpacks::Installation::Status;
+    switch (g_install.statusFor(tag, g->availableSpeech)) {
+    case Status::Ready: return status(L"Installed", L"Ready for dictation.");
+    case Status::Installed: return status(L"Installed", L"Windows confirmed installation.");
+    case Status::Installing:
+        if (!g_packTimer) return status(L"Check again", L"Automatic status checks are unavailable.", true);
         return status(L"Installing...", L"Installing " + g_install.tag + L" from Windows Update.");
-    if (tag.empty()) return status(L"Default", L"Uses the Windows speech language.");
-    if (!g->availableSpeech) return status(L"Retry", L"Could not check Windows speech languages.", true);
-    if (dictationlanguages::speechCapability(tag).empty())
-        return status(L"Install", L"Select a supported language above.");
-    if (g_install.tag == tag) {
-        if (g_install.result == ERROR_SUCCESS_REBOOT_REQUIRED)
-            return status(L"Restart needed", L"Restart Windows to finish installation.");
+    case Status::RestartRequired: return status(L"Restart needed", L"Restart Windows to finish installation.");
+    case Status::Failed: {
         wchar_t error[128]{};
         swprintf_s(error, L"Windows Update failed (0x%08lX).", g_install.result);
         return status(L"Retry install", error, true);
     }
+    case Status::Unknown: break;
+    }
+    if (tag.empty()) return status(L"Default", L"Uses the Windows speech language.");
+    if (!g->availableSpeech) return status(L"Retry", L"Could not check Windows speech languages.", true);
+    if (dictationlanguages::speechCapability(tag).empty())
+        return status(L"Install", L"Select a supported language above.");
     status(L"Install", L"Download from Windows Update as administrator.", true);
 }
 
@@ -659,7 +655,8 @@ inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             switch (id) {
             case kSpeechPack: {
                 auto tag = languageTag();
-                if (g_install.process || !g->availableSpeech) {
+                if (g_install.process || (!g->availableSpeech &&
+                    g_install.statusFor(tag, g->availableSpeech) == speechpacks::Installation::Status::Unknown)) {
                     updateSpeechPack(true);
                     return 0;
                 }
