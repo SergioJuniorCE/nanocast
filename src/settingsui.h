@@ -79,6 +79,7 @@ enum : int {
     kEditAliases = 144,
     kEditQuicklinks = 145,
     kSyncFolderLabel = 146,
+    kShowWelcome = 147,
 };
 
 enum Page : int { kPageGeneral, kPageHotkeys, kPageFeatures, kPageAi, kPageAdvanced, kPageCount };
@@ -89,6 +90,7 @@ struct Hooks {
     std::function<void()> applySettings;
     std::function<void()> promptApiKey;
     std::function<bool(const std::wstring&)> hotkeyFree;
+    std::function<void()> showWelcome;
 };
 
 // One line of a card. A toggle fills its row and draws its own title and description; the other kinds
@@ -126,8 +128,8 @@ struct State {
          setApiKey = nullptr, errAiBaseUrl = nullptr, mcpEnabled = nullptr, openMcp = nullptr, dictation = nullptr,
          languageLabel = nullptr, dictationLanguage = nullptr, camera = nullptr, syncEnabled = nullptr,
          syncFolderLabel = nullptr, syncFolder = nullptr, syncBrowse = nullptr;
-    HWND openIni = nullptr, openData = nullptr, editAliases = nullptr, editQuicklinks = nullptr, note = nullptr,
-         ok = nullptr, cancel = nullptr;
+    HWND openIni = nullptr, openData = nullptr, editAliases = nullptr, editQuicklinks = nullptr, showWelcome = nullptr,
+         note = nullptr, ok = nullptr, cancel = nullptr;
     HFONT font = nullptr, smallFont = nullptr, titleFont = nullptr, headerFont = nullptr, iconFont = nullptr;
     UINT dpi = 96;
     int tabIndex = 0;
@@ -574,6 +576,9 @@ inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 return 0;
             case kEditAliases: listeditors::open(h, listeditors::Tab::Aliases); return 0;
             case kEditQuicklinks: listeditors::open(h, listeditors::Tab::Quicklinks); return 0;
+            case kShowWelcome:
+                if (g_hooks.showWelcome) g_hooks.showWelcome();
+                return 0;
             default:
                 break;
             }
@@ -720,6 +725,10 @@ inline void createControls(State* state) {
                                     L"Type a snippet's keyword in any app to paste its text.");
     state->clipboardHistory = toggle(kClipboardHistory, L"&Record clipboard history",
                                      L"Keep what you copy so you can search and paste it later.");
+    section(L"Setup");
+    state->showWelcome = button(kShowWelcome, L"Show &welcome screen");
+    buttonRow(L"Welcome screen", L"Revisit setup for the hotkey, launch at login and importing from Raycast.",
+              state->showWelcome, 168);
 
     // Not ES_READONLY: read-only edits hide the cue banner; captureProc blocks typing instead.
     page(L"Hotkeys", L"\xE765");
@@ -877,7 +886,8 @@ inline bool ensureWindow() {
         !state->extensions || !state->quickActions || !state->aiEnabled || !state->aiProvider || !state->aiModel ||
         !state->aiBaseUrl || !state->setApiKey || !state->mcpEnabled || !state->openMcp || !state->dictation ||
         !state->dictationLanguage || !state->camera || !state->syncEnabled || !state->syncFolder ||
-        !state->syncBrowse || !state->openIni || !state->openData || !state->note || !state->ok || !state->cancel) {
+        !state->syncBrowse || !state->openIni || !state->openData || !state->showWelcome || !state->note ||
+        !state->ok || !state->cancel) {
         DestroyWindow(state->hwnd);
         unregisterIfClosed();
         return false;

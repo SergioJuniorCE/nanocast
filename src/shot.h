@@ -52,6 +52,10 @@ inline constexpr Scene kScenes[] = {
     {L"calculator", L"Calculator answer card (query \"10 km to miles\")", L"10 km to miles", false},
     {L"fallback", L"Fallback-only query (query \"zzqxq\")", L"zzqxq", false},
     {L"actions", L"Ctrl+K action popover over \"settings\"", L"settings", true},
+    {L"onboarding-welcome", L"Onboarding wizard: welcome page", L"", false},
+    {L"onboarding-import", L"Onboarding wizard: import from Raycast page", L"", false},
+    {L"onboarding-shortcut", L"Onboarding wizard: shortcut and launch at login page", L"", false},
+    {L"onboarding-shortcut-taken", L"Onboarding wizard: shortcut conflict notice", L"", false},
 };
 
 inline bool isFlag(const std::wstring& arg) {
@@ -190,7 +194,7 @@ inline std::wstring usage() {
            L"Options:\n"
            L"  --query <text>      Search text (overrides the scene's query)\n"
            L"  --actions           Show the Ctrl+K action popover over the selected row\n"
-           L"  --scene <name>      Named scenario: home, apps, calculator, fallback, actions (or custom with --query)\n"
+           L"  --scene <name>      Named scenario: home, apps, calculator, fallback, actions, onboarding-* (or custom with --query)\n"
            L"  --select <n>        Select row n (0-based) before capture/actions\n"
            L"  --dpi <n>           Render scale DPI, 48-384 (e.g. 96, 120, 144; default 96)\n"
            L"  --scale <n>         Render scale factor, 0.25-4.0 (1.5 = 144 dpi)\n"
