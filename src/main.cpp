@@ -566,6 +566,18 @@ struct CurrencyFetchDone {
     long long now = 0;
     currency::Rates rates;
 };
+struct WeatherDone {
+    std::wstring key;
+    weather::Current current;
+};
+struct WeatherEntry {
+    weather::Current current;
+    ULONGLONG expires = 0;
+};
+static constexpr size_t kWeatherCacheLimit = 32;  // recent cities kept while the palette stays open
+static constexpr ULONGLONG kWeatherSuccessTtlMs = 600000, kWeatherFailureTtlMs = 15000;
+static std::unordered_map<std::wstring, WeatherEntry> g_weatherCache;
+static std::atomic_bool g_weatherBusy{false};
 static hotkey::Hotkey g_uninstallKey{0, VK_DELETE};  // [General] uninstallKey; vk 0 turns it off
 static std::wstring g_dictationLanguage;
 static std::shared_ptr<dictationsource::Session> g_dictationSession;
@@ -1296,6 +1308,7 @@ static void hide() {
     g_noteCache.clear();
     std::vector<Row>().swap(g_rows);  // an Emoji screen leaves room for 1906 rows
     std::unordered_map<std::wstring, std::wstring>().swap(g_fileDescCache);
+    std::unordered_map<std::wstring, WeatherEntry>().swap(g_weatherCache);
     std::vector<sync::StatusRow>().swap(g_syncRows);
     if (!g_snippetKeyHook) {  // without keyword expansion, snippets are only needed while the screen is open
         std::vector<snippets::Snippet>().swap(g_snippets);
@@ -2169,37 +2182,43 @@ static std::optional<calc::Result> answerCurrency(const currency::Query& query, 
     return currency::moneyResult(*output, query.to);
 }
 
-static weather::Current g_weather;
-static ULONGLONG g_weatherExpires;
-static std::atomic_bool g_weatherBusy{false};
+static const weather::Current* cachedWeather(const std::wstring& key) {
+    auto found = g_weatherCache.find(key);
+    if (found == g_weatherCache.end() || GetTickCount64() >= found->second.expires) return nullptr;
+    return &found->second.current;
+}
 
-static calc::Result answerWeather() {
-    if (GetTickCount64() >= g_weatherExpires && !g_weatherBusy.exchange(true)) {
-        std::thread([wnd = g_wnd] {
+static std::wstring weatherKey(const std::wstring& location) { return match::normalized(location); }
+
+static calc::Result answerWeather(const weather::Query& request) {
+    const std::wstring key = weatherKey(request.location);
+    if (const weather::Current* current = cachedWeather(key)) {
+        if (current->conditions.empty()) return {L"Weather unavailable", L""};
+        return {current->conditions, current->location + L": " + current->conditions};
+    }
+    if (!g_weatherBusy.exchange(true)) {
+        std::thread([wnd = g_wnd, request, key] {
             wchar_t measure[4]{};
             GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_IMEASURE, measure, 4);
-            std::wstring url = L"https://wttr.in/?format=%25l%7C%25C%7C%25t&";
-            url += measure[0] == L'1' ? L"u" : L"m";
+            auto* done = new WeatherDone{key, {}};
             std::string body;
-            auto* current = new weather::Current;
-            if (updates::httpFetch(url, nullptr, &body, L"", 1024))
-                *current = weather::parse(updates::widen(body));
-            if (!PostMessageW(wnd, WM_WEATHER_DONE, 0, (LPARAM)current)) {
-                delete current;
+            if (updates::httpFetch(weather::url(request, measure[0] == L'1'), nullptr, &body, L"", 1024))
+                done->current = weather::parse(updates::widen(body));
+            if (!PostMessageW(wnd, WM_WEATHER_DONE, 0, (LPARAM)done)) {
+                delete done;
                 g_weatherBusy = false;
             }
         }).detach();
     }
     if (g_weatherBusy) return {L"Fetching weather...", L""};
-    if (g_weather.conditions.empty()) return {L"Weather unavailable", L""};
-    return {g_weather.conditions, g_weather.location + L": " + g_weather.conditions};
+    return {L"Weather unavailable", L""};
 }
 
 static void appsCompute(const std::wstring& trimmed, const match::SearchText& query, std::vector<Row>& out) {
     g_answerNote.clear();
     g_answerUnit = nullptr;
-    if (weather::matches(query.units)) {
-        g_answer = answerWeather();
+    if (auto request = weather::parseQuery(trimmed)) {
+        g_answer = answerWeather(*request);
         g_answerUnit = L"Current weather";
         g_answerNote = L"wttr.in";
     } else g_answer = dates::evaluate(trimmed);
@@ -4739,9 +4758,14 @@ static void paintAnswerCard(HDC dc, const RECT& card, bool selected) {
         SetTextColor(dc, kSub);
         DrawTextW(dc, label, -1, &chip, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
     };
-    if (weather::matches(g_query))
-        half(card.left, mid, g_answer->copy.empty() ? L"Local weather" : g_weather.location.c_str(), L"Approximate location by IP");
-    else half(card.left, mid, expression, L"Expression");
+    if (auto request = weather::parseQuery(g_query)) {
+        const weather::Current* current = cachedWeather(weatherKey(request->location));
+        const bool local = request->location.empty();
+        std::wstring fallback = local ? L"Local weather" : request->location;
+        half(card.left, mid,
+             current && !current->conditions.empty() ? current->location.c_str() : fallback.c_str(),
+             local ? L"Approximate location by IP" : L"Location");
+    } else half(card.left, mid, expression, L"Expression");
     half(mid + S(8), card.right + S(8), g_answer->display.c_str(), g_answerUnit ? g_answerUnit : L"Answer");
     if (!g_answerNote.empty()) {
         SetTextColor(dc, theme::kFaint);
@@ -6192,11 +6216,12 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_WEATHER_DONE: {
-        auto* current = (weather::Current*)l;
-        g_weather = std::move(*current);
-        delete current;
+        auto* done = (WeatherDone*)l;
+        const ULONGLONG ttl = done->current.conditions.empty() ? kWeatherFailureTtlMs : kWeatherSuccessTtlMs;
+        if (g_weatherCache.size() >= kWeatherCacheLimit) g_weatherCache.clear();
+        g_weatherCache[done->key] = WeatherEntry{std::move(done->current), GetTickCount64() + ttl};
+        delete done;
         g_weatherBusy = false;
-        g_weatherExpires = GetTickCount64() + (g_weather.conditions.empty() ? 15000 : 600000);
         if (IsWindowVisible(h) && !g_screens.empty() && g_screens.back() == &kAppsScreen && weather::matches(g_query))
             refilter();
         return 0;

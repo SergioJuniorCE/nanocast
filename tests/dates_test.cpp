@@ -46,6 +46,11 @@ static FakeZones winterZones() {
         {L"Pacific Standard Time", -8 * 3600},
         {L"India Standard Time", (5 * 3600 + 30 * 60)},
         {L"AUS Eastern Standard Time", 11 * 3600},
+        {L"Central Standard Time (Mexico)", -6 * 3600},
+        {L"Pacific Standard Time (Mexico)", -8 * 3600},
+        {L"US Mountain Standard Time", -7 * 3600},
+        {L"Mountain Standard Time (Mexico)", -7 * 3600},
+        {L"Eastern Standard Time (Mexico)", -5 * 3600},
     };
     return z;
 }
@@ -89,6 +94,14 @@ static void expectDisplayContains(const wchar_t* q, const wchar_t* part, const d
     std::wstring got = displayOf(q, ctx);
     if (got.find(part) == std::wstring::npos) {
         fwprintf(stderr, L"dates_test: %ls -> display %ls, want it to contain %ls\n", q, got.c_str(), part);
+        assert(false);
+    }
+}
+
+static void expectDisplayLacks(const wchar_t* q, const wchar_t* part, const dates::Context& ctx) {
+    std::wstring got = displayOf(q, ctx);
+    if (got.find(part) != std::wstring::npos) {
+        fwprintf(stderr, L"dates_test: %ls -> display %ls, did not want %ls\n", q, got.c_str(), part);
         assert(false);
     }
 }
@@ -232,6 +245,31 @@ int main() {
     expectCopy(L"10am utc+5:30 in london", L"04:30", winterCtx);
     expectCopy(L"SF time", L"04:00", winterCtx);
     expectCopy(L"Tokyo time", L"21:00", winterCtx);
+    expectCopy(L"hora CDMX", L"06:00", winterCtx);
+    expectCopy(L"hora en CDMX", L"06:00", winterCtx);
+    expectCopy(L"hora de CDMX", L"06:00", winterCtx);
+    expectCopy(L"hora Montreal", L"07:00", winterCtx);
+    expectCopy(L"hora Ensenada", L"04:00", winterCtx);
+    expectCopy(L"hora Hermosillo", L"05:00", winterCtx);
+    expectCopy(L"hora Tepic", L"05:00", winterCtx);
+    expectCopy(L"hora Queretaro", L"06:00", winterCtx);
+    expectCopy(L"hora Cancun", L"07:00", winterCtx);
+    expectCopy(L"hora Bahia Banderas", L"06:00", winterCtx);
+    expectCopy(L"hora Ciudad de Mexico", L"06:00", winterCtx);
+
+    // A home zone without DST must not fall back to UTC, and same-zone cities need no day note.
+    DYNAMIC_TIME_ZONE_INFORMATION homeInfo{};
+    wcscpy_s(homeInfo.TimeZoneKeyName, L"US Mountain Standard Time");
+    assert(dates::detail::homeZoneFrom(TIME_ZONE_ID_UNKNOWN, homeInfo).key == L"US Mountain Standard Time");
+    assert(dates::detail::homeZoneFrom(TIME_ZONE_ID_INVALID, homeInfo).key == L"UTC");
+    FakeZones arizona = winterZones();
+    arizona.homeZone = {L"US Mountain Standard Time", L"Phoenix"};
+    auto arizonaCtx = contextAt(arizona, utc(2026, 1, 15, 12, 0));
+    expectCopy(L"time", L"05:00", arizonaCtx);
+    expectCopy(L"hora hermosillo", L"05:00", arizonaCtx);
+    expectDisplayLacks(L"hora hermosillo", L"(yesterday)", arizonaCtx);
+    expectCopy(L"hora ensenada", L"04:00", arizonaCtx);
+    expectDisplayLacks(L"hora ensenada", L"(yesterday)", arizonaCtx);
     expectCopy(L"current time to Tokyo", L"21:00", winterCtx);
     expectCopy(L"time in 4 hours", L"16:00", winterCtx);
     expectCopy(L"time in 90 min", L"13:30", winterCtx);
@@ -259,6 +297,7 @@ int main() {
     expectNone(L"noon", summerCtx);
     expectNone(L"christmas", summerCtx);
     expectNone(L"time in xyzzy", winterCtx);
+    expectNone(L"hora xyzzy", winterCtx);
     expectNone(L"in tokyo", winterCtx);
     expectNone(L"tomorrow at 7:99", summerCtx);
     expectNone(L"today + 3 weeks - kg", summerCtx);

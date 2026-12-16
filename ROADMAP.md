@@ -6,7 +6,7 @@ Goal: everything a Raycast user reaches for daily, at a fraction of Raycast's me
 
 ## Rules every feature follows
 
-1. **Memory budget.** Idle with every Phase 1 feature on: **at most 8 MB private** (measured: about 4.9–5 MB cold idle; about 5.3 MB after the palette has loaded icons and hidden, now that shell icons come from a short-lived helper process).
+1. **Memory budget.** Idle with every Phase 1 feature on: **at most 8 MB private** (measured: about 4.9–5 MB cold idle; about 5.5 MB after the palette has loaded icons and hidden, now that shell icons come from a short-lived helper process).
    Measure before and after every feature and put the numbers in its commit.
 2. **Nothing heavy stays resident.** A feature that needs more than about 1 MB loads when it is used and
    frees that memory when its screen closes. Runtimes (JavaScript, AI clients, speech models) run in a
