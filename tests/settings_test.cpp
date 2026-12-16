@@ -3,12 +3,30 @@
 #include <cstdio>
 #include <string>
 #include "../src/settings.h"
+#include "../src/dictationlanguages.h"
 
 static bool has(const std::wstring& text, const std::wstring& part) {
     return text.find(part) != std::wstring::npos;
 }
 
 int main() {
+    using dictationlanguages::speechCapability;
+    assert(speechCapability(L"es-MX") == L"Language.Speech~~~es-MX~0.0.1.0");
+    assert(speechCapability(L"ES-es") == L"Language.Speech~~~es-ES~0.0.1.0");
+    assert(speechCapability(L"zh-Hans-CN") == L"Language.Speech~~~zh-CN~0.0.1.0");
+    assert(speechCapability(L"").empty());
+    assert(speechCapability(L"es-MX /Restart").empty());
+    assert(speechCapability(L"nl-NL").empty());
+    const auto languages = dictationlanguages::choices(L"nl-NL");
+    assert(languages.front().tag.empty());
+    assert(languages.back().tag == L"nl-NL");
+    for (auto query : {L"español", L"ESPANOL", L"spanish"}) {
+        std::vector<std::wstring> tags;
+        for (const auto& language : languages)
+            if (language.matches(query)) tags.push_back(language.tag);
+        assert((tags == std::vector<std::wstring>{L"es-ES", L"es-MX"}));
+    }
+
     const std::wstring templ =
         L"; top comment\r\n[General]\r\n; hotkey comment\r\n; hotkey=Ctrl+Shift+Space\r\n"
         L"; uninstallKey looks missing\r\n[Extensions]\r\n; enabled=1\r\n[mcp]\r\nenabled=on\r\n";

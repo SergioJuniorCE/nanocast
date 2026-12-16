@@ -16,8 +16,10 @@
 #include <optional>
 #include <string>
 #include <vector>
+#include "dictationlanguages.h"
 #include "idletrim.h"
 #include "settings.h"
+#include "speechpacks.h"
 #include "theme.h"
 #include "ui.h"
 #pragma comment(lib, "user32")
@@ -79,6 +81,7 @@ enum : int {
     kEditAliases = 144,
     kEditQuicklinks = 145,
     kSyncFolderLabel = 146,
+    kSpeechPack = 147,
 };
 
 enum Page : int { kPageGeneral, kPageHotkeys, kPageFeatures, kPageAi, kPageAdvanced, kPageCount };
@@ -132,6 +135,11 @@ struct State {
     UINT dpi = 96;
     int tabIndex = 0;
     bool startAtLogin = false;
+    std::vector<dictationlanguages::Language> languages;
+    bool updatingLanguages = false;
+    HWND speechPack = nullptr;
+    std::optional<std::vector<std::wstring>> availableSpeech;
+    std::wstring packDescription;
     settings::Values loaded;
     std::vector<PageView> pages;
     std::vector<HWND> all;
@@ -141,6 +149,9 @@ inline State* g = nullptr;
 inline bool g_classRegistered = false;
 inline std::wstring g_settingsPath, g_dataDir;
 inline Hooks g_hooks;
+inline speechpacks::Installation g_install;
+inline UINT_PTR g_packTimer = 0;
+inline constexpr UINT kLanguageChanged = WM_APP + 1;
 
 inline void configure(const std::wstring& settingsPath, const std::wstring& dataDir, Hooks hooks) {
     g_settingsPath = settingsPath;
@@ -194,6 +205,28 @@ inline void updateBaseUrlCue() {
     SendMessageW(g->aiBaseUrl, EM_SETCUEBANNER, TRUE, (LPARAM)cue.c_str());
 }
 
+inline void showLanguages(bool filtering) {
+    HWND combo = g->dictationLanguage;
+    if (!filtering && SendMessageW(combo, CB_GETCOUNT, 0, 0) == (LRESULT)g->languages.size()) return;
+    auto text = windowText(combo);
+    auto caret = SendMessageW(combo, CB_GETEDITSEL, 0, 0);
+    g->updatingLanguages = true;
+    SendMessageW(combo, CB_RESETCONTENT, 0, 0);
+    for (const auto& language : g->languages) {
+        if (!filtering || language.matches(text))
+            SendMessageW(combo, CB_ADDSTRING, 0, (LPARAM)language.label.c_str());
+    }
+    if (filtering) SendMessageW(combo, CB_SHOWDROPDOWN, SendMessageW(combo, CB_GETCOUNT, 0, 0) > 0, 0);
+    // Resetting and opening a native combo can replace the edit text and selection.
+    auto selected = filtering ? CB_ERR : SendMessageW(combo, CB_FINDSTRINGEXACT, (WPARAM)-1, (LPARAM)text.c_str());
+    if (selected == CB_ERR)
+        SetWindowTextW(combo, text.c_str());
+    else
+        SendMessageW(combo, CB_SETCURSEL, selected, 0);
+    SendMessageW(combo, CB_SETEDITSEL, 0, caret);
+    g->updatingLanguages = false;
+}
+
 inline void fillControls(const settings::Values& v) {
     setChecked(g->startLogin, g->startAtLogin);
     SetWindowTextW(g->hotkey, v.hotkey.c_str());
@@ -211,11 +244,75 @@ inline void fillControls(const settings::Values& v) {
     SetWindowTextW(g->aiBaseUrl, v.aiBaseUrl.c_str());
     setChecked(g->mcpEnabled, v.mcpEnabled);
     setChecked(g->dictation, v.dictationEnabled);
-    SetWindowTextW(g->dictationLanguage, v.dictationLanguage.c_str());
+    g->languages = dictationlanguages::choices(v.dictationLanguage);
+    showLanguages(false);
+    for (size_t i = 0; i < g->languages.size(); ++i)
+        if (!_wcsicmp(g->languages[i].tag.c_str(), v.dictationLanguage.c_str()))
+            SendMessageW(g->dictationLanguage, CB_SETCURSEL, i, 0);
     setChecked(g->camera, v.cameraEnabled);
     setChecked(g->syncEnabled, v.syncEnabled);
     SetWindowTextW(g->syncFolder, v.syncFolder.c_str());
     updateBaseUrlCue();
+}
+
+inline std::wstring languageTag() {
+    auto text = ai::trim(windowText(g->dictationLanguage));
+    for (const auto& language : g->languages)
+        if (!_wcsicmp(language.label.c_str(), text.c_str())) return language.tag;
+    return text;
+}
+
+inline void updateSpeechPack(bool refresh);
+
+// The installation outlives the Settings HWND. DispatchMessage runs this thread timer
+// even after Settings closes, and reopening the window doesn't reset its interval.
+inline void CALLBACK checkSpeechPack(HWND, UINT, UINT_PTR id, DWORD) {
+    if (id != g_packTimer) return;
+    g_install.poll();
+    if (g && g->speechPack) updateSpeechPack(true);
+    if (!g_install.process) {
+        KillTimer(nullptr, g_packTimer);
+        g_packTimer = 0;
+    }
+}
+
+inline void updateSpeechPack(bool refresh) {
+    if (g_install.process && !g_packTimer) {
+        g_packTimer = SetTimer(nullptr, 0, 1000, checkSpeechPack);
+        if (!g_packTimer && g_install.poll()) refresh = true;
+    }
+    if (refresh) g->availableSpeech = speechpacks::available();
+    auto tag = languageTag();
+    auto status = [](const wchar_t* label, std::wstring description, bool enabled = false) {
+        g->packDescription = std::move(description);
+        SetWindowTextW(g->speechPack, label);
+        EnableWindow(g->speechPack, enabled);
+        InvalidateRect(g->hwnd, nullptr, FALSE);
+    };
+    // The recognizer can become ready before DISM finishes, or retain a stale list.
+    if (g->availableSpeech) {
+        for (const auto& installed : *g->availableSpeech) {
+            if (!_wcsicmp(tag.c_str(), installed.c_str())) return status(L"Installed", L"Ready for dictation.");
+        }
+    }
+    for (const auto& installed : g_install.installed)
+        if (!_wcsicmp(tag.c_str(), installed.c_str())) return status(L"Installed", L"Windows confirmed installation.");
+    if (g_install.process && !g_packTimer)
+        return status(L"Check again", L"Automatic status checks are unavailable.", true);
+    if (g_install.process)
+        return status(L"Installing...", L"Installing " + g_install.tag + L" from Windows Update.");
+    if (tag.empty()) return status(L"Default", L"Uses the Windows speech language.");
+    if (!g->availableSpeech) return status(L"Retry", L"Could not check Windows speech languages.", true);
+    if (dictationlanguages::speechCapability(tag).empty())
+        return status(L"Install", L"Select a supported language above.");
+    if (g_install.tag == tag) {
+        if (g_install.result == ERROR_SUCCESS_REBOOT_REQUIRED)
+            return status(L"Restart needed", L"Restart Windows to finish installation.");
+        wchar_t error[128]{};
+        swprintf_s(error, L"Windows Update failed (0x%08lX).", g_install.result);
+        return status(L"Retry install", error, true);
+    }
+    status(L"Install", L"Download from Windows Update as administrator.", true);
 }
 
 inline settings::Values collectControls() {
@@ -236,7 +333,7 @@ inline settings::Values collectControls() {
     v.aiBaseUrl = windowText(g->aiBaseUrl);
     v.mcpEnabled = checked(g->mcpEnabled);
     v.dictationEnabled = checked(g->dictation);
-    v.dictationLanguage = windowText(g->dictationLanguage);
+    v.dictationLanguage = languageTag();
     v.cameraEnabled = checked(g->camera);
     v.syncEnabled = checked(g->syncEnabled);
     v.syncFolder = windowText(g->syncFolder);
@@ -246,6 +343,7 @@ inline settings::Values collectControls() {
 inline void showPage(int index) {
     if (!g) return;
     g->tabIndex = index;
+    if (index == kPageFeatures) updateSpeechPack(true);
     for (int i = 0; i < (int)g->pages.size(); ++i) {
         int show = i == index ? SW_SHOW : SW_HIDE;
         for (const Section& section : g->pages[(size_t)i].sections)
@@ -403,6 +501,13 @@ inline void setError(HWND label, const std::wstring& text) {
 inline bool commitSettings() {
     if (!g) return false;
     settings::Values draft = collectControls();
+    if (!draft.dictationLanguage.empty() && draft.dictationLanguage != g->loaded.dictationLanguage &&
+        (draft.dictationLanguage.find(L'-') == std::wstring::npos || !IsValidLocaleName(draft.dictationLanguage.c_str()))) {
+        selectTab(kPageFeatures);
+        SetFocus(g->dictationLanguage);
+        MessageBoxW(g->hwnd, L"Select a dictation language from the list.", L"NanoCast", MB_ICONINFORMATION);
+        return false;
+    }
     settings::Issues issues = settings::validate(draft);
     if (issues.ok() && g_hooks.hotkeyFree) {
         if (!draft.hotkey.empty() && !g_hooks.hotkeyFree(draft.hotkey))
@@ -477,8 +582,9 @@ inline void paint(HDC dc, const RECT& clip) {
             if (row.kind == Kind::Toggle) continue;
             if (row.title)
                 c.text(row.title, -1, row.titleRc, ui::kText, g->font, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
-            if (row.desc)
-                c.text(row.desc, -1, row.descRc, ui::kSub, g->smallFont,
+            const wchar_t* desc = row.ctl == g->speechPack ? g->packDescription.c_str() : row.desc;
+            if (desc)
+                c.text(desc, -1, row.descRc, ui::kSub, g->smallFont,
                        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         }
     }
@@ -487,6 +593,12 @@ inline void paint(HDC dc, const RECT& clip) {
 
 inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
+    case kLanguageChanged:
+        if (g) updateSpeechPack(false);
+        return 0;
+    case WM_ACTIVATE:
+        if (g && LOWORD(w) != WA_INACTIVE && g->tabIndex == kPageFeatures) updateSpeechPack(true);
+        break;
     case WM_SIZE:
         layout();
         return 0;
@@ -528,6 +640,14 @@ inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         if (!g) return 0;
+        if (id == kDictationLanguage && !g->updatingLanguages) {
+            if (HIWORD(w) == CBN_EDITCHANGE) showLanguages(true);
+            if (HIWORD(w) == CBN_DROPDOWN) showLanguages(false);
+            // CBN_SELCHANGE arrives before the combo updates its edit text.
+            if (HIWORD(w) == CBN_EDITCHANGE || HIWORD(w) == CBN_SELCHANGE || HIWORD(w) == CBN_CLOSEUP)
+                PostMessageW(h, kLanguageChanged, 0, 0);
+            return 0;
+        }
         if (id == kSidebarId && HIWORD(w) == LBN_SELCHANGE) {
             int index = (int)SendMessageW(g->sidebar, LB_GETCURSEL, 0, 0);
             if (index >= 0 && index < kPageCount) showPage(index);
@@ -535,6 +655,19 @@ inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         if (HIWORD(w) == BN_CLICKED) {
             switch (id) {
+            case kSpeechPack: {
+                auto tag = languageTag();
+                if (g_install.process || !g->availableSpeech) {
+                    updateSpeechPack(true);
+                    return 0;
+                }
+                if (!IsWindowEnabled(g->speechPack)) return 0;
+                DWORD error = g_install.start(h, tag);
+                if (error && error != ERROR_CANCELLED)
+                    MessageBoxW(h, L"Could not start the Windows speech pack installer.", L"NanoCast", MB_ICONERROR);
+                if (g) updateSpeechPack(false);
+                return 0;
+            }
             case kHotkeyClear:
                 SetWindowTextW(g->hotkey, L"");
                 SetFocus(g->hotkey);
@@ -752,9 +885,13 @@ inline void createControls(State* state) {
     section(L"Dictation");
     state->dictation = toggle(kDictation, L"Enable &Dictation", L"Speak to type, with Windows speech recognition.");
     state->languageLabel = label(kDictationLanguageLabel, L"&Language");
-    state->dictationLanguage = edit(kDictationLanguage, L"e.g. en-US");
-    fieldRow(Kind::Field, state->languageLabel, state->dictationLanguage, 200,
-             L"Empty uses the Windows speech language.");
+    state->dictationLanguage = addControl(state, L"COMBOBOX", L"", tab | CBS_DROPDOWN | CBS_AUTOHSCROLL |
+        CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL, kDictationLanguage);
+    if (state->dictationLanguage) ui::combo(state->dictationLanguage, ui::kCard);
+    fieldRow(Kind::Combo, state->languageLabel, state->dictationLanguage, 240,
+             L"Search by name or language code.");
+    state->speechPack = button(kSpeechPack, L"Install");
+    buttonRow(L"Speech pack", nullptr, state->speechPack, 136);
 
     page(L"AI", L"\xE8F2");
     section(L"Model");
@@ -876,7 +1013,7 @@ inline bool ensureWindow() {
         !state->checkUpdates || !state->confirmSystem || !state->snippetKeywords || !state->clipboardHistory ||
         !state->extensions || !state->quickActions || !state->aiEnabled || !state->aiProvider || !state->aiModel ||
         !state->aiBaseUrl || !state->setApiKey || !state->mcpEnabled || !state->openMcp || !state->dictation ||
-        !state->dictationLanguage || !state->camera || !state->syncEnabled || !state->syncFolder ||
+        !state->dictationLanguage || !state->speechPack || !state->camera || !state->syncEnabled || !state->syncFolder ||
         !state->syncBrowse || !state->openIni || !state->openData || !state->note || !state->ok || !state->cancel) {
         DestroyWindow(state->hwnd);
         unregisterIfClosed();
