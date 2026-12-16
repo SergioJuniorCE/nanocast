@@ -17,7 +17,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $SlateRepo "slate\ui.h"))) {
     throw "Slate checkout not found at $SlateRepo (expected slate\ui.h)"
 }
 
-$slateHeaders = @("theme.h", "ui.h", "gridtile.h", "gridview.h", "listview.h", "shot.h", "elements.h", "README.md")
+$slateHeaders = @("theme.h", "ui.h", "gridtile.h", "gridview.h", "listview.h", "shot.h", "elements.h", "gtk\palette.h", "README.md")
 $demoFiles = @("main.cpp", "build.bat")
 $files = @()
 foreach ($name in $slateHeaders) { $files += @{ From = "slate\$name"; To = "slate\$name" } }

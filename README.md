@@ -27,6 +27,8 @@ NanoCast for Windows is an independent, unofficial Windows port of [Tinycast](ht
 | **2.7 MB** main executable | **No** Electron, no .NET, no JS runtime in the launcher process |
 | **49** built-in C++ test programs | **AGPL-3.0**, same license as Tinycast |
 
+An [experimental Linux launcher](#linux-preview) is also available from source. The features and memory measurements below describe Windows.
+
 ## Highlights
 
 ### Launcher and search
@@ -138,6 +140,25 @@ Memory is the reason this project exists, so the roadmap sets rules every featur
 
 ## Build from source
 
+### Linux preview
+
+The GTK4 launcher searches installed desktop applications by display name using NanoCast's fuzzy matcher. Type to filter, use Up and Down to select, then press Enter or click to launch. Escape closes the palette. Each new process reads the current application list through GIO.
+
+On Debian 13 or Ubuntu 24.04, run these commands from the repository root.
+
+```sh
+sudo apt install build-essential cmake pkg-config libgtk-4-dev librsvg2-common
+cmake -S . -B build/linux -DCMAKE_BUILD_TYPE=Release
+cmake --build build/linux -j2
+ctest --test-dir build/linux --output-on-failure
+cmake --install build/linux --prefix "$HOME/.local"
+"$HOME/.local/bin/nanocast"
+```
+
+For keyboard access, bind the absolute path to the installed binary in your desktop's custom shortcut settings. The preview exits after launch or dismissal. Clipboard history, extensions, window management and other Windows tools are outside this first release.
+
+### Windows
+
 Needs **Visual Studio 2022** with the *Desktop development with C++* workload. No package manager, UI toolkit, or SDK downloads are required beyond the vendored QuickJS-ng sources in `third_party/quickjs`.
 
 ```cmd
@@ -149,7 +170,7 @@ build\nanocast.exe
 
 ```
 src/          one header per feature (pure logic + small Win32 layer), main.cpp is the palette
-slate/        Slate: header-only Win32 + GDI UI toolkit (https://github.com/SergioJuniorCE/slate), synced by tools/sync-slate.ps1
+slate/        Slate: Win32 + GDI controls and GTK4 palette (https://github.com/SergioJuniorCE/slate), synced by tools/sync-slate.ps1
 examples/     slate-demo, a standalone Slate demo (own build.bat, headless --snap/--tree/--self-test)
 tests/        an assert-based test program for each feature, run by build.bat
 res/          icons, manifests, generator scripts (icon, emoji table, dictionary, version.h)

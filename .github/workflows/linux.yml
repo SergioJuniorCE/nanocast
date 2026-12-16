@@ -1,0 +1,14 @@
+name: Linux
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  launcher:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev xvfb xauth xdotool dbus-x11
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+      - run: cmake --build build --parallel 2
+      - run: ctest --test-dir build --output-on-failure
+      - run: timeout 30s dbus-run-session -- xvfb-run -a sh tests/linux_smoke.sh build/nanocast

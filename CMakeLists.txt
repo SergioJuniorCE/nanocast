@@ -1,0 +1,23 @@
+cmake_minimum_required(VERSION 3.16)
+project(NanoCast LANGUAGES CXX)
+if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    message(FATAL_ERROR "This build targets Linux. On Windows use build.bat.")
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4)
+
+add_executable(nanocast src/linux/main.cpp)
+target_link_libraries(nanocast PRIVATE PkgConfig::GTK4)
+install(TARGETS nanocast RUNTIME DESTINATION bin)
+
+include(CTest)
+if(BUILD_TESTING)
+    foreach(test match linux_apps)
+        add_executable(${test}_test tests/${test}_test.cpp)
+        target_link_libraries(${test}_test PRIVATE PkgConfig::GTK4)
+        add_test(NAME ${test} COMMAND ${test}_test)
+    endforeach()
+endif()
