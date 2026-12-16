@@ -29,6 +29,7 @@
 #include "bindings.h"
 #include "calc.h"
 #include "currency.h"
+#include "weather.h"
 #include "calendar.h"
 #include "calendarsource.h"
 #include "camera.h"
@@ -140,7 +141,7 @@ constexpr UINT WM_APPS_INDEXED = WM_APP + 1, WM_TRAY = WM_APP + 2, WM_FILES_DONE
                WM_QUICK_DONE = WM_APP + 9, WM_AI_DELTA = WM_APP + 10, WM_AI_DONE = WM_APP + 11,
                WM_MCP_DONE = WM_APP + 12, WM_DICTATION_UPDATE = WM_APP + 13, WM_DICTATION_DONE = WM_APP + 14,
                WM_SYNC_DONE = WM_APP + 15, WM_ICON_READY = WM_APP + 16, WM_CURRENCY_DONE = WM_APP + 17,
-               WM_SYNC_WAKE = WM_APP + 18, WM_SCRIPT_DONE = WM_APP + 19;
+               WM_SYNC_WAKE = WM_APP + 18, WM_SCRIPT_DONE = WM_APP + 19, WM_WEATHER_DONE = WM_APP + 20;
 constexpr ULONG_PTR kLinkCopyData = 0x544C4E4B;  // "TLNK"
 constexpr int kWidth = 750, kBar = 66, kRow = 38, kPad = 8, kMaxRows = 9, kIcon = 20, kHeader = 26, kFooter = 42,
               kEmpty = 112, kMaxAppRows = 50, kAnswer = 148;  // kEmpty: the "No results" panel's height; kAnswer: the calculator card's slot
@@ -348,7 +349,7 @@ static const Command kCommands[] = {
 };
 static std::optional<calc::Result> g_answer;
 static std::wstring g_answerNote;
-static const wchar_t* g_answerUnit;  // a currency answer's target name, for the answer card's chip
+static const wchar_t* g_answerUnit;  // label for the answer card's chip
 struct WindowRow : windowlist::Item {
     HWND hwnd = nullptr;
     HBITMAP icon = nullptr;
@@ -2168,10 +2169,40 @@ static std::optional<calc::Result> answerCurrency(const currency::Query& query, 
     return currency::moneyResult(*output, query.to);
 }
 
+static weather::Current g_weather;
+static ULONGLONG g_weatherExpires;
+static std::atomic_bool g_weatherBusy{false};
+
+static calc::Result answerWeather() {
+    if (GetTickCount64() >= g_weatherExpires && !g_weatherBusy.exchange(true)) {
+        std::thread([wnd = g_wnd] {
+            wchar_t measure[4]{};
+            GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_IMEASURE, measure, 4);
+            std::wstring url = L"https://wttr.in/?format=%25l%7C%25C%7C%25t&";
+            url += measure[0] == L'1' ? L"u" : L"m";
+            std::string body;
+            auto* current = new weather::Current;
+            if (updates::httpFetch(url, nullptr, &body, L"", 1024))
+                *current = weather::parse(updates::widen(body));
+            if (!PostMessageW(wnd, WM_WEATHER_DONE, 0, (LPARAM)current)) {
+                delete current;
+                g_weatherBusy = false;
+            }
+        }).detach();
+    }
+    if (g_weatherBusy) return {L"Fetching weather...", L""};
+    if (g_weather.conditions.empty()) return {L"Weather unavailable", L""};
+    return {g_weather.conditions, g_weather.location + L": " + g_weather.conditions};
+}
+
 static void appsCompute(const std::wstring& trimmed, const match::SearchText& query, std::vector<Row>& out) {
     g_answerNote.clear();
     g_answerUnit = nullptr;
-    g_answer = dates::evaluate(trimmed);
+    if (weather::matches(query.units)) {
+        g_answer = answerWeather();
+        g_answerUnit = L"Current weather";
+        g_answerNote = L"wttr.in";
+    } else g_answer = dates::evaluate(trimmed);
     if (!g_answer) g_answer = calc::evaluate(trimmed);
     if (!g_answer && g_currencyOn) {
         if (auto money = currency::parse(trimmed, localCurrency())) {
@@ -4205,7 +4236,7 @@ static bool buildActionsTarget(int rowIndex, actions::Target& target, std::wstri
         target.appId = &g_apps[row.index].id;
         break;
     case Row::Kind::Answer:
-        target.kind = actions::Kind::Answer;
+        target.kind = weather::matches(g_query) ? actions::Kind::PlainAnswer : actions::Kind::Answer;
         target.answerCopy = &g_answer->copy;
         target.answerGrouped = &g_answer->display;
         break;
@@ -4708,9 +4739,11 @@ static void paintAnswerCard(HDC dc, const RECT& card, bool selected) {
         SetTextColor(dc, kSub);
         DrawTextW(dc, label, -1, &chip, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
     };
-    half(card.left, mid, expression, L"Expression");
+    if (weather::matches(g_query))
+        half(card.left, mid, g_answer->copy.empty() ? L"Local weather" : g_weather.location.c_str(), L"Approximate location by IP");
+    else half(card.left, mid, expression, L"Expression");
     half(mid + S(8), card.right + S(8), g_answer->display.c_str(), g_answerUnit ? g_answerUnit : L"Answer");
-    if (!g_answerNote.empty()) {  // the currency rate date, so a stale rate shows
+    if (!g_answerNote.empty()) {
         SetTextColor(dc, theme::kFaint);
         RECT note{mid + S(16), card.top + S(108), card.right - S(16), card.top + S(128)};
         DrawTextW(dc, g_answerNote.c_str(), -1, &note, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
@@ -6156,6 +6189,16 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             layout();
         }
         delete done;
+        return 0;
+    }
+    case WM_WEATHER_DONE: {
+        auto* current = (weather::Current*)l;
+        g_weather = std::move(*current);
+        delete current;
+        g_weatherBusy = false;
+        g_weatherExpires = GetTickCount64() + (g_weather.conditions.empty() ? 15000 : 600000);
+        if (IsWindowVisible(h) && !g_screens.empty() && g_screens.back() == &kAppsScreen && weather::matches(g_query))
+            refilter();
         return 0;
     }
     case WM_CURRENCY_DONE: {
