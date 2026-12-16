@@ -19,7 +19,7 @@ SOURCES = {
     "zone_tab": "https://raw.githubusercontent.com/eggert/tz/main/zone.tab",
     "zone1970": "https://raw.githubusercontent.com/eggert/tz/main/zone1970.tab",
     "backward": "https://raw.githubusercontent.com/eggert/tz/main/backward",
-    "countries": "https://raw.githubusercontent.com/abue-ammar/tinycast/main/Tinycast/Features/Calculator/Model/CountryZoneData.generated.swift",
+    "countries": "https://raw.githubusercontent.com/abue-ammar/tinycast/ec1dd17d904e56c69847539435f355ceebae72fc/Tinycast/Features/Calculator/Model/CountryZoneData.generated.swift",
 }
 
 

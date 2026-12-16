@@ -5,7 +5,7 @@
 // shortcut: nationality-specific holidays on the Chinese, Islamic and Hebrew calendars are not derived
 // (they need ICU's calendar data); fixed and Easter-derived holidays are. Add them through icu.dll if asked.
 // City names use the generated zone_cities.h table (GeoNames, IANA tzdb and CLDR); kZones' curated
-// aliases and common country/airport names take precedence.
+// aliases and common country/airport names take precedence. Regenerate with tools/gen-zone-cities.py.
 // shortcut: "to months" / "to years" unit conversions are not parsed (calendar units have no fixed length), and
 // only the time units in targetUnitByName convert a difference; add them with CalcUnits if unit conversion needs it.
 #pragma once
@@ -589,6 +589,13 @@ inline std::wstring labelForKey(const std::wstring& key) {
     return label;
 }
 
+inline ZoneRef homeZoneFrom(DWORD result, const DYNAMIC_TIME_ZONE_INFORMATION& info) {
+    // TIME_ZONE_ID_UNKNOWN (0) is valid for zones without DST; only INVALID means failure.
+    if (result == TIME_ZONE_ID_INVALID || !info.TimeZoneKeyName[0]) return {L"UTC", L"UTC"};
+    std::wstring key = info.TimeZoneKeyName;
+    return {key, labelForKey(key)};
+}
+
 // The real Windows time zone database (EnumDynamicTimeZoneInformation + the dynamic conversion calls).
 class WindowsTimeZones final : public TimeZones {
     // shortcut: caches up to 32 Windows time zone records for the process lifetime; clear on WM_TIMECHANGE if live OS TZ updates matter.
@@ -632,11 +639,7 @@ class WindowsTimeZones final : public TimeZones {
 public:
     ZoneRef home() const override {
         DYNAMIC_TIME_ZONE_INFORMATION info{};
-        // TIME_ZONE_ID_UNKNOWN (0) is valid for zones without DST; only INVALID means failure.
-        if (GetDynamicTimeZoneInformation(&info) == TIME_ZONE_ID_INVALID || !info.TimeZoneKeyName[0])
-            return {L"UTC", L"UTC"};
-        std::wstring key = info.TimeZoneKeyName;
-        return {key, labelForKey(key)};
+        return homeZoneFrom(GetDynamicTimeZoneInformation(&info), info);
     }
 
     std::optional<Civil> toLocal(double utcSeconds, const ZoneRef& zone) const override {
@@ -2728,7 +2731,8 @@ inline bool endsInZoneOrDuration(const std::wstring& tail) {
 
 // Multi-word generated city names reach the parser as their last word alone; try the trailing phrase too.
 inline bool endsInZonePhrase(const std::vector<std::wstring>& words) {
-    const size_t maxLength = (std::min)((size_t)6, words.size());
+    constexpr size_t kMaxCityWords = 6;  // generator limit: names with up to five spaces
+    const size_t maxLength = (std::min)(kMaxCityWords, words.size());
     for (size_t length = 2; length <= maxLength; ++length)
         if (resolveZone(joinWords(words, words.size() - length, words.size(), L" "))) return true;
     return false;
@@ -2748,12 +2752,16 @@ inline std::vector<std::wstring> withoutFillers(std::vector<std::wstring> words)
     return words;
 }
 
+inline bool stripsZoneConnector(const std::wstring& lead, const std::wstring& next) {
+    if (lead == L"timezone") return next == L"in";
+    if (lead == L"hora") return next == L"in" || next == L"en" || next == L"de";
+    return false;
+}
+
 inline std::optional<std::wstring> currentTimeQuery(const std::vector<std::wstring>& words) {
     if (!words.empty() && (words[0] == L"time" || words[0] == L"timezone" || words[0] == L"hora")) {
         std::vector<std::wstring> place(words.begin() + 1, words.end());
-        if (!place.empty() && (((words[0] == L"timezone" || words[0] == L"hora") && place[0] == L"in") ||
-                               (words[0] == L"hora" && (place[0] == L"en" || place[0] == L"de"))))
-            place.erase(place.begin());
+        if (!place.empty() && stripsZoneConnector(words[0], place[0])) place.erase(place.begin());
         if (resolveZone(joinWords(place))) return L"time in " + joinWords(place);
     }
     auto toIt = std::find(words.begin(), words.end(), L"to");

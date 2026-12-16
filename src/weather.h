@@ -16,25 +16,47 @@ inline std::wstring_view trimView(std::wstring_view text) {
     return text;
 }
 
-// Accepts the folded (lowercase, accent-free) palette query: weather/clima [in|en|de|...] [city].
-inline std::optional<Query> parseQuery(std::wstring_view folded) {
-    std::wstring_view text = trimView(folded);
-    if (text.starts_with(L"the ")) text = trimView(text.substr(4));
-    else if (text.starts_with(L"el ")) text = trimView(text.substr(3));
+inline wchar_t lowerAscii(wchar_t c) { return c >= L'A' && c <= L'Z' ? (wchar_t)(c - L'A' + L'a') : c; }
+
+inline bool equalsWord(std::wstring_view text, std::wstring_view word) {
+    if (text.size() != word.size()) return false;
+    for (size_t i = 0; i < word.size(); ++i)
+        if (lowerAscii(text[i]) != word[i]) return false;
+    return true;
+}
+
+inline bool hasWordPrefix(std::wstring_view text, std::wstring_view word) {
+    if (text.size() <= word.size() || !equalsWord(text.substr(0, word.size()), word)) return false;
+    return text[word.size()] == L' ' || text[word.size()] == L'\t';
+}
+
+inline std::wstring_view skipWord(std::wstring_view text, std::wstring_view word) {
+    return trimView(text.substr(word.size()));
+}
+
+// Accepts weather/clima [in|at|for|en|de|del] [city], keeping the city's original spelling.
+inline std::optional<Query> parseQuery(std::wstring_view query) {
+    std::wstring_view text = trimView(query);
+    for (std::wstring_view article : {L"the", L"el"}) {
+        if (hasWordPrefix(text, article)) {
+            text = skipWord(text, article);
+            break;
+        }
+    }
+    if (equalsWord(text, L"weather") || equalsWord(text, L"clima")) return Query{};
     bool keyword = false;
-    if (text == L"weather" || text == L"clima") return Query{};
-    if (text.starts_with(L"weather ")) {
-        keyword = true;
-        text = trimView(text.substr(8));
-    } else if (text.starts_with(L"clima ")) {
-        keyword = true;
-        text = trimView(text.substr(6));
+    for (std::wstring_view word : {L"weather", L"clima"}) {
+        if (hasWordPrefix(text, word)) {
+            keyword = true;
+            text = skipWord(text, word);
+            break;
+        }
     }
     if (!keyword) return std::nullopt;
     for (std::wstring_view connector : {L"in", L"at", L"for", L"en", L"de", L"del"}) {
-        if (text == connector) return std::nullopt;
-        if (text.size() > connector.size() && text.starts_with(connector) && text[connector.size()] == L' ') {
-            text = trimView(text.substr(connector.size()));
+        if (equalsWord(text, connector)) return std::nullopt;
+        if (hasWordPrefix(text, connector)) {
+            text = skipWord(text, connector);
             break;
         }
     }
@@ -42,12 +64,12 @@ inline std::optional<Query> parseQuery(std::wstring_view folded) {
     return Query{std::wstring(text)};
 }
 
-inline bool matches(std::wstring_view folded) { return parseQuery(folded).has_value(); }
+inline bool matches(std::wstring_view query) { return parseQuery(query).has_value(); }
 
-inline std::wstring url(const Query& query, wchar_t unit) {
+inline std::wstring url(const Query& query, bool fahrenheit) {
     std::wstring target = query.location.empty() ? L"" : quicklinks::percentEncode(query.location);
     std::wstring out = L"https://wttr.in/" + target + L"?format=%25l%7C%25C%7C%25t&";
-    out += unit == L'u' ? L"u" : L"m";
+    out += fahrenheit ? L"u" : L"m";
     return out;
 }
 
