@@ -78,6 +78,8 @@ Each is off by default and behind its own switch:
 | **Dictation** | `[Dictation] enabled=1` | Windows speech recognition in a `--dictation-helper` child process; floating indicator; text pasted into the previous app |
 | **Camera** | `[Camera] enabled=1` | Media Foundation preview; full-resolution photo to clipboard and `Pictures\NanoCast` |
 
+In **Settings → Features → Dictation**, search for a language by native name, English name or code. If its speech pack is missing, choose **Install** and approve the Windows administrator prompt. Windows Update downloads the pack and its dependencies. Closing Settings leaves the installation running. Select **OK** to save your dictation language.
+
 <p align="center">
   <img src="docs/screenshot-actions.png" width="520" alt="Ctrl+K action popover over the palette">
   <img src="docs/screenshot-calculator.png" width="520" alt="Two-panel calculator answer card">
