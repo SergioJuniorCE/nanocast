@@ -16,7 +16,7 @@
 
 namespace actions {
 
-enum class Kind { App, Answer, ClipboardCommand, Clip, Window, Emoji, File, Layout, Room, Calendar, Note, Dictionary, McpTool };
+enum class Kind { App, Answer, PlainAnswer, ClipboardCommand, Clip, Window, Emoji, File, Layout, Room, Calendar, Note, Dictionary, McpTool };
 enum class Id {
     Open, RunAsAdmin, OpenFileLocation, CopyName, CopyAppId, Uninstall,
     CopyAnswer, CopyAnswerGrouped, Paste, Copy, DeleteEntry, TogglePin, CopyPath,
@@ -71,9 +71,10 @@ inline std::vector<Item> itemsFor(Kind kind, bool runAsAdministrator = false, bo
         out.push_back({Id::CopyAppId, L"Copy app &ID"});
         out.push_back({Id::Uninstall, L"&Uninstall"});
         break;
+    case Kind::PlainAnswer:
     case Kind::Answer:
         out.push_back({Id::CopyAnswer, L"&Copy answer"});
-        out.push_back({Id::CopyAnswerGrouped, L"Copy &with grouping"});
+        if (kind == Kind::Answer) out.push_back({Id::CopyAnswerGrouped, L"Copy &with grouping"});
         break;
     case Kind::ClipboardCommand:
         out.push_back({Id::Open, L"&Open"});

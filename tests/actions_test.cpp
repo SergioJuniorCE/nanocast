@@ -32,6 +32,7 @@ int main() {
               {Id::Open, Id::OpenFileLocation, Id::CopyName, Id::CopyAppId, Id::Uninstall}, 5);
 
     checkList(itemsFor(Kind::Answer), {Id::CopyAnswer, Id::CopyAnswerGrouped}, 2);
+    checkList(itemsFor(Kind::PlainAnswer), {Id::CopyAnswer}, 1);
     checkList(itemsFor(Kind::File), {Id::Open, Id::OpenFileLocation, Id::CopyPath}, 3);
     checkList(itemsFor(Kind::ClipboardCommand), {Id::Open}, 1);
     checkList(itemsFor(Kind::Window), {Id::CloseWindow, Id::MinimizeWindow}, 2);
