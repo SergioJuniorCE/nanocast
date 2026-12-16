@@ -373,8 +373,8 @@ inline std::wstring summaryText(const raycastimport::Summary& summary) {
     return text;
 }
 
-inline void showSummary(const raycastimport::Summary& summary) {
-    MessageBoxW(nullptr, summaryText(summary).c_str(), L"NanoCast", MB_ICONINFORMATION | MB_OK);
+inline void showSummary(const raycastimport::Summary& summary, HWND owner = nullptr) {
+    MessageBoxW(owner, summaryText(summary).c_str(), L"NanoCast", MB_ICONINFORMATION | MB_OK);
 }
 
 }  // namespace raycastui

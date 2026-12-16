@@ -23,18 +23,19 @@ NanoCast for Windows is an independent, unofficial Windows port of [Tinycast](ht
 
 | | |
 |---|---|
-| **~5 MB** private memory at idle | **~5.3 MB** with the palette open and icons loaded |
-| **2.7 MB** main executable | **No** Electron, no .NET, no JS runtime in the launcher process |
-| **49** built-in C++ test programs | **AGPL-3.0**, same license as Tinycast |
+| **~5 MB** private memory at idle | **~5.4 MB** with the palette open and icons loaded |
+| **3.2 MB** main executable | **No** Electron, no .NET, no JS runtime in the launcher process |
+| **50** built-in C++ test programs | **AGPL-3.0**, same license as Tinycast |
 
 ## Highlights
 
 ### Launcher and search
 
 - **Alt+Space** opens the palette (falls back to Ctrl+Alt+Space if another app holds it; remap it in settings).
+- **First-run onboarding**: a fresh profile opens a native setup wizard (Welcome → Import from Raycast → launcher shortcut + Launch at login); existing installs are not interrupted, and it can be reopened from the tray or Settings > General.
 - Every installed app, Win32 and Store, with real icons, usage-based ranking, aliases, favorites, per-command hotkeys and custom app deeplinks.
 - Tinycast's fuzzy matcher ported line by line (`LauncherMatch`): camel-case humps, alignment scoring and a medium-sensitivity filter.
-- Type **`weather`** to see current conditions and press Enter to copy them. [wttr.in](https://wttr.in/) estimates your location from your public IP, so a VPN can change the city shown. Results use Windows regional units and are cached in memory for 10 minutes.
+- Type **`weather`** or **`clima`** to see current conditions and press Enter to copy them; append a city (`clima ensenada`, `weather in new york`) for that location. [wttr.in](https://wttr.in/) estimates your location from your public IP when no city is given, so a VPN can change the city shown. Results use Windows regional units and are cached in memory for 10 minutes.
 - **Calculator** inline: arithmetic, units, dates and durations, time zones, and currency conversion with ECB daily reference rates.
 - **Use "…" with…** fallback rows under results: Ask Quick AI, Search Snippets, Search Files, and argument quicklinks.
 
@@ -131,7 +132,7 @@ Everything lives in `%APPDATA%\NanoCast\`. On first run NanoCast writes a commen
 
 Memory is the reason this project exists, so the roadmap sets rules every feature follows:
 
-1. **Idle budget:** at most **8 MB private** with every daily-driver feature enabled (measured: about 5 MB cold and about 5.3 MB after the palette has loaded icons and hidden).
+1. **Idle budget:** at most **8 MB private** with every daily-driver feature enabled (measured: about 5 MB cold and about 5.5 MB after the palette has loaded icons and hidden).
 2. **Nothing heavy stays resident.** Shell icon extraction runs in an on-demand `nanocast.exe --icon-helper` child that exits once the icons are loaded or the palette hides, so its ~5.4 MB of shell DLLs never stay in the launcher; extension JavaScript runs in a throwaway helper process; `dictionary.bin` is memory-mapped only while Define Word is open; `msftedit.dll` loads only while Notes is open; images decode only for the visible view.
 3. **Use what Windows already has:** Windows Search for files, DPAPI for keys, UI Automation for menu search, `shell:AppsFolder` for apps, Media Foundation for the camera, SAPI for dictation.
 4. **Icons, decoded images, COM/WIC libraries, heap blocks, and temporary buffers are released when the palette hides**, so a long session does not grow.
@@ -147,7 +148,7 @@ build.bat
 build\nanocast.exe
 ```
 
-`build.bat` compiles the extension helper and `nanocast.exe`, then builds and runs all 49 assert-based test programs under `tests/`. It also generates `build\dictionary.bin` once from pinned WordNet 3.1 files (downloaded to `%TEMP%` and SHA-256 verified; see `res\make-dictionary.ps1`). Quit the app from its tray icon.
+`build.bat` compiles the extension helper and `nanocast.exe`, then builds and runs all 50 assert-based test programs under `tests/`. It also generates `build\dictionary.bin` once from pinned WordNet 3.1 files (downloaded to `%TEMP%` and SHA-256 verified; see `res\make-dictionary.ps1`). Quit the app from its tray icon.
 
 ```
 src/          one header per feature (pure logic + small Win32 layer), main.cpp is the palette
@@ -172,7 +173,7 @@ nanocast.exe --scene apps --snap palette.png --tree palette.json --settle
 nanocast.exe --query "10 km to miles" --snap calc.png --scale 1.5
 ```
 
-Scenes: `home`, `apps`, `calculator`, `fallback`, `actions` (Ctrl+K popover). Flags: `--snap`, `--tree`, `--scene`, `--query`, `--actions`, `--select`, `--dpi`/`--scale`, `--settle`. Renders use the solid palette background (the acrylic blur is a desktop compositing effect), and `--actions` paints the popover offscreen. `--script` input replay is not implemented yet.
+Scenes: `home`, `apps`, `calculator`, `fallback`, `actions`, plus `onboarding-welcome`, `onboarding-import`, `onboarding-shortcut` and `onboarding-shortcut-taken` (the setup wizard pages). Flags: `--snap`, `--tree`, `--scene`, `--query`, `--actions`, `--select`, `--dpi`/`--scale`, `--settle`. Renders use the solid palette background (the acrylic blur is a desktop compositing effect), and `--actions` paints the popover offscreen. `--script` input replay is not implemented yet.
 
 ## Credits and license
 
@@ -182,3 +183,5 @@ NanoCast for Windows is an independent fork, **not affiliated with or endorsed b
 - [QuickJS-ng](https://github.com/quickjs-ng/quickjs) (MIT) — JavaScript runtime for the extension helper.
 - WordNet 3.1, © Princeton University — dictionary data under the [WordNet license](res/WORDNET-LICENSE.txt).
 - European Central Bank — daily reference currency rates.
+- [GeoNames](https://www.geonames.org/) (CC BY 4.0) — city and time zone data for `hora <city>`.
+- [IANA time zone database](https://www.iana.org/time-zones) (public domain) and [Unicode CLDR](https://cldr.unicode.org/) — time zone identifiers and Windows time zone mappings.

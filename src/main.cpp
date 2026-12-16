@@ -62,6 +62,8 @@
 #include "menusearch.h"
 #include "notes.h"
 #include "notesui.h"
+#include "onboarding.h"
+#include "onboardingui.h"
 #include "quickactions.h"
 #include "quickactionsui.h"
 #include "quickai.h"
@@ -522,6 +524,10 @@ static bool g_menuReading, g_menuDone, g_menuHasMenuBar;
 static HWND g_menuTarget;
 static std::wstring g_menuApp;
 static std::wstring g_hotkey;  // as the user wrote it; empty when none could be registered
+static std::wstring g_hotkeyNotice;  // why the effective hotkey differs from the default, shown by onboarding
+static bool g_freshProfile;  // no settings.ini or marker before this launch: show onboarding once
+static bool g_suppressStartupWarning;  // fresh profile: the warning lives in the shortcut page instead
+static std::wstring g_deferredLink;  // deeplink from a first launch, applied when onboarding closes
 static ranking::Table g_visits;
 static std::vector<userlists::Alias> g_aliases;  // [Aliases]
 static std::vector<std::wstring> g_favorites;     // [Favorites], listed in order when the query is empty
@@ -566,6 +572,18 @@ struct CurrencyFetchDone {
     long long now = 0;
     currency::Rates rates;
 };
+struct WeatherDone {
+    std::wstring key;
+    weather::Current current;
+};
+struct WeatherEntry {
+    weather::Current current;
+    ULONGLONG expires = 0;
+};
+static constexpr size_t kWeatherCacheLimit = 32;  // recent cities kept while the palette stays open
+static constexpr ULONGLONG kWeatherSuccessTtlMs = 600000, kWeatherFailureTtlMs = 15000;
+static std::unordered_map<std::wstring, WeatherEntry> g_weatherCache;
+static std::atomic_bool g_weatherBusy{false};
 static hotkey::Hotkey g_uninstallKey{0, VK_DELETE};  // [General] uninstallKey; vk 0 turns it off
 static std::wstring g_dictationLanguage;
 static std::shared_ptr<dictationsource::Session> g_dictationSession;
@@ -1296,6 +1314,7 @@ static void hide() {
     g_noteCache.clear();
     std::vector<Row>().swap(g_rows);  // an Emoji screen leaves room for 1906 rows
     std::unordered_map<std::wstring, std::wstring>().swap(g_fileDescCache);
+    std::unordered_map<std::wstring, WeatherEntry>().swap(g_weatherCache);
     std::vector<sync::StatusRow>().swap(g_syncRows);
     if (!g_snippetKeyHook) {  // without keyword expansion, snippets are only needed while the screen is open
         std::vector<snippets::Snippet>().swap(g_snippets);
@@ -2169,37 +2188,43 @@ static std::optional<calc::Result> answerCurrency(const currency::Query& query, 
     return currency::moneyResult(*output, query.to);
 }
 
-static weather::Current g_weather;
-static ULONGLONG g_weatherExpires;
-static std::atomic_bool g_weatherBusy{false};
+static const weather::Current* cachedWeather(const std::wstring& key) {
+    auto found = g_weatherCache.find(key);
+    if (found == g_weatherCache.end() || GetTickCount64() >= found->second.expires) return nullptr;
+    return &found->second.current;
+}
 
-static calc::Result answerWeather() {
-    if (GetTickCount64() >= g_weatherExpires && !g_weatherBusy.exchange(true)) {
-        std::thread([wnd = g_wnd] {
+static std::wstring weatherKey(const std::wstring& location) { return match::normalized(location); }
+
+static calc::Result answerWeather(const weather::Query& request) {
+    const std::wstring key = weatherKey(request.location);
+    if (const weather::Current* current = cachedWeather(key)) {
+        if (current->conditions.empty()) return {L"Weather unavailable", L""};
+        return {current->conditions, current->location + L": " + current->conditions};
+    }
+    if (!g_weatherBusy.exchange(true)) {
+        std::thread([wnd = g_wnd, request, key] {
             wchar_t measure[4]{};
             GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_IMEASURE, measure, 4);
-            std::wstring url = L"https://wttr.in/?format=%25l%7C%25C%7C%25t&";
-            url += measure[0] == L'1' ? L"u" : L"m";
+            auto* done = new WeatherDone{key, {}};
             std::string body;
-            auto* current = new weather::Current;
-            if (updates::httpFetch(url, nullptr, &body, L"", 1024))
-                *current = weather::parse(updates::widen(body));
-            if (!PostMessageW(wnd, WM_WEATHER_DONE, 0, (LPARAM)current)) {
-                delete current;
+            if (updates::httpFetch(weather::url(request, measure[0] == L'1'), nullptr, &body, L"", 1024))
+                done->current = weather::parse(updates::widen(body));
+            if (!PostMessageW(wnd, WM_WEATHER_DONE, 0, (LPARAM)done)) {
+                delete done;
                 g_weatherBusy = false;
             }
         }).detach();
     }
     if (g_weatherBusy) return {L"Fetching weather...", L""};
-    if (g_weather.conditions.empty()) return {L"Weather unavailable", L""};
-    return {g_weather.conditions, g_weather.location + L": " + g_weather.conditions};
+    return {L"Weather unavailable", L""};
 }
 
 static void appsCompute(const std::wstring& trimmed, const match::SearchText& query, std::vector<Row>& out) {
     g_answerNote.clear();
     g_answerUnit = nullptr;
-    if (weather::matches(query.units)) {
-        g_answer = answerWeather();
+    if (auto request = weather::parseQuery(trimmed)) {
+        g_answer = answerWeather(*request);
         g_answerUnit = L"Current weather";
         g_answerNote = L"wttr.in";
     } else g_answer = dates::evaluate(trimmed);
@@ -4739,9 +4764,14 @@ static void paintAnswerCard(HDC dc, const RECT& card, bool selected) {
         SetTextColor(dc, kSub);
         DrawTextW(dc, label, -1, &chip, DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX);
     };
-    if (weather::matches(g_query))
-        half(card.left, mid, g_answer->copy.empty() ? L"Local weather" : g_weather.location.c_str(), L"Approximate location by IP");
-    else half(card.left, mid, expression, L"Expression");
+    if (auto request = weather::parseQuery(g_query)) {
+        const weather::Current* current = cachedWeather(weatherKey(request->location));
+        const bool local = request->location.empty();
+        std::wstring fallback = local ? L"Local weather" : request->location;
+        half(card.left, mid,
+             current && !current->conditions.empty() ? current->location.c_str() : fallback.c_str(),
+             local ? L"Approximate location by IP" : L"Location");
+    } else half(card.left, mid, expression, L"Expression");
     half(mid + S(8), card.right + S(8), g_answer->display.c_str(), g_answerUnit ? g_answerUnit : L"Answer");
     if (!g_answerNote.empty()) {
         SetTextColor(dc, theme::kFaint);
@@ -5739,6 +5769,7 @@ static void applySettings() {
     UnregisterHotKey(g_wnd, kLauncherHotkey);
     UnregisterHotKey(g_wnd, kClipboardHotkey);
     g_hotkey.clear();
+    g_hotkeyNotice.clear();
     std::wstring problem, clipKey = setting(L"clipboardHotkey");
     if (g_clipsOn && !clipKey.empty() && !tryHotkey(clipKey, kClipboardHotkey)) problem = hotkeyProblem(clipKey.c_str());
     std::wstring saved = setting(L"hotkey");
@@ -5751,6 +5782,13 @@ static void applySettings() {
                    L"open NanoCast.";
     else if (fellBack)
         problem += L"Using " + g_hotkey + L" for now.";
+    if (g_hotkey.empty())
+        g_hotkeyNotice = L"Alt+Space and Ctrl+Alt+Space are taken by other apps. Pick another shortcut, or open "
+                         L"NanoCast from the tray.";
+    else if (*text && _wcsicmp(saved.c_str(), g_hotkey.c_str()) != 0)
+        g_hotkeyNotice = L"\"" + saved + L"\" isn't available, so NanoCast is using " + g_hotkey + L" for now.";
+    else if (!*text && _wcsicmp(g_hotkey.c_str(), L"Alt+Space") != 0)
+        g_hotkeyNotice = L"Alt+Space is taken, so NanoCast is using " + g_hotkey + L".";
     applyBindings(problem);
     {
         wchar_t key[64] = L"Delete";  // default when the line is missing; an empty value turns it off
@@ -5803,14 +5841,16 @@ static void applySettings() {
         g_syncDebounce.clear();
     }
     trayIcon(NIM_MODIFY);
-    if (!problem.empty() && !g_shotMode)
+    bool suppressWarning = g_suppressStartupWarning;
+    g_suppressStartupWarning = false;
+    if (!problem.empty() && !g_shotMode && !suppressWarning)
         MessageBoxW(nullptr,
                     (problem + L"\n\nChange it with Settings or Open settings.ini in the tray menu.").c_str(),
                     L"NanoCast", MB_ICONWARNING);
 }
 
-static void importRaycast() {
-    auto outcome = raycastui::run(g_settingsPath, g_snippetsPath, g_clipsPath, g_clips, nullptr);
+static void importRaycastFrom(HWND owner) {
+    auto outcome = raycastui::run(g_settingsPath, g_snippetsPath, g_clipsPath, g_clips, owner);
     if (outcome.cancelled) return;
     if (outcome.error.empty() || outcome.summary.settingsChanged || outcome.summary.snippetsChanged) applySettings();
     if (outcome.summary.clipboardChanged) {
@@ -5818,10 +5858,37 @@ static void importRaycast() {
         saveClips();
     }
     if (!outcome.error.empty()) {
-        MessageBoxW(nullptr, outcome.error.c_str(), L"NanoCast", MB_ICONERROR);
+        MessageBoxW(owner, outcome.error.c_str(), L"NanoCast", MB_ICONERROR);
         return;
     }
-    raycastui::showSummary(outcome.summary);
+    raycastui::showSummary(outcome.summary, owner);
+}
+
+static void importRaycast() { importRaycastFrom(nullptr); }
+
+// Applies a shortcut picked in the onboarding wizard at once: validates it, writes [General] hotkey
+// in place (comments and unknown keys stay), and re-registers through applySettings.
+static std::wstring onboardingSetHotkey(const std::wstring& text) {
+    auto key = hotkey::parse(text);
+    if (!key) return L"Not a hotkey NanoCast can read.";
+    auto same = [&](const std::wstring& other) {
+        auto current = hotkey::parse(other);
+        return current && current->mods == key->mods && current->vk == key->vk;
+    };
+    if (g_clipsOn && same(setting(L"clipboardHotkey"))) return L"Already used by Clipboard History.";
+    if (!settingsHotkeyFree(text)) return L"That hotkey is taken by another app.";
+    if (!g_settingsPath.empty()) {
+        std::vector<BYTE> bytes;
+        std::wstring existing;
+        if (backup::readFileAll(g_settingsPath, bytes, 16u << 20)) existing = backup::decodeText(bytes);
+        auto lines = backup::splitIniLines(existing);
+        backup::iniSetSectionKey(lines, L"General", L"hotkey", text);
+        if (!backup::writeFileTextAtomic(g_settingsPath, backup::joinIniLines(lines), true))
+            return L"Couldn't write settings.ini.";
+    }
+    applySettings();
+    if (_wcsicmp(g_hotkey.c_str(), text.c_str()) != 0) return L"That hotkey couldn't be registered.";
+    return L"";
 }
 
 static std::optional<std::wstring> chooseBackupPath(bool save, std::wstring& error) {
@@ -6136,6 +6203,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         if (LOWORD(w) == 7) checkForUpdates();
         if (LOWORD(w) == 8) settingsui::open();
+        if (LOWORD(w) == 9) onboardingui::open();
         return 0;
     case WM_APPS_INDEXED: {
         auto apps = (std::vector<App>*)l;
@@ -6192,11 +6260,12 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_WEATHER_DONE: {
-        auto* current = (weather::Current*)l;
-        g_weather = std::move(*current);
-        delete current;
+        auto* done = (WeatherDone*)l;
+        const ULONGLONG ttl = done->current.conditions.empty() ? kWeatherFailureTtlMs : kWeatherSuccessTtlMs;
+        if (g_weatherCache.size() >= kWeatherCacheLimit) g_weatherCache.clear();
+        g_weatherCache[done->key] = WeatherEntry{std::move(done->current), GetTickCount64() + ttl};
+        delete done;
         g_weatherBusy = false;
-        g_weatherExpires = GetTickCount64() + (g_weather.conditions.empty() ? 15000 : 600000);
         if (IsWindowVisible(h) && !g_screens.empty() && g_screens.back() == &kAppsScreen && weather::matches(g_query))
             refilter();
         return 0;
@@ -6529,6 +6598,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             AppendMenuW(menu, MF_STRING | (startsAtLogin() ? MF_CHECKED : 0), 3, L"Start at login");
             AppendMenuW(menu, MF_STRING | (g_clips.hasUnpinned() ? 0 : MF_GRAYED), 6, L"Clear clipboard history");
             AppendMenuW(menu, MF_STRING, 8, L"Settings...");
+            AppendMenuW(menu, MF_STRING, 9, L"Welcome to NanoCast");
             AppendMenuW(menu, MF_STRING | (g_settingsPath.empty() ? MF_GRAYED : 0), 4, L"Open settings.ini");
             AppendMenuW(menu, MF_STRING, 5, L"Reload settings");
             AppendMenuW(menu, MF_STRING, 7, L"Check for Updates");
@@ -6780,6 +6850,36 @@ struct ShotSurface {
         width = height = 0;
     }
 };
+
+static int runOnboardingShot() {
+    UINT dpi = g_shotOpts.dpi ? g_shotOpts.dpi : 96;
+    onboardingui::View view = onboardingui::sceneView(g_shotOpts.sceneName);
+    int width = 0, height = 0;
+    onboardingui::sceneSize(dpi, width, height);
+    ShotSurface surface;
+    if (!surface.create(width, height)) {
+        shotOutput(L"nanocast: could not allocate the offscreen screenshot bitmap\n", true);
+        return 1;
+    }
+    onboardingui::paintScene(surface.dc, width, height, dpi, view);
+    std::wstring error;
+    bool ok = true;
+    if (!g_shotOpts.treePath.empty()) {
+        std::string json = onboardingui::sceneTree(g_shotOpts.sceneName, width, height, dpi, view);
+        if (!shot::writeBytes(g_shotOpts.treePath, json.data(), json.size(), error)) {
+            shotOutput(L"nanocast: " + error + L"\n", true);
+            ok = false;
+        }
+    }
+    if (ok && !g_shotOpts.outPath.empty()) {
+        if (!shot::savePng(g_shotOpts.outPath, (UINT)width, (UINT)height, surface.bits, error)) {
+            shotOutput(L"nanocast: could not save \"" + g_shotOpts.outPath + L"\": " + error + L"\n", true);
+            ok = false;
+        }
+    }
+    surface.destroy();
+    return ok ? 0 : 1;
+}
 
 static const wchar_t* shotRowKindName(Row::Kind kind) {
     switch (kind) {
@@ -7039,6 +7139,7 @@ static void shotBuildTree(std::string& out, const RECT& palette, const shot::Pop
 }
 
 static int runShot() {
+    if (onboardingui::isShotScene(g_shotOpts.sceneName)) return runOnboardingShot();
     // The app index arrives asynchronously via WM_APPS_INDEXED; wait headlessly until it lands (bounded).
     shotWaitUntil([] { return !g_indexing.load(); }, 20000);
 
@@ -7246,7 +7347,32 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
             g_settingsPath, g_dataDir,
             {[] { return startsAtLogin(); }, [](bool on) { setStartAtLogin(on); }, [] { applySettings(); },
              [] { aiui::promptApiKey(); },
-             [](const std::wstring& text) { return settingsHotkeyFree(text); }});
+             [](const std::wstring& text) { return settingsHotkeyFree(text); },
+             [] { onboardingui::open(); }});
+        onboardingui::configure({
+            [] { return g_hotkey; },
+            [] { return g_hotkeyNotice; },
+            [](const std::wstring& text) { return onboardingSetHotkey(text); },
+            [] { return startsAtLogin(); },
+            [](bool on) { setStartAtLogin(on); },
+            [](HWND owner) { importRaycastFrom(owner); },
+            [] { show(&kAppsScreen, false); },
+            [] {
+                if (!g_dataDir.empty()) onboarding::finishOnboarding(g_dataDir);
+                if (!g_deferredLink.empty()) {
+                    std::wstring deferred = g_deferredLink;
+                    g_deferredLink.clear();
+                    openLink(deferred);
+                } else {
+                    show(&kAppsScreen, false);
+                }
+            },
+        });
+        // Before the template exists: true for a brand-new profile, and for a first run whose wizard was
+        // left open when the app quit (pending marker without the onboarded marker). Existing installs
+        // have settings.ini and neither marker, so updates never interrupt them.
+        g_freshProfile = !g_shotMode && onboarding::needsOnboarding(g_settingsPath, g_dataDir);
+        if (g_freshProfile) onboarding::beginOnboarding(g_dataDir);
         // A first-run template, so Open settings.ini opens something that explains itself. Never overwrites.
         if (FILE* f; !_wfopen_s(&f, g_settingsPath.c_str(), L"wx")) {
             fputs("; NanoCast settings. After editing, choose Reload settings in the tray menu.\n"
@@ -7426,15 +7552,22 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
 
     trayIcon(NIM_ADD);
     loadPendingMsi();
+    g_suppressStartupWarning = g_freshProfile;
     applySettings();
     if (startsAtLogin()) setStartAtLogin(true);  // follow the exe if it moved
     registerProtocol();
     if (!g_roomLedger.entries.empty()) rooms::restoreLedger(g_roomLedger, g_roomLedgerPath);
     startIndexing(true);
-    if (!link.empty()) openLink(link);
+    if (g_freshProfile) {
+        g_deferredLink = link;
+        onboardingui::open();
+    } else if (!link.empty()) {
+        openLink(link);
+    }
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) {
+        if (onboardingui::handleMessage(&msg)) continue;
         if (settingsui::handleMessage(&msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
