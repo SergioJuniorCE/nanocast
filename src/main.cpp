@@ -78,6 +78,7 @@
 #include "../res/version.h"
 #include "layouts.h"
 #include "rooms.h"
+#include "selection.h"
 #include "theme.h"
 #include "shot.h"
 
@@ -1201,7 +1202,7 @@ static void refilter() {
     auto query = match::text(trimmed);
     g_query = query.units;
     g_rows.clear();
-    g_sel = 0;
+    g_sel = g_screens.back() == &kAppsScreen && trimmed.empty() ? -1 : 0;
     g_hover = -1;
     g_scroll = 0;
     g_screens.back()->compute(trimmed, query, g_rows);
@@ -4148,7 +4149,7 @@ static void moveSelection(int delta) {
     }
     int n = (int)g_rows.size();
     if (!n) return;
-    selectRow(listview::wrap(g_sel, delta, n));
+    selectRow(selection::move(g_sel, delta, n));
 }
 
 static void movePage(int delta) {
@@ -4158,6 +4159,10 @@ static void movePage(int delta) {
     }
     int n = (int)g_rows.size();
     if (!n) return;
+    if (g_sel < 0 || g_sel >= n) {
+        selectRow(delta < 0 ? n - 1 : 0);
+        return;
+    }
     selectRow(listview::pageMove(g_sel, delta, n));
 }
 
