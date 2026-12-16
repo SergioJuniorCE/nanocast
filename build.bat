@@ -120,6 +120,8 @@ cl %FLAGS% /Fe:build\sync_test.exe tests\sync_test.cpp || exit /b 1
 build\sync_test.exe || exit /b 1
 cl %FLAGS% /Fe:build\shot_test.exe tests\shot_test.cpp || exit /b 1
 build\shot_test.exe || exit /b 1
+cl %FLAGS% /Fe:build\onboarding_test.exe tests\onboarding_test.cpp || exit /b 1
+build\onboarding_test.exe || exit /b 1
 :build_app
 rc /nologo /fo build\nanocast.res res\nanocast.rc || exit /b 1
 cl %FLAGS% /O1 /bigobj /Fe:build\nanocast.exe src\main.cpp build\nanocast.res /link /SUBSYSTEM:WINDOWS || exit /b 1
