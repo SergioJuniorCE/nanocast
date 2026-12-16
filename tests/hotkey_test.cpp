@@ -17,6 +17,25 @@ int main() {
     assert(is(L"Ctrl+F24", MOD_CONTROL, VK_F24));
     assert(is(L"Ctrl++", MOD_CONTROL, VK_OEM_PLUS));  // US layout; "+" is the key when it ends the text
 
+    hotkey::WinTap tap;
+    for (UINT win : {VK_LWIN, VK_RWIN}) {
+        assert(!tap.event(win, false));
+        assert(!tap.event(win, true));
+        assert(!tap.event(win, true));
+        assert(tap.event(win, false));
+        tap.event(win, true);
+        tap.event('E', true);
+        tap.event('E', false);
+        tap.event(win, true);
+        assert(!tap.event(win, false));
+        tap.event(win, true, true);
+        assert(!tap.event(win, false));
+    }
+    tap.event(VK_LWIN, true);
+    tap.event(VK_RWIN, true);
+    assert(!tap.event(VK_LWIN, false));
+    assert(!tap.event(VK_RWIN, false));
+    assert(!hotkey::parse(L"Win"));
     assert(!hotkey::parse(L""));
     assert(!hotkey::parse(L"Ctrl+Alt"));     // no key
     assert(!hotkey::parse(L"Ctrl+A+B"));     // two keys

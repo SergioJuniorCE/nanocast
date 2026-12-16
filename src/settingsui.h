@@ -94,6 +94,7 @@ struct Hooks {
     std::function<void()> promptApiKey;
     std::function<bool(const std::wstring&)> hotkeyFree;
     std::function<void()> showWelcome;
+    std::function<void(HWND)> captureWin;
 };
 
 // One line of a card. A toggle fills its row and draws its own title and description; the other kinds
@@ -453,8 +454,16 @@ inline void applyFont() {
     }
 }
 
+inline constexpr UINT kCaptureWin = WM_APP + 2;
 inline LRESULT CALLBACK captureProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
     switch (m) {
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+        if (g && h == g->hotkey && g_hooks.captureWin) g_hooks.captureWin(m == WM_SETFOCUS ? h : nullptr);
+        break;
+    case kCaptureWin:
+        if (GetFocus() == h) SetWindowTextW(h, L"Win");
+        return 0;
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN: {
         UINT vk = (UINT)w;
@@ -755,6 +764,7 @@ inline LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_DESTROY: {
         if (!g) return 0;
         State* state = g;
+        if (g_hooks.captureWin) g_hooks.captureWin(nullptr);
         g = nullptr;
         for (HFONT f : {state->font, state->smallFont, state->titleFont, state->headerFont, state->iconFont})
             if (f) DeleteObject(f);
@@ -867,7 +877,7 @@ inline void createControls(State* state) {
     state->hotkey = addControl(state, L"EDIT", L"", tab | ES_AUTOHSCROLL, kHotkeyEdit);
     state->hotkeyClear = button(kHotkeyClear, L"Clear");
     state->errHotkey = error(kErrHotkey);
-    fieldRow(Kind::Keycap, state->hotkeyLabel, state->hotkey, 210, L"Opens NanoCast from anywhere.",
+    fieldRow(Kind::Keycap, state->hotkeyLabel, state->hotkey, 210, L"Win alone replaces Start. Ctrl+Esc opens Start.",
              state->hotkeyClear, 68, state->errHotkey);
     state->clipHotkeyLabel = label(kClipHotkeyLabel, L"&Clipboard hotkey");
     state->clipHotkey = addControl(state, L"EDIT", L"", tab | ES_AUTOHSCROLL, kClipHotkeyEdit);

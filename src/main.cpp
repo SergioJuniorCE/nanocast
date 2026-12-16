@@ -5063,7 +5063,54 @@ static void trayIcon(DWORD action) {  // NIM_ADD, NIM_MODIFY or NIM_DELETE
 
 constexpr int kLauncherHotkey = 1, kClipboardHotkey = 2, kFirstBindingHotkey = 100;  // WM_HOTKEY ids
 
+static HHOOK g_winHook = nullptr;
+static HWND g_winCapture = nullptr;
+static hotkey::WinTap g_winTap;
+
+static LRESULT CALLBACK winKeyProc(int code, WPARAM w, LPARAM l) {
+    if (code == HC_ACTION) {
+        const auto& key = *reinterpret_cast<const KBDLLHOOKSTRUCT*>(l);
+        bool down = w == WM_KEYDOWN || w == WM_SYSKEYDOWN;
+        bool win = key.vkCode == VK_LWIN || key.vkCode == VK_RWIN;
+        bool modified = down && win && ((GetAsyncKeyState(VK_CONTROL) | GetAsyncKeyState(VK_SHIFT) |
+                                         GetAsyncKeyState(VK_MENU)) & 0x8000);
+        if (!(key.flags & LLKHF_INJECTED) && g_winTap.event(key.vkCode, down, modified)) {
+            // Leave Win down untouched for shell shortcuts. On a solo release, mask Start with
+            // an unassigned key before delivering the replacement Win up in the same batch.
+            INPUT input[3] = {};
+            for (auto& i : input) i.type = INPUT_KEYBOARD;
+            input[0].ki.wVk = input[1].ki.wVk = 0xE8;
+            input[1].ki.dwFlags = KEYEVENTF_KEYUP;
+            input[2].ki.wVk = (WORD)key.vkCode;
+            input[2].ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
+            if (SendInput(3, input, sizeof(INPUT)) == 3) {
+                if (g_winCapture) PostMessageW(g_winCapture, settingsui::kCaptureWin, 0, 0);
+                else PostMessageW(g_wnd, WM_HOTKEY, kLauncherHotkey, 0);
+                return 1;
+            }
+        }
+    }
+    return CallNextHookEx(nullptr, code, w, l);
+}
+
+static bool updateWinHook(bool enabled) {
+    g_winTap = {};
+    if (g_shotMode) return true;
+    if (enabled || g_winCapture) {
+        if (!g_winHook) g_winHook = SetWindowsHookExW(WH_KEYBOARD_LL, winKeyProc, GetModuleHandleW(nullptr), 0);
+        return g_winHook != nullptr;
+    }
+    if (g_winHook) UnhookWindowsHookEx(g_winHook);
+    g_winHook = nullptr;
+    return true;
+}
+
 static bool tryHotkey(const std::wstring& text, int id = kLauncherHotkey) {
+    if (id == kLauncherHotkey && hotkey::winOnly(text)) {
+        if (!updateWinHook(true)) return false;
+        g_hotkey = text;
+        return true;
+    }
     auto key = hotkey::parse(text);
     if (!key || (!g_shotMode && !RegisterHotKey(g_wnd, id, key->mods | MOD_NOREPEAT, key->vk))) return false;
     if (id == kLauncherHotkey) g_hotkey = text;
@@ -5608,6 +5655,7 @@ static void beginInstall(const updates::Release& release, bool automatic) {
 
 // Reads settings.ini again: the hotkeys, with Alt+Space or else Ctrl+Alt+Space when none is set, and the clipboard.
 static bool settingsHotkeyFree(const std::wstring& text) {
+    if (hotkey::winOnly(text)) return true;
     auto key = hotkey::parse(text);
     if (!key) return false;
     auto same = [&](const std::wstring& other) {
@@ -5766,6 +5814,7 @@ static void applySettings() {
     g_extCommandText.reserve(g_extCommands.size());
     for (const auto& c : g_extCommands) g_extCommandText.push_back(match::text(c.name));
 
+    updateWinHook(false);
     UnregisterHotKey(g_wnd, kLauncherHotkey);
     UnregisterHotKey(g_wnd, kClipboardHotkey);
     g_hotkey.clear();
@@ -5774,7 +5823,8 @@ static void applySettings() {
     if (g_clipsOn && !clipKey.empty() && !tryHotkey(clipKey, kClipboardHotkey)) problem = hotkeyProblem(clipKey.c_str());
     std::wstring saved = setting(L"hotkey");
     const wchar_t* text = saved.c_str();
-    if (*text && !tryHotkey(text)) problem += hotkeyProblem(text);
+    if (*text && !tryHotkey(text))
+        problem += hotkey::winOnly(text) ? L"Could not listen for the Windows key.\n" : hotkeyProblem(text);
     // Alt+Space is usually held by Raycast or PowerToys Run; fall back so both can run side by side.
     bool fellBack = *text && g_hotkey.empty();
     if (g_hotkey.empty() && !tryHotkey(L"Alt+Space") && !tryHotkey(L"Ctrl+Alt+Space"))
@@ -6706,6 +6756,8 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_DESTROY:
+        g_winCapture = nullptr;
+        updateWinHook(false);
         if (!g_shotMode && !g_roomLedger.entries.empty()) rooms::restoreLedger(g_roomLedger, g_roomLedgerPath);
         g_syncWatcher.stop();
         g_ext.close();
@@ -7348,7 +7400,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
             {[] { return startsAtLogin(); }, [](bool on) { setStartAtLogin(on); }, [] { applySettings(); },
              [] { aiui::promptApiKey(); },
              [](const std::wstring& text) { return settingsHotkeyFree(text); },
-             [] { onboardingui::open(); }});
+             [] { onboardingui::open(); },
+             [](HWND edit) {
+                 g_winCapture = edit;
+                 updateWinHook(hotkey::winOnly(g_hotkey));
+             }});
         onboardingui::configure({
             [] { return g_hotkey; },
             [] { return g_hotkeyNotice; },

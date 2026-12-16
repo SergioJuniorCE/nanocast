@@ -61,4 +61,28 @@ inline std::optional<Hotkey> parse(const std::wstring& text) {
     return key;
 }
 
+inline bool winOnly(const std::wstring& text) { return _wcsicmp(text.c_str(), L"Win") == 0; }
+
+struct WinTap {
+    UINT held = 0;
+    bool alone = false;
+
+    bool event(UINT vk, bool down, bool otherHeld = false) {
+        if (vk != VK_LWIN && vk != VK_RWIN) {
+            alone = false;
+            return false;
+        }
+        UINT bit = vk == VK_LWIN ? 1 : 2;
+        if (down) {
+            if (!(held & bit)) alone = !held && !otherHeld;
+            held |= bit;
+            return false;
+        }
+        bool fire = alone && held == bit;
+        held &= ~bit;
+        alone = false;
+        return fire;
+    }
+};
+
 }  // namespace hotkey

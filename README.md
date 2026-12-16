@@ -11,7 +11,7 @@
 [![Win32 + GDI](https://img.shields.io/badge/Win32%20%2B%20GDI-no%20runtime-2b2b2b)](#how-it-stays-small)
 [![Idle memory](https://img.shields.io/badge/idle-~5%20MB%20private-3fb950)](#how-it-stays-small)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
-[![Release](https://img.shields.io/badge/release-v0.2.1-brightgreen)](https://github.com/SergioJuniorCE/nanocast/releases/tag/v0.2.1)
+[![Release](https://img.shields.io/badge/release-v0.3.0-brightgreen)](https://github.com/SergioJuniorCE/nanocast/releases/tag/v0.3.0)
 
 </div>
 
@@ -33,7 +33,7 @@ An [experimental Linux launcher](#linux-preview) is also available from source. 
 
 ### Launcher and search
 
-- **Alt+Space** opens the palette (falls back to Ctrl+Alt+Space if another app holds it; remap it in settings).
+- **Alt+Space** opens the palette (falls back to Ctrl+Alt+Space if another app holds it; remap it in settings). To use **Win** alone, focus **Launcher hotkey** in Settings, tap either Windows key and save. While NanoCast runs, this replaces Start on a solo tap. Win+E and other combinations still work. Ctrl+Esc opens Start.
 - **First-run onboarding**: a fresh profile opens a native setup wizard (Welcome → Import from Raycast → launcher shortcut + Launch at login); existing installs are not interrupted, and it can be reopened from the tray or Settings > General.
 - Every installed app, Win32 and Store, with real icons, usage-based ranking, aliases, favorites, per-command hotkeys and custom app deeplinks.
 - Tinycast's fuzzy matcher ported line by line (`LauncherMatch`): camel-case humps, alignment scoring and a medium-sensitivity filter.
@@ -93,8 +93,8 @@ Requires **Windows 10 or 11, x64**. Grab the latest release from the [Releases p
 
 | Download | Notes |
 |---|---|
-| [`nanocast-v0.2.1-x64.msi`](https://github.com/SergioJuniorCE/nanocast/releases/download/v0.2.1/nanocast-v0.2.1-x64.msi) | **Recommended.** Per-user install to `%LOCALAPPDATA%\Programs\NanoCast`, no elevation. Adds Start Menu entry and cleans up its "start at login" value on uninstall. |
-| [`nanocast-v0.2.1-x64.zip`](https://github.com/SergioJuniorCE/nanocast/releases/download/v0.2.1/nanocast-v0.2.1-x64.zip) | Portable. Extract anywhere writable and run `nanocast.exe`. |
+| [`nanocast-v0.3.0-x64.msi`](https://github.com/SergioJuniorCE/nanocast/releases/download/v0.3.0/nanocast-v0.3.0-x64.msi) | **Recommended.** Per-user install to `%LOCALAPPDATA%\Programs\NanoCast`, no elevation. Adds Start Menu entry and cleans up its "start at login" value on uninstall. |
+| [`nanocast-v0.3.0-x64.zip`](https://github.com/SergioJuniorCE/nanocast/releases/download/v0.3.0/nanocast-v0.3.0-x64.zip) | Portable. Extract anywhere writable and run `nanocast.exe`. |
 
 Each asset has a matching `.sha256` file. NanoCast lives in the tray: left-click opens the palette, right-click opens its menu (Reload settings, Check for Updates, Open settings.ini, Start at login, Quit). A rolling `nightly` prerelease is rebuilt from `main`; stable installs never receive prereleases.
 

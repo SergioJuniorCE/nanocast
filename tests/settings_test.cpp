@@ -163,6 +163,11 @@ int main() {
     okEmpty.uninstallKey.clear();  // empty turns the uninstall key off
     assert(settings::validate(okEmpty).ok());
 
+    okEmpty.hotkey = L"win";
+    assert(settings::validate(okEmpty).ok());
+    okEmpty.clipboardHotkey = L"Win";
+    assert(!settings::validate(okEmpty).clipboardHotkey.empty());
+
     settings::Values clash;
     clash.hotkey = L"Ctrl+Alt+Space";
     clash.clipboardHotkey = L"ctrl+alt+space";
