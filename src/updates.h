@@ -730,7 +730,9 @@ inline bool writeLastCheck(const std::wstring& path, long long unixTime) {
 }
 
 inline void removeOldExe(const std::wstring& exePath) {
-    if (!exePath.empty()) DeleteFileW((exePath + L".old").c_str());
+    if (exePath.empty()) return;
+    DeleteFileW((exePath + L".old").c_str());
+    if (!folderOf(exePath).empty()) DeleteFileW((folderOf(exePath) + L"\\nanocast-ext.exe.old").c_str());
 }
 
 inline bool fileExists(const std::wstring& path) {
@@ -764,7 +766,7 @@ inline bool writeMarker(const std::wstring& path, const std::wstring& text) {
 }
 
 // Copies the zip's contents with the Shell's own zip folder. CopyHere can return before the files land,
-// so wait for nanocast.exe to appear and stop growing.
+// so wait for both executables to reach their archived sizes.
 inline bool extractZip(const std::wstring& zipPath, const std::wstring& destDir) {
     if (!ensureDirectory(destDir)) return false;
     HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -797,28 +799,35 @@ inline bool extractZip(const std::wstring& zipPath, const std::wstring& destDir)
             items->AddRef();
             options.vt = VT_I4;
             options.lVal = 4 | 16 | 0x200 | 0x400;  // silent, no confirmation/mkdir/error UI
-            HRESULT hr = dest->CopyHere(vItems, options);
+            // CopyHere is asynchronous. Require both complete files with no active writer.
+            auto sizeInZip = [&](const wchar_t* name) {
+                FolderItem* item = nullptr;
+                BSTR entry = SysAllocString(name);
+                LONG size = 0;
+                if (entry && SUCCEEDED(source->ParseName(entry, &item)) && item) {
+                    if (FAILED(item->get_Size(&size))) size = 0;
+                    item->Release();
+                }
+                SysFreeString(entry);
+                return size;
+            };
+            LONG launcherSize = sizeInZip(L"nanocast.exe"), helperSize = sizeInZip(L"nanocast-ext.exe");
+            auto ready = [&](const wchar_t* name, LONG expected) {
+                HANDLE file = CreateFileW((destDir + name).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                          OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (file == INVALID_HANDLE_VALUE) return false;
+                LARGE_INTEGER size{};
+                bool complete = GetFileSizeEx(file, &size) && size.QuadPart == expected;
+                CloseHandle(file);
+                return complete;
+            };
+            HRESULT hr = launcherSize > 0 && helperSize > 0 ? dest->CopyHere(vItems, options) : E_FAIL;
             VariantClear(&vItems);
             if (SUCCEEDED(hr)) {
-                std::wstring exe = destDir + L"\\nanocast.exe";
-                DWORD lastSize = 0;
-                int stable = 0;
                 for (int i = 0; i < 400; ++i) {
-                    WIN32_FILE_ATTRIBUTE_DATA data{};
-                    if (GetFileAttributesExW(exe.c_str(), GetFileExInfoStandard, &data) &&
-                        !(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && data.nFileSizeLow > 0) {
-                        if (data.nFileSizeLow == lastSize) {
-                            if (++stable >= 2) {
-                                ok = true;
-                                break;
-                            }
-                        } else {
-                            lastSize = data.nFileSizeLow;
-                            stable = 0;
-                        }
-                    } else {
-                        lastSize = 0;
-                        stable = 0;
+                    if (ready(L"\\nanocast.exe", launcherSize) && ready(L"\\nanocast-ext.exe", helperSize)) {
+                        ok = true;
+                        break;
                     }
                     Sleep(50);
                 }
@@ -863,8 +872,37 @@ inline bool downloadVerified(const Release& release, const std::wstring& destPat
     return true;
 }
 
-// Downloads, verifies against the release's SHA-256 file, extracts, then renames the running exe aside
-// and puts the new one in place. A running exe can be renamed but not overwritten on Windows.
+// Stage on the install volume so each rename works even for a portable drive.
+// Keep both backups until restart because either executable may still be running.
+inline bool swapPortable(const std::wstring& extractDir, const std::wstring& exePath, std::wstring& error, bool& needsPage) {
+    const auto folder = folderOf(exePath);
+    const auto helper = folder + L"\\nanocast-ext.exe";
+    const auto oldExe = exePath + L".old", oldHelper = helper + L".old";
+    wchar_t newExe[MAX_PATH]{}, newHelper[MAX_PATH]{};
+    auto stage = [&](const wchar_t* name, wchar_t* path) {
+        return GetTempFileNameW(folder.c_str(), L"ncu", 0, path) &&
+               CopyFileW((extractDir + name).c_str(), path, FALSE);
+    };
+    bool staged = stage(L"\\nanocast.exe", newExe) && stage(L"\\nanocast-ext.exe", newHelper);
+    const bool hadHelper = fileExists(helper);
+    bool savedExe = staged && MoveFileExW(exePath.c_str(), oldExe.c_str(), MOVEFILE_REPLACE_EXISTING);
+    bool savedHelper = savedExe && hadHelper && MoveFileExW(helper.c_str(), oldHelper.c_str(), MOVEFILE_REPLACE_EXISTING);
+    bool installedHelper = savedExe && (!hadHelper || savedHelper) && MoveFileW(newHelper, helper.c_str());
+    if (installedHelper && MoveFileW(newExe, exePath.c_str())) return true;
+
+    bool restored = true;
+    if (installedHelper && !DeleteFileW(helper.c_str())) restored = false;
+    if (savedHelper && !MoveFileW(oldHelper.c_str(), helper.c_str())) restored = false;
+    if (savedExe && !MoveFileW(oldExe.c_str(), exePath.c_str())) restored = false;
+    if (*newExe) DeleteFileW(newExe);
+    if (*newHelper) DeleteFileW(newHelper);
+    needsPage = true;
+    error = restored ? L"Could not replace NanoCast and its extension helper. Check folder permissions and try again."
+                     : L"Rollback failed. Restore the .old files in the NanoCast folder or reinstall from the ZIP.";
+    return false;
+}
+
+// Verify the archive before extracting and swapping the portable executables.
 inline bool prepareAndSwap(const Release& release, const std::wstring& updateDir, const std::wstring& exePath,
                            std::wstring& error, bool& needsPage) {
     if (updateDir.empty() || exePath.empty()) {
@@ -882,12 +920,16 @@ inline bool prepareAndSwap(const Release& release, const std::wstring& updateDir
     }
     const std::wstring zipPath = updateDir + L"\\download.zip";
     const std::wstring extractDir = updateDir + L"\\extracted";
-    const std::wstring stagedExe = updateDir + L"\\nanocast.exe";
-    DeleteFileW(zipPath.c_str());
-    DeleteFileW(stagedExe.c_str());
     removeTree(extractDir);
+    if (!CreateDirectoryW(extractDir.c_str(), nullptr)) {
+        error = L"Could not create a clean extraction folder.";
+        return false;
+    }
 
-    if (!downloadVerified(release, zipPath, error)) return false;
+    if (!downloadVerified(release, zipPath, error)) {
+        RemoveDirectoryW(extractDir.c_str());
+        return false;
+    }
     bool extracted = extractZip(zipPath, extractDir);
     DeleteFileW(zipPath.c_str());
     if (!extracted) {
@@ -895,29 +937,10 @@ inline bool prepareAndSwap(const Release& release, const std::wstring& updateDir
         error = L"The update archive could not be extracted.";
         return false;
     }
-    if (!MoveFileExW((extractDir + L"\\nanocast.exe").c_str(), stagedExe.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        removeTree(extractDir);
-        error = L"Could not stage the extracted NanoCast.exe.";
-        return false;
-    }
+    bool swapped = swapPortable(extractDir, exePath, error, needsPage);
     removeTree(extractDir);
-
-    const std::wstring oldPath = exePath + L".old";
-    if (!MoveFileExW(exePath.c_str(), oldPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        DeleteFileW(stagedExe.c_str());
-        error = L"Could not replace the running NanoCast.exe. The folder may not be writable.";
-        needsPage = true;
-        return false;
-    }
-    if (!MoveFileExW(stagedExe.c_str(), exePath.c_str(), 0)) {
-        MoveFileExW(oldPath.c_str(), exePath.c_str(), 0);
-        DeleteFileW(stagedExe.c_str());
-        error = L"Could not put the new NanoCast.exe in place.";
-        needsPage = true;
-        return false;
-    }
     RemoveDirectoryW(updateDir.c_str());
-    return true;
+    return swapped;
 }
 
 // MSI installs run the installer instead of swapping files; the caller launches msiexec after quitting.

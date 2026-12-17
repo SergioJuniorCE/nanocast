@@ -11,7 +11,7 @@
 [![Win32 + GDI](https://img.shields.io/badge/Win32%20%2B%20GDI-no%20runtime-2b2b2b)](#how-it-stays-small)
 [![Idle memory](https://img.shields.io/badge/idle-~5%20MB%20private-3fb950)](#how-it-stays-small)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
-[![Release](https://img.shields.io/badge/release-v0.3.0-brightgreen)](https://github.com/SergioJuniorCE/nanocast/releases/tag/v0.3.0)
+[![Release](https://img.shields.io/badge/release-v0.3.1-brightgreen)](https://github.com/SergioJuniorCE/nanocast/releases/tag/v0.3.1)
 
 </div>
 
@@ -93,8 +93,10 @@ Requires **Windows 10 or 11, x64**. Grab the latest release from the [Releases p
 
 | Download | Notes |
 |---|---|
-| [`nanocast-v0.3.0-x64.msi`](https://github.com/SergioJuniorCE/nanocast/releases/download/v0.3.0/nanocast-v0.3.0-x64.msi) | **Recommended.** Per-user install to `%LOCALAPPDATA%\Programs\NanoCast`, no elevation. Adds Start Menu entry and cleans up its "start at login" value on uninstall. |
-| [`nanocast-v0.3.0-x64.zip`](https://github.com/SergioJuniorCE/nanocast/releases/download/v0.3.0/nanocast-v0.3.0-x64.zip) | Portable. Extract anywhere writable and run `nanocast.exe`. |
+| [`nanocast-v0.3.1-x64.msi`](https://github.com/SergioJuniorCE/nanocast/releases/download/v0.3.1/nanocast-v0.3.1-x64.msi) | **Recommended.** Per-user install to `%LOCALAPPDATA%\Programs\NanoCast`, no elevation. Adds Start Menu entry and cleans up its "start at login" value on uninstall. |
+| [`nanocast-v0.3.1-x64.zip`](https://github.com/SergioJuniorCE/nanocast/releases/download/v0.3.1/nanocast-v0.3.1-x64.zip) | Portable. Extract anywhere writable and run `nanocast.exe`. |
+
+**Portable upgrades from v0.3.0 or earlier** ? Quit NanoCast and extract the full v0.3.1 ZIP over your portable folder once, even if the launcher already updated. Earlier updaters could leave the old extension helper in place. Starting with v0.3.1, the updater replaces both executables together.
 
 Each asset has a matching `.sha256` file. NanoCast lives in the tray: left-click opens the palette, right-click opens its menu (Reload settings, Check for Updates, Open settings.ini, Start at login, Quit). A rolling `nightly` prerelease is rebuilt from `main`; stable installs never receive prereleases.
 

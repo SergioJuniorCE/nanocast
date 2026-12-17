@@ -12,7 +12,42 @@ static Release mustParse(const std::wstring& json) {
     return *release;
 }
 
+static void testPortableSwap() {
+    wchar_t temp[MAX_PATH], name[MAX_PATH];
+    assert(GetTempPathW(MAX_PATH, temp));
+    assert(GetTempFileNameW(temp, L"ncu", 0, name));
+    assert(DeleteFileW(name) && CreateDirectoryW(name, nullptr));
+    std::wstring root = name, dir = root + L"\\extracted", exe = root + L"\\launcher.exe";
+    std::wstring helper = root + L"\\nanocast-ext.exe", error;
+    bool page = false;
+    assert(writeMarker(exe, L"old") && writeMarker(helper, L"old-helper"));
+    assert(ensureDirectory(dir));
+    assert(writeMarker(dir + L"\\nanocast.exe", L"new"));
+    assert(writeMarker(dir + L"\\nanocast-ext.exe", L"new-helper"));
+    HANDLE lock = CreateFileW(helper.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    assert(lock != INVALID_HANDLE_VALUE);
+    assert(!swapPortable(dir, exe, error, page));
+    CloseHandle(lock);
+    assert(readMarker(exe) == L"old" && readMarker(helper) == L"old-helper");
+    assert(!fileExists(exe + L".old"));
+    assert(swapPortable(dir, exe, error, page));
+    assert(readMarker(exe) == L"new");
+    assert(readMarker(helper) == L"new-helper");
+    assert(readMarker(exe + L".old") == L"old" && readMarker(helper + L".old") == L"old-helper");
+    removeOldExe(exe);
+    assert(!fileExists(exe + L".old") && !fileExists(helper + L".old"));
+    assert(DeleteFileW(helper.c_str()));
+    assert(swapPortable(dir, exe, error, page));
+    assert(readMarker(helper) == L"new-helper");
+    assert(DeleteFileW((dir + L"\\nanocast-ext.exe").c_str()));
+    assert(writeMarker(exe, L"unchanged"));
+    assert(!swapPortable(dir, exe, error, page));
+    assert(readMarker(exe) == L"unchanged" && readMarker(helper) == L"new-helper");
+    removeTree(root);
+}
+
 int main() {
+    testPortableSwap();
     // AppVersion port: optional leading v, three numeric fields, optional -beta.N only.
     auto v010 = parseVersion(L"v0.1.0");
     assert(v010 && v010->major == 0 && v010->minor == 1 && v010->patch == 0 && !isPrerelease(*v010));
