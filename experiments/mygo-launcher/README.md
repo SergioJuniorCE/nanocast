@@ -42,8 +42,11 @@ and their real icons.)*
   (Up/Down/Enter/Escape), dynamic footer action label and keycap.
 - **Tests**: `go test ./...` covers the matcher, calculator, ranking, a
   headless view test (`ui.NewTester`) for typing, arrows, Enter, Escape,
-  calculator copy, commands, frecency reordering and ranking persistence, plus
-  `go tool mygo vet .`.
+  calculator copy, commands, frecency reordering and ranking persistence,
+  and `TestAppWiringHeadless` running `ready()` on MyGo's fake desktop
+  (`apptest`) for panel creation/show/toggle, blur-to-hide, tray and global
+  shortcut registration — all with no window on screen. `go tool mygo vet .`
+  is clean.
 - **Packaging**: `go tool mygo build` produces `NanoCast MyGo.exe` and an
   NSIS installer (`nanocast-mygo-setup-0.1.0-amd64.exe`) with the icon.
 
@@ -138,5 +141,6 @@ Start-Process "build\windows-amd64\NanoCast MyGo.exe" -ArgumentList "--measure"
 - `ranking.go` / `ranking_test.go` — frecency/term ranking port and TSV store.
 - `calc.go` / `calc_test.go` — arithmetic evaluator.
 - `app_test.go` — headless palette tests with `ui.NewTester`.
+- `apptest_test.go` — headless app-wiring test on MyGo's fake desktop (`apptest`).
 - `snap_test.go` — offscreen render when `SNAP_PATH` is set.
 - `mygo.json`, `resources/icon.png` — MyGo app config and icon.
