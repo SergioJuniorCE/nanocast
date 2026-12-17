@@ -8,6 +8,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"image"
 	"image/color"
 	"image/draw"
@@ -78,11 +79,22 @@ type launcher struct {
 	chosen   *ui.Signal[string]
 	list     *ui.ListElement[result, string]
 	input    ui.Element
-	icons    map[string]*ui.Bitmap // by app path
-	appTexts map[string]SearchText
-	commands []command
+	// icons is read and written on the main thread. Rows ask requestIcon
+	// for an icon; missing ones are queued to iconWorker so shell icon
+	// extraction never blocks a frame for a whole batch.
+	icons         map[string]*ui.Bitmap // by app path; nil where the app has none
+	iconQueued    map[string]bool
+	iconQueue     chan iconJob
+	iconTick      *ui.Signal[int]
+	iconPx        int
+	iconWanted    map[string]mygo.InstalledApp
+	iconWantedVer int
+	loadIcon      func(mygo.InstalledApp, int) *ui.Bitmap
+	appTexts      map[string]SearchText
+	commands      []command
 
 	configDir string
+	appsPath  string
 	rankPath  string
 	table     Table
 	now       func() float64
@@ -110,29 +122,154 @@ func ensureDir(path string) error {
 func newLauncher() *launcher { return newLauncherWith(defaultConfigDir()) }
 
 func newLauncherWith(configDir string) *launcher {
-	l := &launcher{
-		apps:      ui.NewSignalFunc[[]mygo.InstalledApp](nil, nil),
-		query:     ui.NewSignal(""),
-		loading:   ui.NewSignal(false),
-		rankTick:  ui.NewSignal(0),
-		chosen:    ui.NewSignal(""),
-		icons:     map[string]*ui.Bitmap{},
-		appTexts:  map[string]SearchText{},
-		configDir: configDir,
-		now:       func() float64 { return float64(time.Now().UnixNano()) / 1e9 },
-		launch:    mygo.Shell.LaunchApp,
-		copyText:  mygo.Clipboard.WriteText,
-		quit:      mygo.App.Quit,
-	}
-	l.rankPath = filepath.Join(l.configDir, "ranking.tsv")
-	l.table = LoadRanking(l.rankPath, l.now())
-	l.commands = l.buildCommands()
-	if err := ensureDir(l.configDir); err != nil {
+	if err := ensureDir(configDir); err != nil {
 		log.Print(err)
 	}
+	appsPath := filepath.Join(configDir, "apps.json")
+	l := &launcher{
+		apps:       ui.NewSignalFunc(loadAppsCache(appsPath), nil),
+		query:      ui.NewSignal(""),
+		loading:    ui.NewSignal(false),
+		rankTick:   ui.NewSignal(0),
+		chosen:     ui.NewSignal(""),
+		iconTick:   ui.NewSignal(0),
+		icons:      map[string]*ui.Bitmap{},
+		iconQueued: map[string]bool{},
+		iconWanted: map[string]mygo.InstalledApp{},
+		iconQueue:  make(chan iconJob, 512),
+		appTexts:   map[string]SearchText{},
+		configDir:  configDir,
+		appsPath:   appsPath,
+		now:        func() float64 { return float64(time.Now().UnixNano()) / 1e9 },
+		launch:     mygo.Shell.LaunchApp,
+		copyText:   mygo.Clipboard.WriteText,
+		quit:       mygo.App.Quit,
+	}
+	l.rankPath = filepath.Join(configDir, "ranking.tsv")
+	l.table = LoadRanking(l.rankPath, l.now())
+	l.commands = l.buildCommands()
 	l.hide = func() { l.panel.Hide() }
-	l.iconOf = l.icon
+	l.loadIcon = l.fetchIcon
+	l.iconOf = l.requestIcon
 	return l
+}
+
+// iconJob is one app icon to draw, at the pixel size iconPx.
+type iconJob struct {
+	app mygo.InstalledApp
+	px  int
+}
+
+// iconDebounce waits until typing or scrolling pauses before extracting
+// icons, so a quick burst of keystrokes never queues a batch of shell calls.
+const iconDebounce = 150 * time.Millisecond
+
+// requestIcon returns a cached icon immediately, or marks the app as wanted
+// (queued after a short idle) and returns nil so the row shows its letter
+// avatar until the icon arrives.
+func (l *launcher) requestIcon(app mygo.InstalledApp) *ui.Bitmap {
+	if b, ok := l.icons[app.Path]; ok {
+		return b
+	}
+	if l.iconQueued[app.Path] {
+		return nil
+	}
+	if l.iconPx == 0 {
+		scale := 1.0
+		for _, d := range mygo.Screen.Displays() {
+			scale = max(scale, d.ScaleFactor)
+		}
+		l.iconPx = max(1, int(iconSize*scale))
+	}
+	l.iconWanted[app.Path] = app
+	l.iconWantedVer++
+	ver := l.iconWantedVer
+	time.AfterFunc(iconDebounce, func() {
+		if l.panel == nil {
+			return
+		}
+		l.panel.Update(func() {
+			if l.iconWantedVer == ver {
+				l.flushWantedIcons()
+			}
+		})
+	})
+	return nil
+}
+
+// dropWantedIcons forgets queued icon requests and wakes rows to ask again
+// for the new visible set, so stale results never spend time loading icons.
+func (l *launcher) dropWantedIcons() {
+	l.iconWantedVer++
+	clear(l.iconWanted)
+	l.iconTick.Update(func(v int) int { return v + 1 })
+}
+
+// flushWantedIcons queues the icons requested since the last call.
+func (l *launcher) flushWantedIcons() {
+	for path, app := range l.iconWanted {
+		delete(l.iconWanted, path)
+		if _, ok := l.icons[path]; ok || l.iconQueued[path] {
+			continue
+		}
+		l.iconQueued[path] = true
+		select {
+		case l.iconQueue <- iconJob{app: app, px: l.iconPx}:
+		default:
+			delete(l.iconQueued, path)
+		}
+	}
+}
+
+// fetchIcon is the slow shell call, run by iconWorker off the UI thread.
+// Shell.FileIcon marshals the COM work to the main thread, so the worker
+// requests one icon at a time and the event loop keeps handling input and
+// painting between them.
+func (l *launcher) fetchIcon(app mygo.InstalledApp, px int) *ui.Bitmap {
+	data, err := mygo.Shell.FileIcon(app.Path, px)
+	if err != nil || len(data) == 0 {
+		return nil
+	}
+	bitmap, _ := ui.DecodeBitmap(data)
+	return bitmap
+}
+
+func (l *launcher) iconWorker() {
+	for job := range l.iconQueue {
+		bmp := l.loadIcon(job.app, job.px)
+		app := job.app
+		if l.panel != nil {
+			l.panel.Update(func() { l.storeIcon(app.Path, bmp) })
+		} else {
+			l.storeIcon(app.Path, bmp)
+		}
+	}
+}
+
+func (l *launcher) storeIcon(path string, bmp *ui.Bitmap) {
+	l.icons[path] = bmp
+	delete(l.iconQueued, path)
+	l.iconTick.Update(func(v int) int { return v + 1 })
+}
+
+func loadAppsCache(path string) []mygo.InstalledApp {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var apps []mygo.InstalledApp
+	if json.Unmarshal(data, &apps) != nil {
+		return nil
+	}
+	return apps
+}
+
+func saveAppsCache(path string, apps []mygo.InstalledApp) {
+	data, err := json.Marshal(apps)
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(path, data, 0o644)
 }
 
 // candidateFor builds the ranking candidate for an item against the query.
@@ -156,10 +293,8 @@ func (l *launcher) candidateFor(key, name string, score int64, exact, prefix boo
 func (l *launcher) filterResults() []result {
 	q := strings.TrimSpace(l.query.Get())
 	apps := l.apps.Get()
-	loading := l.loading.Get()
 	_ = l.rankTick.Get() // recompute after an open changes frecency/terms
 	now := l.now()
-
 	var out []result
 	if q != "" {
 		if val, ok := calcEval(q); ok {
@@ -169,9 +304,9 @@ func (l *launcher) filterResults() []result {
 			})
 		}
 	}
-	// Before the first app list arrives, wait for it rather than flashing
+	// An empty query waits for the first app list instead of flashing
 	// commands alone (which would also pick one and scroll the list down).
-	if q == "" && loading && len(apps) == 0 {
+	if q == "" && len(apps) == 0 {
 		return out
 	}
 
@@ -347,21 +482,26 @@ func (l *launcher) open() {
 }
 
 // load lists the installed apps on a goroutine, as at each show, where apps
-// may have come or gone since.
+// may have come or gone since. When apps were already cached, the refresh is
+// silent: no scroll reset or selection change while the user works.
 func (l *launcher) load() {
+	hadApps := len(l.apps.Peek()) > 0
 	l.loading.Set(true)
 	go func() {
 		apps, err := mygo.Shell.InstalledApps()
 		if err != nil {
 			log.Print(err)
 		}
+		if len(apps) > 0 && l.appsPath != "" {
+			saveAppsCache(l.appsPath, apps)
+		}
 		l.panel.Update(func() {
 			l.apps.Set(apps)
 			l.loading.Set(false)
-			// The app list arrived after the panel opened: put the view back
-			// at the top so the first app (the new choice) shows without
+			// The app list arrived after the panel first opened: put the view
+			// back at the top so the first app (the new choice) shows without
 			// having to scroll past wherever the loading state was.
-			if l.list != nil {
+			if !hadApps && l.list != nil {
 				l.list.ScrollTo(0, s.Start)
 			}
 		})
@@ -378,11 +518,12 @@ func (l *launcher) show() {
 	w, h := l.panel.Size()
 	l.panel.SetPosition(d.WorkArea.X+(d.WorkArea.Width-w)/2, d.WorkArea.Y+(d.WorkArea.Height-h)/3)
 	l.query.Set("")
-	l.chosen.Set("")
-	l.load()
-	if l.results != nil && len(l.apps.Peek()) > 0 {
+	if len(l.apps.Peek()) > 0 && l.results != nil {
 		l.chosen.Set(firstSelectable(l.results.Peek()))
+	} else {
+		l.chosen.Set("")
 	}
+	l.load()
 	if l.list != nil {
 		l.list.ScrollTo(0, s.Start)
 	}
@@ -401,24 +542,8 @@ func (l *launcher) toggle() {
 	}
 }
 
-// icon returns an app's icon, drawn the first time it shows and kept.
-func (l *launcher) icon(app mygo.InstalledApp) *ui.Bitmap {
-	if b, ok := l.icons[app.Path]; ok {
-		return b
-	}
-	scale := 1.0
-	for _, d := range mygo.Screen.Displays() {
-		scale = max(scale, d.ScaleFactor)
-	}
-	var bitmap *ui.Bitmap
-	if data, err := mygo.Shell.FileIcon(app.Path, int(iconSize*scale)); err == nil {
-		bitmap, _ = ui.DecodeBitmap(data)
-	}
-	l.icons[app.Path] = bitmap
-	return bitmap
-}
-
 func (l *launcher) ready(hidden, measure bool) {
+	go l.iconWorker()
 	if !measure {
 		// Register before the view is made, so the footer shows the shortcut
 		// the app actually got.

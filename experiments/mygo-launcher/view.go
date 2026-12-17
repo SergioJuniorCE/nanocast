@@ -68,8 +68,13 @@ func (l *launcher) view() {
 	c.SetTheme(&t)
 
 	l.results = ui.NewMemoFunc(l.filterResults, resultsEqual)
-	// The first result is chosen as the results change.
+	// Keep the chosen row when it is still in the results (a silent app
+	// refresh, a new ranking); when it disappeared (a query change), fall
+	// back to the first result.
 	ui.WatchFunc(l.results.Get, func(rs, _ []result) {
+		if cur := l.chosen.Peek(); cur != "" && selectableIndex(rs, cur) >= 0 {
+			return
+		}
 		l.chosen.Set(firstSelectable(rs))
 	}, resultsEqual)
 
@@ -85,6 +90,11 @@ func (l *launcher) view() {
 	ui.Shortcut(0, ui.KeyEscape, func() {
 		if l.query.Peek() != "" {
 			l.query.Set("")
+			l.dropWantedIcons()
+			l.chosen.Set(firstSelectable(l.results.Peek()))
+			if l.list != nil {
+				l.list.ScrollTo(0, s.Start)
+			}
 		} else {
 			l.hide()
 		}
@@ -100,6 +110,14 @@ func (l *launcher) view() {
 			l.input = ui.TextInput(l.query).
 				Placeholder("Search for apps and commands...").
 				OnSubmit(l.open).
+				OnChange(func() {
+					// A new query starts at its best result and at the top.
+					l.dropWantedIcons()
+					l.chosen.Set(firstSelectable(l.results.Peek()))
+					if l.list != nil {
+						l.list.ScrollTo(0, s.Start)
+					}
+				}).
 				Label("Search apps").
 				Style(inputStyle)
 			if l.shortcut != "" {
@@ -151,11 +169,16 @@ func (l *launcher) row(res result, lr ui.ListRow) {
 		})).Children(func() {
 			switch res.kind {
 			case kindApp:
-				if bitmap := l.iconOf(res.app); bitmap != nil {
-					ui.Image(bitmap).Style(rowIconStyle)
-				} else {
-					ui.Avatar(res.title, nil).Style(rowIconStyle)
-				}
+				// The icon is drawn in the background; the avatar shows first
+				// and the image swaps in when the tick changes.
+				ui.Dynamic(func() {
+					_ = l.iconTick.Get()
+					if bitmap := l.iconOf(res.app); bitmap != nil {
+						ui.Image(bitmap).Style(rowIconStyle)
+					} else {
+						ui.Avatar(res.title, nil).Style(rowIconStyle)
+					}
+				})
 			case kindCalc:
 				ui.Icon(calcIcon).Style(rowSVGStyle, s.TextColor(s.Palette.Accent))
 			case kindCommand:
