@@ -96,7 +96,7 @@ Requires **Windows 10 or 11, x64**. Grab the latest release from the [Releases p
 | [`nanocast-v0.3.1-x64.msi`](https://github.com/SergioJuniorCE/nanocast/releases/download/v0.3.1/nanocast-v0.3.1-x64.msi) | **Recommended.** Per-user install to `%LOCALAPPDATA%\Programs\NanoCast`, no elevation. Adds Start Menu entry and cleans up its "start at login" value on uninstall. |
 | [`nanocast-v0.3.1-x64.zip`](https://github.com/SergioJuniorCE/nanocast/releases/download/v0.3.1/nanocast-v0.3.1-x64.zip) | Portable. Extract anywhere writable and run `nanocast.exe`. |
 
-**Portable upgrades from v0.3.0 or earlier** ? Quit NanoCast and extract the full v0.3.1 ZIP over your portable folder once, even if the launcher already updated. Earlier updaters could leave the old extension helper in place. Starting with v0.3.1, the updater replaces both executables together.
+**Upgrading a portable copy from v0.3.0 or earlier?** Quit NanoCast and extract the full v0.3.1 ZIP over your portable folder once, even if the launcher already updated. Earlier updaters could leave the old extension helper in place. Starting with v0.3.1, the updater replaces both executables together.
 
 Each asset has a matching `.sha256` file. NanoCast lives in the tray: left-click opens the palette, right-click opens its menu (Reload settings, Check for Updates, Open settings.ini, Start at login, Quit). A rolling `nightly` prerelease is rebuilt from `main`; stable installs never receive prereleases.
 
