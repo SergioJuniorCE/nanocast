@@ -1,0 +1,177 @@
+package main
+
+import (
+	"path/filepath"
+	"testing"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
+)
+
+var testApps = []string{"Calendar", "Visual Studio Code", "Activity Monitor", "Code Editor", "Xcode", "Calculator"}
+
+func installed() []mygo.InstalledApp {
+	var apps []mygo.InstalledApp
+	for _, name := range testApps {
+		apps = append(apps, mygo.InstalledApp{Name: name, ID: name, Path: "/" + name})
+	}
+	return apps
+}
+
+func titleList(rs []result) []string {
+	var out []string
+	for _, r := range rs {
+		if !r.header {
+			out = append(out, r.title)
+		}
+	}
+	return out
+}
+
+func testLauncher(t *testing.T) *launcher {
+	t.Helper()
+	l := newLauncherWith(t.TempDir())
+	l.now = func() float64 { return 1700000000 }
+	l.iconOf = func(mygo.InstalledApp) *ui.Bitmap { return nil }
+	return l
+}
+
+func TestFilter(t *testing.T) {
+	l := testLauncher(t)
+	l.apps.Set(installed())
+
+	got := func(q string) []string {
+		l.query.Set(q)
+		return titleList(l.filterResults())
+	}
+	if got := got(""); len(got) != len(testApps)+len(l.commands) {
+		t.Errorf("empty query returned %d results: %v", len(got), got)
+	}
+	if got := got("calculator"); len(got) == 0 || got[0] != "Calculator" {
+		t.Errorf("calculator query = %v", got)
+	}
+	if got := got("vsc"); len(got) == 0 || got[0] != "Visual Studio Code" {
+		t.Errorf("vsc query = %v", got)
+	}
+	if got := got("zzz"); len(got) != 0 {
+		t.Errorf("zzz query returned %v", got)
+	}
+	if got := got("2+2"); len(got) == 0 || got[0] != "2+2 = 4" {
+		t.Errorf("calc query = %v", got)
+	}
+	// Query separators match camel-humped names and are skipped when absent.
+	if got := got("vs code"); len(got) == 0 || got[0] != "Visual Studio Code" {
+		t.Errorf("vs code query = %v", got)
+	}
+}
+
+// Typing filters, the arrows choose from the search field, Enter opens the
+// chosen app and hides the panel; Escape clears the query, then hides.
+func TestPanel(t *testing.T) {
+	l := testLauncher(t)
+	var launched []string
+	hidden, copied, quits := 0, "", 0
+	l.launch = func(a mygo.InstalledApp) error {
+		launched = append(launched, a.Name)
+		return nil
+	}
+	l.hide = func() { hidden++ }
+	l.copyText = func(s string) { copied = s }
+	l.quit = func() { quits++ }
+
+	tt := ui.NewTester(l.view, width, height)
+	l.apps.Set(installed())
+	tt.Frame()
+	if !tt.HasText("Calendar") || !tt.HasText("Quit NanoCast") {
+		t.Fatalf("texts %q", tt.Texts())
+	}
+	if err := tt.Focus("Search apps"); err != nil {
+		t.Fatal(err)
+	}
+
+	tt.Type("vsc")
+	if l.chosen.Peek() != "app:/Visual Studio Code" {
+		t.Fatalf("vsc chose %q, results %v", l.chosen.Peek(), titleList(l.results.Peek()))
+	}
+	tt.Key(0, ui.KeyEnter)
+	if len(launched) != 1 || launched[0] != "Visual Studio Code" || hidden != 1 {
+		t.Errorf("Enter launched %v, hid %d", launched, hidden)
+	}
+
+	// The open was recorded with the folded query as a term.
+	loaded := LoadRanking(filepath.Join(l.configDir, "ranking.tsv"), l.now())
+	if v := loaded["app:/Visual Studio Code"]; v == nil || len(v.Terms) != 1 || v.Terms[0] != "vsc" {
+		t.Errorf("ranking after open = %+v", v)
+	}
+
+	// Escape clears the query without hiding; a second Escape hides.
+	tt.Key(0, ui.KeyEscape)
+	if l.query.Peek() != "" || hidden != 1 {
+		t.Errorf("Escape left %q, hid %d", l.query.Peek(), hidden)
+	}
+	tt.Key(0, ui.KeyEscape)
+	if hidden != 2 {
+		t.Errorf("Escape with no query hid %d times", hidden)
+	}
+
+	// Arrow keys move over selectable rows, skipping headers.
+	tt.Type("cal")
+	first := l.chosen.Peek()
+	tt.Key(0, ui.KeyDown)
+	second := l.chosen.Peek()
+	if first == second || second == "" {
+		t.Errorf("Down did not move the choice: %q -> %q (results %v)", first, second, titleList(l.results.Peek()))
+	}
+	tt.Key(0, ui.KeyUp)
+	if l.chosen.Peek() != first {
+		t.Errorf("Up did not return to %q, got %q", first, l.chosen.Peek())
+	}
+
+	// Opening the second app records a visit, so the next "cal" search ranks
+	// that app first.
+	var secondName string
+	for _, r := range l.results.Peek() {
+		if r.key == second {
+			secondName = r.title
+		}
+	}
+	tt.Key(0, ui.KeyDown)
+	tt.Key(0, ui.KeyEnter)
+	if len(launched) != 2 || launched[1] != secondName || hidden != 3 {
+		t.Errorf("second Enter launched %v, hid %d", launched, hidden)
+	}
+	tt.Key(0, ui.KeyEscape) // clear "cal"
+	tt.Type("cal")
+	if l.chosen.Peek() != second {
+		t.Errorf("frecency did not put %q first, chose %q", second, l.chosen.Peek())
+	}
+
+	// Calculator: Enter copies the result and hides the panel.
+	tt.Key(0, ui.KeyEscape) // clear "cal"
+	tt.Type("2+2")
+	if !tt.HasText("2+2 = 4") {
+		t.Fatalf("calc row missing, texts %q", tt.Texts())
+	}
+	tt.Key(0, ui.KeyEnter)
+	if copied != "4" || hidden != 4 {
+		t.Errorf("calc Enter copied %q, hid %d", copied, hidden)
+	}
+
+	// Commands run through the same path.
+	tt.Key(0, ui.KeyEscape) // clear "2+2"
+	tt.Type("quit")
+	tt.Key(0, ui.KeyEnter)
+	if quits != 1 || hidden != 5 {
+		t.Errorf("quit command ran %d times, hid %d", quits, hidden)
+	}
+
+	// No result shows the empty state.
+	tt.Key(0, ui.KeyEscape)
+	tt.Type("zzzzzz")
+	if !tt.HasText("No results") {
+		t.Errorf("empty state missing, texts %q", tt.Texts())
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("signals read once, outside any binding, at %v", u)
+	}
+}
