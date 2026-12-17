@@ -188,8 +188,19 @@ static void premultiply() {
     assert(pre == std::string("\x40\x20\x00\x80", 4));
 }
 
+static void scale() {
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    std::string px;
+    for (int i = 0; i < 48 * 48; ++i) px += std::string("\x00\x00\xff\xff", 4);  // opaque red
+    uint32_t w = 48, h = 48;
+    assert(iconworker::detail::scaleTo(px, w, h, 20) && w == 20 && h == 20 && px.size() == 20 * 20 * 4);
+    assert(px.substr(0, 4) == std::string("\x00\x00\xff\xff", 4));
+    CoUninitialize();
+}
+
 int main() {
     premultiply();
+    scale();
     requests();
     iconsAndFailures();
     framing();

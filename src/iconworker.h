@@ -6,8 +6,11 @@
 #include <objbase.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <wincodec.h>
+#include <algorithm>
 #include <string>
 #include "iconpipe.h"
+#pragma comment(lib, "windowscodecs")
 #pragma comment(lib, "shell32")
 #pragma comment(lib, "ole32")
 
@@ -38,12 +41,36 @@ inline void premultiplyIfStraight(std::string& bgra) {
         for (size_t c = 0; c < 3; ++c) p[i + c] = (unsigned char)((p[i + c] * p[i + 3] + 127) / 255);
 }
 
+// Fant-downscales premultiplied BGRA to size x size, so the palette blits 1:1 instead of AlphaBlend's coarse stretch.
+inline bool scaleTo(std::string& pixels, uint32_t& width, uint32_t& height, uint32_t size) {
+    if (width == size && height == size) return true;
+    IWICImagingFactory* wic = nullptr;
+    IWICBitmap* source = nullptr;
+    IWICBitmapScaler* scaler = nullptr;
+    std::string out((size_t)size * size * 4, '\0');
+    bool ok = SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) &&
+              SUCCEEDED(wic->CreateBitmapFromMemory(width, height, GUID_WICPixelFormat32bppPBGRA, width * 4,
+                                                    (UINT)pixels.size(), (BYTE*)pixels.data(), &source)) &&
+              SUCCEEDED(wic->CreateBitmapScaler(&scaler)) &&
+              SUCCEEDED(scaler->Initialize(source, size, size, WICBitmapInterpolationModeFant)) &&
+              SUCCEEDED(scaler->CopyPixels(nullptr, size * 4, (UINT)out.size(), (BYTE*)out.data()));
+    if (scaler) scaler->Release();
+    if (source) source->Release();
+    if (wic) wic->Release();
+    if (!ok) return false;
+    pixels.swap(out);
+    width = height = size;
+    return true;
+}
+
 inline std::string extract(const iconpipe::Request& request) {
     IShellItemImageFactory* factory = nullptr;
     HRESULT hr = SHCreateItemFromParsingName(request.name.c_str(), nullptr, IID_PPV_ARGS(&factory));
     if (FAILED(hr) || !factory) return iconpipe::encodeFailed(FAILED(hr) ? (uint32_t)hr : (uint32_t)E_FAIL);
     HBITMAP bmp = nullptr;
-    hr = factory->GetImage({(int)request.size, (int)request.size}, SIIGBF_ICONONLY, &bmp);
+    // The shell's own scaling of small sizes is blurry: fetch larger art and downscale it with Fant below.
+    const int fetch = (int)(std::min)((std::max)(request.size * 2, 48u), 256u);
+    hr = factory->GetImage({fetch, fetch}, SIIGBF_ICONONLY, &bmp);
     factory->Release();
     if (FAILED(hr) || !bmp) {
         if (bmp) DeleteObject(bmp);
@@ -69,7 +96,9 @@ inline std::string extract(const iconpipe::Request& request) {
     DeleteObject(bmp);
     if (lines != bm.bmHeight) return iconpipe::encodeFailed((uint32_t)E_FAIL);
     premultiplyIfStraight(pixels);
-    return iconpipe::encodeIcon((uint32_t)bm.bmWidth, (uint32_t)bm.bmHeight, pixels.data(), pixels.size());
+    uint32_t width = (uint32_t)bm.bmWidth, height = (uint32_t)bm.bmHeight;
+    scaleTo(pixels, width, height, request.size);  // on failure, send the larger icon; the palette stretches it
+    return iconpipe::encodeIcon(width, height, pixels.data(), pixels.size());
 }
 
 }  // namespace detail
