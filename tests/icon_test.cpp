@@ -179,7 +179,17 @@ static void framing() {
     assert(!ppPayload.pending());
 }
 
+static void premultiply() {
+    std::string straight("\xff\x80\x00\x80" "\x10\x20\x30\xff", 8);  // half-alpha pixel, opaque pixel
+    iconworker::detail::premultiplyIfStraight(straight);
+    assert(straight == std::string("\x80\x40\x00\x80" "\x10\x20\x30\xff", 8));
+    std::string pre("\x40\x20\x00\x80", 4);  // already premultiplied: left alone
+    iconworker::detail::premultiplyIfStraight(pre);
+    assert(pre == std::string("\x40\x20\x00\x80", 4));
+}
+
 int main() {
+    premultiply();
     requests();
     iconsAndFailures();
     framing();

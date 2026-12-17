@@ -25,6 +25,19 @@ inline bool writeAll(HANDLE out, const char* data, size_t size) {
     return true;
 }
 
+// GetImage often hands back straight alpha, but the pipe and AlphaBlend want premultiplied. Color above alpha
+// anywhere proves straight alpha (premultiplied never has it), so only then premultiply.
+inline void premultiplyIfStraight(std::string& bgra) {
+    auto* p = reinterpret_cast<unsigned char*>(bgra.data());
+    const size_t n = bgra.size() / 4 * 4;
+    bool straight = false;
+    for (size_t i = 0; i < n && !straight; i += 4)
+        straight = p[i] > p[i + 3] || p[i + 1] > p[i + 3] || p[i + 2] > p[i + 3];
+    if (!straight) return;
+    for (size_t i = 0; i < n; i += 4)
+        for (size_t c = 0; c < 3; ++c) p[i + c] = (unsigned char)((p[i + c] * p[i + 3] + 127) / 255);
+}
+
 inline std::string extract(const iconpipe::Request& request) {
     IShellItemImageFactory* factory = nullptr;
     HRESULT hr = SHCreateItemFromParsingName(request.name.c_str(), nullptr, IID_PPV_ARGS(&factory));
@@ -55,6 +68,7 @@ inline std::string extract(const iconpipe::Request& request) {
     if (dc) DeleteDC(dc);
     DeleteObject(bmp);
     if (lines != bm.bmHeight) return iconpipe::encodeFailed((uint32_t)E_FAIL);
+    premultiplyIfStraight(pixels);
     return iconpipe::encodeIcon((uint32_t)bm.bmWidth, (uint32_t)bm.bmHeight, pixels.data(), pixels.size());
 }
 
