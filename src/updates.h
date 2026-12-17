@@ -872,20 +872,14 @@ inline bool downloadVerified(const Release& release, const std::wstring& destPat
     return true;
 }
 
-// Stage on the install volume so each rename works even for a portable drive.
 // Keep both backups until restart because either executable may still be running.
-inline bool swapPortable(const std::wstring& extractDir, const std::wstring& exePath, std::wstring& error, bool& needsPage) {
+inline bool installStagedPortable(const std::wstring& exePath, const wchar_t* newExe, const wchar_t* newHelper,
+                                  std::wstring& error) {
     const auto folder = folderOf(exePath);
     const auto helper = folder + L"\\nanocast-ext.exe";
     const auto oldExe = exePath + L".old", oldHelper = helper + L".old";
-    wchar_t newExe[MAX_PATH]{}, newHelper[MAX_PATH]{};
-    auto stage = [&](const wchar_t* name, wchar_t* path) {
-        return GetTempFileNameW(folder.c_str(), L"ncu", 0, path) &&
-               CopyFileW((extractDir + name).c_str(), path, FALSE);
-    };
-    bool staged = stage(L"\\nanocast.exe", newExe) && stage(L"\\nanocast-ext.exe", newHelper);
     const bool hadHelper = fileExists(helper);
-    bool savedExe = staged && MoveFileExW(exePath.c_str(), oldExe.c_str(), MOVEFILE_REPLACE_EXISTING);
+    bool savedExe = MoveFileExW(exePath.c_str(), oldExe.c_str(), MOVEFILE_REPLACE_EXISTING);
     bool savedHelper = savedExe && hadHelper && MoveFileExW(helper.c_str(), oldHelper.c_str(), MOVEFILE_REPLACE_EXISTING);
     bool installedHelper = savedExe && (!hadHelper || savedHelper) && MoveFileW(newHelper, helper.c_str());
     if (installedHelper && MoveFileW(newExe, exePath.c_str())) return true;
@@ -894,11 +888,27 @@ inline bool swapPortable(const std::wstring& extractDir, const std::wstring& exe
     if (installedHelper && !DeleteFileW(helper.c_str())) restored = false;
     if (savedHelper && !MoveFileW(oldHelper.c_str(), helper.c_str())) restored = false;
     if (savedExe && !MoveFileW(oldExe.c_str(), exePath.c_str())) restored = false;
+    error = restored ? L"Could not replace NanoCast and its extension helper. Check folder permissions and try again."
+                     : L"Rollback failed. Restore the .old files in the NanoCast folder or reinstall from the ZIP.";
+    return false;
+}
+
+// Stage on the install volume so each rename works even for a portable drive.
+inline bool swapPortable(const std::wstring& extractDir, const std::wstring& exePath, std::wstring& error, bool& needsPage) {
+    const auto folder = folderOf(exePath);
+    wchar_t newExe[MAX_PATH]{}, newHelper[MAX_PATH]{};
+    auto stage = [&](const wchar_t* name, wchar_t* path) {
+        return GetTempFileNameW(folder.c_str(), L"ncu", 0, path) &&
+               CopyFileW((extractDir + name).c_str(), path, FALSE);
+    };
+    if (!stage(L"\\nanocast.exe", newExe) || !stage(L"\\nanocast-ext.exe", newHelper)) {
+        error = L"Could not stage NanoCast and its extension helper. Check folder permissions and try again.";
+    } else if (installStagedPortable(exePath, newExe, newHelper, error)) {
+        return true;
+    }
     if (*newExe) DeleteFileW(newExe);
     if (*newHelper) DeleteFileW(newHelper);
     needsPage = true;
-    error = restored ? L"Could not replace NanoCast and its extension helper. Check folder permissions and try again."
-                     : L"Rollback failed. Restore the .old files in the NanoCast folder or reinstall from the ZIP.";
     return false;
 }
 

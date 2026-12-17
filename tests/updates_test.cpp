@@ -30,6 +30,26 @@ static void testPortableSwap() {
     CloseHandle(lock);
     assert(readMarker(exe) == L"old" && readMarker(helper) == L"old-helper");
     assert(!fileExists(exe + L".old"));
+
+    // Lock the staged launcher so the last rename fails after installing the new helper.
+    const auto newExe = root + L"\\launcher.tmp", newHelper = root + L"\\helper.tmp";
+    assert(writeMarker(newExe, L"new"));
+    lock = CreateFileW(newExe.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    assert(lock != INVALID_HANDLE_VALUE);
+    for (bool hadHelper : {true, false}) {
+        if (!hadHelper) assert(DeleteFileW(helper.c_str()));
+        assert(writeMarker(newHelper, L"new-helper"));
+        assert(!installStagedPortable(exe, newExe.c_str(), newHelper.c_str(), error));
+        assert(!fileExists(newHelper));  // The helper rename succeeded before rollback.
+        assert(readMarker(exe) == L"old");
+        if (hadHelper)
+            assert(readMarker(helper) == L"old-helper");
+        else
+            assert(!fileExists(helper));
+        assert(!fileExists(exe + L".old") && !fileExists(helper + L".old"));
+    }
+    CloseHandle(lock);
+    assert(writeMarker(helper, L"old-helper"));
     assert(swapPortable(dir, exe, error, page));
     assert(readMarker(exe) == L"new");
     assert(readMarker(helper) == L"new-helper");
