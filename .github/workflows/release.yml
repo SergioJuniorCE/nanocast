@@ -11,8 +11,6 @@ permissions:
 jobs:
   release:
     runs-on: windows-latest
-    env:
-      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
     steps:
       - uses: actions/checkout@v4
       - name: Build and test
@@ -55,18 +53,35 @@ jobs:
         run: |
           $tag = $env:GITHUB_REF_NAME
           gh release create $tag "nanocast-$tag-x64.zip" "nanocast-$tag-x64.zip.sha256" "nanocast-$tag-x64.msi" "nanocast-$tag-x64.msi.sha256" --generate-notes
-      - name: Update winget manifest
-        if: ${{ env.WINGET_TOKEN != '' }}
+
+  winget:
+    needs: release
+    runs-on: windows-latest
+    permissions: {}
+    steps:
+      - name: Update WinGet manifest
+        env:
+          WINGET_CREATE_GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
         shell: pwsh
         run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINGET_CREATE_GITHUB_TOKEN)) {
+            Write-Output "::notice::WINGET_TOKEN is not set; skipping WinGet manifest update."
+            exit 0
+          }
+          # WingetCreate update needs the first manifest to be merged upstream.
+          $manifest = 'https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/s/SergioJuniorCE/NanoCast'
+          $response = Invoke-WebRequest -Uri $manifest -SkipHttpErrorCheck
+          if ($response.StatusCode -eq 404) {
+            Write-Output "::notice::Waiting for the initial NanoCast manifest to merge into winget-pkgs."
+            exit 0
+          }
+          if ($response.StatusCode -ne 200) { throw "WinGet manifest lookup failed ($($response.StatusCode))." }
           $tag = $env:GITHUB_REF_NAME
           $version = ($tag -replace '^v', '') -replace '-.*$', ''
           $msiUrl = "https://github.com/SergioJuniorCE/nanocast/releases/download/$tag/nanocast-$tag-x64.msi"
           $wingetcreate = Join-Path $env:RUNNER_TEMP 'wingetcreate.exe'
-          Invoke-WebRequest -UseBasicParsing 'https://github.com/microsoft/winget-create/releases/latest/download/wingetcreate.exe' -OutFile $wingetcreate
-          & $wingetcreate update SergioJuniorCE.NanoCast --version $version --urls $msiUrl --submit --token $env:WINGET_TOKEN
+          Invoke-WebRequest 'https://github.com/microsoft/winget-create/releases/download/v1.28.1.0/wingetcreate.exe' -OutFile $wingetcreate
+          $expected = '63d980ba79e97042395bd6eb5992c2db9e01e9e7a8a22958a95c288f27310413'
+          if ((Get-FileHash $wingetcreate -Algorithm SHA256).Hash -ne $expected) { throw 'WingetCreate checksum mismatch.' }
+          & $wingetcreate update SergioJuniorCE.NanoCast --version $version --urls $msiUrl --submit
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Skip winget update
-        if: ${{ env.WINGET_TOKEN == '' }}
-        shell: pwsh
-        run: Write-Output "::notice::WINGET_TOKEN is not set; skipping winget manifest update."
