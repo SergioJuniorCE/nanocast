@@ -21,9 +21,7 @@ func installed() []mygo.InstalledApp {
 func titleList(rs []result) []string {
 	var out []string
 	for _, r := range rs {
-		if !r.header {
-			out = append(out, r.title)
-		}
+		out = append(out, r.title)
 	}
 	return out
 }
@@ -63,6 +61,81 @@ func TestFilter(t *testing.T) {
 	if got := got("vs code"); len(got) == 0 || got[0] != "Visual Studio Code" {
 		t.Errorf("vs code query = %v", got)
 	}
+
+	// Section labels ride on the first row of each section (no standalone
+	// header rows that scroll under a sticky bar).
+	l.query.Set("")
+	rs := l.filterResults()
+	if rs[0].section != "Applications" || rs[0].title != "Activity Monitor" {
+		t.Errorf("first app row = %+v", rs[0])
+	}
+	for _, r := range rs[1:] {
+		if r.section == "Applications" {
+			t.Errorf("second app row %q repeated the section label", r.title)
+		}
+	}
+	if last := rs[len(rs)-2]; last.section != "Commands" {
+		t.Errorf("first command row = %+v", last)
+	}
+	l.query.Set("2+2")
+	if rs := l.filterResults(); len(rs) == 0 || rs[0].section != "Calculator" {
+		t.Errorf("calc row = %+v", rs)
+	}
+}
+
+// The palette opens while apps are still loading: it shows the loading state
+// instead of commands alone, then selects and scrolls to the first app.
+func TestOpensAtTopAfterAppsLoad(t *testing.T) {
+	l := testLauncher(t)
+	l.loading.Set(true)
+	tt := ui.NewTester(l.view, width, height)
+	tt.Frame()
+	if !tt.HasText("Finding apps…") {
+		t.Fatalf("loading state missing, texts %q", tt.Texts())
+	}
+	if l.chosen.Peek() != "" {
+		t.Errorf("chose %q while loading", l.chosen.Peek())
+	}
+	l.apps.Set(installed())
+	l.loading.Set(false)
+	tt.Frame()
+	if l.chosen.Peek() != "app:/Activity Monitor" {
+		t.Errorf("chosen after apps load = %q, want first app", l.chosen.Peek())
+	}
+	if !tt.HasText("Open Application") {
+		t.Errorf("footer action label did not follow the chosen row, texts %q", tt.Texts())
+	}
+	if first, _ := l.list.Visible(); first != 0 {
+		t.Errorf("list stayed scrolled at row %d after apps loaded", first)
+	}
+
+	// With more apps than fit, the list still starts at the top: no leftover
+	// scroll from the loading state and no sticky header clipping rows.
+	var many []mygo.InstalledApp
+	for i := 0; i < 60; i++ {
+		name := "App " + string(rune('A'+i%26)) + " " + string(rune('0'+i/26))
+		many = append(many, mygo.InstalledApp{Name: name, ID: name, Path: "/" + name})
+	}
+	many = append(many, mygo.InstalledApp{Name: "WSL Settings", ID: "wsl", Path: "/wsl"})
+	l2 := testLauncher(t)
+	l2.loading.Set(true)
+	tt2 := ui.NewTester(l2.view, width, height)
+	tt2.Frame()
+	l2.apps.Set(many)
+	l2.loading.Set(false)
+	tt2.Frame()
+	if first, _ := l2.list.Visible(); first != 0 {
+		t.Errorf("long app list starts at row %d, want 0", first)
+	}
+	if got := l2.chosen.Peek(); got != firstSelectable(l2.results.Peek()) {
+		t.Errorf("long app list chose %q, want first result %q", got, firstSelectable(l2.results.Peek()))
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("signals read once, outside any binding, at %v", u)
+	}
+	if u := tt2.Untracked(); len(u) > 0 {
+		t.Errorf("signals read once, outside any binding, at %v", u)
+	}
 }
 
 // Typing filters, the arrows choose from the search field, Enter opens the
@@ -89,6 +162,10 @@ func TestPanel(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// The footer action label follows the chosen row reactively.
+	if !tt.HasText("Open Application") {
+		t.Errorf("footer did not show Open Application after typing vsc, texts %q", tt.Texts())
+	}
 	tt.Type("vsc")
 	if l.chosen.Peek() != "app:/Visual Studio Code" {
 		t.Fatalf("vsc chose %q, results %v", l.chosen.Peek(), titleList(l.results.Peek()))
@@ -160,6 +237,9 @@ func TestPanel(t *testing.T) {
 	// Commands run through the same path.
 	tt.Key(0, ui.KeyEscape) // clear "2+2"
 	tt.Type("quit")
+	if !tt.HasText("Run Command") {
+		t.Errorf("footer did not show Run Command for a command query, texts %q", tt.Texts())
+	}
 	tt.Key(0, ui.KeyEnter)
 	if quits != 1 || hidden != 5 {
 		t.Errorf("quit command ran %d times, hid %d", quits, hidden)

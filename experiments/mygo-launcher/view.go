@@ -39,9 +39,8 @@ var (
 		rowStyle, s.Background(s.RGBA(255, 255, 255, 0.10)),
 		s.Hover(s.Background(s.RGBA(255, 255, 255, 0.10))),
 	)
-	listRowStyle = s.Of(s.Padding(0), s.Background(s.Transparent))
-	headerRow    = s.Of(s.Width(s.Fill), s.Padding(10, 12, 4, 12), s.Background(s.RGBA(31, 31, 31, 0.94)))
-	headerText   = s.Of(s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+	listRowStyle = s.Of(s.Width(s.Fill), s.Padding(0), s.Background(s.Transparent))
+	sectionStyle = s.Of(s.Padding(10, 12, 4, 12), s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
 
 	rowIconStyle = s.Of(s.Width(iconSize), s.Height(iconSize), s.NoShrink(true))
 	rowSVGStyle  = s.Of(s.Width(18), s.Height(18), s.NoShrink(true), s.TextColor(s.Palette.TextMuted))
@@ -110,8 +109,9 @@ func (l *launcher) view() {
 		ui.Divider()
 		ui.Box().Style(resultsStyle).Children(func() {
 			l.list = ui.List(l.results, func(r result) string { return r.key }, l.row).
-				Header(func(r result) bool { return r.header }).
 				Select(l.chosen).
+				SelectionColor(s.Transparent).
+				EstimatedRowHeight(38).
 				RowLabel(func(r result) string { return r.title }).
 				RowStyle(listRowStyle).
 				OnActivate(func(result) { l.open() }).
@@ -139,36 +139,35 @@ func (l *launcher) view() {
 }
 
 func (l *launcher) row(res result, lr ui.ListRow) {
-	if res.header {
-		ui.Row().Style(headerRow).Children(func() {
-			ui.Text(res.title).Style(headerText)
+	ui.Column().Style(listRowStyle).Children(func() {
+		if res.section != "" {
+			ui.Text(res.section).Style(sectionStyle)
+		}
+		ui.Row().Style(s.Dynamic(func() s.Attr {
+			if lr.Selected() {
+				return rowSelectedStyle
+			}
+			return rowStyle
+		})).Children(func() {
+			switch res.kind {
+			case kindApp:
+				if bitmap := l.iconOf(res.app); bitmap != nil {
+					ui.Image(bitmap).Style(rowIconStyle)
+				} else {
+					ui.Avatar(res.title, nil).Style(rowIconStyle)
+				}
+			case kindCalc:
+				ui.Icon(calcIcon).Style(rowSVGStyle, s.TextColor(s.Palette.Accent))
+			case kindCommand:
+				if cmd := l.commandByID(res.key); cmd != nil && cmd.icon != nil {
+					ui.Icon(cmd.icon).Style(rowSVGStyle)
+				} else {
+					ui.Avatar(res.title, nil).Style(rowIconStyle)
+				}
+			}
+			ui.Text(res.title).Style(rowTitle)
+			ui.Text(res.right).Style(rowRight)
 		})
-		return
-	}
-	ui.Row().Style(s.Dynamic(func() s.Attr {
-		if lr.Selected() {
-			return rowSelectedStyle
-		}
-		return rowStyle
-	})).Children(func() {
-		switch res.kind {
-		case kindApp:
-			if bitmap := l.iconOf(res.app); bitmap != nil {
-				ui.Image(bitmap).Style(rowIconStyle)
-			} else {
-				ui.Avatar(res.title, nil).Style(rowIconStyle)
-			}
-		case kindCalc:
-			ui.Icon(calcIcon).Style(rowSVGStyle, s.TextColor(s.Palette.Accent))
-		case kindCommand:
-			if cmd := l.commandByID(res.key); cmd != nil && cmd.icon != nil {
-				ui.Icon(cmd.icon).Style(rowSVGStyle)
-			} else {
-				ui.Avatar(res.title, nil).Style(rowIconStyle)
-			}
-		}
-		ui.Text(res.title).Style(rowTitle)
-		ui.Text(res.right).Style(rowRight)
 	})
 }
 

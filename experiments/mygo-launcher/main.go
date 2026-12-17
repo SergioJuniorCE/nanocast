@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -41,10 +42,11 @@ const (
 	kindCalc
 )
 
-// result is one palette row, including section-header pseudo-rows.
+// result is one palette row. Only the first row of a section carries its
+// label, so headers scroll with the rows and are never selected or stuck.
 type result struct {
 	key     string
-	header  bool
+	section string // section label shown above this row, when it starts one
 	kind    resultKind
 	title   string
 	right   string // right-hand category label ("Application", "Command"…)
@@ -54,7 +56,7 @@ type result struct {
 
 func resultsEqual(a, b []result) bool {
 	return slices.EqualFunc(a, b, func(x, y result) bool {
-		return x.key == y.key && x.header == y.header && x.kind == y.kind &&
+		return x.key == y.key && x.section == y.section && x.kind == y.kind &&
 			x.title == y.title && x.right == y.right && x.calcVal == y.calcVal &&
 			x.app == y.app
 	})
@@ -154,17 +156,23 @@ func (l *launcher) candidateFor(key, name string, score int64, exact, prefix boo
 func (l *launcher) filterResults() []result {
 	q := strings.TrimSpace(l.query.Get())
 	apps := l.apps.Get()
+	loading := l.loading.Get()
 	_ = l.rankTick.Get() // recompute after an open changes frecency/terms
 	now := l.now()
 
 	var out []result
 	if q != "" {
 		if val, ok := calcEval(q); ok {
-			out = append(out, result{key: "hdr:calc", header: true, title: "Calculator"})
 			out = append(out, result{
-				key: "calc", kind: kindCalc, title: q + " = " + val, right: "Copy Result", calcVal: val,
+				key: "calc", section: "Calculator", kind: kindCalc,
+				title: q + " = " + val, right: "Copy Result", calcVal: val,
 			})
 		}
+	}
+	// Before the first app list arrives, wait for it rather than flashing
+	// commands alone (which would also pick one and scroll the list down).
+	if q == "" && loading && len(apps) == 0 {
+		return out
 	}
 
 	query := Text(q)
@@ -205,7 +213,7 @@ func (l *launcher) filterResults() []result {
 		return Compare(appMatches[i].cand, appMatches[j].cand, qLength) < 0
 	})
 	if len(appMatches) > 0 {
-		out = append(out, result{key: "hdr:apps", header: true, title: "Applications"})
+		appMatches[0].res.section = "Applications"
 		for _, m := range appMatches {
 			out = append(out, m.res)
 		}
@@ -243,7 +251,7 @@ func (l *launcher) filterResults() []result {
 		return Compare(cmdMatches[i].cand, cmdMatches[j].cand, qLength) < 0
 	})
 	if len(cmdMatches) > 0 {
-		out = append(out, result{key: "hdr:commands", header: true, title: "Commands"})
+		cmdMatches[0].res.section = "Commands"
 		for _, m := range cmdMatches {
 			out = append(out, m.res)
 		}
@@ -253,54 +261,46 @@ func (l *launcher) filterResults() []result {
 
 func firstSelectable(rs []result) string {
 	for _, r := range rs {
-		if !r.header {
-			return r.key
-		}
+		return r.key
 	}
 	return ""
 }
 
 func selectableIndex(rs []result, key string) int {
-	return slices.IndexFunc(rs, func(r result) bool { return !r.header && r.key == key })
+	return slices.IndexFunc(rs, func(r result) bool { return r.key == key })
 }
 
+// selected reads the chosen result and its index. It reads signals with Get
+// so a binding that calls it (the footer's action label) follows both the
+// chosen row and the results.
 func (l *launcher) selected() (result, int) {
-	rs := l.results.Peek()
-	i := selectableIndex(rs, l.chosen.Peek())
+	rs := l.results.Get()
+	i := selectableIndex(rs, l.chosen.Get())
 	if i < 0 {
 		return result{}, -1
 	}
 	return rs[i], i
 }
 
-// move chooses the result by from the chosen one, skipping section headers.
+// move chooses the result by from the chosen one.
 func (l *launcher) move(by int) {
 	rs := l.results.Peek()
-	var selectable []int
-	cur := -1
-	for i, r := range rs {
-		if r.header {
-			continue
-		}
-		if r.key == l.chosen.Peek() {
-			cur = len(selectable)
-		}
-		selectable = append(selectable, i)
-	}
-	if len(selectable) == 0 {
+	if len(rs) == 0 {
 		return
 	}
+	cur := selectableIndex(rs, l.chosen.Peek())
 	if cur < 0 {
 		cur = 0
 		if by < 0 {
-			cur = len(selectable) - 1
+			cur = len(rs) - 1
 		}
 	} else {
-		cur = max(0, min(cur+by, len(selectable)-1))
+		cur = max(0, min(cur+by, len(rs)-1))
 	}
-	idx := selectable[cur]
-	l.chosen.Set(rs[idx].key)
-	l.list.ScrollTo(idx, 0)
+	l.chosen.Set(rs[cur].key)
+	if l.list != nil {
+		l.list.ScrollTo(cur, 0)
+	}
 }
 
 // record adds an open to the frecency table and persists it.
@@ -358,6 +358,12 @@ func (l *launcher) load() {
 		l.panel.Update(func() {
 			l.apps.Set(apps)
 			l.loading.Set(false)
+			// The app list arrived after the panel opened: put the view back
+			// at the top so the first app (the new choice) shows without
+			// having to scroll past wherever the loading state was.
+			if l.list != nil {
+				l.list.ScrollTo(0, s.Start)
+			}
 		})
 	}()
 }
@@ -372,9 +378,13 @@ func (l *launcher) show() {
 	w, h := l.panel.Size()
 	l.panel.SetPosition(d.WorkArea.X+(d.WorkArea.Width-w)/2, d.WorkArea.Y+(d.WorkArea.Height-h)/3)
 	l.query.Set("")
+	l.chosen.Set("")
 	l.load()
-	if l.results != nil {
+	if l.results != nil && len(l.apps.Peek()) > 0 {
 		l.chosen.Set(firstSelectable(l.results.Peek()))
+	}
+	if l.list != nil {
+		l.list.ScrollTo(0, s.Start)
 	}
 	l.input.Focus()
 	l.panel.Show()
