@@ -45,13 +45,14 @@ const (
 // result is one palette row. Only the first row of a section carries its
 // label, so headers scroll with the rows and are never selected or stuck.
 type result struct {
-	key     string
-	section string // section label shown above this row, when it starts one
-	kind    resultKind
-	title   string
-	right   string // right-hand category label ("Application", "Command"…)
-	app     mygo.InstalledApp
-	calcVal string
+	key      string
+	section  string // section label shown above this row, when it starts one
+	kind     resultKind
+	title    string
+	right    string // right-hand category label ("Application", "Command"…)
+	app      mygo.InstalledApp
+	calcVal  string
+	calcExpr string
 
 	// Feature rows (kindItem).
 	icon     *ui.SVG
@@ -65,7 +66,7 @@ func resultsEqual(a, b []result) bool {
 	return slices.EqualFunc(a, b, func(x, y result) bool {
 		return x.key == y.key && x.section == y.section && x.kind == y.kind &&
 			x.title == y.title && x.right == y.right && x.calcVal == y.calcVal &&
-			x.app == y.app && x.icon == y.icon && x.action == y.action
+			x.calcExpr == y.calcExpr && x.app == y.app && x.icon == y.icon && x.action == y.action
 	})
 }
 
@@ -122,6 +123,10 @@ type launcher struct {
 	cmdMatchBuf   []rankedResult
 	commands      []command
 	screens       *ui.Signal[[]*screen] // pushed sub-views, top last
+
+	favorites     []string // [Favorites] targets from settings.ini
+	hotkeyTargets []string // [Hotkeys] targets
+	hotkeyKeys    []string // matching hotkey text, shown as row keycaps
 
 	loadingApps bool
 	lastLoaded  time.Time
@@ -189,6 +194,7 @@ func newLauncherWith(configDir string) *launcher {
 	l.hide = func() { l.hidePanel() }
 	l.loadIcon = l.fetchIcon
 	l.iconOf = l.requestIcon
+	l.reloadUserLists()
 	return l
 }
 
@@ -428,6 +434,9 @@ func (l *launcher) filterResults() []result {
 	entries := l.ensureAppIndex(apps)
 
 	if q == "" {
+		if home := l.homeResults(entries); len(home) > 0 {
+			return home
+		}
 		if len(l.table) == 0 {
 			return l.baseResults
 		}
@@ -505,7 +514,7 @@ func (l *launcher) filterResults() []result {
 		hasCalc = true
 		calcRes = result{
 			key: "calc", section: "Calculator", kind: kindCalc,
-			title: q + " = " + val, right: "Copy Result", calcVal: val,
+			title: q + " = " + val, right: "Copy Result", calcVal: val, calcExpr: q,
 		}
 	}
 
@@ -841,6 +850,7 @@ func (l *launcher) show() {
 	if l.hideTimer != nil {
 		l.hideTimer.Stop()
 	}
+	l.reloadUserLists()
 	d := mygo.Screen.DisplayNearestPoint(mygo.Screen.CursorScreenPoint())
 	w, h := l.panel.Size()
 	l.panel.SetPosition(d.WorkArea.X+(d.WorkArea.Width-w)/2, d.WorkArea.Y+(d.WorkArea.Height-h)/3)

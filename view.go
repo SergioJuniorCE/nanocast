@@ -48,6 +48,7 @@ var (
 	rowSVGStyle  = s.Of(s.Width(18), s.Height(18), s.NoShrink(true), s.TextColor(s.Palette.TextMuted))
 	rowTitle     = s.Of(s.Grow(1), s.SingleLine(true), s.FontSize(14))
 	rowRight     = s.Of(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+	rowKeysStyle = s.Of(s.Direction(s.Horizontal), s.Gap(4), s.Align(s.Center), s.NoShrink(true))
 )
 
 func (l *launcher) view() {
@@ -201,9 +202,26 @@ func (l *launcher) row(res result, lr ui.ListRow) {
 					ui.Avatar(res.title, nil).Style(rowIconStyle)
 				}
 			}
-			ui.Text(res.title).Style(rowTitle)
+			if hk := l.rowHotkey(res); hk != "" {
+				ui.Text(res.title).Style(rowTitle, s.Grow(0))
+				ui.Row().Style(rowKeysStyle).Children(func() {
+					for _, key := range paletteSplitKeys(hk) {
+						keycapView(key)
+					}
+				})
+				ui.Box().Style(s.Grow(1))
+			} else {
+				ui.Text(res.title).Style(rowTitle)
+			}
 			ui.Text(res.right).Style(rowRight)
 		})
+	})
+}
+
+// keycapView draws one small key cap in the current element.
+func keycapView(text string) {
+	ui.Box().Style(keycapStyle).Children(func() {
+		ui.Text(text).Style(keycapTextStyle)
 	})
 }
 
