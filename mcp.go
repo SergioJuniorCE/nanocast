@@ -971,6 +971,7 @@ type mcpClient struct {
 
 	// stdio state
 	cmd       *exec.Cmd
+	job       uintptr
 	stdin     io.WriteCloser
 	lines     chan string
 	stdioDone chan struct{}
@@ -1117,6 +1118,7 @@ func (c *mcpClient) startStdio() error {
 		return fmt.Errorf("Could not start %q.", c.server.Command)
 	}
 	c.cmd = cmd
+	c.job = mcpAttachJob(cmd.Process.Pid)
 	c.stdin = inW
 	c.outR = outR
 	c.errR = errR
@@ -1342,6 +1344,10 @@ func (c *mcpClient) disconnect() {
 		}
 	}
 	c.cmd = nil
+	if c.job != 0 {
+		mcpCloseJob(c.job)
+		c.job = 0
+	}
 	if c.outR != nil {
 		_ = c.outR.Close()
 		c.outR = nil
