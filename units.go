@@ -62,19 +62,6 @@ func unitIsASCIILetter(c rune) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
-func unitAliasMatch(aliases, name string) bool {
-	if name == "" {
-		return false
-	}
-	first := name[0]
-	for _, alias := range strings.Split(aliases, ",") {
-		if len(alias) == len(name) && alias[0] == first && alias == name {
-			return true
-		}
-	}
-	return false
-}
-
 func unitLowerChar(c rune) rune {
 	if c >= 'A' && c <= 'Z' {
 		return c - 'A' + 'a'
@@ -138,39 +125,64 @@ func unitNormalize(text string) string {
 	return string(out)
 }
 
+var unitAliasIndex map[string]unitResolved
+
+func init() {
+	index := make(map[string]unitResolved, 782)
+	for i := range unitTable {
+		r := &unitTable[i]
+		resolved := unitResolved{r.symbol, r.category, r.factor, r.offset}
+		for at := 0; at < len(r.aliases); {
+			end := at
+			for end < len(r.aliases) && r.aliases[end] != ',' {
+				end++
+			}
+			alias := r.aliases[at:end]
+			if _, exists := index[alias]; !exists {
+				index[alias] = resolved
+			}
+			at = end + 1
+		}
+	}
+	unitAliasIndex = index
+}
+
 func unitExplicit(name string) (unitResolved, bool) {
 	if name == "" {
 		return unitResolved{}, false
 	}
-	for i := range unitTable {
-		r := &unitTable[i]
-		if unitAliasMatch(r.aliases, name) {
-			return unitResolved{r.symbol, r.category, r.factor, r.offset}, true
-		}
-	}
-	return unitResolved{}, false
+	u, ok := unitAliasIndex[name]
+	return u, ok
 }
 
 func unitMetric(name string) (unitResolved, bool) {
-	nr := []rune(name)
-	if len(nr) < 2 {
+	if len(name) < 2 {
 		return unitResolved{}, false
 	}
 	for _, prefix := range unitMetricPrefixes {
-		keyRunes := []rune(prefix.key)
-		symPrefix := len(nr) >= len(keyRunes) && string(nr[:len(keyRunes)]) == prefix.key ||
-			(keyRunes[0] == 0x00B5 && (nr[0] == 'u' || nr[0] == 0x03BC))
+		var rest string
+		symPrefix := false
+		if prefix.key[0] == 0x00B5 {
+			switch {
+			case strings.HasPrefix(name, "µ"):
+				rest, symPrefix = name[2:], true
+			case strings.HasPrefix(name, "μ"):
+				rest, symPrefix = name[2:], true
+			case strings.HasPrefix(name, "u"):
+				rest, symPrefix = name[1:], true
+			}
+		} else if strings.HasPrefix(name, prefix.key) {
+			rest, symPrefix = name[len(prefix.key):], true
+		}
 		if symPrefix {
-			rest := string(nr[len(keyRunes):])
 			for _, base := range unitMetricBases {
 				if rest == base.symbol {
 					return unitResolved{prefix.key + base.symbol, base.category, base.factor * prefix.factor, 0}, true
 				}
 			}
 		}
-		labelRunes := []rune(prefix.labelLower)
-		if len(nr) > len(labelRunes) && string(nr[:len(labelRunes)]) == prefix.labelLower {
-			rest := string(nr[len(labelRunes):])
+		if len(name) > len(prefix.labelLower) && strings.HasPrefix(name, prefix.labelLower) {
+			rest = name[len(prefix.labelLower):]
 			for _, base := range unitMetricBases {
 				noun := base.nounLower
 				if rest == noun || (len(noun) > 1 && strings.HasSuffix(noun, "s") && rest == noun[:len(noun)-1]) {
@@ -223,8 +235,8 @@ func unitLookupCombined(name string) (unitResolved, bool) {
 }
 
 func unitFind(text string) (unitResolved, bool) {
-	trimmed := unitTrimRunes([]rune(text))
-	if len(trimmed) == 0 {
+	trimmed := strings.TrimFunc(text, func(r rune) bool { return calcBlank(r) })
+	if trimmed == "" {
 		return unitResolved{}, false
 	}
 	needsNorm, needsLower, prevBlank := false, false, false
@@ -244,9 +256,9 @@ func unitFind(text string) (unitResolved, bool) {
 			}
 		}
 	}
-	normalized := string(trimmed)
+	normalized := trimmed
 	if needsNorm {
-		normalized = unitNormalize(normalized)
+		normalized = unitNormalize(trimmed)
 		if normalized == "" {
 			return unitResolved{}, false
 		}
@@ -584,8 +596,11 @@ func unitsPairConversion(query string) (calcResult, bool) {
 			continue
 		}
 		from, okFrom := unitFind(left)
+		if !okFrom {
+			continue
+		}
 		to, okTo := unitFind(right)
-		if !okFrom || !okTo || from.category != to.category {
+		if !okTo || from.category != to.category {
 			continue
 		}
 		if res, ok := unitConvert(from, to, 1); ok {
