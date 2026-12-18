@@ -390,7 +390,13 @@ func (l *launcher) emojiOpenScreen() {
 		title:       "Emoji",
 		placeholder: "Search emoji…",
 		items:       st.items,
-		onClose:     func() { st.table = nil },
+		keys: func(mods ui.Modifiers, key ui.Key) bool {
+			if mods == ui.Ctrl && key == ui.KeyEnter {
+				return st.copySelected(l)
+			}
+			return false
+		},
+		onClose: func() { st.table = nil },
 	})
 }
 
@@ -444,6 +450,28 @@ func (st *emojiScreenState) items(q string) []result {
 		out[0].section = "Emoji"
 	}
 	return out
+}
+
+func (st *emojiScreenState) copySelected(l *launcher) bool {
+	if l.results == nil || st.table == nil {
+		return false
+	}
+	res, _ := l.selected()
+	idxText, ok := strings.CutPrefix(res.key, "emoji:")
+	if !ok {
+		return false
+	}
+	glyph := emojiGlyphFromID("emoji:" + idxText)
+	if glyph == "" {
+		return false
+	}
+	if st.l.copyText != nil {
+		st.l.copyText(glyph)
+	}
+	if st.l.hide != nil {
+		st.l.hide()
+	}
+	return true
 }
 
 func (st *emojiScreenState) paste(index uint32) {
