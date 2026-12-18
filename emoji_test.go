@@ -136,3 +136,32 @@ func TestEmojiScreenAndPersistence(t *testing.T) {
 		t.Error("emoji screen has no onClose")
 	}
 }
+
+func TestEmojiRowActionMenu(t *testing.T) {
+	table := emojiTestTable(t)
+	l := testLauncher(t)
+	hidden := 0
+	copied := ""
+	l.hide = func() { hidden++ }
+	l.copyText = func(s string) { copied = s }
+	st := &emojiScreenState{l: l, table: table}
+	rows := st.items("grinning")
+	if len(rows) == 0 {
+		t.Fatal("no emoji rows")
+	}
+	acts := rows[0].actions
+	if len(acts) != 2 || acts[0].id != "paste" || acts[0].label != "Paste" ||
+		acts[1].id != "copy" || acts[1].label != "Copy" {
+		t.Fatalf("emoji actions = %v", actionLabels(acts))
+	}
+	glyph := table.at(0).glyph
+	// The row title begins with the glyph; the copy action copies it and hides.
+	wantGlyph := strings.SplitN(strings.TrimLeft(rows[0].title, " "), "  ", 2)[0]
+	if err := acts[1].run(); err != nil {
+		t.Fatal(err)
+	}
+	if copied != wantGlyph || hidden != 1 {
+		t.Errorf("emoji copy = %q hidden=%d, want %q hidden=1", copied, hidden, wantGlyph)
+	}
+	_ = glyph
+}

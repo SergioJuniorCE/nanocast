@@ -426,7 +426,7 @@ func (st *emojiScreenState) items(q string) []result {
 	for _, i := range indices {
 		entry := st.table.at(i)
 		idx := i
-		out = append(out, result{
+		row := result{
 			key:      emojiID(st.table, idx),
 			kind:     kindItem,
 			title:    entry.glyph + "  " + emojiDisplayName(st.table, idx),
@@ -438,7 +438,26 @@ func (st *emojiScreenState) items(q string) []result {
 				st.paste(idx)
 				return nil
 			},
-		})
+		}
+		glyph := entry.glyph
+		row.actions = []action{
+			{id: "paste", label: "Paste", icon: actionOpenIcon, keys: "↵", group: 0, run: func() error {
+				st.l.record(row.key)
+				st.paste(idx)
+				return nil
+			}},
+			{id: "copy", label: "Copy", icon: actionCopyIcon, keys: "Ctrl ↵", group: 1, run: func() error {
+				st.l.record(row.key)
+				if st.l.hide != nil {
+					st.l.hide()
+				}
+				if st.l.copyText != nil {
+					st.l.copyText(glyph)
+				}
+				return nil
+			}},
+		}
+		out = append(out, row)
 	}
 	if len(out) > 0 {
 		out[0].section = "Emoji"
