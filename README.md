@@ -1,5 +1,14 @@
 # NanoCast for Windows
 
+[![CI](https://github.com/SergioJuniorCE/nanocast/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/SergioJuniorCE/nanocast/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/SergioJuniorCE/nanocast?color=brightgreen)](https://github.com/SergioJuniorCE/nanocast/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/SergioJuniorCE/nanocast/total)](https://github.com/SergioJuniorCE/nanocast/releases)
+[![Windows 10 | 11 x64](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078D4?logo=windows11&logoColor=white)](#build-and-test)
+[![Go 1.27](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white)](go.mod)
+[![MyGo + Win32](https://img.shields.io/badge/MyGo%20%2B%20Win32-no%20webview%20%7C%20no%20cgo-2b2b2b)](https://github.com/egoist/mygo)
+[![Idle memory](https://img.shields.io/badge/idle-~4%20MB%20private-3fb950)](#memory)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
+
 A native launcher for Windows 10/11, written in Go with the
 [MyGo](https://github.com/egoist/mygo) native UI framework (no webview, no
 cgo). It is an independent, unofficial Windows port of
