@@ -55,9 +55,8 @@ func aiRefreshRuntime(configDir string) {
 	settingsPath := filepath.Join(configDir, "settings.ini")
 	keysPath := filepath.Join(configDir, "ai-keys.bin")
 	chatsDir := filepath.Join(configDir, "chats")
-	text := ncReadText(settingsPath)
 	var cfg aiConfig
-	aiParseSettings(ncIniSectionLines(text, "AI"), &cfg)
+	aiParseSettings(strings.Split(settingSectionText("AI"), "\n"), &cfg)
 	aiConfigure(cfg)
 	aiLoadStoredKey(keysPath)
 	aiRT.mu.Lock()

@@ -3,7 +3,6 @@
 package main
 
 import (
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -20,18 +19,25 @@ func init() {
 	})
 }
 
+func quickActionSettingEnabled() bool {
+	return quickActionEnabled(settingString("QuickActions", "enabled", ""))
+}
+
 func quickActionStart(l *launcher) {
-	text := ncReadText(filepath.Join(l.configDir, "settings.ini"))
-	if quickActionEnabled(ncIniValue(text, "QuickActions", "enabled")) {
+	if quickActionSettingEnabled() {
 		qaStartForegroundTracker()
 	}
 }
 
 func quickActionCommands(l *launcher) []command {
 	aiEnsureRuntime(l)
-	text := ncReadText(filepath.Join(l.configDir, "settings.ini"))
-	if !quickActionEnabled(ncIniValue(text, "QuickActions", "enabled")) {
+	if !quickActionSettingEnabled() {
 		return nil
+	}
+	if l.panel != nil || l.commands == nil {
+		// Commands are rebuilt after a settings reload; a running launcher
+		// also starts the foreground tracker at startup.
+		qaStartForegroundTracker()
 	}
 	cmds := make([]command, 0, len(quickActions))
 	for _, action := range quickActions {

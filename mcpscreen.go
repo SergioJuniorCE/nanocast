@@ -4,7 +4,6 @@ package main
 
 import (
 	"fmt"
-	"path/filepath"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
@@ -20,8 +19,7 @@ func init() {
 }
 
 func mcpFeatureCommands(l *launcher) []command {
-	text := ncReadText(filepath.Join(l.configDir, "settings.ini"))
-	if !mcpEnabledFromSection(ncIniSectionLines(text, "MCP")) {
+	if !mcpEnabledSetting() {
 		return nil
 	}
 	return []command{{
