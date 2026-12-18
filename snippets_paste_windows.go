@@ -515,9 +515,10 @@ func snippetForegroundBlocked() (foreground, focus uintptr, threadID uint32, blo
 // ---- UI Automation IsPassword ----
 
 var (
-	guidCLSIDCUIAutomation = windows.GUID{Data1: 0xff48dba4, Data2: 0x60ef, Data3: 0x4201, Data4: [8]byte{0xaa, 0x87, 0x54, 0x10, 0x3e, 0xef, 0x59, 0x4e}}
-	guidIIDIUIAutomation   = windows.GUID{Data1: 0x30cbe57d, Data2: 0xd9d0, Data3: 0x452a, Data4: [8]byte{0xab, 0x13, 0x7a, 0xc5, 0xac, 0x48, 0x25, 0xee}}
-	guidIIDIUIAutomation2  = windows.GUID{Data1: 0x34723aff, Data2: 0x0c9d, Data3: 0x49d0, Data4: [8]byte{0x98, 0x96, 0x7a, 0xb5, 0x2d, 0xf8, 0xcd, 0x8a}}
+	guidCLSIDCUIAutomation  = windows.GUID{Data1: 0xff48dba4, Data2: 0x60ef, Data3: 0x4201, Data4: [8]byte{0xaa, 0x87, 0x54, 0x10, 0x3e, 0xef, 0x59, 0x4e}}
+	guidCLSIDCUIAutomation8 = windows.GUID{Data1: 0xe22ad333, Data2: 0xb25f, Data3: 0x460c, Data4: [8]byte{0x83, 0xd0, 0x05, 0x81, 0x10, 0x73, 0x95, 0xc9}}
+	guidIIDIUIAutomation    = windows.GUID{Data1: 0x30cbe57d, Data2: 0xd9d0, Data3: 0x452a, Data4: [8]byte{0xab, 0x13, 0x7a, 0xc5, 0xac, 0x48, 0x25, 0xee}}
+	guidIIDIUIAutomation2   = windows.GUID{Data1: 0x34723aff, Data2: 0x0c9d, Data3: 0x49d0, Data4: [8]byte{0x98, 0x96, 0x7a, 0xb5, 0x2d, 0xf8, 0xcd, 0x8a}}
 )
 
 func snippetCOMVTable(obj unsafe.Pointer, index int) uintptr {
@@ -542,16 +543,28 @@ func snippetCOMFailed(hr uintptr) bool { return int32(uint32(hr)) < 0 }
 // snippetUIAPassword asks UI Automation whether the focused element is a
 // password field. Created per check and released, so UIA is never held while
 // snippets are off.
-func snippetUIAPassword() bool {
+func snippetCreateUIAutomation() unsafe.Pointer {
 	var uia unsafe.Pointer
-	r, _, _ := snippetProcCoCreateInstance.Call(
-		uintptr(unsafe.Pointer(&guidCLSIDCUIAutomation)),
-		0,
-		1, // CLSCTX_INPROC_SERVER
-		uintptr(unsafe.Pointer(&guidIIDIUIAutomation)),
-		uintptr(unsafe.Pointer(&uia)),
-	)
-	if snippetCOMFailed(r) || uia == nil {
+	for _, clsid := range []*windows.GUID{&guidCLSIDCUIAutomation8, &guidCLSIDCUIAutomation} {
+		r, _, _ := snippetProcCoCreateInstance.Call(
+			uintptr(unsafe.Pointer(clsid)),
+			0,
+			1, // CLSCTX_INPROC_SERVER
+			uintptr(unsafe.Pointer(&guidIIDIUIAutomation)),
+			uintptr(unsafe.Pointer(&uia)),
+		)
+		if !snippetCOMFailed(r) && uia != nil {
+			return uia
+		}
+	}
+	return nil
+}
+
+func snippetUIAPassword() bool {
+	// CUIAutomation8 supports IUIAutomation2 (the connection/transaction
+	// timeouts); the legacy CUIAutomation class is the fallback.
+	uia := snippetCreateUIAutomation()
+	if uia == nil {
 		return false
 	}
 	snippetUIATouched.Store(true)

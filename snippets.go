@@ -1285,6 +1285,8 @@ func snippetContextForLauncher(l *launcher) snippetContext {
 		Now:      snippetClock(),
 		MakeUUID: snippetMakeUUID,
 	}
+	// shortcut: only the current clipboard text is available until clipboard
+	// history is wired in; {clipboard offset=N>0} expands empty for now.
 	if clip := snippetReadClipboard(); clip != "" {
 		ctx.ClipboardHistory = append(ctx.ClipboardHistory, clip)
 	}
