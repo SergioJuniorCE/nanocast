@@ -470,7 +470,7 @@ func TestDictionaryReader(t *testing.T) {
 func TestDictionaryResourceAndScreen(t *testing.T) {
 	path := dictionaryResourcePath()
 	if path == "" {
-		t.Fatal("resources/dictionary.bin missing")
+		t.Skip("resources/dictionary.bin missing; run go generate ./...")
 	}
 	var m mappedDictionary
 	if !m.open(path) {
