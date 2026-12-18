@@ -33,7 +33,9 @@ func registerFeature(f feature) { features = append(features, f) }
 type screen struct {
 	title       string // shown beside the search field as a breadcrumb
 	placeholder string
-	items       func(q string) []result
+	// password masks the search field, for passphrase prompts.
+	password bool
+	items    func(q string) []result
 	// tick, when set, re-runs items on change: bump it when data arrives
 	// from a goroutine (through l.panel.Update).
 	tick *ui.Signal[int]
