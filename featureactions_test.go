@@ -115,3 +115,49 @@ func calendarTestEventForActions(now float64) calendarEvent {
 	event.Link = &calendarLink{Provider: calendarProviderZoom, URL: "https://zoom.us/j/123"}
 	return event
 }
+
+func TestRoomActionsAndDelete(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "rooms.ini"), []byte(
+		"[Design]\r\nlayout=auto\r\n1.app=figma.exe\r\n1.appName=Figma\r\n1.frame=0,0,1,1\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	l := newLauncherWith(dir)
+	l.hide = func() {}
+	st := windowStateFor(l)
+	st.rooms = roomLoadRooms(st.roomsPath)
+	rows := roomsScreenItems(l, st, "")
+	if len(rows) != 1 || !slices.Equal(actionIDs(rows[0].actions),
+		[]string{"enter-room", "next-layout", "remember-arrangement", "choose-windows", "delete-room"}) {
+		t.Fatalf("room actions = %+v", rows)
+	}
+	// The dynamic room command gets the same actions in its Ctrl+K menu.
+	l.query.Set("design")
+	rs := l.filterResults()
+	var roomRow *result
+	for i := range rs {
+		if rs[i].key == "room:Design" {
+			roomRow = &rs[i]
+			break
+		}
+	}
+	if roomRow == nil {
+		t.Fatalf("room query rows = %+v", titleList(rs))
+	}
+	if acts := l.actionsFor(*roomRow); !slices.Equal(actionIDs(acts),
+		[]string{"enter-room", "next-layout", "remember-arrangement", "choose-windows", "delete-room"}) {
+		t.Errorf("root room actions = %v", actionIDs(acts))
+	}
+	savedConfirm := roomDeleteConfirm
+	roomDeleteConfirm = func(string) bool { return true }
+	defer func() { roomDeleteConfirm = savedConfirm }()
+	if err := rows[0].actions[4].run(); err != nil {
+		t.Fatal(err)
+	}
+	if len(roomLoadRooms(st.roomsPath)) != 0 {
+		t.Error("room was not deleted from rooms.ini")
+	}
+	if l.commandByID("room:Design") != nil {
+		t.Error("deleted room command remained registered")
+	}
+}
