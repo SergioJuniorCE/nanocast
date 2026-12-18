@@ -894,6 +894,7 @@ func (l *launcher) releaseIdleCaches() {
 // show shows the panel on the display with the pointer, a third of the way
 // down, with an empty query.
 func (l *launcher) show() {
+	snippetRememberPreviousApp()
 	l.ensurePanel()
 	rememberPreviousForeground(l.panel.NativeHandle())
 	if l.hideTimer != nil {
