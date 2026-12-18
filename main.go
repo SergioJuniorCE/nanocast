@@ -55,6 +55,7 @@ type result struct {
 
 	// Feature rows (kindItem).
 	icon     *ui.SVG
+	image    *ui.Bitmap   // raster icon (clipboard image thumbnails)
 	action   string       // footer verb, "Open" when empty
 	run      func() error // what Enter does
 	keepOpen bool         // run without hiding the panel (push a screen…)
@@ -65,7 +66,7 @@ func resultsEqual(a, b []result) bool {
 	return slices.EqualFunc(a, b, func(x, y result) bool {
 		return x.key == y.key && x.section == y.section && x.kind == y.kind &&
 			x.title == y.title && x.right == y.right && x.calcVal == y.calcVal &&
-			x.app == y.app && x.icon == y.icon && x.action == y.action
+			x.app == y.app && x.icon == y.icon && x.image == y.image && x.action == y.action
 	})
 }
 
@@ -838,6 +839,7 @@ func (l *launcher) releaseIdleCaches() {
 // down, with an empty query.
 func (l *launcher) show() {
 	l.ensurePanel()
+	rememberPreviousForeground(l.panel.NativeHandle())
 	if l.hideTimer != nil {
 		l.hideTimer.Stop()
 	}

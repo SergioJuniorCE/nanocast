@@ -37,8 +37,19 @@ type screen struct {
 	// tick, when set, re-runs items on change: bump it when data arrives
 	// from a goroutine (through l.panel.Update).
 	tick *ui.Signal[int]
+	// keys handles extra shortcuts while this screen is on top (Ctrl+Enter,
+	// Ctrl+1–0…). It returns true when it took the key.
+	keys func(mods ui.Modifiers, key ui.Key) bool
 	// onClose runs when the screen is popped or the panel hides.
 	onClose func()
+}
+
+// screenKey offers a shortcut to the top screen's keys handler.
+func (l *launcher) screenKey(mods ui.Modifiers, key ui.Key) bool {
+	if sc := l.topScreen(); sc != nil && sc.keys != nil {
+		return sc.keys(mods, key)
+	}
+	return false
 }
 
 // push shows sc over the current view with an empty query.
