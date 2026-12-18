@@ -149,7 +149,7 @@ func openRoomsScreen(l *launcher) {
 		placeholder: "Search rooms…",
 		tick:        tick,
 		items: func(q string) []result {
-			return roomsScreenItems(l, st, q)
+			return roomsScreenItemsWithRefresh(l, st, q, refresh)
 		},
 		keys: func(mods ui.Modifiers, key ui.Key) bool {
 			if key != ui.KeyTab {
@@ -170,6 +170,10 @@ func openRoomsScreen(l *launcher) {
 }
 
 func roomsScreenItems(l *launcher, st *windowState, q string) []result {
+	return roomsScreenItemsWithRefresh(l, st, q, nil)
+}
+
+func roomsScreenItemsWithRefresh(l *launcher, st *windowState, q string, refresh func()) []result {
 	trimmed := layTrim(q)
 	found := roomSearch(st.rooms, trimmed)
 	out := make([]result, 0, len(found)+1)
@@ -185,7 +189,8 @@ func roomsScreenItems(l *launcher, st *windowState, q string) []result {
 			right = "Current \u00B7 "
 		}
 		right += roomSummary(roomVal) + " \u00B7 " + roomKindTitle(roomVal.layoutOn(device))
-		out = append(out, result{
+		name := roomVal.Name
+		row := result{
 			key:    roomID(roomVal.Name),
 			kind:   kindItem,
 			title:  roomVal.Name,
@@ -196,7 +201,42 @@ func roomsScreenItems(l *launcher, st *windowState, q string) []result {
 				enterRoomAt(l, st, index)
 				return nil
 			},
-		})
+		}
+		row.actions = []action{
+			{id: "enter-room", label: "Enter room", icon: actionOpenIcon, group: 0, run: func() error {
+				if l.hide != nil {
+					l.hide()
+				}
+				enterRoomAt(l, st, index)
+				return nil
+			}},
+			{id: "next-layout", label: "Next layout", icon: actionResetIcon, group: 2, run: func() error {
+				cycleRoomLayout(l, st, index, false)
+				if refresh != nil {
+					refresh()
+				}
+				return nil
+			}},
+			{id: "remember-arrangement", label: "Remember arrangement", icon: actionStarIcon, group: 2, run: func() error {
+				rememberRoomArrangement(l, st, index)
+				if refresh != nil {
+					refresh()
+				}
+				return nil
+			}},
+			{id: "choose-windows", label: "Choose windows", icon: actionFolderIcon, group: 2, run: func() error {
+				openRoomPicker(l, st, name, name)
+				return nil
+			}},
+			{id: "delete-room", label: "Delete room", icon: actionTrashIcon, group: 3, run: func() error {
+				deleteRoomAt(l, st, index)
+				if refresh != nil {
+					refresh()
+				}
+				return nil
+			}},
+		}
+		out = append(out, row)
 	}
 	if trimmed != "" {
 		if existing := roomFindByName(st.rooms, trimmed); existing >= 0 {
@@ -601,6 +641,102 @@ func saveRoomPicker(l *launcher, st *windowState) {
 	if index >= 0 {
 		enterRoomAt(l, st, index)
 	}
+}
+
+var roomConfirmDelete = func(name string) bool {
+	return messageBoxYesNo("NanoCast", "Delete \""+name+"\"?\n\nIts windows stay open. Its shortcut goes with it.")
+}
+
+func deleteRoomAt(l *launcher, st *windowState, index int) {
+	if index < 0 || index >= len(st.rooms) {
+		return
+	}
+	name := st.rooms[index].Name
+	if !roomConfirmDelete(name) {
+		return
+	}
+	if strings.EqualFold(st.currentRoom, name) {
+		st.currentRoom = ""
+	}
+	st.rooms = append(st.rooms[:index], st.rooms[index+1:]...)
+	if !roomSaveRooms(st.rooms, st.roomsPath) {
+		log.Print("Could not write rooms.ini.")
+	}
+}
+
+func rememberRoomArrangement(l *launcher, st *windowState, index int) {
+	if index < 0 || index >= len(st.rooms) {
+		return
+	}
+	roomVal := st.rooms[index]
+	live := roomSnapshotWindows()
+	assignment := roomMatchWindows(roomVal.Windows, live, roomClaimedHwnds(st.rooms, roomVal.Name))
+	var arranged []roomLiveWindow
+	var kept []roomWindow
+	for i := range roomVal.Windows {
+		found := assignment[i]
+		if found >= 0 && found < len(live) && !live[found].Minimized {
+			arranged = append(arranged, live[found])
+		} else {
+			kept = append(kept, roomVal.Windows[i])
+		}
+	}
+	if len(arranged) == 0 {
+		log.Printf("None of %s's windows are open", roomVal.Name)
+		return
+	}
+	displays := roomConnectedDisplays()
+	counts := map[string]int{}
+	for _, window := range arranged {
+		if d := roomDisplayForRect(window.Frame, displays); d >= 0 {
+			counts[displays[d].Device]++
+		}
+	}
+	devices := make([]string, 0, len(counts))
+	for device := range counts {
+		devices = append(devices, device)
+	}
+	sort.Strings(devices)
+	var host roomDisplay
+	haveHost := false
+	bestCount := -1
+	for _, device := range devices {
+		count := counts[device]
+		if count <= bestCount {
+			continue
+		}
+		for _, display := range displays {
+			if display.Device == device {
+				host = display
+				haveHost = true
+				bestCount = count
+			}
+		}
+	}
+	if !haveHost {
+		if d, ok := roomTargetDisplay(); ok {
+			host = d
+			haveHost = true
+		}
+	}
+	if !haveHost {
+		return
+	}
+	minimums := make([]roomSize, 0, len(arranged))
+	for _, window := range arranged {
+		minimums = append(minimums, st.minimums.sizeFor(roomWindowKey(window.App, window.AppID, window.AppName)))
+	}
+	updated, learned := roomLearnRoom(roomVal, arranged, kept, host, len(counts) > 1, float64(st.windowGap), minimums, false)
+	if validation := roomValidateRoom(st.rooms, &updated, roomVal.Name); validation != roomValidationOk {
+		log.Print(roomValidationMessage(validation))
+		return
+	}
+	st.rooms[index] = updated
+	if !roomSaveRooms(st.rooms, st.roomsPath) {
+		log.Print("Could not write rooms.ini.")
+		return
+	}
+	log.Printf("%s \u2014 remembered as %s", roomVal.Name, roomKindTitle(learned.Kind))
 }
 
 func enterRoomAt(l *launcher, st *windowState, index int) {

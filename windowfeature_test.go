@@ -73,3 +73,43 @@ func TestWindowRowActionMenu(t *testing.T) {
 		t.Errorf("minimize window err=%v hidden=%d", err, hidden)
 	}
 }
+
+func TestRoomRowActionMenu(t *testing.T) {
+	savedConfirm := roomConfirmDelete
+	t.Cleanup(func() { roomConfirmDelete = savedConfirm })
+	l := testLauncher(t)
+	st := windowStateFor(l)
+	st.rooms = []room{{Name: "Design", Windows: []roomWindow{roomWin("figma", "Flows", 0)}}}
+	rows := roomsScreenItems(l, st, "")
+	if len(rows) != 1 {
+		t.Fatalf("room rows = %+v", rows)
+	}
+	acts := rows[0].actions
+	want := []string{"Enter room", "Next layout", "Remember arrangement", "Choose windows", "Delete room"}
+	if len(acts) != len(want) {
+		t.Fatalf("room actions = %v", actionLabels(acts))
+	}
+	for i, label := range want {
+		if acts[i].label != label {
+			t.Errorf("room action %d = %q, want %q", i, acts[i].label, label)
+		}
+	}
+	if acts[0].group != 0 || acts[1].group != 2 || acts[2].group != 2 || acts[3].group != 2 || acts[4].group != 3 {
+		t.Errorf("room action groups = %d %d %d %d %d", acts[0].group, acts[1].group, acts[2].group, acts[3].group, acts[4].group)
+	}
+	asked := ""
+	roomConfirmDelete = func(name string) bool { asked = name; return false }
+	if err := acts[4].run(); err != nil {
+		t.Fatal(err)
+	}
+	if asked != "Design" || len(st.rooms) != 1 {
+		t.Errorf("cancelled delete: asked=%q rooms=%+v", asked, st.rooms)
+	}
+	roomConfirmDelete = func(name string) bool { asked = name; return true }
+	if err := acts[4].run(); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.rooms) != 0 {
+		t.Errorf("delete left rooms = %+v", st.rooms)
+	}
+}
