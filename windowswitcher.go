@@ -57,6 +57,18 @@ func windowSwitcherOpen(l *launcher) {
 						l.hide()
 						return nil
 					},
+					actions: []action{
+						{id: "close-window", label: "Close window", icon: actionTrashIcon, group: 3, run: func() error {
+							windowCloseHandle(l, hwnd)
+							l.hide()
+							return nil
+						}},
+						{id: "minimize-window", label: "Minimize", icon: actionOpenIcon, group: 2, run: func() error {
+							windowMinimizeHandle(l, hwnd)
+							l.hide()
+							return nil
+						}},
+					},
 				})
 			}
 			return out

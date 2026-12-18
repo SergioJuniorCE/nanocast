@@ -186,6 +186,9 @@ func (l *launcher) actionsFor(res result) []action {
 		}
 		return append(acts, res.actions...)
 	case kindCommand:
+		if len(res.actions) > 0 {
+			return res.actions
+		}
 		acts = []action{{id: "open", label: "Open", icon: actionOpenIcon, keys: "↵", group: 0, run: func() error {
 			l.openResult(res)
 			return nil

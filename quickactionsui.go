@@ -3,7 +3,6 @@
 package main
 
 import (
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -19,10 +18,35 @@ func init() {
 	})
 }
 
+func quickActionSettingEnabled() bool {
+	return quickActionEnabled(settingString("QuickActions", "enabled", ""))
+}
+
+func applyQuickActionSettings(l *launcher) {
+	if quickActionSettingEnabled() {
+		return
+	}
+	// C++ cancelQuickAction(): restore a borrowed clipboard, drop any late
+	// reply and close a result panel still open.
+	if qaRun.lease.Active {
+		endQuickBorrow(qaClipboard(), &qaRun.lease)
+	}
+	if qaRun.stream != nil {
+		qaRun.stream.cancel()
+		qaRun.stream = nil
+	}
+	if qaRun.busy || qaRun.action != nil || qaRun.result != "" || qaPanel.visible() {
+		qaRun.busy = false
+		qaRun.action = nil
+		qaRun.result = ""
+		qaRun.generation++
+		qaPanel.close()
+	}
+}
+
 func quickActionCommands(l *launcher) []command {
 	aiEnsureRuntime(l)
-	text := ncReadText(filepath.Join(l.configDir, "settings.ini"))
-	if !quickActionEnabled(ncIniValue(text, "QuickActions", "enabled")) {
+	if !quickActionSettingEnabled() {
 		return nil
 	}
 	cmds := make([]command, 0, len(quickActions))

@@ -10,7 +10,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -19,13 +18,6 @@ import (
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 )
-
-func requireWindowsDPAPI(t *testing.T) {
-	t.Helper()
-	if runtime.GOOS != "windows" {
-		t.Skip("DPAPI clipboard persistence is Windows-only")
-	}
-}
 
 func TestClipboardHistoryBasic(t *testing.T) {
 	var h clipHistory
@@ -850,5 +842,52 @@ func TestClipboardScreenAndKeys(t *testing.T) {
 	}
 	if hidden != 2 {
 		t.Errorf("delete hid the panel %d times", hidden)
+	}
+}
+
+func TestClipboardSettingsReloadUpdatesWatcherAndHotkey(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "settings.ini"),
+		[]byte("[General]\nclipboardHistory=off\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	l := newLauncherWith(dir)
+	c := clipStateFor(l)
+	t.Cleanup(func() {
+		if c.watchOff != nil {
+			c.watchOff()
+			c.watchOff = nil
+		}
+		for _, hk := range []string{"Ctrl+Alt+F19", "Ctrl+Alt+F18"} {
+			mygo.GlobalShortcut.Unregister(hk)
+		}
+	})
+	startClipboardFeature(l)
+	if c.watchOff != nil || c.hotkey != "" {
+		t.Fatalf("disabled start registered watcher=%v hotkey=%q", c.watchOff != nil, c.hotkey)
+	}
+	if err := setSetting("General", "clipboardHistory", "on"); err != nil {
+		t.Fatal(err)
+	}
+	if err := setSetting("General", "clipboardHotkey", "Ctrl+Alt+F19"); err != nil {
+		t.Fatal(err)
+	}
+	l.applyReloadedSettings()
+	if c.watchOff == nil || c.hotkey != "Ctrl+Alt+F19" {
+		t.Fatalf("reload on: watcher=%v hotkey=%q", c.watchOff != nil, c.hotkey)
+	}
+	if err := setSetting("General", "clipboardHotkey", "Ctrl+Alt+F18"); err != nil {
+		t.Fatal(err)
+	}
+	l.applyReloadedSettings()
+	if c.hotkey != "Ctrl+Alt+F18" {
+		t.Errorf("hotkey after change = %q", c.hotkey)
+	}
+	if err := setSetting("General", "clipboardHistory", "off"); err != nil {
+		t.Fatal(err)
+	}
+	l.applyReloadedSettings()
+	if c.watchOff != nil || c.hotkey != "" {
+		t.Errorf("reload off: watcher=%v hotkey=%q", c.watchOff != nil, c.hotkey)
 	}
 }

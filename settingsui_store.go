@@ -21,7 +21,15 @@ var (
 	// settingsUISettingsChangedHook applies saved settings (the settings.go reload hook).
 	settingsUISettingsChangedHook = func() {}
 	// settingsUIHotkeyFreeHook reports whether a hotkey can be registered (or is already ours).
-	settingsUIHotkeyFreeHook = func(text string) bool { return true }
+	settingsUIHotkeyFreeHook = settingsUIDefaultHotkeyFree
+	// settingsUIProbeHotkey checks whether another app already holds an accelerator.
+	settingsUIProbeHotkey = func(acc string) bool {
+		if err := mygo.GlobalShortcut.Register(acc, func() {}); err != nil {
+			return false
+		}
+		mygo.GlobalShortcut.Unregister(acc)
+		return true
+	}
 	// settingsUIStartAtLoginHook and settingsUISetStartAtLoginHook read and write the login item.
 	settingsUIStartAtLoginHook    = func() bool { return mygo.App.OpenAtLogin() }
 	settingsUISetStartAtLoginHook = func(on bool) error { return mygo.App.SetOpenAtLogin(on) }
@@ -46,6 +54,27 @@ var (
 // settingsUINewStore returns the settings.ini store the window edits.
 // Tests swap in newSUIMemStore.
 var settingsUINewStore = func(l *launcher) settingsUIStore { return &suiIniStore{} }
+
+// settingsUIDefaultHotkeyFree mirrors C++ settingsHotkeyFree: the launcher's
+// own shortcuts are free, malformed keys are not, and everything else is
+// probed against the OS so a hotkey another app owns is refused.
+func settingsUIDefaultHotkeyFree(text string) bool {
+	if winOnly(text) {
+		return true
+	}
+	key, ok := parseHotkey(text)
+	if !ok {
+		return false
+	}
+	acc := formatHotkey(key.Mods, key.VK)
+	if acc == "" {
+		return false
+	}
+	if mygo.GlobalShortcut.IsRegistered(acc) {
+		return true
+	}
+	return settingsUIProbeHotkey(acc)
+}
 
 func settingsUIDefaultChooseFolder() (string, bool) {
 	paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{

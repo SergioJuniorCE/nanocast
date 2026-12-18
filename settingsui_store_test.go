@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -350,4 +351,42 @@ func installSUITestHooks(t *testing.T) {
 		settingsUIOpenQuicklinkHook = savedOpenQuicklink
 		settingsUIClipboardTextHook = savedClipboard
 	})
+}
+
+func TestDefaultHotkeyFreeHook(t *testing.T) {
+	saved := settingsUIProbeHotkey
+	t.Cleanup(func() { settingsUIProbeHotkey = saved })
+	var probed []string
+	settingsUIProbeHotkey = func(acc string) bool {
+		probed = append(probed, acc)
+		return acc == "Ctrl+Alt+F22"
+	}
+	if !settingsUIDefaultHotkeyFree("Win") {
+		t.Error("Win tap was not allowed")
+	}
+	if settingsUIDefaultHotkeyFree("Hyper+Space") {
+		t.Error("unreadable hotkey was accepted")
+	}
+	if settingsUIDefaultHotkeyFree("Ctrl+Alt+F21") {
+		t.Error("taken hotkey was accepted")
+	}
+	if !settingsUIDefaultHotkeyFree("ctrl+alt+f22") {
+		t.Error("free hotkey was rejected")
+	}
+	if len(probed) != 2 || probed[0] != "Ctrl+Alt+F21" || probed[1] != "Ctrl+Alt+F22" {
+		t.Errorf("probed = %v", probed)
+	}
+
+	const own = "Ctrl+Alt+F23"
+	if err := mygo.GlobalShortcut.Register(own, func() {}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { mygo.GlobalShortcut.Unregister(own) })
+	probed = nil
+	if !settingsUIDefaultHotkeyFree(own) {
+		t.Error("app's own shortcut was rejected")
+	}
+	if len(probed) != 0 {
+		t.Errorf("own shortcut was probed again: %v", probed)
+	}
 }

@@ -4,7 +4,6 @@ package main
 
 import (
 	"fmt"
-	"path/filepath"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
@@ -20,8 +19,7 @@ func init() {
 }
 
 func mcpFeatureCommands(l *launcher) []command {
-	text := ncReadText(filepath.Join(l.configDir, "settings.ini"))
-	if !mcpEnabledFromSection(ncIniSectionLines(text, "MCP")) {
+	if !mcpEnabledSetting() {
 		return nil
 	}
 	return []command{{
@@ -114,9 +112,21 @@ func (st *mcpScreenState) items(q string) []result {
 			if right == "" {
 				right = "Tool"
 			}
+			toolName := tool.Name
 			out = append(out, result{
-				key: fmt.Sprintf("mcp:tool:%d", i), kind: kindItem, title: tool.Name,
+				key: fmt.Sprintf("mcp:tool:%d", i), kind: kindItem, title: toolName,
 				right: right, icon: mcpIcon, keepOpen: true,
+				actions: []action{
+					{id: "copy-tool-name", label: "Copy tool name", icon: actionCopyIcon, group: 1, run: func() error {
+						if st.l.copyText != nil {
+							st.l.copyText(toolName)
+						}
+						if st.l.hide != nil {
+							st.l.hide()
+						}
+						return nil
+					}},
+				},
 			})
 		}
 		if len(out) == 0 {

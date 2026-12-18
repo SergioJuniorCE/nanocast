@@ -12,7 +12,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"unicode/utf16"
 )
 
 // settingsTemplate is the first-run settings.ini, byte-for-byte the C++
@@ -192,18 +191,10 @@ func ensureSettingsTemplate(path string) error {
 	return cerr
 }
 
+// decodeSettingsText matches C++ backup::decodeText: UTF-16LE with BOM,
+// UTF-8 with or without BOM, and an ANSI fallback for legacy files.
 func decodeSettingsText(data []byte) string {
-	if len(data) >= 2 && data[0] == 0xFF && data[1] == 0xFE {
-		units := make([]uint16, 0, (len(data)-2)/2)
-		for i := 2; i+1 < len(data); i += 2 {
-			units = append(units, uint16(data[i])|uint16(data[i+1])<<8)
-		}
-		return string(utf16.Decode(units))
-	}
-	if len(data) >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
-		data = data[3:]
-	}
-	return string(data)
+	return bkDecodeText(data)
 }
 
 func readSettingsFile(path string) (string, bool, error) {

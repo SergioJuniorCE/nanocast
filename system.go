@@ -79,6 +79,12 @@ func systemShouldConfirm(a systemAction, confirmSetting string) bool {
 	return a.confirms && confirmEnabled(confirmSetting)
 }
 
+// systemConfirmSetting reads [General] confirmSystemCommands from the
+// settings.go cache, matching the C++ launcher's applySettings().
+func systemConfirmSetting() string {
+	return settingString("General", "confirmSystemCommands", "")
+}
+
 func systemCommands(l *launcher) []command {
 	var out []command
 	for _, action := range systemActionList {
@@ -90,8 +96,7 @@ func systemCommands(l *launcher) []command {
 			id:    a.id,
 			title: a.name,
 			run: func() error {
-				setting, _ := localIniGet(l, "General", "confirmSystemCommands")
-				if systemShouldConfirm(a, setting) && !confirmSystem(a.confirmTitle, a.confirmMessage) {
+				if systemShouldConfirm(a, systemConfirmSetting()) && !confirmSystem(a.confirmTitle, a.confirmMessage) {
 					return nil
 				}
 				a.run()

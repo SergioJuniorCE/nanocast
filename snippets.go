@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -1177,11 +1178,21 @@ func snippetSettingEnabled(v string) bool {
 		strings.EqualFold(strings.TrimSpace(v), "true")
 }
 
+func snippetKeywordExpansionEnabled() bool {
+	return snippetSettingEnabled(settingString("General", "snippetKeywords", ""))
+}
+
+func applySnippetKeywordSettings(l *launcher) {
+	if snippetKeywordExpansionEnabled() {
+		snippetHooksEnable(l)
+	} else {
+		snippetHooksDisable()
+	}
+}
+
 func snippetsStart(l *launcher) {
 	snippetEnsureIni(filepath.Join(l.configDir, "snippets.ini"))
-	if snippetSettingEnabled(snippetSetting(l.configDir, "General", "snippetKeywords")) {
-		snippetHooksEnable(l)
-	}
+	applySnippetKeywordSettings(l)
 }
 
 type snippetScreenState struct {
@@ -1196,7 +1207,13 @@ func (l *launcher) snippetsOpenScreen() {
 		title:       "Snippets",
 		placeholder: "Search snippets…",
 		items:       st.items,
-		onClose:     func() { st.snippets = nil },
+		keys: func(mods ui.Modifiers, key ui.Key) bool {
+			if mods == ui.Ctrl && key == ui.KeyEnter {
+				return st.copySelected(l)
+			}
+			return false
+		},
+		onClose: func() { st.snippets = nil },
 	})
 }
 
@@ -1230,12 +1247,50 @@ func snippetContextForLauncher(l *launcher) snippetContext {
 		Now:      snippetClock(),
 		MakeUUID: snippetMakeUUID,
 	}
-	// shortcut: only the current clipboard text is available until clipboard
-	// history is wired in; {clipboard offset=N>0} expands empty for now.
 	if clip := snippetReadClipboard(); clip != "" {
 		ctx.ClipboardHistory = append(ctx.ClipboardHistory, clip)
 	}
+	if l != nil {
+		c := clipStateFor(l)
+		c.ensureLoaded()
+		for i := range c.store.entries {
+			e := &c.store.entries[i]
+			if e.kind != clipKindText {
+				continue
+			}
+			text, ok := c.store.loadText(e)
+			if !ok {
+				continue
+			}
+			if n := len(ctx.ClipboardHistory); n == 0 || ctx.ClipboardHistory[n-1] != text {
+				ctx.ClipboardHistory = append(ctx.ClipboardHistory, text)
+			}
+		}
+	}
 	return ctx
+}
+
+func (st *snippetScreenState) copySelected(l *launcher) bool {
+	if l.results == nil {
+		return false
+	}
+	res, _ := l.selected()
+	idxText, ok := strings.CutPrefix(res.key, "snippet:")
+	if !ok {
+		return false
+	}
+	idx, err := strconv.Atoi(idxText)
+	if err != nil || idx < 0 || idx >= len(st.snippets) {
+		return false
+	}
+	expanded := snippetExpand(st.snippets[idx], snippetContextForLauncher(st.l))
+	if st.l.copyText != nil {
+		st.l.copyText(expanded.Text)
+	}
+	if st.l.hide != nil {
+		st.l.hide()
+	}
+	return true
 }
 
 func (st *snippetScreenState) activate(index int) {

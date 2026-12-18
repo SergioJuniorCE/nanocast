@@ -229,7 +229,8 @@ JPY 150
 	if len(rs) == 0 || rs[0].kind != kindCalc || rs[0].section != "Calculator" {
 		t.Fatalf("currency results = %+v", rs)
 	}
-	if rs[0].calcVal != "80.00 EUR" || !strings.Contains(rs[0].title, "80.00 EUR") {
+	if rs[0].calcVal != "80.00 EUR" || !strings.Contains(rs[0].title, "80.00 EUR") ||
+		rs[0].calcUnit != "Euro" || rs[0].calcNote != "ECB rates 2026-01-15" {
 		t.Errorf("currency row = %+v", rs[0])
 	}
 

@@ -23,15 +23,17 @@ func TestMCPScreenToolsToggleWritesSettings(t *testing.T) {
 	if !chatServerToolsEnabledFile(path, "fake") {
 		t.Error("tools.fake should be on after write")
 	}
-	text := ncReadText(path)
+	textBytes, _ := os.ReadFile(path)
+	text := string(textBytes)
 	for _, want := range []string{"; comment", "[MCP]", "enabled=1", "tools.other=1", "tools.fake=1", "[General]", "hotkey=Alt+Space"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("settings lost %q after toggle:\n%s", want, text)
 		}
 	}
 	setChatServerToolsEnabledFile(path, "fake", false)
-	if chatServerToolsEnabledFile(path, "fake") || !strings.Contains(ncReadText(path), "tools.fake=0") {
-		t.Errorf("toggle off failed:\n%s", ncReadText(path))
+	if chatServerToolsEnabledFile(path, "fake") || !func() bool { b, _ := os.ReadFile(path); return strings.Contains(string(b), "tools.fake=0") }() {
+		b, _ := os.ReadFile(path)
+		t.Errorf("toggle off failed:\n%s", string(b))
 	}
 }
 

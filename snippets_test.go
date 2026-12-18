@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/egoist/mygo/ui"
 )
 
 func snippetTestContext() snippetContext {
@@ -329,4 +331,65 @@ func TestSnippetSettingsAndScreen(t *testing.T) {
 		t.Errorf("sig rows = %+v", rs)
 	}
 	l.pop()
+}
+
+func TestSnippetClipboardHistoryAndCopyShortcut(t *testing.T) {
+	l := testLauncher(t)
+	c := clipStateFor(l)
+	c.ensureLoaded()
+	c.store.add("older clip", 1)
+	c.store.add("newest clip", 2)
+	savedRead := snippetReadClipboard
+	defer func() { snippetReadClipboard = savedRead }()
+	snippetReadClipboard = func() string { return "current clip" }
+	got := snippetContextForLauncher(l).ClipboardHistory
+	want := []string{"current clip", "newest clip", "older clip"}
+	if !slices.Equal(got, want) {
+		t.Errorf("clipboard history = %q, want %q", got, want)
+	}
+	snippetReadClipboard = func() string { return "newest clip" }
+	got = snippetContextForLauncher(l).ClipboardHistory
+	want = []string{"newest clip", "older clip"}
+	if !slices.Equal(got, want) {
+		t.Errorf("deduped clipboard history = %q, want %q", got, want)
+	}
+	if err := os.WriteFile(filepath.Join(l.configDir, "snippets.ini"),
+		[]byte("[Pair]\n---\n{clipboard}|{clipboard offset=1}\n===\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	copied, hidden := "", 0
+	l.copyText = func(s string) { copied = s }
+	l.hide = func() { hidden++ }
+	l.snippetsOpenScreen()
+	tt := ui.NewTester(l.view, width, height)
+	tt.Frame()
+	tt.Key(ui.Ctrl, ui.KeyEnter)
+	if copied != "newest clip|older clip" {
+		t.Errorf("Ctrl+Enter copied %q", copied)
+	}
+	if hidden != 1 {
+		t.Errorf("Ctrl+Enter hid %d times", hidden)
+	}
+	tt.Close()
+}
+
+func TestSnippetKeywordSettingReloadsFromCache(t *testing.T) {
+	dir := t.TempDir()
+	l := newLauncherWith(dir)
+	if snippetKeywordExpansionEnabled() {
+		t.Fatal("snippet keywords should default off")
+	}
+	if err := setSetting("General", "snippetKeywords", "on"); err != nil {
+		t.Fatal(err)
+	}
+	if !snippetKeywordExpansionEnabled() {
+		t.Error("snippetKeywords=on not seen through settings cache")
+	}
+	if err := setSetting("General", "snippetKeywords", "0"); err != nil {
+		t.Fatal(err)
+	}
+	if snippetKeywordExpansionEnabled() {
+		t.Error("snippetKeywords=0 still enabled")
+	}
+	_ = l
 }
