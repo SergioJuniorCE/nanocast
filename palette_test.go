@@ -215,3 +215,27 @@ func TestRowHotkeyIgnoresInvalidBindingsAndMatchesLikeCpp(t *testing.T) {
 		t.Errorf("unrelated command row got keycap %q", got)
 	}
 }
+
+func TestPalettePageUpPageDownMoveSelection(t *testing.T) {
+	l := testLauncher(t)
+	keepCommandsWithoutSuggestions(l)
+	l.apps.Set(installed())
+	tt := ui.NewTester(l.view, width, height)
+	t.Cleanup(tt.Close)
+	tt.Frame()
+	if err := tt.Focus("Search apps"); err != nil {
+		t.Fatal(err)
+	}
+	rs := l.results.Peek()
+	if len(rs) < 10 {
+		t.Fatalf("need 10+ rows, got %d", len(rs))
+	}
+	tt.Key(0, ui.KeyPageDown)
+	if got := l.chosen.Peek(); got != rs[9].key {
+		t.Fatalf("PageDown chose %q, want %q", got, rs[9].key)
+	}
+	tt.Key(0, ui.KeyPageUp)
+	if got := l.chosen.Peek(); got != rs[0].key {
+		t.Fatalf("PageUp chose %q, want %q", got, rs[0].key)
+	}
+}

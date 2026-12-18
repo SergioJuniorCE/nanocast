@@ -138,6 +138,16 @@ func (l *launcher) view() {
 		}
 		l.move(-1)
 	})
+	ui.Shortcut(0, ui.KeyPageDown, func() {
+		if !l.actionOpen.Peek() {
+			l.move(9)
+		}
+	})
+	ui.Shortcut(0, ui.KeyPageUp, func() {
+		if !l.actionOpen.Peek() {
+			l.move(-9)
+		}
+	})
 	ui.Shortcut(0, ui.KeyTab, func() {
 		if !l.screenKey(0, ui.KeyTab) {
 			l.quickAITab()
