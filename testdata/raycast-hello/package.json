@@ -1,0 +1,14 @@
+{
+  "name": "fixture-ext",
+  "title": "Fixture Extension",
+  "description": "Tiny hand-written CommonJS fixture for the extension host test.",
+  "commands": [
+    { "name": "hello", "title": "Fixture Hello", "mode": "view", "description": "Lists fixture rows" },
+    { "name": "search", "title": "Fixture Search", "mode": "view" },
+    { "name": "run", "title": "Fixture Run", "mode": "no-view" }
+  ],
+  "preferences": [
+    { "name": "greeting", "type": "textfield", "default": "Hello" },
+    { "name": "loud", "type": "checkbox", "default": true }
+  ]
+}
