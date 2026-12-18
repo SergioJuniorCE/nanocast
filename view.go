@@ -102,6 +102,14 @@ func (l *launcher) view() {
 	ui.Shortcut(0, ui.KeyUp, func() { l.move(-1) })
 	ui.Shortcut(0, ui.KeyEnter, l.open)
 	ui.Shortcut(ui.Cmd, ui.KeyQ, l.quit)
+	// Screen-specific extras: clipboard pins Ctrl+1–0, copy-only Ctrl+Enter,
+	// pin Ctrl+P and delete Ctrl+Shift+Delete.
+	ui.Shortcut(ui.Ctrl, ui.KeyEnter, func() { l.screenKey(ui.Ctrl, ui.KeyEnter) })
+	ui.Shortcut(ui.Ctrl, ui.KeyP, func() { l.screenKey(ui.Ctrl, ui.KeyP) })
+	ui.Shortcut(ui.Ctrl|ui.Shift, ui.KeyDelete, func() { l.screenKey(ui.Ctrl|ui.Shift, ui.KeyDelete) })
+	for _, k := range []ui.Key{ui.Key0, ui.Key1, ui.Key2, ui.Key3, ui.Key4, ui.Key5, ui.Key6, ui.Key7, ui.Key8, ui.Key9} {
+		ui.Shortcut(ui.Ctrl, k, func() { l.screenKey(ui.Ctrl, k) })
+	}
 
 	ui.Column().Style(pageStyle).Children(func() {
 		ui.Row().Style(searchRowStyle).Children(func() {
@@ -126,7 +134,8 @@ func (l *launcher) view() {
 					}
 				}).
 				Label("Search apps").
-				Style(inputStyle)
+				Style(inputStyle).
+				OnKey(func(k ui.KeyEvent) bool { return l.screenKey(k.Mods, k.Key) })
 			if l.shortcut != "" {
 				ui.Text(keys(l.shortcut)).Style(hintStyle)
 			}
@@ -189,7 +198,9 @@ func (l *launcher) row(res result, lr ui.ListRow) {
 			case kindCalc:
 				ui.Icon(calcIcon).Style(rowSVGStyle, s.TextColor(s.Palette.Accent))
 			case kindItem:
-				if res.icon != nil {
+				if res.image != nil {
+					ui.Image(res.image).Style(rowIconStyle)
+				} else if res.icon != nil {
 					ui.Icon(res.icon).Style(rowSVGStyle)
 				} else {
 					ui.Avatar(res.title, nil).Style(rowIconStyle)
