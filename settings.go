@@ -540,7 +540,7 @@ func parseAIProvider(value string) string {
 	return aiProviderOpenAICompatible
 }
 
-func aiProviderID(p string) string {
+func settingsAIProviderID(p string) string {
 	if p == aiProviderAnthropic {
 		return aiProviderAnthropic
 	}
@@ -659,7 +659,7 @@ func applySettingsText(existing string, original, updated settingsValues) (strin
 	setText("Dictation", "language", before.DictationLanguage, after.DictationLanguage)
 	setFlag("AI", "enabled", before.AIEnabled, after.AIEnabled)
 	if before.AIProvider != after.AIProvider {
-		iniSetSectionKey(&lines, "AI", "provider", aiProviderID(after.AIProvider))
+		iniSetSectionKey(&lines, "AI", "provider", settingsAIProviderID(after.AIProvider))
 		changed = true
 	}
 	setText("AI", "model", before.AIModel, after.AIModel)

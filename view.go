@@ -100,7 +100,11 @@ func (l *launcher) view() {
 	})
 	ui.Shortcut(0, ui.KeyDown, func() { l.move(1) })
 	ui.Shortcut(0, ui.KeyUp, func() { l.move(-1) })
-	ui.Shortcut(0, ui.KeyTab, func() { l.screenKey(0, ui.KeyTab) })
+	ui.Shortcut(0, ui.KeyTab, func() {
+		if !l.screenKey(0, ui.KeyTab) {
+			l.quickAITab()
+		}
+	})
 	ui.Shortcut(ui.Shift, ui.KeyTab, func() { l.screenKey(ui.Shift, ui.KeyTab) })
 	ui.Shortcut(0, ui.KeyEnter, l.open)
 	ui.Shortcut(ui.Cmd, ui.KeyQ, l.quit)
@@ -142,6 +146,12 @@ func (l *launcher) view() {
 				Label("Search apps").
 				Style(inputStyle).
 				OnKey(func(k ui.KeyEvent) bool { return l.screenKey(k.Mods, k.Key) })
+			ui.Show(func() bool { return l.topScreen() == nil && aiEnabled() }, func() {
+				ui.Text("Quick AI").Style(hintStyle)
+				ui.Box().Style(keycapStyle).Children(func() {
+					ui.Text("Tab").Style(keycapTextStyle)
+				})
+			})
 			if l.shortcut != "" {
 				ui.Text(keys(l.shortcut)).Style(hintStyle)
 			}

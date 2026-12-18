@@ -47,3 +47,19 @@ func TestFeatureResultsFollowCalculator(t *testing.T) {
 		t.Errorf("results = %v", titleList(rs))
 	}
 }
+
+func TestEnablingAIInSettingsAddsCommands(t *testing.T) {
+	l := testLauncher(t)
+	l.apps.Set(installed())
+	aiEnsureRuntime(l)
+	if l.commandByID("nanocast:ai-chat") != nil {
+		t.Skip("AI already enabled in this profile")
+	}
+	if err := setSetting("AI", "enabled", "1"); err != nil {
+		t.Fatal(err)
+	}
+	l.applyReloadedSettings()
+	if l.commandByID("nanocast:ai-chat") == nil {
+		t.Error("AI Chat missing after enabling AI in settings")
+	}
+}
