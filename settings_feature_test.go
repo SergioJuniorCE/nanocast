@@ -375,3 +375,46 @@ func TestHotkeyFreeAndSettingsHook(t *testing.T) {
 		t.Errorf("settings changed hook did not apply settings: %v", titleList(rs))
 	}
 }
+
+func TestBindingsResolveLayoutsAndRooms(t *testing.T) {
+	l := testLauncher(t)
+	l.apps.Set(installed())
+	fake := &fakeHotkeys{taken: map[string]bool{}}
+	fake.install(l)
+	l.settings.hotkeysActive = true
+	layout := layLayout{Name: "Office", Entries: []layEntry{{
+		App: "notepad.exe", Work: wlRect{Left: 0, Top: 0, Right: 100, Bottom: 100}, X1: 1, Y1: 1,
+	}}}
+	if !laySave([]layLayout{layout}, filepath.Join(l.configDir, "layouts.ini")) {
+		t.Fatal("could not write layouts.ini")
+	}
+	roomVal := room{Name: "Design", Windows: []roomWindow{{
+		App: "notepad.exe", AppName: "Notepad", UnitFrame: roomUnitFrame{Width: 1, Height: 1},
+	}}}
+	if !roomSaveRooms([]room{roomVal}, filepath.Join(l.configDir, "rooms.ini")) {
+		t.Fatal("could not write rooms.ini")
+	}
+	if err := setSetting("Hotkeys", "Ctrl+Alt+L", "layout:Office"); err != nil {
+		t.Fatal(err)
+	}
+	if err := setSetting("Hotkeys", "Ctrl+Alt+R", "room:Design"); err != nil {
+		t.Fatal(err)
+	}
+	l.registerBindings()
+	if fake.registered["Ctrl+Alt+L"] == nil || fake.registered["Ctrl+Alt+R"] == nil {
+		t.Fatalf("layout/room bindings not registered: %v", fake.registered)
+	}
+	ids := l.bindingCommandIDs()
+	for _, want := range []string{"layout:Office", "room:Design"} {
+		found := false
+		for _, id := range ids {
+			if id == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("bindingCommandIDs missing %q: %v", want, ids)
+		}
+	}
+}

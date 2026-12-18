@@ -299,9 +299,20 @@ func (l *launcher) unregisterLauncherHotkey() {
 }
 
 func (l *launcher) bindingCommandIDs() []string {
-	ids := make([]string, len(l.commands))
+	ids := make([]string, 0, len(l.commands)+8)
 	for i := range l.commands {
-		ids[i] = l.commands[i].id
+		ids = append(ids, l.commands[i].id)
+	}
+	// C++ commandIds() also includes saved layouts and rooms by name/ID.
+	for _, layout := range layLoad(filepath.Join(l.configDir, "layouts.ini")) {
+		if layout.Name != "" {
+			ids = append(ids, layID(layout.Name))
+		}
+	}
+	for _, room := range roomLoadRooms(filepath.Join(l.configDir, "rooms.ini")) {
+		if room.Name != "" {
+			ids = append(ids, roomID(room.Name))
+		}
 	}
 	return ids
 }
@@ -368,6 +379,7 @@ func (l *launcher) fireBindingTarget(target string) {
 	case bindingCommand:
 		cmd := l.commandByID(resolved.Command)
 		if cmd == nil {
+			l.fireDynamicBinding(resolved.Command)
 			return
 		}
 		if cmd.keepOpen {
@@ -381,6 +393,43 @@ func (l *launcher) fireBindingTarget(target string) {
 		if err := cmd.run(); err != nil {
 			log.Printf("command %s: %v", cmd.title, err)
 		}
+	}
+}
+
+// fireDynamicBinding runs a [Hotkeys] target saved as a layout:<name> or
+// room:<name> command ID, which are not static palette commands.
+func (l *launcher) fireDynamicBinding(id string) {
+	lower := strings.ToLower(id)
+	if strings.HasPrefix(lower, "layout:") {
+		layouts := layLoad(filepath.Join(l.configDir, "layouts.ini"))
+		idx := layFindByID(layouts, id)
+		if idx < 0 {
+			return
+		}
+		if l.hide != nil {
+			l.hide()
+		} else {
+			l.hidePanel()
+		}
+		l.recordBindingOpen(layID(layouts[idx].Name))
+		layoutsRunRestore(layouts[idx])
+		return
+	}
+	if strings.HasPrefix(lower, "room:") {
+		st := windowStateFor(l)
+		st.reloadSettings()
+		st.rooms = roomLoadRooms(st.roomsPath)
+		idx := roomFindByID(st.rooms, id)
+		if idx < 0 {
+			return
+		}
+		if l.hide != nil {
+			l.hide()
+		} else {
+			l.hidePanel()
+		}
+		l.recordBindingOpen(roomID(st.rooms[idx].Name))
+		enterRoomAt(l, st, idx)
 	}
 }
 
