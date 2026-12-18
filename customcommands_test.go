@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -183,6 +184,9 @@ func TestCustomCommandsOutput(t *testing.T) {
 		t.Errorf("prepareOutput utf8 = %q", got)
 	}
 
+	if runtime.GOOS != "windows" {
+		return
+	}
 	captured := customcommandsCaptureOutput("cmd.exe /d /c echo hello", "", 4096, 5000)
 	if !captured.started || captured.timedOut || captured.exitCode != 0 {
 		t.Fatalf("captured = %+v", captured)
