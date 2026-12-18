@@ -30,9 +30,6 @@ func parseBindingsSection(section string) parsedBindings {
 		}
 		line := strings.TrimSpace(section[start:end])
 		start = end + 1
-		if end == len(section) && start > len(section) {
-			break
-		}
 		if line == "" || line[0] == ';' {
 			if end == len(section) {
 				break

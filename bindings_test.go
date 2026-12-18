@@ -44,6 +44,10 @@ func TestBindingsParse(t *testing.T) {
 	if len(single.Bindings) != 1 || len(single.Invalid) != 0 {
 		t.Errorf("single = %+v", single)
 	}
+	lines := parseBindingsSection("Ctrl+Alt+T=Notepad\nCtrl+Alt+C=command:quit")
+	if len(lines.Bindings) != 2 {
+		t.Errorf("newline-separated bindings = %+v", lines)
+	}
 }
 
 func TestBindingResolve(t *testing.T) {
