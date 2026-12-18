@@ -288,6 +288,9 @@ func (l *launcher) fireBindingTarget(target string) {
 		if cmd == nil {
 			return
 		}
+		// The app in front is the command's target (window layouts, paste),
+		// not whatever was in front when the palette last opened.
+		l.capturePreviousWindow()
 		if cmd.keepOpen {
 			if l.panel == nil || !l.panel.IsVisible() {
 				l.show()
