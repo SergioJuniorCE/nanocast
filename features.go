@@ -37,6 +37,9 @@ type screen struct {
 	// tick, when set, re-runs items on change: bump it when data arrives
 	// from a goroutine (through l.panel.Update).
 	tick *ui.Signal[int]
+	// onKey handles screen-specific keys before the palette's own shortcuts.
+	// It reports whether the key was consumed.
+	onKey func(mods ui.Modifiers, key ui.Key) bool
 	// onClose runs when the screen is popped or the panel hides.
 	onClose func()
 }

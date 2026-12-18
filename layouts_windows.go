@@ -13,13 +13,6 @@ const (
 	layLaunchDeadlineMs = 10000
 )
 
-type layWindow struct {
-	hwnd  uintptr
-	live  layLiveWindow
-	frame wlRect // normal frame in virtual-screen coordinates
-	state layState
-}
-
 func layConnectedDisplays() []layDisplay {
 	displays := winDisplays()
 	out := make([]layDisplay, 0, len(displays))

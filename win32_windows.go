@@ -250,8 +250,6 @@ func winMonitorDisplay(mon uintptr) (winDisplay, bool) {
 		return winDisplay{}, false
 	}
 	device := syscall.UTF16ToString(info.SzDevice[:])
-	var rest [0]uint16
-	_ = rest
 	return winDisplay{device: device, frame: info.RcMonitor.toWl(), work: info.RcWork.toWl()}, true
 }
 
@@ -277,13 +275,18 @@ func winDisplays() []winDisplay {
 	return out
 }
 
-// winNearestDisplayWork returns the work area of the monitor nearest hwnd.
-func winNearestDisplayWork(hwnd uintptr) (wlRect, bool) {
+// winNearestDisplay returns the monitor nearest hwnd.
+func winNearestDisplay(hwnd uintptr) (winDisplay, bool) {
 	mon, _, _ := procMonitorFromWindow.Call(hwnd, wlMONITORDefaultToNearest)
 	if mon == 0 {
-		return wlRect{}, false
+		return winDisplay{}, false
 	}
-	d, ok := winMonitorDisplay(mon)
+	return winMonitorDisplay(mon)
+}
+
+// winNearestDisplayWork returns the work area of the monitor nearest hwnd.
+func winNearestDisplayWork(hwnd uintptr) (wlRect, bool) {
+	d, ok := winNearestDisplay(hwnd)
 	return d.work, ok
 }
 

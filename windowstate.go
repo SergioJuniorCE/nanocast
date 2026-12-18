@@ -16,11 +16,20 @@ type windowState struct {
 
 	settingsPath string
 	layoutsPath  string
+	roomsPath    string
+	ledgerPath   string
+	minimumsPath string
 	windowGap    int
 	windowSizes  []wsPreset
 
 	layouts     []layLayout
 	layoutDraft layLayout
+
+	rooms       []room
+	ledger      roomLedger
+	minimums    roomMinStore
+	currentRoom string
+	picker      roomPickerState
 }
 
 var windowStates sync.Map // *launcher -> *windowState
@@ -33,6 +42,9 @@ func windowStateFor(l *launcher) *windowState {
 		l:            l,
 		settingsPath: filepath.Join(l.configDir, "settings.ini"),
 		layoutsPath:  filepath.Join(l.configDir, "layouts.ini"),
+		roomsPath:    filepath.Join(l.configDir, "rooms.ini"),
+		ledgerPath:   filepath.Join(l.configDir, "room-parking.ini"),
+		minimumsPath: filepath.Join(l.configDir, "room-minimums.ini"),
 	}
 	st.reloadSettings()
 	actual, _ := windowStates.LoadOrStore(l, st)

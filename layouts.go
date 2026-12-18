@@ -258,6 +258,13 @@ type layLiveWindow struct {
 	Title  string
 }
 
+type layWindow struct {
+	hwnd  uintptr
+	live  layLiveWindow
+	frame wlRect // normal frame in virtual-screen coordinates
+	state layState
+}
+
 func laySameAppLive(entry layEntry, window layLiveWindow) bool {
 	return laySameIdentity(entry.App, entry.AppID, window.App, window.AppID)
 }
