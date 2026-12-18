@@ -120,6 +120,10 @@ func (l *launcher) view() {
 				ui.Text(func() string { return l.topScreen().title }).Style(breadcrumbStyle)
 			})
 			l.input = ui.TextInput(l.query).
+				Password(func() bool {
+					sc := l.topScreen()
+					return sc != nil && sc.password
+				}).
 				Placeholder(func() string {
 					if sc := l.topScreen(); sc != nil && sc.placeholder != "" {
 						return sc.placeholder
