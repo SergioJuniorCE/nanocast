@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 )
 
@@ -22,7 +23,30 @@ func init() {
 			aiRefreshRuntime(dir)
 		}
 	})
+	// The settings window's dictation language list and speech pack button.
+	settingsUIDictationLanguagesHook = func(saved string) []suiLanguage {
+		var out []suiLanguage
+		for _, c := range dictationLanguageChoices(saved) {
+			out = append(out, suiLanguage{Tag: c.tag, Label: c.label})
+		}
+		return out
+	}
+	settingsUISpeechPackStatusHook = func(tag string) suiSpeechStatus {
+		speechInstall.poll()
+		recognized, ok := speechPacksAvailable()
+		label, desc, enabled := speechInstall.presentation(tag, recognized, ok)
+		return suiSpeechStatus{Label: label, Desc: desc, Enabled: enabled}
+	}
+	settingsUIInstallSpeechPackHook = func(tag string) error {
+		if code := speechInstall.start(0, tag); code != 0 {
+			return fmt.Errorf("speech pack install for %s: error %d", tag, code)
+		}
+		return nil
+	}
 }
+
+// speechInstall is the one speech pack install the settings window tracks.
+var speechInstall speechPackInstallation
 
 func wireFeatures(l *launcher) {
 	keysPath := filepath.Join(l.configDir, "ai-keys.bin")
