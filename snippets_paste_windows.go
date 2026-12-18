@@ -41,9 +41,6 @@ var (
 )
 
 var (
-	snippetPreviousHWND    uintptr
-	snippetLastForeground  uintptr
-	snippetLastFocus       uintptr
 	snippetElevationCached struct {
 		pid      uint32
 		elevated bool
@@ -51,23 +48,6 @@ var (
 	}
 	snippetSelfElevated = -1
 )
-
-// snippetRememberPreviousApp records whatever app had focus before NaNoCast's
-// panel opened; rows paste into it after hiding the panel.
-func snippetRememberPreviousApp() {
-	hwnd := uintptr(windows.GetForegroundWindow())
-	if hwnd == 0 {
-		return
-	}
-	var pid uint32
-	_, _ = windows.GetWindowThreadProcessId(windows.HWND(hwnd), &pid)
-	if pid == windows.GetCurrentProcessId() {
-		return
-	}
-	snippetPreviousHWND = hwnd
-}
-
-func snippetPreviousApp() uintptr { return snippetPreviousHWND }
 
 func snippetSetForegroundWindow(hwnd uintptr) bool {
 	r, _, _ := snippetProcSetForegroundWindow.Call(hwnd)
@@ -115,8 +95,12 @@ func snippetPasteInto(target uintptr, leftArrows, backspaces int, hide func()) b
 }
 
 func snippetPastePrevious(l *launcher, leftArrows, backspaces int) {
-	snippetPasteInto(snippetPreviousApp(), leftArrows, backspaces, func() {
-		if l.hide != nil {
+	target := uintptr(0)
+	if l != nil {
+		target = l.previousWindow()
+	}
+	snippetPasteInto(target, leftArrows, backspaces, func() {
+		if l != nil && l.hide != nil {
 			l.hide()
 		}
 	})

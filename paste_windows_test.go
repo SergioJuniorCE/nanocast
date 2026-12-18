@@ -12,13 +12,12 @@ func TestPasteIntoPreviousApp(t *testing.T) {
 	if unsafe.Sizeof(uintptr(0)) == 8 && unsafe.Sizeof(winInput{}) != 40 {
 		t.Fatalf("winInput size = %d, want 40", unsafe.Sizeof(winInput{}))
 	}
+	l := testLauncher(t)
 	oldGet, oldSet, oldIs, oldRoot, oldSend := winGetForegroundWindow, winSetForegroundWindow, winIsWindow, winRootOwner, winSendCtrlV
-	oldPrev := previousForegroundWindow()
+	oldPrev := l.previousWindow()
 	t.Cleanup(func() {
 		winGetForegroundWindow, winSetForegroundWindow, winIsWindow, winRootOwner, winSendCtrlV = oldGet, oldSet, oldIs, oldRoot, oldSend
-		previousForeground.mu.Lock()
-		previousForeground.hwnd = oldPrev
-		previousForeground.mu.Unlock()
+		l.previousHWND.Store(oldPrev)
 	})
 
 	fg := uintptr(100)
@@ -46,16 +45,15 @@ func TestPasteIntoPreviousApp(t *testing.T) {
 	}
 	winSendCtrlV = func() { events = append(events, "send") }
 
-	l := testLauncher(t)
 	l.hide = func() { events = append(events, "hide") }
 
 	// The palette took focus from window 100; remember 100 and ignore self.
-	rememberPreviousForeground(1) // fg is 100 != 1
-	if got := previousForegroundWindow(); got != 100 {
+	l.rememberPreviousCandidate(100, 1, 0, 0)
+	if got := l.previousWindow(); got != 100 {
 		t.Fatalf("remembered = %d, want 100", got)
 	}
-	rememberPreviousForeground(100)
-	if got := previousForegroundWindow(); got != 100 {
+	l.rememberPreviousCandidate(100, 100, 0, 0)
+	if got := l.previousWindow(); got != 100 {
 		t.Fatalf("remember self overwrote previous: %d", got)
 	}
 	fg = 1 // palette owns foreground
@@ -94,9 +92,7 @@ func TestPasteIntoPreviousApp(t *testing.T) {
 	// Unknown target: hides without trying to focus or paste.
 	events = nil
 	setOK = true
-	previousForeground.mu.Lock()
-	previousForeground.hwnd = 999
-	previousForeground.mu.Unlock()
+	l.previousHWND.Store(999)
 	if pasteIntoPreviousApp(l) {
 		t.Error("pasteIntoPreviousApp returned true for invalid target")
 	}

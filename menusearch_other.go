@@ -2,11 +2,11 @@
 
 package main
 
-func (l *launcher) captureMenuTarget() {}
-
-func menuTargetWindowPlatform() uintptr { return 0 }
-
 func menuIsWindowPlatform(hwnd uintptr) bool { return false }
+
+func walkWin32Menu(hwnd uintptr) ([]menuItem, bool) { return nil, false }
+
+func invokeWin32Menu(hwnd uintptr, item menuItem) bool { return false }
 
 func menuWindowPIDPlatform(hwnd uintptr) uint32 { return 0 }
 

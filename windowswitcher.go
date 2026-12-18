@@ -20,11 +20,11 @@ func windowSwitcherCommands(l *launcher) []command {
 		},
 		{
 			id: "nanocast:window-close", title: "Close Window", keywords: "switch windows close",
-			run: func() error { windowCloseHandle(0); return nil },
+			run: func() error { windowCloseHandle(l, 0); return nil },
 		},
 		{
 			id: "nanocast:window-minimize", title: "Minimize Window", keywords: "switch windows minimize",
-			run: func() error { windowMinimizeHandle(0); return nil },
+			run: func() error { windowMinimizeHandle(l, 0); return nil },
 		},
 	}
 }

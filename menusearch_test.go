@@ -222,7 +222,7 @@ func TestMenuSearchScreenHeadless(t *testing.T) {
 		menuActivateTarget, menuInvokeWin32Item, menuInvokeUIAItem,
 	}
 	defer func() {
-		menuTargetWindow = saved[0].(func() uintptr)
+		menuTargetWindow = saved[0].(func(*launcher) uintptr)
 		menuWalkTarget = saved[1].(func(uintptr) ([]menuItem, bool))
 		menuIsWindow = saved[2].(func(uintptr) bool)
 		menuWindowPID = saved[3].(func(uintptr) uint32)
@@ -234,7 +234,7 @@ func TestMenuSearchScreenHeadless(t *testing.T) {
 
 	target := uintptr(42)
 	var walked uintptr
-	menuTargetWindow = func() uintptr { return target }
+	menuTargetWindow = func(*launcher) uintptr { return target }
 	menuIsWindow = func(h uintptr) bool { return h == 42 }
 	menuWindowPID = func(uintptr) uint32 { return 7 }
 	menuProcessNameOf = func(pid uint32) string { return "Notepad" }

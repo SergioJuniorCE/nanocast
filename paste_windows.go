@@ -3,7 +3,6 @@
 package main
 
 import (
-	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -38,44 +37,21 @@ var (
 	winSendCtrlV = sendCtrlV
 )
 
-var previousForeground struct {
-	mu   sync.Mutex
-	hwnd uintptr
-}
-
-// rememberPreviousForeground stores the window focused before the palette
-// opens, so pasteIntoPreviousApp can hand focus and a paste back to it.
-// Called from launcher.show before the panel takes the foreground.
-func rememberPreviousForeground(self uintptr) {
-	fg := winGetForegroundWindow()
-	if fg == self {
-		return
-	}
-	previousForeground.mu.Lock()
-	previousForeground.hwnd = fg
-	previousForeground.mu.Unlock()
-}
-
-func previousForegroundWindow() uintptr {
-	previousForeground.mu.Lock()
-	defer previousForeground.mu.Unlock()
-	return previousForeground.hwnd
-}
-
 // pasteIntoPreviousApp hides the palette, restores focus to the app that had
 // focus before the palette opened, and sends Ctrl+V so the clipboard contents
 // land there. Reusable by snippets/AI: write the clipboard first, keep the
 // palette open (keepOpen) until calling this, and treat false as "left on the
 // clipboard, no paste happened".
 func pasteIntoPreviousApp(l *launcher) bool {
-	target := previousForegroundWindow()
+	if l == nil {
+		return false
+	}
+	target := l.previousWindow()
 	back := winIsWindow(target) && (winGetForegroundWindow() == target || winSetForegroundWindow(target))
-	if l != nil {
-		if l.hide != nil {
-			l.hide()
-		} else {
-			l.hidePanel()
-		}
+	if l.hide != nil {
+		l.hide()
+	} else {
+		l.hidePanel()
 	}
 	if !back {
 		return false

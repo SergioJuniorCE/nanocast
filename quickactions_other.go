@@ -5,8 +5,6 @@ package main
 import "time"
 
 func qaNowMs() uint64                          { return uint64(time.Now().UnixMilli()) }
-func qaStartForegroundTracker()                {}
-func qaPreviousAppWindow() uintptr             { return 0 }
 func qaSetForeground(uintptr) bool             { return false }
 func qaAnchorPoint(uintptr) qaPoint            { return qaPoint{} }
 func qaSendCtrlC() bool                        { return false }

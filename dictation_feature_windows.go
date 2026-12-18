@@ -5,8 +5,6 @@ package main
 import (
 	"log"
 	"sync"
-	"sync/atomic"
-	"syscall"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -15,22 +13,10 @@ import (
 var (
 	dictationIcon = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" x2="12" y1="19" y2="22"/></svg>`))
 
-	dictationActive             *dictationSource
-	dictationTarget             uintptr
-	dictationPanel              dictationIndicator
-	dictationHookOnce           sync.Once
-	dictationPreviousForeground atomic.Uintptr
-)
-
-var (
-	dictationUser32         = syscall.NewLazyDLL("user32.dll")
-	procDictSetWinEventHook = dictationUser32.NewProc("SetWinEventHook")
-	dictationWinEventProc   = syscall.NewCallback(func(hook, event, hwnd, idObject, idChild, thread, ms uintptr) uintptr {
-		if hwnd != 0 {
-			dictationPreviousForeground.Store(hwnd)
-		}
-		return 0
-	})
+	dictationActive   *dictationSource
+	dictationTarget   uintptr
+	dictationPanel    dictationIndicator
+	dictationHookOnce sync.Once
 )
 
 func init() {
@@ -54,8 +40,6 @@ func init() {
 		},
 		start: func(l *launcher) {
 			dictationHookOnce.Do(func() {
-				// EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
-				procDictSetWinEventHook.Call(3, 3, 0, dictationWinEventProc, 0, 0, 2)
 				mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
 					if dictationActive != nil {
 						dictationActive.cancel()
@@ -76,7 +60,7 @@ func dictationCurrentTarget(l *launcher) uintptr {
 	if fg != 0 && fg != panel && !dictOwnsWindow(fg) {
 		return fg
 	}
-	return dictationPreviousForeground.Load()
+	return l.previousWindow()
 }
 
 func dictationPanelFinish() {

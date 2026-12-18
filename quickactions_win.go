@@ -3,9 +3,6 @@
 package main
 
 import (
-	"os"
-	"sync"
-	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -30,9 +27,8 @@ var (
 )
 
 const (
-	inputKeyboard     = 1
-	vkC               = 0x43
-	qaTrackerInterval = 250 * time.Millisecond
+	inputKeyboard = 1
+	vkC           = 0x43
 )
 
 type qaWinPoint struct{ X, Y int32 }
@@ -76,47 +72,6 @@ func qaNowMs() uint64 { return uint64(time.Now().UnixMilli()) }
 
 func qaCurrentForeground() uintptr {
 	return qaCall(qaGetForegroundWindowProc)
-}
-
-func qaWindowPID(hwnd uintptr) uint32 {
-	if hwnd == 0 {
-		return 0
-	}
-	var pid uint32
-	qaCall(qaGetWindowThreadProcessIdProc, hwnd, uintptr(unsafe.Pointer(&pid)))
-	return pid
-}
-
-func qaIsOwnWindow(hwnd uintptr) bool {
-	return qaWindowPID(hwnd) == uint32(os.Getpid())
-}
-
-var (
-	qaPrevForeground atomic.Uintptr
-	qaTrackerOnce    sync.Once
-)
-
-func qaStartForegroundTracker() {
-	qaTrackerOnce.Do(func() {
-		go func() {
-			ticker := time.NewTicker(qaTrackerInterval)
-			defer ticker.Stop()
-			for range ticker.C {
-				h := qaCurrentForeground()
-				if h != 0 && !qaIsOwnWindow(h) {
-					qaPrevForeground.Store(h)
-				}
-			}
-		}()
-	})
-}
-
-func qaPreviousAppWindow() uintptr {
-	h := qaCurrentForeground()
-	if h != 0 && !qaIsOwnWindow(h) {
-		return h
-	}
-	return qaPrevForeground.Load()
 }
 
 func qaSetForeground(hwnd uintptr) bool {

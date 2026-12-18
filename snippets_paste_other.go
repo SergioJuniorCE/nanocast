@@ -2,8 +2,6 @@
 
 package main
 
-func snippetRememberPreviousApp() {}
-
 func snippetPastePrevious(l *launcher, leftArrows, backspaces int) {
 	if l.hide != nil {
 		l.hide()
