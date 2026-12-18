@@ -214,6 +214,7 @@ func newLauncherWith(configDir string) *launcher {
 	l.rankPath = filepath.Join(configDir, "launcher-ranking.tsv") // the C++ app's file name
 	l.initSettings(configDir)
 	l.table = LoadRanking(l.rankPath, l.now())
+	l.adoptAppRankingKeys(l.apps.Peek())
 	l.commands = l.buildCommands()
 	l.hide = func() { l.hidePanel() }
 	l.loadIcon = l.fetchIcon
@@ -756,6 +757,29 @@ func (l *launcher) record(key string) {
 	}
 }
 
+// adoptAppRankingKeys renames ranking entries the C++ app keyed by app ID
+// or name to this app's "app:"+path row keys, and saves when any moved.
+func (l *launcher) adoptAppRankingKeys(apps []mygo.InstalledApp) {
+	moved := false
+	for _, app := range apps {
+		key := "app:" + app.Path
+		for _, old := range []string{app.ID, app.Name} {
+			if v := l.table[old]; v != nil && old != "" && old != key {
+				if l.table[key] == nil {
+					l.table[key] = v
+				}
+				delete(l.table, old)
+				moved = true
+			}
+		}
+	}
+	if moved && l.rankPath != "" {
+		if err := SaveRanking(l.table, l.rankPath); err != nil {
+			log.Print(err)
+		}
+	}
+}
+
 // open runs the chosen result and hides the panel first, so the app the user
 // was in has the keyboard back until the launched app or panel takes it.
 func (l *launcher) open() {
@@ -823,6 +847,7 @@ func (l *launcher) load(force bool) {
 			l.loadingApps = false
 			l.lastLoaded = time.Now()
 			if changed {
+				l.adoptAppRankingKeys(apps)
 				l.apps.Set(apps)
 			}
 			l.loading.Set(false)

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"github.com/egoist/mygo"
 	"os"
 	"math"
 	"path/filepath"
@@ -177,5 +178,21 @@ func TestLoadRankingSkipsCppBOM(t *testing.T) {
 	loaded := LoadRanking(path, 1797400000)
 	if loaded["nanocast:window"] == nil || loaded["nanocast:emoji"] == nil || loaded["nanocast:emoji"].Terms[0] != "emo" {
 		t.Fatalf("loaded = %v", loaded)
+	}
+}
+
+// C++ ranking entries keyed by app ID or name move to the Go row keys.
+func TestAdoptAppRankingKeys(t *testing.T) {
+	v1, v2 := &Visit{Anchor: 1}, &Visit{Anchor: 2}
+	l := &launcher{table: Table{"com.t3tools.t3code": v1, "Brave": v2, "nanocast:emoji": {Anchor: 3}}}
+	l.adoptAppRankingKeys([]mygo.InstalledApp{
+		{ID: "com.t3tools.t3code", Name: "T3 Code", Path: `shell:AppsFolder\com.t3tools.t3code`},
+		{ID: "Brave.X", Name: "Brave", Path: `C:\brave.exe`},
+	})
+	if l.table[`app:shell:AppsFolder\com.t3tools.t3code`] != v1 || l.table[`app:C:\brave.exe`] != v2 {
+		t.Fatalf("table = %v", l.table)
+	}
+	if l.table["com.t3tools.t3code"] != nil || l.table["Brave"] != nil || l.table["nanocast:emoji"] == nil {
+		t.Fatalf("table = %v", l.table)
 	}
 }
