@@ -101,6 +101,7 @@ func (l *launcher) view() {
 	ui.Shortcut(0, ui.KeyDown, func() { l.move(1) })
 	ui.Shortcut(0, ui.KeyUp, func() { l.move(-1) })
 	ui.Shortcut(0, ui.KeyEnter, l.open)
+	ui.Shortcut(0, ui.KeyTab, func() { l.quickAITab() })
 	ui.Shortcut(ui.Cmd, ui.KeyQ, l.quit)
 
 	ui.Column().Style(pageStyle).Children(func() {
@@ -127,6 +128,12 @@ func (l *launcher) view() {
 				}).
 				Label("Search apps").
 				Style(inputStyle)
+			ui.Show(func() bool { return l.topScreen() == nil && aiEnabled() }, func() {
+				ui.Text("Quick AI").Style(hintStyle)
+				ui.Box().Style(keycapStyle).Children(func() {
+					ui.Text("Tab").Style(keycapTextStyle)
+				})
+			})
 			if l.shortcut != "" {
 				ui.Text(keys(l.shortcut)).Style(hintStyle)
 			}
