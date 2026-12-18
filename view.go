@@ -17,9 +17,25 @@ var (
 		s.Grow(1), s.FontSize(17), s.Background(s.Transparent),
 		s.BorderColor(s.Transparent), s.Focused(s.BorderColor(s.Transparent)),
 	)
-	resultsStyle       = s.Of(s.Grow(1), s.Height(0))
-	listStyle          = s.Of(s.Grow(1), s.Padding(6), s.Background(s.Transparent))
-	emptyStyle         = s.Of(s.Position(s.Absolute), s.Top(10), s.Left(16), s.Padding(8), s.TextColor(s.Palette.TextMuted))
+	resultsStyle    = s.Of(s.Grow(1), s.Height(0))
+	listStyle       = s.Of(s.Grow(1), s.Padding(6), s.Background(s.Transparent))
+	emptyStateStyle = s.Of(
+		s.Position(s.Absolute), s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
+		s.Align(s.Center), s.Justify(s.Center), s.Gap(6), s.Padding(20),
+	)
+	emptyIconStyle  = s.Of(s.Width(32), s.Height(32), s.TextColor(s.Palette.TextMuted), s.Opacity(0.55))
+	emptyTitleStyle = s.Of(s.FontSize(14), s.FontWeight(s.Semibold), s.TextColor(s.Palette.Text))
+	emptyHintStyle  = s.Of(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center))
+
+	calcWrapStyle     = s.Of(s.Padding(4, 8), s.Width(s.Fill))
+	calcCardStyle     = s.Of(s.Direction(s.Horizontal), s.Align(s.Center), s.Height(140), s.Width(s.Fill), s.Radius(16), s.Background(s.Palette.Surface), s.BorderWidth(1), s.BorderColor(s.Palette.Border))
+	calcCardSelStyle  = s.Of(calcCardStyle, s.Background(s.Palette.SurfaceHover), s.BorderColor(s.Palette.Accent))
+	calcHalfStyle     = s.Of(s.Grow(1), s.Align(s.Center), s.Justify(s.Center), s.Gap(10))
+	calcBigStyle      = s.Of(s.FontSize(22), s.FontWeight(s.Semibold), s.SingleLine(true), s.TextAlign(s.Center), s.TextColor(s.Palette.Text))
+	calcChipStyle     = s.Of(s.Padding(2, 10), s.Radius(11), s.Background(s.RGBA(255, 255, 255, 0.08)))
+	calcChipTextStyle = s.Of(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+	calcVDividerStyle = s.Of(s.Width(1), s.Height(108), s.Background(s.Palette.Border), s.NoShrink(true))
+
 	footerStyle        = s.Of(s.Direction(s.Horizontal), s.Padding(8, 16), s.Gap(10), s.Align(s.Center))
 	footerActionsStyle = s.Of(s.Direction(s.Horizontal), s.Gap(6), s.Align(s.Center), s.Padding(3, 6), s.Radius(6))
 	hintStyle          = s.Of(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
@@ -170,12 +186,27 @@ func (l *launcher) view() {
 				OnActivate(func(result) { l.open() }).
 				Style(listStyle)
 			ui.Show(func() bool { return len(l.results.Get()) == 0 }, func() {
-				ui.Text(func() string {
-					if l.loading.Get() {
-						return "Finding apps…"
-					}
-					return "No results"
-				}).Style(emptyStyle)
+				ui.Column().Style(emptyStateStyle).Children(func() {
+					ui.Icon(searchIcon).Style(emptyIconStyle)
+					ui.Text(func() string {
+						if l.loading.Get() {
+							return "Finding apps…"
+						}
+						if strings.TrimSpace(l.query.Get()) != "" {
+							return "No results"
+						}
+						return "Nothing here yet"
+					}).Style(emptyTitleStyle)
+					ui.Text(func() string {
+						if l.loading.Get() {
+							return "Looking for installed apps"
+						}
+						if strings.TrimSpace(l.query.Get()) != "" {
+							return "Try a different search"
+						}
+						return "Type to search apps and commands"
+					}).Style(emptyHintStyle)
+				})
 			})
 		})
 		ui.Divider()
@@ -210,6 +241,31 @@ func (l *launcher) row(res result, lr ui.ListRow) {
 	ui.Column().Style(listRowStyle).Children(func() {
 		if res.section != "" {
 			ui.Text(res.section).Style(sectionStyle)
+		}
+		if res.kind == kindCalc && res.calcVal != "" {
+			ui.Box().Style(calcWrapStyle).Children(func() {
+				ui.Row().Style(s.Dynamic(func() s.Attr {
+					if lr.Selected() {
+						return calcCardSelStyle
+					}
+					return calcCardStyle
+				})).Children(func() {
+					ui.Column().Style(calcHalfStyle).Children(func() {
+						ui.Text(res.calcExpr).Style(calcBigStyle)
+						ui.Box().Style(calcChipStyle).Children(func() {
+							ui.Text("Expression").Style(calcChipTextStyle)
+						})
+					})
+					ui.Box().Style(calcVDividerStyle)
+					ui.Column().Style(calcHalfStyle).Children(func() {
+						ui.Text(res.calcVal).Style(calcBigStyle)
+						ui.Box().Style(calcChipStyle).Children(func() {
+							ui.Text("Answer").Style(calcChipTextStyle)
+						})
+					})
+				})
+			})
+			return
 		}
 		ui.Row().Style(s.Dynamic(func() s.Attr {
 			if lr.Selected() {
