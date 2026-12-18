@@ -209,14 +209,14 @@ var fileSearchProfileFunc = func() string {
 }
 
 type fileSearchState struct {
-	l      *launcher
-	tick   *ui.Signal[int]
-	query  string
-	hits   []fileHit
+	l       *launcher
+	tick    *ui.Signal[int]
+	query   string
+	hits    []fileHit
 	pending bool
-	gen    uint64
-	timer  *time.Timer
-	closed bool
+	gen     uint64
+	timer   *time.Timer
+	closed  bool
 }
 
 // searchFiles opens the Search Files screen for the fallbacks agent. A non-empty
