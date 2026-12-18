@@ -368,7 +368,7 @@ func init() {
 		name: "emoji",
 		commands: func(l *launcher) []command {
 			return []command{{
-				id: "command:emoji", title: "Search Emoji",
+				id: "nanocast:emoji", title: "Search Emoji",
 				keywords: "emoji smiley symbol face picker",
 				icon:     emojiIcon,
 				keepOpen: true,

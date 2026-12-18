@@ -187,7 +187,13 @@ func fallbackResults(l *launcher, query string) []result {
 				action: "Open Command", keepOpen: c.keepOpen,
 				run: func() error {
 					l.record(targetID)
-					return c.run()
+					if err := c.run(); err != nil {
+						return err
+					}
+					if c.keepOpen && l.topScreen() != nil {
+						l.query.Set(query) // the pushed screen starts with the query typed at the root
+					}
+					return nil
 				},
 			}
 			out = append(out, row)

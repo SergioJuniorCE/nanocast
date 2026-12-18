@@ -603,7 +603,7 @@ func init() {
 		name: "dictionary",
 		commands: func(l *launcher) []command {
 			return []command{{
-				id: "command:define-word", title: "Define Word",
+				id: "nanocast:define-word", title: "Define Word",
 				keywords: "dictionary define word definition meaning lexicon",
 				icon:     dictionaryIcon,
 				keepOpen: true,

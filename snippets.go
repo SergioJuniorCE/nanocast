@@ -1132,7 +1132,7 @@ func init() {
 		name: "snippets",
 		commands: func(l *launcher) []command {
 			return []command{{
-				id: "command:snippets", title: "Search Snippets",
+				id: "nanocast:snippets", title: "Search Snippets",
 				keywords: "snippet snippets text template expand paste",
 				icon:     snippetIcon,
 				keepOpen: true,

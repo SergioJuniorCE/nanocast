@@ -111,16 +111,14 @@ func TestFallbacksRowsAfterResults(t *testing.T) {
 		t.Error("no fallback rows")
 	}
 
-	// Without snippets/files commands (as in this branch), only configured
-	// quicklinks remain; "Notes" has no placeholder so it is not a fallback.
+	// A quicklink without a placeholder ("Notes") is never a fallback.
 	l2 := newLauncherWith(dir)
 	l2.apps.Set(installed())
 	l2.hide = func() {}
 	l2.query.Set("cats")
 	rs = l2.filterResults()
 	for _, r := range rs {
-		if r.key == "fallback:"+fallbacksSnippetsID || r.key == "fallback:"+fallbacksFilesID ||
-			r.key == "fallback:quicklink:Notes" {
+		if r.key == "fallback:quicklink:Notes" {
 			t.Errorf("unexpected fallback row %+v", r)
 		}
 	}
@@ -132,5 +130,25 @@ func TestFallbacksRowsAfterResults(t *testing.T) {
 	}
 	if !foundQuicklink {
 		t.Errorf("quicklink fallback row missing: %v", titleList(rs))
+	}
+}
+
+func TestFallbackScreenStartsWithQuery(t *testing.T) {
+	l := testLauncher(t)
+	l.apps.Set(installed())
+	l.hide = func() {}
+	l.query.Set("zzqx report")
+	var row *result
+	for _, r := range l.filterResults() {
+		if r.key == "fallback:"+fallbacksFilesID {
+			row = &r
+		}
+	}
+	if row == nil {
+		t.Fatalf("no Search Files fallback in %v", titleList(l.filterResults()))
+	}
+	l.runItem(*row)
+	if l.topScreen() == nil || l.query.Peek() != "zzqx report" {
+		t.Errorf("screen=%v query=%q", l.topScreen(), l.query.Peek())
 	}
 }

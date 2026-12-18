@@ -2,6 +2,7 @@ package main
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/egoist/mygo"
@@ -51,8 +52,12 @@ func TestFilter(t *testing.T) {
 	if got := got("vsc"); len(got) == 0 || got[0] != "Visual Studio Code" {
 		t.Errorf("vsc query = %v", got)
 	}
-	if got := got("zzz"); len(got) != 0 {
-		t.Errorf("zzz query returned %v", got)
+	// Nothing matches "zzz": only the "Use … with" fallback rows remain.
+	l.query.Set("zzz")
+	for _, r := range l.filterResults() {
+		if !strings.HasPrefix(r.key, "fallback:") {
+			t.Errorf("zzz query returned %q", r.title)
+		}
 	}
 	if got := got("2+2"); len(got) == 0 || got[0] != "2+2 = 4" {
 		t.Errorf("calc query = %v", got)
@@ -255,11 +260,11 @@ func TestPanel(t *testing.T) {
 		t.Errorf("quit command ran %d times, hid %d", quits, hidden)
 	}
 
-	// No result shows the empty state.
+	// No match leaves only the "Use … with" fallbacks.
 	tt.Key(0, ui.KeyEscape)
 	tt.Type("zzzzzz")
-	if !tt.HasText("No results") {
-		t.Errorf("empty state missing, texts %q", tt.Texts())
+	if !tt.HasText(`Use "zzzzzz" with...`) || tt.HasText("Visual Studio Code") {
+		t.Errorf("fallbacks missing, texts %q", tt.Texts())
 	}
 	if u := tt.Untracked(); len(u) > 0 {
 		t.Errorf("signals read once, outside any binding, at %v", u)

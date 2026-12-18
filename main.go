@@ -897,6 +897,7 @@ func (l *launcher) releaseIdleCaches() {
 // down, with an empty query.
 func (l *launcher) show() {
 	snippetRememberPreviousApp()
+	l.captureMenuTarget()
 	l.ensurePanel()
 	rememberPreviousForeground(l.panel.NativeHandle())
 	l.capturePreviousWindow()
