@@ -444,12 +444,34 @@ func (st *emojiScreenState) items(q string) []result {
 				st.paste(idx)
 				return nil
 			},
+			actions: []action{
+				{id: "paste", label: "Paste", icon: actionOpenIcon, keys: "↵", group: 0, run: func() error {
+					st.paste(idx)
+					return nil
+				}},
+				{id: "copy", label: "Copy", icon: actionCopyIcon, keys: "Ctrl ↵", group: 1, run: func() error {
+					st.copyIndex(st.l, idx)
+					return nil
+				}},
+			},
 		})
 	}
 	if len(out) > 0 {
 		out[0].section = "Emoji"
 	}
 	return out
+}
+
+func (st *emojiScreenState) copyIndex(l *launcher, index uint32) {
+	if st.table == nil || int(index) >= st.table.count() {
+		return
+	}
+	if l.copyText != nil {
+		l.copyText(st.table.at(index).glyph)
+	}
+	if l.hide != nil {
+		l.hide()
+	}
 }
 
 func (st *emojiScreenState) copySelected(l *launcher) bool {

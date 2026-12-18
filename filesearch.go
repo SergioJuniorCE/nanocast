@@ -318,6 +318,30 @@ func (st *fileSearchState) items(q string) []result {
 			icon:   fileSearchRowIcon,
 			action: "Open File",
 			run:    func() error { return fileOpenPath(hit.Path) },
+			actions: []action{
+				{id: "open", label: "Open", icon: actionOpenIcon, keys: "↵", group: 0, run: func() error {
+					if st.l.hide != nil {
+						st.l.hide()
+					}
+					return fileOpenPath(hit.Path)
+				}},
+				{id: "open-file-location", label: "Open file location", icon: actionFolderIcon, group: 0, run: func() error {
+					if st.l.hide != nil {
+						st.l.hide()
+					}
+					fileRevealInDir(hit.Path)
+					return nil
+				}},
+				{id: "copy-path", label: "Copy path", icon: actionCopyIcon, group: 1, run: func() error {
+					if st.l.hide != nil {
+						st.l.hide()
+					}
+					if st.l.copyText != nil {
+						st.l.copyText(hit.Path)
+					}
+					return nil
+				}},
+			},
 		})
 	}
 	return out

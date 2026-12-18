@@ -283,6 +283,30 @@ func (c *clipFeature) items(l *launcher, q string) []result {
 			action:   "Paste",
 			keepOpen: true,
 		}
+		clipKey := key
+		pinned := e.isPinned()
+		pinLabel := "Pin"
+		if pinned {
+			pinLabel = "Unpin"
+		}
+		res.actions = []action{
+			{id: "paste", label: "Paste", icon: actionOpenIcon, keys: "↵", group: 0, run: func() error {
+				c.useClip(l, clipKey, false)
+				return nil
+			}},
+			{id: "copy", label: "Copy", icon: actionCopyIcon, keys: "Ctrl ↵", group: 1, run: func() error {
+				c.useClip(l, clipKey, true)
+				return nil
+			}},
+			{id: "toggle-pin", label: pinLabel, icon: actionStarIcon, group: 2, run: func() error {
+				c.togglePinKey(l, clipKey)
+				return nil
+			}},
+			{id: "delete-entry", label: "Delete entry", icon: actionTrashIcon, group: 3, run: func() error {
+				c.removeKey(l, clipKey)
+				return nil
+			}},
+		}
 		switch e.kind {
 		case clipKindImage:
 			if bmp := c.thumbnail(e.hash); bmp != nil {

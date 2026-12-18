@@ -675,6 +675,7 @@ func (st *dictionaryScreenState) items(q string) []result {
 		st.entry = entry
 		count := dict.senseCount(entry)
 		out := make([]result, 0, count)
+		word := st.word
 		for i := uint32(0); i < count; i++ {
 			sense, ok := dict.senseAt(entry, i)
 			if !ok {
@@ -692,6 +693,26 @@ func (st *dictionaryScreenState) items(q string) []result {
 						st.l.copyText(def)
 					}
 					return nil
+				},
+				actions: []action{
+					{id: "copy-word", label: "Copy word", icon: actionCopyIcon, group: 1, run: func() error {
+						if st.l.copyText != nil {
+							st.l.copyText(word)
+						}
+						if st.l.hide != nil {
+							st.l.hide()
+						}
+						return nil
+					}},
+					{id: "copy-definition", label: "Copy definition", icon: actionCopyIcon, group: 1, run: func() error {
+						if st.l.copyText != nil {
+							st.l.copyText(def)
+						}
+						if st.l.hide != nil {
+							st.l.hide()
+						}
+						return nil
+					}},
 				},
 			})
 		}
