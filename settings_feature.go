@@ -74,6 +74,7 @@ func (l *launcher) applySettings() {
 	st.aliasVersion++
 	st.aliasMap = nil
 	st.aliasApps = nil
+	l.reloadUserLists() // home screen favorites and row keycaps
 }
 
 // applyReloadedSettings reapplies everything after settings.ini changed:

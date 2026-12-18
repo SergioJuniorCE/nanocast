@@ -215,8 +215,8 @@ func TestFavoritesFirstOnEmptyQuery(t *testing.T) {
 	l.applySettings()
 	l.query.Set("")
 	rs := l.filterResults()
-	if len(rs) != len(testApps)+len(l.commands) {
-		t.Fatalf("empty query length = %d, want %d", len(rs), len(testApps)+len(l.commands))
+	if len(rs) < 3 {
+		t.Fatalf("empty query = %v", titleList(rs))
 	}
 	if rs[0].section != "Favorites" || rs[0].title != "Visual Studio Code" ||
 		rs[1].title != "Calculator" || rs[2].title != "Quit NanoCast" {
@@ -226,14 +226,7 @@ func TestFavoritesFirstOnEmptyQuery(t *testing.T) {
 		t.Errorf("repeated Favorites label: %q %q", rs[1].section, rs[2].section)
 	}
 	seenVSC, seenCalc := 0, 0
-	sawApps, sawCommands := false, false
 	for _, r := range rs[3:] {
-		if r.section == "Applications" {
-			sawApps = true
-		}
-		if r.section == "Commands" {
-			sawCommands = true
-		}
 		if r.key == "app:/Visual Studio Code" {
 			seenVSC++
 		}
@@ -241,9 +234,8 @@ func TestFavoritesFirstOnEmptyQuery(t *testing.T) {
 			seenCalc++
 		}
 	}
-	if seenVSC != 0 || seenCalc != 0 || !sawApps || !sawCommands {
-		t.Errorf("after favorites: vsc=%d calc=%d apps=%v commands=%v rows=%v",
-			seenVSC, seenCalc, sawApps, sawCommands, titleList(rs))
+	if seenVSC != 0 || seenCalc != 0 {
+		t.Errorf("favorites repeated later: %v", titleList(rs))
 	}
 }
 

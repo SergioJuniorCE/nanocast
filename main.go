@@ -45,13 +45,14 @@ const (
 // result is one palette row. Only the first row of a section carries its
 // label, so headers scroll with the rows and are never selected or stuck.
 type result struct {
-	key     string
-	section string // section label shown above this row, when it starts one
-	kind    resultKind
-	title   string
-	right   string // right-hand category label ("Application", "Command"…)
-	app     mygo.InstalledApp
-	calcVal string
+	key      string
+	section  string // section label shown above this row, when it starts one
+	kind     resultKind
+	title    string
+	right    string // right-hand category label ("Application", "Command"…)
+	app      mygo.InstalledApp
+	calcVal  string
+	calcExpr string
 
 	// Feature rows (kindItem).
 	icon     *ui.SVG
@@ -60,13 +61,15 @@ type result struct {
 	run      func() error // what Enter does
 	keepOpen bool         // run without hiding the panel (push a screen…)
 	record   bool         // count the open in frecency ranking
+	actions  []action     // extra Ctrl+K actions; kinds get defaults too
 }
 
 func resultsEqual(a, b []result) bool {
 	return slices.EqualFunc(a, b, func(x, y result) bool {
 		return x.key == y.key && x.section == y.section && x.kind == y.kind &&
 			x.title == y.title && x.right == y.right && x.calcVal == y.calcVal &&
-			x.app == y.app && x.icon == y.icon && x.image == y.image && x.action == y.action
+			x.calcExpr == y.calcExpr && x.app == y.app && x.icon == y.icon && x.image == y.image && x.action == y.action &&
+			actionsMetaEqual(x.actions, y.actions)
 	})
 }
 
@@ -124,6 +127,18 @@ type launcher struct {
 	commands      []command
 	screens       *ui.Signal[[]*screen] // pushed sub-views, top last
 
+	favorites     []string // [Favorites] targets from settings.ini
+	hotkeyTargets []string // [Hotkeys] targets
+	hotkeyKeys    []string // matching hotkey text, shown as row keycaps
+
+	actionOpen    *ui.Signal[bool]
+	actionQuery   *ui.Signal[string]
+	actionChosen  *ui.Signal[int]
+	actionEntries *ui.Signal[[]action]
+	actionShown   *ui.Memo[[]actionMenuEntry]
+	actionTitle   string
+	actionRows    []ui.Element
+
 	loadingApps bool
 	lastLoaded  time.Time
 	useGlass    bool
@@ -138,11 +153,14 @@ type launcher struct {
 	now       func() float64
 
 	// System boundaries, swapped in tests.
-	launch   func(mygo.InstalledApp) error
-	hide     func()
-	copyText func(string)
-	quit     func()
-	iconOf   func(mygo.InstalledApp) *ui.Bitmap
+	launch    func(mygo.InstalledApp) error
+	hide      func()
+	copyText  func(string)
+	quit      func()
+	iconOf    func(mygo.InstalledApp) *ui.Bitmap
+	runAs     func(mygo.InstalledApp) error
+	reveal    func(mygo.InstalledApp) error
+	uninstall func(mygo.InstalledApp) error
 }
 
 func defaultConfigDir() string {
@@ -165,25 +183,33 @@ func newLauncherWith(configDir string) *launcher {
 	}
 	appsPath := filepath.Join(configDir, "apps.json")
 	l := &launcher{
-		apps:       ui.NewSignalFunc(loadAppsCache(appsPath), nil),
-		query:      ui.NewSignal(""),
-		loading:    ui.NewSignal(false),
-		rankTick:   ui.NewSignal(0),
-		chosen:     ui.NewSignal(""),
-		screens:    ui.NewSignalFunc[[]*screen](nil, nil),
-		iconTick:   ui.NewSignal(0),
-		icons:      map[string]*ui.Bitmap{},
-		iconSigs:   map[string]*ui.Signal[*ui.Bitmap]{},
-		iconQueued: map[string]bool{},
-		iconWanted: map[string]mygo.InstalledApp{},
-		iconQueue:  make(chan iconJob, 512),
-		appTexts:   map[string]SearchText{},
-		configDir:  configDir,
-		appsPath:   appsPath,
-		now:        func() float64 { return float64(time.Now().UnixNano()) / 1e9 },
-		launch:     mygo.Shell.LaunchApp,
-		copyText:   mygo.Clipboard.WriteText,
-		quit:       mygo.App.Quit,
+		apps:     ui.NewSignalFunc(loadAppsCache(appsPath), nil),
+		query:    ui.NewSignal(""),
+		loading:  ui.NewSignal(false),
+		rankTick: ui.NewSignal(0),
+		chosen:   ui.NewSignal(""),
+		screens:  ui.NewSignalFunc[[]*screen](nil, nil),
+		iconTick: ui.NewSignal(0),
+
+		actionOpen:    ui.NewSignal(false),
+		actionQuery:   ui.NewSignal(""),
+		actionChosen:  ui.NewSignal(0),
+		actionEntries: ui.NewSignalFunc[[]action](nil, actionsMetaEqual),
+		icons:         map[string]*ui.Bitmap{},
+		iconSigs:      map[string]*ui.Signal[*ui.Bitmap]{},
+		iconQueued:    map[string]bool{},
+		iconWanted:    map[string]mygo.InstalledApp{},
+		iconQueue:     make(chan iconJob, 512),
+		appTexts:      map[string]SearchText{},
+		configDir:     configDir,
+		appsPath:      appsPath,
+		now:           func() float64 { return float64(time.Now().UnixNano()) / 1e9 },
+		launch:        mygo.Shell.LaunchApp,
+		copyText:      mygo.Clipboard.WriteText,
+		quit:          mygo.App.Quit,
+		runAs:         runAsAdmin,
+		reveal:        openFileLocation,
+		uninstall:     uninstallApp,
 	}
 	l.rankPath = filepath.Join(configDir, "ranking.tsv")
 	l.initSettings(configDir)
@@ -192,6 +218,7 @@ func newLauncherWith(configDir string) *launcher {
 	l.hide = func() { l.hidePanel() }
 	l.loadIcon = l.fetchIcon
 	l.iconOf = l.requestIcon
+	l.reloadUserLists()
 	return l
 }
 
@@ -431,6 +458,9 @@ func (l *launcher) filterResults() []result {
 	entries := l.ensureAppIndex(apps)
 
 	if q == "" {
+		if home := l.homeResults(entries); len(home) > 0 {
+			return home
+		}
 		if len(l.table) == 0 {
 			if !l.hasFavorites() {
 				return l.baseResults
@@ -513,7 +543,7 @@ func (l *launcher) filterResults() []result {
 		hasCalc = true
 		calcRes = result{
 			key: "calc", section: "Calculator", kind: kindCalc,
-			title: q + " = " + val, right: "Copy Result", calcVal: val,
+			title: q + " = " + val, right: "Copy Result", calcVal: val, calcExpr: q,
 		}
 	}
 
@@ -733,6 +763,10 @@ func (l *launcher) open() {
 	if res.key == "" {
 		return
 	}
+	l.openResult(res)
+}
+
+func (l *launcher) openResult(res result) {
 	switch res.kind {
 	case kindCalc:
 		l.hide()
@@ -850,6 +884,7 @@ func (l *launcher) hidePanel() {
 		l.iconTimer.Stop()
 	}
 	clear(l.iconWanted)
+	l.closeActionMenu()
 	l.popAll()
 	closeExtensionRuns(l)
 	l.panel.Hide()
@@ -905,6 +940,8 @@ func (l *launcher) show() {
 	if l.hideTimer != nil {
 		l.hideTimer.Stop()
 	}
+	l.reloadUserLists()
+	l.closeActionMenu()
 	d := mygo.Screen.DisplayNearestPoint(mygo.Screen.CursorScreenPoint())
 	w, h := l.panel.Size()
 	l.panel.SetPosition(d.WorkArea.X+(d.WorkArea.Width-w)/2, d.WorkArea.Y+(d.WorkArea.Height-h)/3)

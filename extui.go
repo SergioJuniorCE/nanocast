@@ -522,7 +522,7 @@ func (run *extRun) listComponent() {
 			}).
 			Style(listStyle)
 		ui.Show(func() bool { return len(u.rows.Get()) == 0 }, func() {
-			ui.Text("No results").Style(emptyStyle)
+			ui.Text("No results").Style(emptyTitleStyle)
 		})
 	})
 }
@@ -681,7 +681,7 @@ func (run *extRun) gridComponent() {
 			st := u.grid.Get()
 			sel := u.sel.Get()
 			if len(st.rows) == 0 {
-				ui.Text("No results").Style(emptyStyle)
+				ui.Text("No results").Style(emptyTitleStyle)
 				return
 			}
 			ui.Column().Style(s.Grow(1), s.Padding(8), s.Gap(8), s.Overflow(s.Scroll)).Children(func() {
