@@ -100,6 +100,8 @@ func (l *launcher) view() {
 	})
 	ui.Shortcut(0, ui.KeyDown, func() { l.move(1) })
 	ui.Shortcut(0, ui.KeyUp, func() { l.move(-1) })
+	ui.Shortcut(0, ui.KeyTab, func() { l.screenKey(0, ui.KeyTab) })
+	ui.Shortcut(ui.Shift, ui.KeyTab, func() { l.screenKey(ui.Shift, ui.KeyTab) })
 	ui.Shortcut(0, ui.KeyEnter, l.open)
 	ui.Shortcut(ui.Cmd, ui.KeyQ, l.quit)
 	// Screen-specific extras: clipboard pins Ctrl+1–0, copy-only Ctrl+Enter,

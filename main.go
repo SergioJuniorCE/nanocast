@@ -897,6 +897,7 @@ func (l *launcher) show() {
 	snippetRememberPreviousApp()
 	l.ensurePanel()
 	rememberPreviousForeground(l.panel.NativeHandle())
+	l.capturePreviousWindow()
 	if l.hideTimer != nil {
 		l.hideTimer.Stop()
 	}
