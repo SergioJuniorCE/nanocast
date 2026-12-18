@@ -14,6 +14,7 @@ import (
 // arriving later swaps the avatar for the image.
 func TestIconsLoadAsynchronously(t *testing.T) {
 	l := newLauncherWith(t.TempDir())
+	keepCommandsWithoutSuggestions(l)
 	l.now = func() float64 { return 1700000000 }
 	l.apps.Set(installed())
 	tt := ui.NewTester(l.view, width, height)

@@ -2,6 +2,7 @@ package main
 
 import (
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/egoist/mygo"
@@ -34,8 +35,32 @@ func testLauncher(t *testing.T) *launcher {
 	return l
 }
 
+// keepCommandsWithoutSuggestions drops commands that would fill the home
+// screen's Suggestions section, so tests exercising the empty-query fallback
+// (all apps and commands) stay deterministic when feature files are merged.
+func keepCommandsWithoutSuggestions(l *launcher) {
+	var kept []command
+	for _, cmd := range l.commands {
+		suggestion := false
+		for _, s := range paletteSuggestions {
+			if paletteIDMatches(cmd.id, s.id) || strings.EqualFold(cmd.title, s.title) {
+				suggestion = true
+				break
+			}
+		}
+		if !suggestion {
+			kept = append(kept, cmd)
+		}
+	}
+	l.commands = kept
+	l.baseResults = nil
+	l.appIndexSrc = nil
+	l.appEntries = nil
+}
+
 func TestFilter(t *testing.T) {
 	l := testLauncher(t)
+	keepCommandsWithoutSuggestions(l)
 	l.apps.Set(installed())
 
 	got := func(q string) []string {
@@ -87,6 +112,7 @@ func TestFilter(t *testing.T) {
 // instead of commands alone, then selects and scrolls to the first app.
 func TestOpensAtTopAfterAppsLoad(t *testing.T) {
 	l := testLauncher(t)
+	keepCommandsWithoutSuggestions(l)
 	l.loading.Set(true)
 	tt := ui.NewTester(l.view, width, height)
 	tt.Frame()
@@ -118,6 +144,7 @@ func TestOpensAtTopAfterAppsLoad(t *testing.T) {
 	}
 	many = append(many, mygo.InstalledApp{Name: "WSL Settings", ID: "wsl", Path: "/wsl"})
 	l2 := testLauncher(t)
+	keepCommandsWithoutSuggestions(l2)
 	l2.loading.Set(true)
 	tt2 := ui.NewTester(l2.view, width, height)
 	tt2.Frame()
@@ -142,6 +169,7 @@ func TestOpensAtTopAfterAppsLoad(t *testing.T) {
 // chosen app and hides the panel; Escape clears the query, then hides.
 func TestPanel(t *testing.T) {
 	l := testLauncher(t)
+	keepCommandsWithoutSuggestions(l)
 	var launched []string
 	hidden, copied, quits := 0, "", 0
 	l.launch = func(a mygo.InstalledApp) error {
