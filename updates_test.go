@@ -283,8 +283,8 @@ func TestUpdateInstallDetectionAndStaging(t *testing.T) {
 		!updReleaseAlreadyStaged("junk", false, &r) || updReleaseAlreadyStaged("junk", true, &r) {
 		t.Error("releaseAlreadyStaged")
 	}
-	if updStagedInstallerPath(`C:\x\update`) != `C:\x\update\download-setup.exe` ||
-		updPendingInstallerMarkerPath(`C:\x\update`) != `C:\x\update\pending-installer.txt` ||
+	if updStagedInstallerPath(`C:\x\update`) != filepath.Join(`C:\x\update`, "download-setup.exe") ||
+		updPendingInstallerMarkerPath(`C:\x\update`) != filepath.Join(`C:\x\update`, "pending-installer.txt") ||
 		updStagedInstallerPath("") != "" {
 		t.Error("staged paths")
 	}
