@@ -892,3 +892,42 @@ func TestClipboardHotkeyReloadsWithSettings(t *testing.T) {
 		t.Errorf("disabled history kept watcher/hotkey: watch=%v hotkey=%q", c.watchOff != nil, c.hotkey)
 	}
 }
+
+func TestClipboardRowActionMenu(t *testing.T) {
+	l := testLauncher(t)
+	c := clipStateFor(l)
+	c.ensureLoaded()
+	c.store.add("alpha", 1)
+	c.store.add("beta", 2)
+	rs := c.items(l, "")
+	if len(rs) != 2 {
+		t.Fatalf("rows = %d", len(rs))
+	}
+	acts := rs[0].actions
+	if len(acts) != 4 {
+		t.Fatalf("clipboard actions = %v", actionLabels(acts))
+	}
+	wantIDs := []string{"paste", "copy", "toggle-pin", "delete-entry"}
+	wantLabels := []string{"Paste", "Copy", "Pin", "Delete entry"}
+	for i := range wantIDs {
+		if acts[i].id != wantIDs[i] || acts[i].label != wantLabels[i] {
+			t.Errorf("action %d = %+v, want %s %s", i, acts[i], wantIDs[i], wantLabels[i])
+		}
+	}
+	if acts[0].keys != "↵" || acts[1].keys != "Ctrl ↵" {
+		t.Errorf("clipboard keycaps = %q %q", acts[0].keys, acts[1].keys)
+	}
+	key := rs[0].key
+	_ = acts[2].run()
+	if idx := c.findIndex(strings.TrimPrefix(key, "clip:")); idx < 0 || !c.store.entries[idx].isPinned() {
+		t.Fatalf("Pin action did not pin entry %q", key)
+	}
+	rs = c.items(l, "")
+	if rs[0].actions[2].label != "Unpin" {
+		t.Errorf("pinned row label = %q, want Unpin", rs[0].actions[2].label)
+	}
+	_ = rs[0].actions[3].run()
+	if len(c.store.entries) != 1 || c.store.entries[0].text != "alpha" {
+		t.Errorf("delete entry left %+v", c.store.entries)
+	}
+}

@@ -292,6 +292,11 @@ func (c *clipFeature) items(l *launcher, q string) []result {
 		}
 		e := &c.store.entries[i]
 		key := clipEntryKey(e)
+		pinLabel := "Pin"
+		if e.isPinned() {
+			pinLabel = "Unpin"
+		}
+		clipKey := key
 		res := result{
 			key:      "clip:" + key,
 			kind:     kindItem,
@@ -299,6 +304,24 @@ func (c *clipFeature) items(l *launcher, q string) []result {
 			right:    clipSubtitle(e, now),
 			action:   "Paste",
 			keepOpen: true,
+		}
+		res.actions = []action{
+			{id: "paste", label: "Paste", icon: actionOpenIcon, keys: "↵", group: 0, run: func() error {
+				c.useClip(l, clipKey, false)
+				return nil
+			}},
+			{id: "copy", label: "Copy", icon: actionCopyIcon, keys: "Ctrl ↵", group: 1, run: func() error {
+				c.useClip(l, clipKey, true)
+				return nil
+			}},
+			{id: "toggle-pin", label: pinLabel, icon: actionStarIcon, group: 2, run: func() error {
+				c.togglePinKey(l, clipKey)
+				return nil
+			}},
+			{id: "delete-entry", label: "Delete entry", icon: actionTrashIcon, group: 3, run: func() error {
+				c.removeKey(l, clipKey)
+				return nil
+			}},
 		}
 		switch e.kind {
 		case clipKindImage:
