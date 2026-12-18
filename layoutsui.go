@@ -3,6 +3,8 @@ package main
 import (
 	"log"
 	"os"
+
+	"github.com/egoist/mygo/ui"
 )
 
 func init() {
@@ -100,15 +102,18 @@ func saveLayoutNamed(l *launcher, rawName string) bool {
 func openLayoutsScreen(l *launcher) {
 	st := windowStateFor(l)
 	st.layouts = layLoad(st.layoutsPath)
+	tick := ui.NewSignal(0)
 	l.push(&screen{
 		title:       "Restore Layout",
 		placeholder: "Search layouts…",
+		tick:        tick,
 		items: func(q string) []result {
 			found := laySearch(st.layouts, layTrim(q))
 			out := make([]result, 0, len(found))
 			for _, i := range found {
 				layout := st.layouts[i]
-				out = append(out, result{
+				name := layout.Name
+				row := result{
 					key:    layID(layout.Name),
 					kind:   kindItem,
 					title:  layout.Name,
@@ -118,9 +123,30 @@ func openLayoutsScreen(l *launcher) {
 						layoutsRunRestore(layout)
 						return nil
 					},
-				})
+				}
+				row.actions = []action{{
+					id: "delete-layout", label: "Delete layout", icon: actionTrashIcon, group: 3,
+					run: func() error {
+						deleteLayoutNamed(l, st, name)
+						tick.Update(func(v int) int { return v + 1 })
+						return nil
+					},
+				}}
+				out = append(out, row)
 			}
 			return out
 		},
 	})
+}
+
+func deleteLayoutNamed(l *launcher, st *windowState, name string) {
+	st.layouts = layLoad(st.layoutsPath)
+	idx := layFindByName(st.layouts, name)
+	if idx < 0 {
+		return
+	}
+	st.layouts = append(st.layouts[:idx], st.layouts[idx+1:]...)
+	if !laySave(st.layouts, st.layoutsPath) {
+		log.Print("Could not write layouts.ini.")
+	}
 }
