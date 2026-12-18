@@ -16,13 +16,17 @@ and their real icons.)*
 
 - **Background launcher**: single-instance lock, no taskbar button, tray icon
   with Open / Open at Login / Quit, and a floating panel (`Panel`, frameless,
-  `VibrancyGlass` acrylic on Windows 11, 16 DIP corners) positioned on the
-  display with the pointer, a third of the way down.
+  dark `#1f1f1f` opaque GDI surface by default with 16 DIP DWM corners and
+  shadow; opt-in `--glass` or `NANOCAST_GLASS=1` for `VibrancyGlass` acrylic)
+  positioned on the display with the pointer, a third of the way down.
 - **Global shortcut**: tries `Alt+Space`, then `Ctrl+Alt+Space`, then
   `Alt+Shift+Space`; Escape clears the query, then hides; blur hides; the
-  panel is reused rather than recreated.
-- **Applications**: listed off the UI thread with `Shell.InstalledApps`,
-  icons drawn lazily with `Shell.FileIcon` and cached, launched with
+  panel is created lazily when started `--hidden` and reused thereafter.
+- **Applications**: listed off the UI thread with `Shell.InstalledApps`
+  (coalesced with a 30 s refresh TTL and unchanged-list guard), icons extracted
+  on a dedicated Windows STA COM worker thread via `IShellItemImageFactory`
+  (zero main-thread marshaling, direct DIB-to-bitmap without PNG round-trip;
+  falls back to `Shell.FileIcon` on non-Windows), launched with
   `Shell.LaunchApp`.
 - **Ported search and ranking**:
   - `match.go` is a line-by-line port of NanoCast's `src/match.h`
@@ -52,68 +56,123 @@ and their real icons.)*
 
 ## Measurements (Windows 11 x64, this machine)
 
-| | NanoCast (Win32 + GDI) | NanoCast MyGo (native UI) |
-|---|---|---|
-| Main executable | 3.2 MB | **12.4 MB** (`go tool mygo build`, stripped; plain `go build` is ~18.9 MB) |
-| Installer | MSI | NSIS setup 4.1 MB |
-| Idle private memory | **~5 MB** (hidden, icons loaded) | **~106 MB** with hidden panel and apps indexed (`--measure`); ~83 MB hidden with tray + shortcut, no apps loaded |
-| Working set | ~5.7 MB | ~131 MB (`--measure`), ~57–71 MB observed without indexed apps |
-| Threads / handles | low single digits | 33 threads / 1265 handles (`--measure`) |
-| Build (cold deps cached) | CMake/MSVC | ~35 s with `go tool mygo build` |
+> Note on Windows memory metrics: PowerShell `PrivateMemorySize64` is **private
+> virtual commit** (RAM + pagefile), whereas Task Manager's "Memory" column and
+> MyGo's own `internal/idlemem` report **Private Working Set**
+> (`PROCESS_MEMORY_COUNTERS_EX2.PrivateWorkingSetSize`), the actual physical
+> private RAM resident in memory. Both are reported below.
 
-Framework floor, measured with a minimal native-UI MyGo app built from the
-same module:
+| Configuration (`NanoCast MyGo.exe`, 220 apps indexed) | Private Commit (`PrivateMemorySize64`) | Private Working Set (Task Manager) | Total Working Set (`WorkingSet64`) | Threads | Handles |
+|---|---:|---:|---:|---:|---:|
+| NanoCast (Win32 + GDI, reference) | ~5.0 MB | — | ~5.7 MB | low single digits | — |
+| **Before** (`--measure`, `VibrancyGlass` + D3D11, default GC) | **91.9 MB** (106 MB peak observed earlier) | **32.6 MB** | **84.2 MB** (131 MB earlier) | **38** | **1416** |
+| **After** (`--measure --no-trim`: opaque `#1f1f1f`, `MYGO_GPU=0`, `GOGC=25`, `GOMEMLIMIT=12MiB`) | **59.8 MB** (-35%) | **12.0 MB** (-63%) | **48.5 MB** (-42%) | **23** | **544** |
+| **After** (`--measure`, same + 2 s idle hide cache release & WS trim) | **59.7 MB** | **3.8 MB** (-88%) | **11.2 MB** (-87%) | **22** | **543** |
+| **After** (`--measure --glass --no-trim`: opt-in `VibrancyGlass` + D3D11) | **86.5 MB** | **27.8 MB** | **73.9 MB** | **38** | **1416** |
+| **After** (`--measure --glass`, opt-in acrylic + idle hide trim) | **86.5 MB** | **4.5 MB** | **13.0 MB** | **38** | **1420** |
 
-- no window at all (`App.Run` + `WhenReady`): **46.5 MB private**, 60.5 MB
-  working set, 9 threads;
-- one 400×300 native window showing `ui.Text("hello")`: **92.9 MB private**,
-  70.5 MB working set, 27 threads.
+Binary sizes: **12.5 MB** (`go tool mygo build`, stripped) / **4.1 MB** NSIS
+installer (vs 3.2 MB Win32 exe).
 
-So the ~90–106 MB is MyGo's native GPU renderer (Direct3D 11), runtime and UI
-toolkit, not this palette's data structures. `--measure` keeps the panel
-hidden and preloads `Shell.InstalledApps` so the figure includes the app
-index; it does not open the panel or register hotkeys/tray.
+### Where the remaining memory floor comes from
 
-## Performance findings
+Direct `VirtualQuery` + `go tool nm -size` probing on this machine isolates the
+exact non-reducible floor:
 
-The first version felt slow in the live app. Tracing the real Windows run and
-profiling headlessly isolated the causes:
+| Layer | Private Commit | Private Working Set | Total Working Set | Notes |
+|---|---:|---:|---:|---|
+| Bare Go 1.27 binary (no `mygo` import) | 12.1 MB | 1.5 MB | 6.3 MB | Go runtime initial heap arena (8 MB + 1 MB) + stacks |
+| Importing `mygo` + `mygo/ui` (before `App.Run`) | **45.4 MB** | **1.8 MB** | 9.6 MB | **32.00 MB** of the +33.3 MB jump is Go 1.27's static `.bss` symbol `crypto/internal/fips140/drbg.memory` (`33,554,432` bytes), pulled in via `mygo`'s stdlib crypto/net imports. Windows counts `.bss` as private commit even though it uses **0 bytes of physical RAM** (`PrivateWS`). |
+| `mygo.App.Run()` with no window (`--hidden` before first open) | 46.7 MB | 3.2 MB (0.6 MB trimmed) | 13.9 MB | Lazy panel creation keeps login-startup idle at this floor until first invoke. |
+| + `Shell.InstalledApps()` (220 apps) | 50.1 MB | 5.7 MB (0.6 MB trimmed) | 29.2 MB | Windows COM / Shell32 / AppsFolder DLLs. |
+| + Opaque panel (`MYGO_GPU=0`, CPU rasterizer + GDI) | 53.8 MB | 7.5 MB (3.0 MB trimmed) | 27.9 MB | DirectWrite + GDI surface; **no** D3D11 or DirectComposition. |
+| + `VibrancyGlass` / `Transparent` / GPU (D3D11 + DirectComposition) | **89.7 MB** | **32.3 MB** | **68.5 MB** | Adds **+36 MB commit**, **+25 MB PrivateWS**, **+40 MB WS**, and **+25 driver threads**. Destroying the window does **not** reclaim this (`79.0 MB` before -> `79.0 MB` after `Destroy`) because GPU driver heaps/DLLs stay mapped for the process lifetime. |
 
-| What | Measured |
-|---|---|
-| `filterResults` over 400 apps (headless benchmark) | 0.78 ms empty query, 0.10 ms typed query, 0.55 ms cold cache |
-| One `ui.NewTester` frame / keystroke (400 apps) | 5.7 µs / 0.13 ms |
-| `Shell.InstalledApps` on this machine (220 apps) | 406–529 ms, on a background goroutine |
-| `Shell.FileIcon` on this machine | 6–16 ms typical, 34–120 ms cold / shell items |
+**Honest conclusion on the ~6 MB target**:
+- **Virtual private commit (`PrivateMemorySize64`) cannot get near 6 MB** in Go
+  1.27 + MyGo: bare Go alone commits 12.1 MB, and Go 1.27's untouched 32 MB FIPS
+  DRBG `.bss` sets a hard ~45 MB commit floor before `App.Run()` even starts.
+- **Resident physical RAM (`PrivateWorkingSetSize`, Task Manager "Memory")**
+  drops from **32.6 MB -> 12.0 MB untrimmed** (2× the 6 MB C++ budget, down from
+  5.4×) by defaulting to MyGo's software GDI surface (`MYGO_GPU=0`, opaque
+  `#1f1f1f`), and to **3.8 MB** while hidden idle after releasing icon caches
+  and trimming the working set (`SetProcessWorkingSetSize(-1, -1)`). Keeping
+  `VibrancyGlass` (`--glass`) re-introduces the ~28 MB untrimmed D3D11 floor.
 
-The stall was not the search logic or MyGo layout: every visible row (plus two
-overscan rows) called `Shell.FileIcon` synchronously on the main thread, so a
-query change or scroll queued ~10–12 shell extractions and froze the UI for
-**200–330 ms per keystroke**. The first open also waited ~450 ms for
-`InstalledApps`, and each subsequent `show()` re-listed apps and snapped the
-list back to the top when the refresh arrived. The footer action label was
-also stale because its binding read signals with `Peek`.
+## Performance findings & headless benchmarks
 
-Fixes:
+The first version stalled the UI thread for **200–330 ms per keystroke** by
+calling `Shell.FileIcon` synchronously per visible row, and even after
+debouncing still blocked the main thread for **6–16 ms typical / 34–120 ms
+cold** per icon because `mygo.Shell.FileIcon` marshals COM work onto the main
+thread via `onMainValue` and round-trips every bitmap through PNG encode +
+decode.
 
-- **Icons load asynchronously**: rows show a letter avatar immediately, mark
-  missing icons as wanted, and a 150 ms debounce queues one worker request per
-  app after typing/scrolling pauses. The worker calls `Shell.FileIcon` one at a
-  time (MyGo marshals it to the main thread) and swaps the image in when each
-  icon arrives. Changing the query drops stale wanted icons.
-- **App list disk cache**: `%APPDATA%\NanoCast\mygo-explore\apps.json` seeds
-  startup so warm launches show apps on the first frame; `InstalledApps` still
-  refreshes silently in the background, without resetting the choice or scroll
-  position when the user already has a selection.
-- **Selection** resets to the first result only on an actual query change
-  (typing clears, Escape clears, a fresh open); a silent refresh keeps the
-  chosen row when it still matches.
+Optimizations applied:
 
-Headless regression tests cover this: no icon job is queued during a frame
-(only after the debounce flush), one job per app with no duplicates, stale
-wants are dropped on query change, an arriving bitmap swaps the avatar out,
-the apps cache round-trips, and a silent refresh preserves the choice. Run
-`go test ./...`, `go tool mygo vet .`, and `go test -run '^$' -bench . .`.
+- **True background Windows icon extraction** (`icon_windows.go`): a dedicated
+  OS thread (`runtime.LockOSThread`) with its own STA COM apartment calls
+  `SHCreateItemFromParsingName` -> `IShellItemImageFactory::GetImage` ->
+  `GetObjectW` and converts the 32-bit DIB directly into `ui.NewBitmap`, with
+  **0 ms main-thread COM blocking** and **no PNG encode/decode**. Stale queued
+  icon jobs from superseded queries are skipped via an atomic generation counter,
+  per-path icon signals update only the single row whose icon arrived, and a
+  single reusable timer replaces per-row `time.AfterFunc` timers.
+- **Data-oriented search & ranking** (`match.go`, `ranking.go`, `calc.go`,
+  `main.go`):
+  - Precomputed, naturally pre-sorted `appIndex` with a compact L1-friendly
+    `[]uint64` character-presence bitmask array (rejects non-matching apps in
+    one bitwise instruction) and pre-built empty-query results.
+  - Pure-ASCII fast paths in `Normalized`, `Text` (packing camel-case humps
+    into a `uint64` bitmask with zero slice allocations), `Match`, `alignASCII`
+    (with `[64]int` stack DP buffers and an O(N) single-character fast path),
+    `naturalCompare` (zero `[]rune` conversion on ASCII), and `calcEval`
+    (package-level replacer + immediate ASCII rejection).
+  - `slices.SortStableFunc` replacing `sort.SliceStable`, precomputed command
+    `SearchText`, and O(N) empty-query ranking when frecency visits exist (only
+    sorting visited items with `Frecency > 1`).
+- **Coalesced app refreshes & idle cleanup**: `load()` coalesces overlapping
+  `Shell.InstalledApps()` calls, skips redundant refreshes within 30 s, skips
+  disk/signal writes when the app list is unchanged, and releases cached icon
+  bitmaps + scratch slices after hiding idle.
+
+### Headless benchmarks (AMD Ryzen 5 5600X, 400 synthetic apps, `CGO_ENABLED=0 go test -run '^$' -bench . -benchmem .`)
+
+| Benchmark | Before | After | Speedup | Alloc change |
+|---|---:|---:|---:|---|
+| `BenchmarkFilterEmpty` (400 apps, no visits) | 1,041,906 ns/op | **16.7 ns/op** | **~62,500×** (returns pre-built immutable slice) | 428 -> 0 allocs |
+| `BenchmarkFilterEmptyWithVisits` (400 apps, 10 visited) | *(same path: ~1,042 µs)* | **28,948 ns/op** | **~36×** (fresh ranked slice) | 428 -> 1 alloc |
+| `BenchmarkFilterTyping` (`"vsc"`, 400 apps) | 116,111 ns/op | **5,961 ns/op** | **19.5×** | 443 -> 1 alloc |
+| `BenchmarkFilterFirstChar` (`"s"`, cold fold of 400 apps) | 632,348 ns/op | **111,687 ns/op** | **5.7×** | 1815 -> 403 allocs |
+| `BenchmarkNaturalCompare` | 274.8 ns/op | **46.0 ns/op** | **6.0×** | 0 -> 0 allocs |
+| `BenchmarkTesterFrame` (MyGo `ui.NewTester` idle frame) | 6,032 ns/op | **5,644 ns/op** | **1.07×** (framework floor) | 0 -> 0 allocs |
+| `BenchmarkTesterType` (10-char typing sequence, 400 apps) | 151,021 ns/op | **27,980 ns/op** | **5.4×** | 450 -> 7 allocs |
+| `BenchmarkStartupFromCache` (400 apps JSON + ranking TSV + index) | — | **809 µs/op** | — | 1246 allocs |
+| `BenchmarkCalcEvalReject` (`"visual studio code"`) | — | **5.9 ns/op** | — | 0 allocs |
+| `BenchmarkCalcEvalMatch` (`"((2+3)*(4-1))^2"`) | — | **522 ns/op** | — | 1 alloc |
+| `BenchmarkBackgroundIconExtract` (`notepad.exe`, 20 px, warm STA) | — | **1.14 ms/op** (off main thread) | — | 16 allocs |
+| Real `shell:AppsFolder` icons (15 apps, warm, main-thread block) | 2.30 ms/icon (34.6 ms batch, 6–120 ms cold) | **0 ms main-thread COM** (~2.06 ms/icon off-thread) | **>200×** less UI-thread stall | zero PNG round-trip |
+| Real `Shell.InstalledApps` (220 apps, Windows COM) | 406–529 ms | **~393 ms** (OS COM floor; skipped for 30 s when warm) | ~1× per fresh scan, avoided on repeat opens | — |
+
+Honest assessment of the **100× speedup** goal:
+- **Achieved (>100×)** on empty-query reopen/Escape (`BenchmarkFilterEmpty`:
+  1.04 ms -> 16.7 ns via pre-sorted immutable base list) and on **main-thread
+  stall from icon extraction** (moving `IShellItemImageFactory` off the UI
+  thread cuts UI-thread blocking from 2.3–120 ms/icon to ~0.01 ms `storeIcon`).
+- **Not 100× (hard floors)** on active fuzzy-filter + sort (`BenchmarkFilterTyping`
+  reached **19.5×** at 5.96 µs / 1 alloc; further gains hit Go's slice allocation
+  + 400-element scan floor), cold folding (`5.7×`, dominated by allocating 400
+  lowercased strings), `BenchmarkTesterType` (`5.4×`, now dominated ~22 µs by
+  MyGo's reactive/list diffing rather than our 6 µs filter), `BenchmarkTesterFrame`
+  (already 5.6 µs inside MyGo), and cold `Shell.InstalledApps` (~393 ms inside
+  Windows' `FOLDERID_AppsFolder` COM enumeration).
+
+Headless regression tests cover async icon queueing/debouncing, stale-job
+skipping, idle cache release, real Windows background STA icon extraction,
+apps-cache round-trip, silent-refresh choice preservation, fuzzy matching edge
+cases, natural collation, and full app wiring on `apptest`. Run
+`CGO_ENABLED=0 go test ./...`, `go tool mygo vet .`, and
+`CGO_ENABLED=0 go test -run '^$' -bench . -benchmem .`.
 
 ## Not ported
 
@@ -136,16 +195,28 @@ installed apps/icons, vibrancy and packaging; typed Go tests with
 without opening a window, and the whole prototype is ~1,600 lines of Go
 (~430 more in tests).
 
-The blocker for adopting it for NanoCast as it stands is the memory budget.
-NanoCast's identity is ~5 MB idle / 3.2 MB binary; MyGo's native UI floor is
-about 20× that (46 MB with no window, ~93 MB with one trivial window,
-~106 MB for this palette), and the binary is ~4× larger. MyGo's other option,
-a web frontend in WebView2, would add a browser runtime and JavaScript and is
-unlikely to be lighter. If the memory goal stays non-negotiable, keep the Core
-Win32 + GDI/Slate implementation. If cross-platform reach or rapid UI
-development becomes more important than the 5 MB target, MyGo native UI is a
-credible foundation for a separate port, with the matcher/ranking/calculator
-logic here already portable Go.
+The blocker for adopting it for NanoCast as it stands is the memory budget and
+binary size, though the gap is narrower in physical RAM than virtual commit
+first suggested:
+
+- **Physical RAM (Private Working Set)**: defaulting to MyGo's software GDI
+  surface (`MYGO_GPU=0`, opaque `#1f1f1f`) brings the indexed hidden panel down
+  from **32.6 MB -> 12.0 MB untrimmed** (and **3.8 MB** after idle hide trim),
+  compared to ~5–6 MB for Win32 + GDI. Opting into `--glass` (`VibrancyGlass`)
+  jumps back to **27.8 MB untrimmed** because D3D11 + DirectComposition stay
+  resident for the process lifetime.
+- **Virtual private commit (`PrivateMemorySize64`)**: floored at **~45 MB**
+  before `App.Run()` due to Go 1.27's untouched 32 MB `crypto/internal/fips140/drbg.memory`
+  `.bss` plus ~12 MB Go runtime arena commit (**59.8 MB** for this palette on
+  GDI, **86.5 MB** with `--glass`).
+- **Binary size**: **12.5 MB** stripped vs 3.2 MB Win32.
+
+If a strict ~5–6 MB untrimmed/commit budget and 3 MB binary stay
+non-negotiable, keep the Core Win32 + GDI/Slate implementation. If
+cross-platform reach or rapid UI development becomes more important, MyGo
+native UI on the software GDI path is responsive (6 µs typing filter, 0 ms
+main-thread icon stalls) and far leaner than its GPU/acrylic default, with the
+matcher/ranking/calculator logic here already portable Go.
 
 ## Run, test, build
 
@@ -171,19 +242,23 @@ Measure hidden idle memory without showing UI or registering hotkeys:
 
 ```powershell
 Start-Process "build\windows-amd64\NanoCast MyGo.exe" -ArgumentList "--measure"
+Start-Process "build\windows-amd64\NanoCast MyGo.exe" -ArgumentList "--measure --no-trim"
+Start-Process "build\windows-amd64\NanoCast MyGo.exe" -ArgumentList "--measure --glass --no-trim"
 ```
 
 ## Files
 
-- `main.go` — launcher model, results/ranking pipeline, panel/tray/shortcut, tray icon.
+- `main.go` — launcher model, pre-indexed results/ranking pipeline, lazy panel/tray/shortcut, idle cache release.
+- `icon_windows.go` / `icon_other.go` / `icon_windows_test.go` — background STA COM shell icon extraction on Windows (direct DIB-to-bitmap, zero main-thread blocking) and cross-platform fallback.
+- `memory_windows.go` / `memory_other.go` — Win32 idle working-set trim helper.
 - `view.go` — native UI theme and palette view, rows, footer.
-- `commands.go` — command registry and SVG icons.
-- `match.go` / `match_test.go` — fuzzy matcher port.
-- `ranking.go` / `ranking_test.go` — frecency/term ranking port and TSV store.
+- `commands.go` — command registry (precomputed search texts) and SVG icons.
+- `match.go` / `match_test.go` — fuzzy matcher port with ASCII/bitmask fast paths.
+- `ranking.go` / `ranking_test.go` — frecency/term ranking port, zero-alloc ASCII natural collation, TSV store.
 - `calc.go` / `calc_test.go` — arithmetic evaluator.
 - `app_test.go` — headless palette tests with `ui.NewTester`.
-- `perf_test.go` — headless tests for async icons, debounce queueing, apps cache and choice preservation.
-- `bench_test.go`, `bench_ui_test.go` — headless benchmarks for filtering and Tester frames.
+- `perf_test.go` — headless tests for async icons, debounce queueing, stale-job skipping, idle release, apps cache and choice preservation.
+- `bench_test.go`, `bench_ui_test.go` — headless benchmarks for filtering, startup cache load, calculator, natural compare, and Tester frames.
 - `apptest_test.go` — headless app-wiring test on MyGo's fake desktop (`apptest`).
 - `snap_test.go` — offscreen render when `SNAP_PATH` is set.
 - `mygo.json`, `resources/icon.png` — MyGo app config and icon.

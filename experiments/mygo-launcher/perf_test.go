@@ -130,3 +130,45 @@ func TestChosenSurvivesSilentRefresh(t *testing.T) {
 		t.Errorf("query change chose %q, want first result %q", l.chosen.Peek(), firstSelectable(l.results.Peek()))
 	}
 }
+
+// Stale icon jobs queued before a query change are skipped by the worker
+// without invoking the slow shell loader, and releaseIdleCaches frees cached
+// bitmaps when hidden.
+func TestStaleIconJobsSkippedAndIdleRelease(t *testing.T) {
+	l := newLauncherWith(t.TempDir())
+	l.now = func() float64 { return 1700000000 }
+	loaded := map[string]int{}
+	l.loadIcon = func(app mygo.InstalledApp, _ int) *ui.Bitmap {
+		loaded[app.Path]++
+		return ui.NewBitmap(image.NewNRGBA(image.Rect(0, 0, 20, 20)))
+	}
+
+	staleGen := l.iconGen.Load()
+	l.iconQueued["/stale"] = true
+	l.iconQueue <- iconJob{app: mygo.InstalledApp{Name: "Stale", Path: "/stale"}, px: 20, gen: staleGen}
+	// Advance generation as dropWantedIcons/hidePanel does.
+	freshGen := l.iconGen.Add(1)
+	l.iconQueued["/fresh"] = true
+	l.iconQueue <- iconJob{app: mygo.InstalledApp{Name: "Fresh", Path: "/fresh"}, px: 20, gen: freshGen}
+	close(l.iconQueue)
+
+	l.runIconWorkerLoop()
+
+	if loaded["/stale"] != 0 {
+		t.Errorf("stale icon job was loaded %d times, want 0", loaded["/stale"])
+	}
+	if loaded["/fresh"] != 1 {
+		t.Errorf("fresh icon job was loaded %d times, want 1", loaded["/fresh"])
+	}
+	if l.iconQueued["/stale"] || l.iconQueued["/fresh"] {
+		t.Errorf("iconQueued not cleared after worker ran: %v", l.iconQueued)
+	}
+	if l.icons["/fresh"] == nil {
+		t.Error("fresh icon bitmap was not stored")
+	}
+
+	l.releaseIdleCaches()
+	if len(l.icons) != 0 || len(l.iconSigs) != 0 {
+		t.Errorf("releaseIdleCaches left %d icons / %d sigs", len(l.icons), len(l.iconSigs))
+	}
+}

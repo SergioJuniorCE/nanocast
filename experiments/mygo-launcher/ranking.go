@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -293,19 +294,102 @@ func descendingInt(a, b int) int {
 
 // naturalCompare is numeric and case-blind: "Item 2" before "Item 10".
 func naturalCompare(a, b string) int {
-	ar, br := []rune(a), []rune(b)
 	i, j := 0, 0
-	for i < len(ar) && j < len(br) {
-		if unicode.IsDigit(ar[i]) && unicode.IsDigit(br[j]) {
-			si, sj := i, j
-			for i < len(ar) && unicode.IsDigit(ar[i]) {
+	for i < len(a) && j < len(b) {
+		ba, bb := a[i], b[j]
+		if ba < 0x80 && bb < 0x80 {
+			if ba == bb && (ba < '0' || ba > '9') {
 				i++
-			}
-			for j < len(br) && unicode.IsDigit(br[j]) {
 				j++
+				continue
 			}
-			na := strings.TrimLeft(string(ar[si:i]), "0")
-			nb := strings.TrimLeft(string(br[sj:j]), "0")
+			if ba >= '0' && ba <= '9' && bb >= '0' && bb <= '9' {
+				i0, j0 := i, j
+				for i < len(a) && a[i] == '0' {
+					i++
+				}
+				si := i
+				for i < len(a) && a[i] >= '0' && a[i] <= '9' {
+					i++
+				}
+				for j < len(b) && b[j] == '0' {
+					j++
+				}
+				sj := j
+				for j < len(b) && b[j] >= '0' && b[j] <= '9' {
+					j++
+				}
+				// If a non-ASCII rune immediately follows, fall back to Unicode
+				// digit handling so mixed ASCII/Unicode digit runs match exactly.
+				if (i < len(a) && a[i] >= 0x80) || (j < len(b) && b[j] >= 0x80) {
+					return naturalCompareUnicode(a[i0:], b[j0:])
+				}
+				la, lb := i-si, j-sj
+				if la != lb {
+					if la < lb {
+						return -1
+					}
+					return 1
+				}
+				if a[si:i] != b[sj:j] {
+					if a[si:i] < b[sj:j] {
+						return -1
+					}
+					return 1
+				}
+				continue
+			}
+			if ba >= 'A' && ba <= 'Z' {
+				ba += 'a' - 'A'
+			}
+			if bb >= 'A' && bb <= 'Z' {
+				bb += 'a' - 'A'
+			}
+			if ba != bb {
+				if ba < bb {
+					return -1
+				}
+				return 1
+			}
+			i++
+			j++
+			continue
+		}
+		return naturalCompareUnicode(a[i:], b[j:])
+	}
+	switch {
+	case i == len(a) && j == len(b):
+		return 0
+	case i == len(a):
+		return -1
+	default:
+		return 1
+	}
+}
+
+func naturalCompareUnicode(a, b string) int {
+	for len(a) > 0 && len(b) > 0 {
+		ra, sa := utf8.DecodeRuneInString(a)
+		rb, sb := utf8.DecodeRuneInString(b)
+		if unicode.IsDigit(ra) && unicode.IsDigit(rb) {
+			i := sa
+			for i < len(a) {
+				r, sz := utf8.DecodeRuneInString(a[i:])
+				if !unicode.IsDigit(r) {
+					break
+				}
+				i += sz
+			}
+			j := sb
+			for j < len(b) {
+				r, sz := utf8.DecodeRuneInString(b[j:])
+				if !unicode.IsDigit(r) {
+					break
+				}
+				j += sz
+			}
+			na := strings.TrimLeft(a[:i], "0")
+			nb := strings.TrimLeft(b[:j], "0")
 			if len(na) != len(nb) {
 				if len(na) < len(nb) {
 					return -1
@@ -318,22 +402,22 @@ func naturalCompare(a, b string) int {
 				}
 				return 1
 			}
+			a, b = a[i:], b[j:]
 			continue
 		}
-		ca, cb := unicode.ToLower(ar[i]), unicode.ToLower(br[j])
+		ca, cb := unicode.ToLower(ra), unicode.ToLower(rb)
 		if ca != cb {
 			if ca < cb {
 				return -1
 			}
 			return 1
 		}
-		i++
-		j++
+		a, b = a[sa:], b[sb:]
 	}
 	switch {
-	case i == len(ar) && j == len(br):
+	case len(a) == 0 && len(b) == 0:
 		return 0
-	case i == len(ar):
+	case len(a) == 0:
 		return -1
 	default:
 		return 1

@@ -8,21 +8,45 @@ import (
 	"unicode"
 )
 
+var calcReplacer = strings.NewReplacer("×", "*", "÷", "/", "−", "-")
+
 // calcEval evaluates a plain arithmetic expression: numbers, + - * / % ^,
 // parentheses and unary signs. It reports false for anything else, so the
 // palette only shows a result when the query really is arithmetic.
 func calcEval(input string) (string, bool) {
-	src := strings.NewReplacer("×", "*", "÷", "/", "−", "-").Replace(strings.TrimSpace(input))
-	if src == "" {
+	trimmed := strings.TrimSpace(input)
+	if trimmed == "" {
 		return "", false
 	}
 	hasOp := false
-	for _, r := range src {
-		if strings.ContainsRune("+-*/%^()", r) {
-			hasOp = true
+	ascii := true
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if c >= 0x80 {
+			ascii = false
+			break
 		}
-		if !(unicode.IsDigit(r) || r == '.' || unicode.IsSpace(r) || strings.ContainsRune("+-*/%^()", r)) {
+		switch c {
+		case '+', '-', '*', '/', '%', '^', '(', ')':
+			hasOp = true
+		case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '.', ' ', '\t', '\r', '\n':
+		default:
 			return "", false
+		}
+	}
+	src := trimmed
+	if !ascii {
+		src = calcReplacer.Replace(trimmed)
+		hasOp = false
+		for _, r := range src {
+			switch r {
+			case '+', '-', '*', '/', '%', '^', '(', ')':
+				hasOp = true
+			default:
+				if !(unicode.IsDigit(r) || r == '.' || unicode.IsSpace(r)) {
+					return "", false
+				}
+			}
 		}
 	}
 	if !hasOp {

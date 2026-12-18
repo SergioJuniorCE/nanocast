@@ -54,3 +54,46 @@ func BenchmarkNaturalCompare(b *testing.B) {
 		_ = naturalCompare("Visual Studio Code 123", "Visual Studio Code 124")
 	}
 }
+
+func BenchmarkFilterEmptyWithVisits(b *testing.B) {
+	l := newLauncherWith(b.TempDir())
+	l.now = func() float64 { return 1700000000 }
+	apps := syntheticApps(400)
+	for i := 0; i < 10; i++ {
+		VisitOpen(l.table, "app:"+apps[i*37].Path, "app", 1700000000-float64(i*3600))
+	}
+	l.apps.Set(apps)
+	l.query.Set("")
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = l.filterResults()
+	}
+}
+
+func BenchmarkStartupFromCache(b *testing.B) {
+	dir := b.TempDir()
+	apps := syntheticApps(400)
+	saveAppsCache(dir+"/apps.json", apps)
+	tbl := Table{}
+	for i := 0; i < 10; i++ {
+		VisitOpen(tbl, "app:"+apps[i*37].Path, "vsc", 1700000000)
+	}
+	_ = SaveRanking(tbl, dir+"/ranking.tsv")
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		l := newLauncherWith(dir)
+		_ = l.filterResults()
+	}
+}
+
+func BenchmarkCalcEvalReject(b *testing.B) {
+	for i := 0; i < b.N; i++ {
+		_, _ = calcEval("visual studio code")
+	}
+}
+
+func BenchmarkCalcEvalMatch(b *testing.B) {
+	for i := 0; i < b.N; i++ {
+		_, _ = calcEval("((2+3)*(4-1))^2")
+	}
+}

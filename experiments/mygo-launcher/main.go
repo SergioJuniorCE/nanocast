@@ -17,9 +17,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"slices"
-	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -63,6 +64,18 @@ func resultsEqual(a, b []result) bool {
 	})
 }
 
+type appEntry struct {
+	app  mygo.InstalledApp
+	key  string
+	res  result
+	text SearchText
+}
+
+type rankedResult struct {
+	res  result
+	cand Candidate
+}
+
 // launcher holds what the panel shows, in signals. It is read and changed on
 // the main thread, by the view and callbacks; apps come from a goroutine
 // through Window.Update.
@@ -81,17 +94,34 @@ type launcher struct {
 	input    ui.Element
 	// icons is read and written on the main thread. Rows ask requestIcon
 	// for an icon; missing ones are queued to iconWorker so shell icon
-	// extraction never blocks a frame for a whole batch.
+	// extraction runs on a background STA COM thread without stalling frames.
 	icons         map[string]*ui.Bitmap // by app path; nil where the app has none
+	iconSigs      map[string]*ui.Signal[*ui.Bitmap]
 	iconQueued    map[string]bool
 	iconQueue     chan iconJob
 	iconTick      *ui.Signal[int]
 	iconPx        int
 	iconWanted    map[string]mygo.InstalledApp
 	iconWantedVer int
+	iconGen       atomic.Uint64
+	iconTimer     *time.Timer
+	iconWorkerOn  bool
 	loadIcon      func(mygo.InstalledApp, int) *ui.Bitmap
 	appTexts      map[string]SearchText
+	appIndexSrc   []mygo.InstalledApp
+	appEntries    []appEntry
+	appMasks      []uint64 // compact L1-friendly bitmask array parallel to appEntries
+	baseResults   []result // pre-built empty-query results (apps + commands in natural order)
+	appFolded     bool
+	matchBuf      []rankedResult
+	cmdMatchBuf   []rankedResult
 	commands      []command
+
+	loadingApps bool
+	lastLoaded  time.Time
+	useGlass    bool
+	trimOnHide  bool
+	hideTimer   *time.Timer
 
 	configDir string
 	appsPath  string
@@ -134,6 +164,7 @@ func newLauncherWith(configDir string) *launcher {
 		chosen:     ui.NewSignal(""),
 		iconTick:   ui.NewSignal(0),
 		icons:      map[string]*ui.Bitmap{},
+		iconSigs:   map[string]*ui.Signal[*ui.Bitmap]{},
 		iconQueued: map[string]bool{},
 		iconWanted: map[string]mygo.InstalledApp{},
 		iconQueue:  make(chan iconJob, 512),
@@ -148,7 +179,7 @@ func newLauncherWith(configDir string) *launcher {
 	l.rankPath = filepath.Join(configDir, "ranking.tsv")
 	l.table = LoadRanking(l.rankPath, l.now())
 	l.commands = l.buildCommands()
-	l.hide = func() { l.panel.Hide() }
+	l.hide = func() { l.hidePanel() }
 	l.loadIcon = l.fetchIcon
 	l.iconOf = l.requestIcon
 	return l
@@ -158,16 +189,35 @@ func newLauncherWith(configDir string) *launcher {
 type iconJob struct {
 	app mygo.InstalledApp
 	px  int
+	gen uint64
 }
 
 // iconDebounce waits until typing or scrolling pauses before extracting
 // icons, so a quick burst of keystrokes never queues a batch of shell calls.
-const iconDebounce = 150 * time.Millisecond
+const (
+	iconDebounce   = 150 * time.Millisecond
+	appsRefreshTTL = 30 * time.Second
+	hideTrimDelay  = 2 * time.Second
+)
+
+func (l *launcher) iconSigFor(path string) *ui.Signal[*ui.Bitmap] {
+	sig, ok := l.iconSigs[path]
+	if !ok {
+		sig = ui.NewSignal[*ui.Bitmap](l.icons[path])
+		l.iconSigs[path] = sig
+	}
+	return sig
+}
 
 // requestIcon returns a cached icon immediately, or marks the app as wanted
 // (queued after a short idle) and returns nil so the row shows its letter
 // avatar until the icon arrives.
 func (l *launcher) requestIcon(app mygo.InstalledApp) *ui.Bitmap {
+	// Track this path's own signal so an arriving icon updates only its row
+	// rather than rebuilding every visible row's icon subtree.
+	if bmp := l.iconSigFor(app.Path).Get(); bmp != nil {
+		return bmp
+	}
 	if b, ok := l.icons[app.Path]; ok {
 		return b
 	}
@@ -183,8 +233,18 @@ func (l *launcher) requestIcon(app mygo.InstalledApp) *ui.Bitmap {
 	}
 	l.iconWanted[app.Path] = app
 	l.iconWantedVer++
-	ver := l.iconWantedVer
-	time.AfterFunc(iconDebounce, func() {
+	l.armIconDebounce(l.iconWantedVer)
+	return nil
+}
+
+func (l *launcher) armIconDebounce(ver int) {
+	if l.panel == nil {
+		return
+	}
+	if l.iconTimer != nil {
+		l.iconTimer.Stop()
+	}
+	l.iconTimer = time.AfterFunc(iconDebounce, func() {
 		if l.panel == nil {
 			return
 		}
@@ -194,19 +254,23 @@ func (l *launcher) requestIcon(app mygo.InstalledApp) *ui.Bitmap {
 			}
 		})
 	})
-	return nil
 }
 
 // dropWantedIcons forgets queued icon requests and wakes rows to ask again
 // for the new visible set, so stale results never spend time loading icons.
 func (l *launcher) dropWantedIcons() {
 	l.iconWantedVer++
+	l.iconGen.Add(1)
+	if l.iconTimer != nil {
+		l.iconTimer.Stop()
+	}
 	clear(l.iconWanted)
 	l.iconTick.Update(func(v int) int { return v + 1 })
 }
 
 // flushWantedIcons queues the icons requested since the last call.
 func (l *launcher) flushWantedIcons() {
+	gen := l.iconGen.Load()
 	for path, app := range l.iconWanted {
 		delete(l.iconWanted, path)
 		if _, ok := l.icons[path]; ok || l.iconQueued[path] {
@@ -214,34 +278,9 @@ func (l *launcher) flushWantedIcons() {
 		}
 		l.iconQueued[path] = true
 		select {
-		case l.iconQueue <- iconJob{app: app, px: l.iconPx}:
+		case l.iconQueue <- iconJob{app: app, px: l.iconPx, gen: gen}:
 		default:
 			delete(l.iconQueued, path)
-		}
-	}
-}
-
-// fetchIcon is the slow shell call, run by iconWorker off the UI thread.
-// Shell.FileIcon marshals the COM work to the main thread, so the worker
-// requests one icon at a time and the event loop keeps handling input and
-// painting between them.
-func (l *launcher) fetchIcon(app mygo.InstalledApp, px int) *ui.Bitmap {
-	data, err := mygo.Shell.FileIcon(app.Path, px)
-	if err != nil || len(data) == 0 {
-		return nil
-	}
-	bitmap, _ := ui.DecodeBitmap(data)
-	return bitmap
-}
-
-func (l *launcher) iconWorker() {
-	for job := range l.iconQueue {
-		bmp := l.loadIcon(job.app, job.px)
-		app := job.app
-		if l.panel != nil {
-			l.panel.Update(func() { l.storeIcon(app.Path, bmp) })
-		} else {
-			l.storeIcon(app.Path, bmp)
 		}
 	}
 }
@@ -249,7 +288,11 @@ func (l *launcher) iconWorker() {
 func (l *launcher) storeIcon(path string, bmp *ui.Bitmap) {
 	l.icons[path] = bmp
 	delete(l.iconQueued, path)
-	l.iconTick.Update(func(v int) int { return v + 1 })
+	if sig, ok := l.iconSigs[path]; ok {
+		sig.Set(bmp)
+	} else {
+		l.iconTick.Update(func(v int) int { return v + 1 })
+	}
 }
 
 func loadAppsCache(path string) []mygo.InstalledApp {
@@ -272,18 +315,89 @@ func saveAppsCache(path string, apps []mygo.InstalledApp) {
 	_ = os.WriteFile(path, data, 0o644)
 }
 
+// ensureAppIndex builds a pre-sorted index of apps (keys + result templates)
+// whenever the apps slice changes, avoiding per-keystroke string concatenations
+// and full O(N log N) natural-name sorts on empty queries.
+func (l *launcher) ensureAppIndex(apps []mygo.InstalledApp) []appEntry {
+	if len(apps) == len(l.appIndexSrc) && (len(apps) == 0 || &apps[0] == &l.appIndexSrc[0]) {
+		return l.appEntries
+	}
+	l.appIndexSrc = apps
+	l.appFolded = false
+	if len(apps) == 0 {
+		l.appEntries = l.appEntries[:0]
+		return l.appEntries
+	}
+	if cap(l.appEntries) < len(apps) {
+		l.appEntries = make([]appEntry, len(apps))
+	} else {
+		l.appEntries = l.appEntries[:len(apps)]
+	}
+	for i, app := range apps {
+		key := "app:" + app.Path
+		l.appEntries[i] = appEntry{
+			app: app,
+			key: key,
+			res: result{key: key, kind: kindApp, title: app.Name, right: "Application", app: app},
+		}
+	}
+	slices.SortStableFunc(l.appEntries, func(a, b appEntry) int {
+		return naturalCompare(a.app.Name, b.app.Name)
+	})
+	base := make([]result, 0, len(l.appEntries)+len(l.commands))
+	for i := range l.appEntries {
+		base = append(base, l.appEntries[i].res)
+	}
+	if len(l.appEntries) > 0 {
+		base[0].section = "Applications"
+	}
+	cmdStart := len(base)
+	for i := range l.commands {
+		base = append(base, l.commands[i].res)
+	}
+	if len(l.commands) > 0 {
+		base[cmdStart].section = "Commands"
+	}
+	l.baseResults = base
+	return l.appEntries
+}
+
+// ensureAppFolded ensures every appEntry has its folded SearchText ready.
+// Clearing l.appTexts (as benchmarks do to test a cold cache) re-triggers folding.
+func (l *launcher) ensureAppFolded(entries []appEntry) {
+	if l.appFolded && len(l.appTexts) > 0 {
+		return
+	}
+	if cap(l.appMasks) < len(entries) {
+		l.appMasks = make([]uint64, len(entries))
+	} else {
+		l.appMasks = l.appMasks[:len(entries)]
+	}
+	for i := range entries {
+		st := Text(entries[i].app.Name)
+		entries[i].text = st
+		l.appMasks[i] = st.mask
+	}
+	l.appFolded = true
+	if l.appTexts == nil {
+		l.appTexts = make(map[string]SearchText, 1)
+	}
+	l.appTexts[""] = SearchText{}
+}
+
 // candidateFor builds the ranking candidate for an item against the query.
 func (l *launcher) candidateFor(key, name string, score int64, exact, prefix bool, q string, now float64) Candidate {
-	v := l.table[key]
-	fre := 1.0
-	var terms []string
-	if v != nil {
-		fre = Frecency(v.Anchor, now)
-		terms = RecentTerms(v, now)
+	c := Candidate{Title: score, TitleExact: exact, TitlePrefix: prefix, Frecency: 1.0, Name: name}
+	if len(l.table) == 0 {
+		return c
 	}
-	c := Candidate{Title: score, TitleExact: exact, TitlePrefix: prefix, Frecency: fre, Name: name}
-	if q != "" {
-		c.Term = TermHitOf(terms, q)
+	if v := l.table[key]; v != nil {
+		c.Frecency = Frecency(v.Anchor, now)
+		if q != "" {
+			if terms := RecentTerms(v, now); len(terms) > 0 {
+				c.Term = TermHitOf(terms, q)
+			}
+		}
 	}
 	return c
 }
@@ -294,103 +408,191 @@ func (l *launcher) filterResults() []result {
 	q := strings.TrimSpace(l.query.Get())
 	apps := l.apps.Get()
 	_ = l.rankTick.Get() // recompute after an open changes frecency/terms
-	now := l.now()
-	var out []result
-	if q != "" {
-		if val, ok := calcEval(q); ok {
-			out = append(out, result{
-				key: "calc", section: "Calculator", kind: kindCalc,
-				title: q + " = " + val, right: "Copy Result", calcVal: val,
-			})
-		}
-	}
+
 	// An empty query waits for the first app list instead of flashing
 	// commands alone (which would also pick one and scroll the list down).
 	if q == "" && len(apps) == 0 {
+		return nil
+	}
+
+	entries := l.ensureAppIndex(apps)
+
+	if q == "" {
+		if len(l.table) == 0 {
+			return l.baseResults
+		}
+		out := make([]result, 0, len(entries)+len(l.commands))
+		now := l.now()
+		// Entries are already sorted in natural name order, so only items with
+		// Frecency > 1 need sorting; unvisited items follow in O(N) order.
+		visited := l.matchBuf[:0]
+		for i := range entries {
+			if v := l.table[entries[i].key]; v != nil {
+				if fre := Frecency(v.Anchor, now); fre > 1.0 {
+					visited = append(visited, rankedResult{
+						res:  entries[i].res,
+						cand: Candidate{Frecency: fre, Name: entries[i].app.Name},
+					})
+				}
+			}
+		}
+		if len(visited) > 1 {
+			slices.SortStableFunc(visited, func(a, b rankedResult) int {
+				return Compare(a.cand, b.cand, 0)
+			})
+		}
+		l.matchBuf = visited[:0]
+		appStart := len(out)
+		for i := range visited {
+			out = append(out, visited[i].res)
+		}
+		for i := range entries {
+			if v := l.table[entries[i].key]; v != nil && Frecency(v.Anchor, now) > 1.0 {
+				continue
+			}
+			out = append(out, entries[i].res)
+		}
+		if len(out) > appStart {
+			out[appStart].section = "Applications"
+		}
+
+		cmdVisited := l.cmdMatchBuf[:0]
+		for i := range l.commands {
+			if v := l.table[l.commands[i].id]; v != nil {
+				if fre := Frecency(v.Anchor, now); fre > 1.0 {
+					cmdVisited = append(cmdVisited, rankedResult{
+						res:  l.commands[i].res,
+						cand: Candidate{Frecency: fre, Name: l.commands[i].title},
+					})
+				}
+			}
+		}
+		if len(cmdVisited) > 1 {
+			slices.SortStableFunc(cmdVisited, func(a, b rankedResult) int {
+				return Compare(a.cand, b.cand, 0)
+			})
+		}
+		l.cmdMatchBuf = cmdVisited[:0]
+		cmdStart := len(out)
+		for i := range cmdVisited {
+			out = append(out, cmdVisited[i].res)
+		}
+		for i := range l.commands {
+			if v := l.table[l.commands[i].id]; v != nil && Frecency(v.Anchor, now) > 1.0 {
+				continue
+			}
+			out = append(out, l.commands[i].res)
+		}
+		if len(out) > cmdStart {
+			out[cmdStart].section = "Commands"
+		}
 		return out
 	}
 
-	query := Text(q)
-	qText := string(query.Units)
-	qLength := len(query.Units)
-
-	type ranked struct {
-		res  result
-		cand Candidate
+	var calcRes result
+	hasCalc := false
+	if val, ok := calcEval(q); ok {
+		hasCalc = true
+		calcRes = result{
+			key: "calc", section: "Calculator", kind: kindCalc,
+			title: q + " = " + val, right: "Copy Result", calcVal: val,
+		}
 	}
 
-	var appMatches []ranked
-	for _, app := range apps {
-		key := "app:" + app.Path
-		if q == "" {
-			appMatches = append(appMatches, ranked{
-				res:  result{key: key, kind: kindApp, title: app.Name, right: "Application", app: app},
-				cand: l.candidateFor(key, app.Name, 0, false, false, qText, now),
-			})
+	l.ensureAppFolded(entries)
+	now := 0.0
+	if len(l.table) > 0 {
+		now = l.now()
+	}
+
+	query := Text(q)
+	qText := query.Folded()
+	qLength := query.Len()
+	qMask := query.mask
+
+	appMatches := l.matchBuf[:0]
+	for i, m := range l.appMasks {
+		if qMask&^m != 0 {
 			continue
 		}
-		st, ok := l.appTexts[app.Path]
-		if !ok {
-			st = Text(app.Name)
-			l.appTexts[app.Path] = st
-		}
-		o, hit := Match(query, st)
+		e := &entries[i]
+		o, hit := Match(query, e.text)
 		if !hit || !Accepts(o, qLength) {
 			continue
 		}
-		prefix := strings.HasPrefix(string(st.Units), qText)
-		appMatches = append(appMatches, ranked{
-			res:  result{key: key, kind: kindApp, title: app.Name, right: "Application", app: app},
-			cand: l.candidateFor(key, app.Name, o.Value(), o.Exact, prefix, qText, now),
+		prefix := strings.HasPrefix(e.text.Folded(), qText)
+		appMatches = append(appMatches, rankedResult{
+			res:  e.res,
+			cand: l.candidateFor(e.key, e.app.Name, o.Value(), o.Exact, prefix, qText, now),
 		})
 	}
-	sort.SliceStable(appMatches, func(i, j int) bool {
-		return Compare(appMatches[i].cand, appMatches[j].cand, qLength) < 0
-	})
-	if len(appMatches) > 0 {
-		appMatches[0].res.section = "Applications"
-		for _, m := range appMatches {
-			out = append(out, m.res)
-		}
+	if len(appMatches) > 1 {
+		slices.SortStableFunc(appMatches, func(a, b rankedResult) int {
+			return Compare(a.cand, b.cand, qLength)
+		})
 	}
 
-	var cmdMatches []ranked
-	for _, cmd := range l.commands {
-		key := cmd.id
-		res := result{key: key, kind: kindCommand, title: cmd.title, right: "Command"}
-		if q == "" {
-			cmdMatches = append(cmdMatches, ranked{res: res, cand: l.candidateFor(key, cmd.title, 0, false, false, qText, now)})
-			continue
-		}
+	cmdMatches := l.cmdMatchBuf[:0]
+	for i := range l.commands {
+		cmd := &l.commands[i]
 		best, exact, prefix, matched := int64(-1<<62), false, false, false
-		for _, hay := range []string{cmd.title, cmd.keywords} {
-			if hay == "" {
-				continue
-			}
-			ht := Text(hay)
-			o, ok := Match(query, ht)
-			if !ok || !Accepts(o, qLength) {
-				continue
-			}
+		if o, ok := Match(query, cmd.titleText); ok && Accepts(o, qLength) {
 			matched = true
 			best = max(best, o.Value())
 			exact = exact || o.Exact
-			prefix = prefix || strings.HasPrefix(string(ht.Units), qText)
+			prefix = prefix || strings.HasPrefix(cmd.titleText.Folded(), qText)
+		}
+		if cmd.keywords != "" {
+			if o, ok := Match(query, cmd.kwText); ok && Accepts(o, qLength) {
+				matched = true
+				best = max(best, o.Value())
+				exact = exact || o.Exact
+				prefix = prefix || strings.HasPrefix(cmd.kwText.Folded(), qText)
+			}
 		}
 		if !matched {
 			continue
 		}
-		cmdMatches = append(cmdMatches, ranked{res: res, cand: l.candidateFor(key, cmd.title, best, exact, prefix, qText, now)})
+		cmdMatches = append(cmdMatches, rankedResult{
+			res:  cmd.res,
+			cand: l.candidateFor(cmd.id, cmd.title, best, exact, prefix, qText, now),
+		})
 	}
-	sort.SliceStable(cmdMatches, func(i, j int) bool {
-		return Compare(cmdMatches[i].cand, cmdMatches[j].cand, qLength) < 0
-	})
-	if len(cmdMatches) > 0 {
-		cmdMatches[0].res.section = "Commands"
-		for _, m := range cmdMatches {
-			out = append(out, m.res)
+	if len(cmdMatches) > 1 {
+		slices.SortStableFunc(cmdMatches, func(a, b rankedResult) int {
+			return Compare(a.cand, b.cand, qLength)
+		})
+	}
+
+	total := len(appMatches) + len(cmdMatches)
+	if hasCalc {
+		total++
+	}
+	if total == 0 {
+		l.matchBuf = appMatches[:0]
+		l.cmdMatchBuf = cmdMatches[:0]
+		return nil
+	}
+	out := make([]result, 0, total)
+	if hasCalc {
+		out = append(out, calcRes)
+	}
+	if len(appMatches) > 0 {
+		appStart := len(out)
+		for i := range appMatches {
+			out = append(out, appMatches[i].res)
 		}
+		out[appStart].section = "Applications"
 	}
+	if len(cmdMatches) > 0 {
+		cmdStart := len(out)
+		for i := range cmdMatches {
+			out = append(out, cmdMatches[i].res)
+		}
+		out[cmdStart].section = "Commands"
+	}
+	l.matchBuf = appMatches[:0]
+	l.cmdMatchBuf = cmdMatches[:0]
 	return out
 }
 
@@ -442,7 +644,7 @@ func (l *launcher) move(by int) {
 func (l *launcher) record(key string) {
 	term := ""
 	if q := strings.TrimSpace(l.query.Peek()); q != "" {
-		term = string(Text(q).Units)
+		term = Text(q).Folded()
 	}
 	VisitOpen(l.table, key, term, l.now())
 	l.rankTick.Update(func(v int) int { return v + 1 })
@@ -481,22 +683,38 @@ func (l *launcher) open() {
 	}
 }
 
-// load lists the installed apps on a goroutine, as at each show, where apps
-// may have come or gone since. When apps were already cached, the refresh is
-// silent: no scroll reset or selection change while the user works.
-func (l *launcher) load() {
-	hadApps := len(l.apps.Peek()) > 0
+// load lists the installed apps on a goroutine. Overlapping calls are
+// coalesced, warm caches skip redundant refreshes within appsRefreshTTL, and
+// unchanged app lists avoid rewriting disk cache or invalidating UI memos.
+func (l *launcher) load(force bool) {
+	if l.loadingApps {
+		return
+	}
+	prev := l.apps.Peek()
+	hadApps := len(prev) > 0
+	if !force && hadApps && !l.lastLoaded.IsZero() && time.Since(l.lastLoaded) < appsRefreshTTL {
+		return
+	}
+	l.loadingApps = true
 	l.loading.Set(true)
 	go func() {
 		apps, err := mygo.Shell.InstalledApps()
 		if err != nil {
 			log.Print(err)
 		}
-		if len(apps) > 0 && l.appsPath != "" {
+		changed := !slices.Equal(prev, apps)
+		if changed && len(apps) > 0 && l.appsPath != "" {
 			saveAppsCache(l.appsPath, apps)
 		}
+		if l.panel == nil {
+			return
+		}
 		l.panel.Update(func() {
-			l.apps.Set(apps)
+			l.loadingApps = false
+			l.lastLoaded = time.Now()
+			if changed {
+				l.apps.Set(apps)
+			}
 			l.loading.Set(false)
 			// The app list arrived after the panel first opened: put the view
 			// back at the top so the first app (the new choice) shows without
@@ -504,15 +722,106 @@ func (l *launcher) load() {
 			if !hadApps && l.list != nil {
 				l.list.ScrollTo(0, s.Start)
 			}
+			if !l.panel.IsVisible() && l.trimOnHide {
+				l.scheduleHideTrim()
+			}
 		})
 	}()
+}
+
+func (l *launcher) ensurePanel() {
+	if l.panel != nil {
+		return
+	}
+	if !l.iconWorkerOn {
+		l.iconWorkerOn = true
+		go l.runIconWorkerLoop()
+	}
+	opts := mygo.WindowOptions{
+		Title:           "NanoCast MyGo",
+		Panel:           true,
+		Hidden:          true,
+		Frameless:       true,
+		BackgroundColor: "#1f1f1f",
+		CornerRadius:    16,
+		Width:           width,
+		Height:          height,
+		DisableResize:   true,
+		Content:         ui.View(l.view),
+	}
+	if l.useGlass {
+		opts.Transparent = true
+		opts.Vibrancy = mygo.VibrancyGlass
+	}
+	l.panel = mygo.NewWindow(opts)
+	l.panel.OnClose(func(e *mygo.CloseEvent) {
+		if e.Quitting {
+			return
+		}
+		e.PreventDefault()
+		l.hidePanel()
+	})
+	l.panel.OnBlur(l.hidePanel)
+}
+
+func (l *launcher) hidePanel() {
+	if l.panel == nil {
+		return
+	}
+	l.iconWantedVer++
+	l.iconGen.Add(1)
+	if l.iconTimer != nil {
+		l.iconTimer.Stop()
+	}
+	clear(l.iconWanted)
+	l.panel.Hide()
+	if l.trimOnHide {
+		l.scheduleHideTrim()
+	}
+}
+
+func (l *launcher) scheduleHideTrim() {
+	if l.hideTimer != nil {
+		l.hideTimer.Stop()
+	}
+	l.hideTimer = time.AfterFunc(hideTrimDelay, func() {
+		if l.panel == nil {
+			return
+		}
+		l.panel.Update(func() {
+			if l.panel == nil || l.panel.IsVisible() {
+				return
+			}
+			l.releaseIdleCaches()
+			go func() {
+				runtime.GC()
+				debug.FreeOSMemory()
+				trimWorkingSet()
+			}()
+		})
+	})
+}
+
+// releaseIdleCaches drops cached icon bitmaps and transient search scratch
+// buffers while the panel is hidden so idle memory stays flat across opens.
+func (l *launcher) releaseIdleCaches() {
+	if len(l.icons) > 0 || len(l.iconSigs) > 0 {
+		clear(l.icons)
+		clear(l.iconSigs)
+		clear(l.iconQueued)
+		clear(l.iconWanted)
+		l.iconTick.Update(func(v int) int { return v + 1 })
+	}
+	l.matchBuf = nil
+	l.cmdMatchBuf = nil
 }
 
 // show shows the panel on the display with the pointer, a third of the way
 // down, with an empty query.
 func (l *launcher) show() {
-	if l.panel == nil {
-		return
+	l.ensurePanel()
+	if l.hideTimer != nil {
+		l.hideTimer.Stop()
 	}
 	d := mygo.Screen.DisplayNearestPoint(mygo.Screen.CursorScreenPoint())
 	w, h := l.panel.Size()
@@ -523,7 +832,7 @@ func (l *launcher) show() {
 	} else {
 		l.chosen.Set("")
 	}
-	l.load()
+	l.load(false)
 	if l.list != nil {
 		l.list.ScrollTo(0, s.Start)
 	}
@@ -532,18 +841,14 @@ func (l *launcher) show() {
 }
 
 func (l *launcher) toggle() {
-	if l.panel == nil {
-		return
-	}
-	if l.panel.IsVisible() {
-		l.panel.Hide()
+	if l.panel != nil && l.panel.IsVisible() {
+		l.hidePanel()
 	} else {
 		l.show()
 	}
 }
 
 func (l *launcher) ready(hidden, measure bool) {
-	go l.iconWorker()
 	if !measure {
 		// Register before the view is made, so the footer shows the shortcut
 		// the app actually got.
@@ -556,35 +861,15 @@ func (l *launcher) ready(hidden, measure bool) {
 			}
 		}
 	}
-	l.panel = mygo.NewWindow(mygo.WindowOptions{
-		Title:         "NanoCast MyGo",
-		Panel:         true,
-		Hidden:        true,
-		Frameless:     true,
-		Transparent:   true,
-		Vibrancy:      mygo.VibrancyGlass,
-		CornerRadius:  16,
-		Width:         width,
-		Height:        height,
-		DisableResize: true,
-		Content:       ui.View(l.view),
-	})
-	l.panel.OnClose(func(e *mygo.CloseEvent) {
-		if e.Quitting {
-			return
-		}
-		e.PreventDefault()
-		l.panel.Hide()
-	})
-	l.panel.OnBlur(l.panel.Hide)
-
 	if measure {
 		// Keep the window hidden; preload apps so idle memory includes the index.
-		l.load()
+		l.ensurePanel()
+		l.load(true)
 		return
 	}
 	l.setUpTray()
 	if !hidden && !mygo.App.WasOpenedAtLogin() {
+		l.ensurePanel()
 		l.show()
 	}
 }
@@ -639,19 +924,41 @@ func trayIcon() []byte {
 }
 
 func main() {
-	hidden, measure := false, false
+	hidden, measure, glass, noTrim := false, false, false, false
 	for _, a := range os.Args[1:] {
 		switch a {
 		case "--hidden":
 			hidden = true
 		case "--measure":
 			measure = true
+		case "--glass":
+			glass = true
+		case "--no-trim":
+			noTrim = true
 		}
+	}
+	if os.Getenv("NANOCAST_GLASS") == "1" {
+		glass = true
+	}
+	// Default to MyGo's software rasterizer + opaque GDI surface unless acrylic
+	// glass or GPU rendering is explicitly requested. Skipping D3D11 +
+	// DirectComposition saves ~36 MB commit, ~25 MB private working set, and
+	// ~25 driver threads while keeping rounded corners, shadow, and dark theme.
+	if !glass && os.Getenv("MYGO_GPU") == "" {
+		_ = os.Setenv("MYGO_GPU", "0")
+	}
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(25)
+	}
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(12 << 20)
 	}
 	if !measure && !mygo.App.RequestSingleInstanceLock() {
 		return // the running launcher shows itself (OnSecondInstance)
 	}
 	l := newLauncher()
+	l.useGlass = glass
+	l.trimOnHide = !noTrim
 	mygo.App.SetName("NanoCast MyGo")
 	mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
 	mygo.App.OnWindowAllClosed(func() {})

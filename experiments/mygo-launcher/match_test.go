@@ -75,4 +75,19 @@ func TestMatchScores(t *testing.T) {
 	if o, ok := Match(Text("ndl"), Text(long)); !ok || o.Score != 6 {
 		t.Errorf("ndl over long target = %+v ok=%v, want score 6", o, ok)
 	}
+	// Camel humps past index 64 (overflow slice) and single-char scoring.
+	longCamel := strings.Repeat("a", 70) + "FooBar"
+	if o, ok := Match(Text("fb"), Text(longCamel)); !ok || o.Score != 5 {
+		t.Errorf("fb over longCamel = %+v ok=%v, want score 5", o, ok)
+	}
+	if o, ok := Match(Text("c"), Text("VisualStudioCode")); !ok || o.Score != 3 {
+		t.Errorf("single-char hump match = %+v ok=%v, want score 3", o, ok)
+	}
+	if o, ok := Match(Text("d"), Text("VisualStudioCode")); !ok || o.Score != 2 {
+		t.Errorf("single-char mid-word match = %+v ok=%v, want score 2", o, ok)
+	}
+	// Non-ASCII target matched by ASCII query.
+	if o, ok := Match(Text("caf"), Text("Café Reader")); !ok || o.Score != 8 {
+		t.Errorf("caf over Café Reader = %+v ok=%v, want score 8", o, ok)
+	}
 }

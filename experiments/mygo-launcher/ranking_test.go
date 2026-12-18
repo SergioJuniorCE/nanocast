@@ -111,6 +111,15 @@ func TestRanking(t *testing.T) {
 	if Compare(cand(6, "Item 2", 1, TermHit{}), cand(6, "Item 10", 1, TermHit{}), 2) >= 0 {
 		t.Error("Item 2 should come before Item 10")
 	}
+	if naturalCompare("Item 02", "Item 2") != 0 {
+		t.Error("leading zeros should compare numerically equal")
+	}
+	if naturalCompare("item 10", "ITEM 2") <= 0 {
+		t.Error("naturalCompare should be case-blind and numeric")
+	}
+	if naturalCompare("Über 2", "über 10") >= 0 {
+		t.Error("naturalCompare should handle Unicode case and digits")
+	}
 
 	// Alias hits are measured on the folded alias.
 	if AliasHitOf("vs", "vs") != AliasExact || AliasHitOf("vs", "v") != AliasPrefix ||

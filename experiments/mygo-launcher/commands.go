@@ -2,6 +2,7 @@ package main
 
 import (
 	"log"
+	"sort"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -9,11 +10,14 @@ import (
 
 // command is a built-in palette entry that is not an installed app.
 type command struct {
-	id       string
-	title    string
-	keywords string // folded aliases the search matches beside the title
-	icon     *ui.SVG
-	run      func() error
+	id        string
+	title     string
+	keywords  string // folded aliases the search matches beside the title
+	titleText SearchText
+	kwText    SearchText
+	res       result
+	icon      *ui.SVG
+	run       func() error
 }
 
 var (
@@ -24,7 +28,7 @@ var (
 )
 
 func (l *launcher) buildCommands() []command {
-	return []command{
+	cmds := []command{
 		{
 			id: "command:quit", title: "Quit NanoCast", keywords: "exit close quit",
 			icon: powerIcon, run: func() error { l.quit(); return nil },
@@ -41,6 +45,17 @@ func (l *launcher) buildCommands() []command {
 			},
 		},
 	}
+	for i := range cmds {
+		cmds[i].titleText = Text(cmds[i].title)
+		if cmds[i].keywords != "" {
+			cmds[i].kwText = Text(cmds[i].keywords)
+		}
+		cmds[i].res = result{key: cmds[i].id, kind: kindCommand, title: cmds[i].title, right: "Command"}
+	}
+	sort.SliceStable(cmds, func(i, j int) bool {
+		return naturalCompare(cmds[i].title, cmds[j].title) < 0
+	})
+	return cmds
 }
 
 func (l *launcher) commandByID(id string) *command {
