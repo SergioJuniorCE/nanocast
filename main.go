@@ -101,6 +101,7 @@ type launcher struct {
 	chosen   *ui.Signal[string]
 	list     *ui.ListElement[result, string]
 	input    ui.Element
+	inputEl  *ui.TextInputElement
 	// icons is read and written on the main thread. Rows ask requestIcon
 	// for an icon; missing ones are queued to iconWorker so shell icon
 	// extraction runs on a background STA COM thread without stalling frames.

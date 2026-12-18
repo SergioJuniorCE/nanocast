@@ -1,6 +1,7 @@
 package main
 
 import (
+	"log"
 	"runtime"
 	"strings"
 
@@ -167,7 +168,8 @@ func (l *launcher) view() {
 			ui.Show(func() bool { return l.topScreen() != nil }, func() {
 				ui.Text(func() string { return l.topScreen().title }).Style(breadcrumbStyle)
 			})
-			l.input = ui.TextInput(l.query).
+			l.inputEl = ui.TextInput(l.query)
+			l.input = l.inputEl.
 				Password(func() bool {
 					sc := l.topScreen()
 					return sc != nil && sc.password
@@ -195,7 +197,7 @@ func (l *launcher) view() {
 				}).
 				Label("Search apps").
 				Style(inputStyle).
-				OnKey(func(k ui.KeyEvent) bool { return l.screenKey(k.Mods, k.Key) })
+				OnKey(func(k ui.KeyEvent) bool { return l.paletteKey(k) })
 			ui.Show(func() bool { return l.topScreen() == nil && aiEnabled() }, func() {
 				ui.Text("Quick AI").Style(hintStyle)
 				ui.Box().Style(keycapStyle).Children(func() {
@@ -415,4 +417,142 @@ func (l *launcher) resetQuery() {
 	if l.list != nil {
 		l.list.ScrollTo(0, s.Start)
 	}
+}
+
+// paletteKey is the search field's key handler: the top screen sees keys
+// first, then the selected app's uninstall hotkey runs on the root view.
+func (l *launcher) paletteKey(k ui.KeyEvent) bool {
+	if l.screenKey(k.Mods, k.Key) {
+		return true
+	}
+	if l.topScreen() != nil {
+		return false
+	}
+	if l.actionOpen != nil && l.actionOpen.Peek() {
+		return false
+	}
+	return l.tryUninstallKey(k)
+}
+
+func paletteKeyVK(k ui.Key) uint32 {
+	switch {
+	case k >= ui.KeyA && k <= ui.KeyZ:
+		return uint32('A' + (k - ui.KeyA))
+	case k >= ui.Key0 && k <= ui.Key9:
+		return uint32('0' + (k - ui.Key0))
+	case k >= ui.KeyF1 && k <= ui.KeyF12:
+		return vkF1 + uint32(k-ui.KeyF1)
+	}
+	switch k {
+	case ui.KeySpace:
+		return vkSpace
+	case ui.KeyTab:
+		return vkTab
+	case ui.KeyEnter:
+		return vkReturn
+	case ui.KeyEscape:
+		return vkEscape
+	case ui.KeyBackspace:
+		return vkBack
+	case ui.KeyInsert:
+		return vkInsert
+	case ui.KeyDelete:
+		return vkDelete
+	case ui.KeyHome:
+		return vkHome
+	case ui.KeyEnd:
+		return vkEnd
+	case ui.KeyPageUp:
+		return vkPrior
+	case ui.KeyPageDown:
+		return vkNext
+	case ui.KeyUp:
+		return vkUp
+	case ui.KeyDown:
+		return vkDown
+	case ui.KeyLeft:
+		return vkLeft
+	case ui.KeyRight:
+		return vkRight
+	case ui.KeyMinus:
+		return 0xBD
+	case ui.KeyEqual:
+		return vkOEMPlus
+	case ui.KeyComma:
+		return 0xBC
+	case ui.KeyPeriod:
+		return 0xBE
+	case ui.KeySlash:
+		return 0xBF
+	case ui.KeySemicolon:
+		return 0xBA
+	case ui.KeyQuote:
+		return 0xDE
+	case ui.KeyBracketLeft:
+		return 0xDB
+	case ui.KeyBracketRight:
+		return 0xDD
+	case ui.KeyBackslash:
+		return 0xDC
+	case ui.KeyBackquote:
+		return 0xC0
+	}
+	return 0
+}
+
+func paletteHotkeyMods(mods ui.Modifiers) uint32 {
+	var out uint32
+	if mods&ui.Ctrl != 0 {
+		out |= modControl
+	}
+	if mods&ui.Alt != 0 {
+		out |= modAlt
+	}
+	if mods&ui.Shift != 0 {
+		out |= modShift
+	}
+	if mods&ui.Super != 0 {
+		out |= modWin
+	}
+	return out
+}
+
+// tryUninstallKey mirrors C++ uninstallSelectedApp: the configured key on an
+// app row asks, then runs the uninstaller. A bare key still edits the query
+// unless the caret is at the end.
+func (l *launcher) tryUninstallKey(k ui.KeyEvent) bool {
+	st := l.settings
+	if st == nil || !st.uninstallKeyOn {
+		return false
+	}
+	mods := paletteHotkeyMods(k.Mods)
+	if mods != st.uninstallKey.Mods {
+		return false
+	}
+	vk := paletteKeyVK(k.Key)
+	if vk == 0 || vk != st.uninstallKey.VK {
+		return false
+	}
+	res, _ := l.selected()
+	if res.kind != kindApp {
+		return false
+	}
+	if mods == 0 {
+		start, end := 0, 0
+		if l.inputEl != nil {
+			start, end = l.inputEl.TextSelection()
+		}
+		length := len([]rune(l.query.Peek()))
+		if start != end || end != length {
+			return false
+		}
+	}
+	app := res.app
+	l.hide()
+	if l.uninstall != nil {
+		if err := l.uninstall(app); err != nil {
+			log.Printf("uninstalling %s: %v", app.Name, err)
+		}
+	}
+	return true
 }

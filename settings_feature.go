@@ -28,6 +28,9 @@ type launcherSettings struct {
 	unregisterHotkey   func(acc string)
 	startWinTap        func(fn func()) error
 	stopWinTap         func()
+
+	uninstallKey   hotkey
+	uninstallKeyOn bool
 }
 
 func init() {
@@ -74,7 +77,30 @@ func (l *launcher) applySettings() {
 	st.aliasVersion++
 	st.aliasMap = nil
 	st.aliasApps = nil
+	l.applyUninstallKey()
 	l.reloadUserLists() // home screen favorites and row keycaps
+}
+
+// applyUninstallKey reads [General] uninstallKey: Delete when the line is
+// missing, off when empty, parsed like hotkey::parse otherwise.
+func (l *launcher) applyUninstallKey() {
+	st := l.settings
+	if st == nil {
+		return
+	}
+	text := trimIni(settingString("General", "uninstallKey", "Delete"))
+	st.uninstallKeyOn = false
+	st.uninstallKey = hotkey{}
+	if text == "" {
+		return
+	}
+	key, ok := parseHotkey(text)
+	if !ok {
+		log.Printf("uninstallKey=%s is not a key, so it is off.", text)
+		return
+	}
+	st.uninstallKey = key
+	st.uninstallKeyOn = true
 }
 
 // applyReloadedSettings reapplies everything after settings.ini changed:
