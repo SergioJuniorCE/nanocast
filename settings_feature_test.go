@@ -418,3 +418,34 @@ func TestBindingsResolveLayoutsAndRooms(t *testing.T) {
 		}
 	}
 }
+
+func TestReloadSettingsAppliesImmediately(t *testing.T) {
+	l := testLauncher(t)
+	l.apps.Set(installed())
+	fake := &fakeHotkeys{taken: map[string]bool{}}
+	fake.install(l)
+	l.settings.hotkeysActive = true
+	l.registerLauncherHotkey()
+	path := filepath.Join(l.configDir, "settings.ini")
+	if err := os.WriteFile(path, []byte("[Aliases]\r\nzz=Calculator\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	l.reloadSettings()
+	l.query.Set("zz")
+	if rs := l.filterResults(); len(rs) == 0 || rs[0].title != "Calculator" {
+		t.Fatalf("setup alias = %v", titleList(rs))
+	}
+	// Reloading from disk applies aliases, bindings and hotkeys synchronously.
+	if err := os.WriteFile(path,
+		[]byte("[Aliases]\r\nqq=Calculator\r\n[Hotkeys]\r\nCtrl+Alt+T=Calculator\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	l.reloadSettings()
+	if fake.registered["Ctrl+Alt+T"] == nil {
+		t.Errorf("binding not registered after reloadSettings: %v", fake.registered)
+	}
+	l.query.Set("qq")
+	if rs := l.filterResults(); len(rs) == 0 || rs[0].title != "Calculator" {
+		t.Errorf("alias not applied after reloadSettings: %v", titleList(rs))
+	}
+}

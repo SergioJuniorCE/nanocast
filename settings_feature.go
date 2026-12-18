@@ -160,10 +160,16 @@ func (l *launcher) scheduleSettingsReload() {
 	mygo.RunOnMain(fn)
 }
 
-// reloadSettings rereads settings.ini and applies it, called by the tray menu.
+// reloadSettings rereads settings.ini and applies it at once, called by the
+// tray menu, like C++ applySettings.
 func (l *launcher) reloadSettings() {
 	reloadSettingsFile()
-	if l.settings != nil && !l.settings.hotkeysActive {
+	if l.settings == nil {
+		return
+	}
+	if l.settings.hotkeysActive {
+		l.applyReloadedSettings()
+	} else {
 		l.applySettings()
 	}
 }
