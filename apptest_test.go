@@ -35,6 +35,20 @@ func TestAppWiringHeadless(t *testing.T) {
 	if l.panel == nil {
 		t.Fatal("ready did not create a panel")
 	}
+	// The panel's timers and icon worker post to the main thread, where a
+	// frame of this panel would collide with later tests' ui.Testers (MyGo's
+	// context stack is global), so the panel goes away with the test.
+	t.Cleanup(func() {
+		if l.hideTimer != nil {
+			l.hideTimer.Stop()
+		}
+		if l.iconTimer != nil {
+			l.iconTimer.Stop()
+		}
+		l.panel.Destroy()
+		mygo.GlobalShortcut.Unregister(l.shortcut)
+		l.tray.Destroy()
+	})
 	if title := l.panel.Title(); title != "NanoCast" {
 		t.Errorf("panel title = %q", title)
 	}
