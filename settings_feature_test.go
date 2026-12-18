@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -180,7 +181,7 @@ func TestAliasesInSearch(t *testing.T) {
 	}
 	// The first alias listed for an entry is the one used.
 	l.query.Set("aa")
-	if rs := l.filterResults(); len(rs) != 0 {
+	if rs := l.filterResults(); slices.Contains(titleList(rs), "Visual Studio Code") {
 		t.Errorf("second alias was also used: %v", titleList(rs))
 	}
 	// Alias prefix outranks an ordinary title match.

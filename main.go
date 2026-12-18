@@ -953,7 +953,7 @@ func (l *launcher) setUpTray() {
 		log.Print("no tray icon: ", err)
 		return
 	}
-	menu := mygo.NewMenu([]*mygo.MenuItem{
+	items := []*mygo.MenuItem{
 		{Label: "Open NanoCast", Accelerator: l.shortcut, Click: func(*mygo.MenuItem, *mygo.Window) { l.show() }},
 		mygo.Separator(),
 		{Label: "Reload settings", Click: func(*mygo.MenuItem, *mygo.Window) { l.reloadSettings() }},
@@ -964,9 +964,13 @@ func (l *launcher) setUpTray() {
 					log.Print(err)
 				}
 			}},
-		mygo.Separator(),
-		{Role: mygo.RoleQuit},
-	})
+	}
+	if extra := l.featureTrayItems(); len(extra) > 0 {
+		items = append(items, mygo.Separator())
+		items = append(items, extra...)
+	}
+	items = append(items, mygo.Separator(), &mygo.MenuItem{Role: mygo.RoleQuit})
+	menu := mygo.NewMenu(items)
 	l.tray.SetMenu(menu)
 	l.updateTrayTooltip()
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) { l.tray.Destroy() })
