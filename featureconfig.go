@@ -1,11 +1,16 @@
 package main
 
-import "sync"
+import (
+	"os"
+	"path/filepath"
+	"sync"
+)
 
 // featureConfig caches settings.ini-derived configuration per launcher so
 // root results never touch disk on every keystroke.
 type featureConfig struct {
 	quicklinks []quicklinkEntry
+	custom     []customCommandEntry
 }
 
 var featureConfigs sync.Map // *launcher -> *featureConfig
@@ -22,5 +27,9 @@ func featureConfigFor(l *launcher) *featureConfig {
 func loadFeatureConfig(l *launcher) *featureConfig {
 	cfg := &featureConfig{}
 	cfg.quicklinks = parseQuicklinks(localIniSectionText(l, "Quicklinks"))
+	cfg.custom = customcommandsParseSection(localIniSectionText(l, "Commands"))
+	scriptsDir := filepath.Join(l.configDir, "scripts")
+	_ = os.MkdirAll(scriptsDir, 0o755)
+	cfg.custom = customcommandsAppendScripts(cfg.custom, scriptsDir)
 	return cfg
 }
