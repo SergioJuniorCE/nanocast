@@ -51,10 +51,13 @@ func shellExecuteW(verb, file, params string) error {
 }
 
 func appShellTarget(app mygo.InstalledApp) string {
+	if app.Path != "" {
+		return app.Path
+	}
 	if app.ID != "" {
 		return `shell:AppsFolder\` + app.ID
 	}
-	return app.Path
+	return ""
 }
 
 // runAsAdmin launches the app elevated through the shell's "runas" verb.
@@ -69,6 +72,12 @@ func openFileLocation(app mygo.InstalledApp) error {
 	lower := strings.ToLower(path)
 	if path != "" && !strings.HasPrefix(lower, "shell:") {
 		return shellExecuteW("open", "explorer.exe", `/select,"`+path+`"`)
+	}
+	target := appShellTarget(app)
+	if target != "" {
+		if err := shellExecuteW("openfilelocation", target, ""); err == nil {
+			return nil
+		}
 	}
 	return shellExecuteW("open", "explorer.exe", "shell:AppsFolder")
 }
