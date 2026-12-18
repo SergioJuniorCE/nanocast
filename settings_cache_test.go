@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"unicode/utf16"
 )
@@ -56,5 +57,23 @@ func TestFeatureConfigAndSystemConfirmUseSettingsCache(t *testing.T) {
 	l.applyReloadedSettings()
 	if cfg2 := featureConfigFor(l); cfg2 == cfg {
 		t.Error("feature config cache was not refreshed after settings reload")
+	}
+}
+
+func TestSettingsDecodeFallsBackToANSI(t *testing.T) {
+	raw := []byte("; caf\xe9 legacy\r\n[General]\r\nhotkey=Alt+Space\r\n")
+	if got := decodeSettingsText(raw); !strings.Contains(got, "caf\u00e9 legacy") {
+		t.Errorf("ANSI settings decoded as %q", got)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "settings.ini"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	newLauncherWith(dir)
+	if got := settingString("General", "hotkey", ""); got != "Alt+Space" {
+		t.Errorf("hotkey from ANSI settings = %q", got)
+	}
+	if snap := settingsSnapshot(); !strings.Contains(snap, "caf\u00e9 legacy") {
+		t.Errorf("cached ANSI settings = %q", snap)
 	}
 }
