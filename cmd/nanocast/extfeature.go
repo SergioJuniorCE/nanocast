@@ -21,7 +21,7 @@ var (
 	extHelperEnv          []string
 )
 
-//go:generate go build -trimpath -ldflags=-s -o resources/nanocast-ext.exe ./cmd/nanocast-ext
+//go:generate go build -trimpath -ldflags=-s -o ../../resources/nanocast-ext.exe github.com/SergioJuniorCE/nanocast/cmd/nanocast-ext
 
 func init() {
 	registerFeature(feature{name: "extensions", commands: extCommands})

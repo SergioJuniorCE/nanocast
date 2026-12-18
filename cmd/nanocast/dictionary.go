@@ -14,7 +14,7 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-//go:generate go run ./tools/gendictionary -out resources/dictionary.bin
+//go:generate go run ../../tools/gendictionary -out ../../resources/dictionary.bin
 
 const (
 	dictMagic       = "TCDB"
@@ -620,9 +620,24 @@ func dictionaryResourcePath() string {
 			return p
 		}
 	}
-	p := filepath.Join("resources", "dictionary.bin")
-	if _, err := os.Stat(p); err == nil {
+	p := resourceFile("dictionary.bin")
+	if p != "" {
 		return p
+	}
+	return ""
+}
+
+// resourceFile finds a data file next to the app (mygo build copies resources/
+// there) or in the repository's resources/ directory when run or tested from
+// source.
+func resourceFile(name string) string {
+	for _, p := range []string{
+		filepath.Join("resources", name),
+		filepath.Join("..", "..", "resources", name),
+	} {
+		if _, err := os.Stat(p); err == nil {
+			return p
+		}
 	}
 	return ""
 }

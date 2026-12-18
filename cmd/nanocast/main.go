@@ -428,7 +428,7 @@ func (l *launcher) ensureAppFolded(entries []appEntry) {
 	for i := range entries {
 		st := Text(entries[i].app.Name)
 		entries[i].text = st
-		l.appMasks[i] = st.mask
+		l.appMasks[i] = st.Mask()
 	}
 	l.appFolded = true
 	if l.appTexts == nil {
@@ -572,7 +572,7 @@ func (l *launcher) filterResults() []result {
 	query := Text(q)
 	qText := query.Folded()
 	qLength := query.Len()
-	qMask := query.mask
+	qMask := query.Mask()
 
 	l.ensureAliasMap(apps)
 	var aliasMap map[string]SearchText

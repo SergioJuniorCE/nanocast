@@ -58,23 +58,26 @@ Requires Go 1.27+ (the module pins 1.27.3; `GOTOOLCHAIN=auto` fetches it).
 go generate ./...        # dictionary data and the extension helper
 go test ./...
 go tool mygo vet .
-go run .                 # or: go tool mygo dev
+go run ./cmd/nanocast    # or: go tool mygo dev
 go tool mygo build       # build\windows-amd64\NanoCast.exe + NSIS installer
 ```
 
 Headless screenshot:
 
 ```powershell
-$env:SNAP_PATH = "docs\palette.png"; $env:SNAP_QUERY = "" # or "2+2"
-go test -run TestRenderSnap .
+$env:SNAP_PATH = "..\..\docs\palette.png"; $env:SNAP_QUERY = "" # or "2+2"
+go test -run TestRenderSnap ./cmd/nanocast
 ```
 
 ## Layout
 
-The app is one `main` package at the repo root. Each feature registers itself
-through `registerFeature` in `features.go` (commands, result rows, screens,
-tray items). Shared settings access is in `settings.go`. `cmd/nanocast-ext`
-is the Raycast extension helper and `tools/` holds the data generators.
+The launcher lives in `cmd/nanocast`, one `main` package: each feature
+registers itself through `registerFeature` in `features.go` (commands, result
+rows, screens, tray items), and shared settings access is in `settings.go`.
+`cmd/nanocast-ext` is the Raycast extension helper, `internal/` holds the
+extension protocol, fuzzy matcher and LZFSE decoder, and `tools/` holds the
+data generators. `resources/` and `docs/` stay at the project root for
+`mygo.json`.
 
 ## License
 

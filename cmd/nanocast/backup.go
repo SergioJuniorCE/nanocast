@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/SergioJuniorCE/nanocast/internal/lzfse"
 )
 
 const (
@@ -1111,7 +1113,7 @@ func bkUnpackArchive(in []byte, out bkBundle) (bool, string) {
 			plain = append(plain, in[pos:pos+int(deflated)]...)
 		} else {
 			var chunk []byte
-			if !bkLzfseDecompress(in[pos:pos+int(deflated)], &chunk, int(inflated)) || uint64(len(chunk)) != inflated {
+			if !lzfse.Decompress(in[pos:pos+int(deflated)], &chunk, int(inflated)) || uint64(len(chunk)) != inflated {
 				return false, "This backup uses a corrupt LZFSE stream."
 			}
 			plain = append(plain, chunk...)
