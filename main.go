@@ -838,6 +838,7 @@ func (l *launcher) releaseIdleCaches() {
 // down, with an empty query.
 func (l *launcher) show() {
 	l.ensurePanel()
+	l.capturePreviousWindow()
 	if l.hideTimer != nil {
 		l.hideTimer.Stop()
 	}

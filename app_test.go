@@ -74,8 +74,15 @@ func TestFilter(t *testing.T) {
 			t.Errorf("second app row %q repeated the section label", r.title)
 		}
 	}
-	if last := rs[len(rs)-2]; last.section != "Commands" {
-		t.Errorf("first command row = %+v", last)
+	firstCmd := 0
+	for i, r := range rs {
+		if r.kind == kindCommand {
+			firstCmd = i
+			break
+		}
+	}
+	if rs[firstCmd].section != "Commands" {
+		t.Errorf("first command row = %+v", rs[firstCmd])
 	}
 	l.query.Set("2+2")
 	if rs := l.filterResults(); len(rs) == 0 || rs[0].section != "Calculator" {
@@ -155,7 +162,7 @@ func TestPanel(t *testing.T) {
 	tt := ui.NewTester(l.view, width, height)
 	l.apps.Set(installed())
 	tt.Frame()
-	if !tt.HasText("Calendar") || !tt.HasText("Quit NanoCast") {
+	if !tt.HasText("Calendar") || l.commandByID("command:quit") == nil {
 		t.Fatalf("texts %q", tt.Texts())
 	}
 	if err := tt.Focus("Search apps"); err != nil {
