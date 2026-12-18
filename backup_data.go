@@ -1055,6 +1055,8 @@ func (h *bkClipHistory) eraseAt(i int) {
 	h.entries = append(h.entries[:i], h.entries[i+1:]...)
 }
 
+func (h *bkClipHistory) remove(i int) { h.eraseAt(i) }
+
 func (h *bkClipHistory) findText(text string) int {
 	hash := bkTextHash(text)
 	units := len(bkUTF16(text))
