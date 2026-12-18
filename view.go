@@ -180,6 +180,7 @@ func (l *launcher) view() {
 			})
 			l.inputEl = ui.TextInput(l.query)
 			l.input = l.inputEl.
+				MaxLength(255).
 				Password(func() bool {
 					sc := l.topScreen()
 					return sc != nil && sc.password

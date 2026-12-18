@@ -239,3 +239,18 @@ func TestPalettePageUpPageDownMoveSelection(t *testing.T) {
 		t.Fatalf("PageUp chose %q, want %q", got, rs[0].key)
 	}
 }
+
+func TestPaletteQueryInputLimitedTo255(t *testing.T) {
+	l := testLauncher(t)
+	l.apps.Set(installed())
+	tt := ui.NewTester(l.view, width, height)
+	t.Cleanup(tt.Close)
+	tt.Frame()
+	if err := tt.Focus("Search apps"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type(strings.Repeat("a", 300))
+	if got := len([]rune(l.query.Peek())); got != 255 {
+		t.Fatalf("query length = %d, want 255", got)
+	}
+}
