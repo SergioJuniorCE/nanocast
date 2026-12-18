@@ -42,7 +42,7 @@ func TestBackgroundIconExtraction(t *testing.T) {
 		}
 	}()
 	got := <-done
-	if got.w <= 0 || got.h <= 0 {
+	if got.w != 20 || got.h != 20 { // fetched at 48 px, downscaled to the row size
 		t.Fatalf("extractShellIconBitmap(%q, 20) returned invalid size %dx%d", target, got.w, got.h)
 	}
 }

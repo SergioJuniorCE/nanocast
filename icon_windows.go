@@ -3,6 +3,7 @@
 package main
 
 import (
+	xdraw "golang.org/x/image/draw"
 	"image"
 	"runtime"
 	"syscall"
@@ -108,7 +109,9 @@ func extractShellIconBitmap(path string, px int) *ui.Bitmap {
 
 	const siigbfIconOnly = 0x4
 	var hbm uintptr
-	sz := uintptr(uint32(px)) | uintptr(uint32(px))<<32
+	// The shell's own scaling of small sizes is blurry: fetch larger art and downscale it below.
+	fetch := uint32(min(max(px*2, 48), 256))
+	sz := uintptr(fetch) | uintptr(fetch)<<32
 	hr = comCall(factory, 3, sz, siigbfIconOnly, uintptr(unsafe.Pointer(&hbm)))
 	if int32(uint32(hr)) < 0 || hbm == 0 {
 		return nil
@@ -119,10 +122,23 @@ func extractShellIconBitmap(path string, px int) *ui.Bitmap {
 	if img == nil {
 		return nil
 	}
-	return ui.NewBitmap(img)
+	return ui.NewBitmap(scaleIcon(img, px))
 }
 
-func imageOfDIB(hbm uintptr) *image.NRGBA {
+// scaleIcon downscales src to px×px with Catmull-Rom so the row draws it 1:1.
+func scaleIcon(src image.Image, px int) image.Image {
+	if b := src.Bounds(); b.Dx() == px && b.Dy() == px {
+		return src
+	}
+	dst := image.NewRGBA(image.Rect(0, 0, px, px))
+	xdraw.CatmullRom.Scale(dst, dst.Bounds(), src, src.Bounds(), xdraw.Src, nil)
+	return dst
+}
+
+// imageOfDIB reads a 32-bit DIB. GetImage hands back straight or
+// premultiplied alpha; color above alpha anywhere proves straight (premultiplied
+// never has it), so the pixels go into an NRGBA then and an RGBA otherwise.
+func imageOfDIB(hbm uintptr) image.Image {
 	var ds dibSection
 	r, _, _ := procIconGetObjectW.Call(hbm, unsafe.Sizeof(ds), uintptr(unsafe.Pointer(&ds)))
 	if r == 0 || ds.bmBits == 0 || ds.bmBitsPixel != 32 || ds.bmWidth <= 0 || ds.bmHeight <= 0 {
@@ -131,19 +147,33 @@ func imageOfDIB(hbm uintptr) *image.NRGBA {
 	w, h := int(ds.bmWidth), int(ds.bmHeight)
 	stride := int(ds.bmWidthBytes)
 	src := unsafe.Slice((*byte)(nativePtr(ds.bmBits)), stride*h)
-	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	straight := false
+	for y := 0; y < h && !straight; y++ {
+		s := src[y*stride : y*stride+4*w]
+		for x := 0; x < len(s); x += 4 {
+			if a := s[x+3]; s[x] > a || s[x+1] > a || s[x+2] > a {
+				straight = true
+				break
+			}
+		}
+	}
+	pix := make([]byte, 4*w*h)
 	for y := range h {
 		row := y
 		if ds.biHeight > 0 { // bottom-up DIB
 			row = h - 1 - y
 		}
 		s := src[row*stride:]
-		d := img.Pix[y*img.Stride:]
+		d := pix[y*4*w:]
 		for x := range w {
 			d[4*x], d[4*x+1], d[4*x+2], d[4*x+3] = s[4*x+2], s[4*x+1], s[4*x], s[4*x+3]
 		}
 	}
-	return img
+	bounds := image.Rect(0, 0, w, h)
+	if straight {
+		return &image.NRGBA{Pix: pix, Stride: 4 * w, Rect: bounds}
+	}
+	return &image.RGBA{Pix: pix, Stride: 4 * w, Rect: bounds}
 }
 
 func nativePtr(addr uintptr) unsafe.Pointer {
