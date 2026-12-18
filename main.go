@@ -53,6 +53,9 @@ type result struct {
 	app      mygo.InstalledApp
 	calcVal  string
 	calcExpr string
+	calcChip string // left card chip label; empty uses "Expression"
+	calcUnit string // right card chip label; empty uses "Answer"
+	calcNote string // small note under the answer card
 
 	// Feature rows (kindItem).
 	icon     *ui.SVG
@@ -68,7 +71,8 @@ func resultsEqual(a, b []result) bool {
 	return slices.EqualFunc(a, b, func(x, y result) bool {
 		return x.key == y.key && x.section == y.section && x.kind == y.kind &&
 			x.title == y.title && x.right == y.right && x.calcVal == y.calcVal &&
-			x.calcExpr == y.calcExpr && x.app == y.app && x.icon == y.icon && x.image == y.image && x.action == y.action &&
+			x.calcExpr == y.calcExpr && x.calcChip == y.calcChip && x.calcUnit == y.calcUnit &&
+			x.calcNote == y.calcNote && x.app == y.app && x.icon == y.icon && x.image == y.image && x.action == y.action &&
 			actionsMetaEqual(x.actions, y.actions)
 	})
 }

@@ -34,6 +34,7 @@ var (
 	calcBigStyle      = s.Of(s.FontSize(22), s.FontWeight(s.Semibold), s.SingleLine(true), s.TextAlign(s.Center), s.TextColor(s.Palette.Text))
 	calcChipStyle     = s.Of(s.Padding(2, 10), s.Radius(11), s.Background(s.RGBA(255, 255, 255, 0.08)))
 	calcChipTextStyle = s.Of(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+	calcNoteStyle     = s.Of(s.FontSize(11), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
 	calcVDividerStyle = s.Of(s.Width(1), s.Height(108), s.Background(s.Palette.Border), s.NoShrink(true))
 
 	footerStyle        = s.Of(s.Direction(s.Horizontal), s.Padding(8, 16), s.Gap(10), s.Align(s.Center))
@@ -295,16 +296,27 @@ func (l *launcher) row(res result, lr ui.ListRow) {
 				})).Children(func() {
 					ui.Column().Style(calcHalfStyle).Children(func() {
 						ui.Text(res.calcExpr).Style(calcBigStyle)
+						leftChip := res.calcChip
+						if leftChip == "" {
+							leftChip = "Expression"
+						}
 						ui.Box().Style(calcChipStyle).Children(func() {
-							ui.Text("Expression").Style(calcChipTextStyle)
+							ui.Text(leftChip).Style(calcChipTextStyle)
 						})
 					})
 					ui.Box().Style(calcVDividerStyle)
 					ui.Column().Style(calcHalfStyle).Children(func() {
 						ui.Text(res.calcVal).Style(calcBigStyle)
+						rightChip := res.calcUnit
+						if rightChip == "" {
+							rightChip = "Answer"
+						}
 						ui.Box().Style(calcChipStyle).Children(func() {
-							ui.Text("Answer").Style(calcChipTextStyle)
+							ui.Text(rightChip).Style(calcChipTextStyle)
 						})
+						if res.calcNote != "" {
+							ui.Text(res.calcNote).Style(calcNoteStyle)
+						}
 					})
 				})
 			})
