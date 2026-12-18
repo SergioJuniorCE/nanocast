@@ -169,3 +169,30 @@ func TestCalculatorCardAndEmptyStates(t *testing.T) {
 		t.Errorf("no-results state texts %q", tt.Texts())
 	}
 }
+
+func TestHomeRecentResolvesCppRankingKeys(t *testing.T) {
+	l := testLauncher(t)
+	l.apps.Set(installed())
+	l.table = Table{}
+	now := l.now()
+	VisitOpen(l.table, "Visual Studio Code", "", now-10)
+	VisitOpen(l.table, "Search Emoji", "", now-20)
+	VisitOpen(l.table, "nanocast:settings", "", now-30)
+	l.query.Set("")
+	rs := l.filterResults()
+	if len(rs) < 3 {
+		t.Fatalf("home rows = %v", titleList(rs))
+	}
+	want := []string{"Visual Studio Code", "Search Emoji", "NanoCast Settings"}
+	if rs[0].section != "Recent" {
+		t.Errorf("first recent section = %q", rs[0].section)
+	}
+	for i, title := range want {
+		if rs[i].title != title {
+			t.Errorf("home row %d = %q, want %q (all %v)", i, rs[i].title, title, titleList(rs))
+		}
+		if i > 0 && rs[i].section != "" {
+			t.Errorf("home row %d repeated section %q", i, rs[i].section)
+		}
+	}
+}

@@ -81,7 +81,9 @@ func (l *launcher) resolveHomeKey(entries []appEntry, key string) (result, bool)
 			return l.commands[i].res, true
 		}
 	}
-	return result{}, false
+	// C++ resolveRow also accepts an app ID or display name and a command
+	// name, which older ranking entries may use.
+	return l.resolveHomeTarget(entries, key, "")
 }
 
 // homeResults builds the empty-query rows: Favorites, Recent (at most 5), and
