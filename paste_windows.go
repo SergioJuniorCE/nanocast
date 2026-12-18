@@ -3,6 +3,7 @@
 package main
 
 import (
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -19,6 +20,12 @@ var (
 	procGetAncestor              = user32.NewProc("GetAncestor")
 	procClipboardFormatAvailable = user32.NewProc("IsClipboardFormatAvailable")
 	procClipboardSequence        = user32.NewProc("GetClipboardSequenceNumber")
+	procOpenClipboard            = user32.NewProc("OpenClipboard")
+	procCloseClipboard           = user32.NewProc("CloseClipboard")
+	procGetClipboardData         = user32.NewProc("GetClipboardData")
+	procGlobalLock               = winKernel32.NewProc("GlobalLock")
+	procGlobalUnlock             = winKernel32.NewProc("GlobalUnlock")
+	procGlobalSize               = winKernel32.NewProc("GlobalSize")
 )
 
 // Seams swapped in headless tests so they never touch the real desktop.
@@ -41,11 +48,7 @@ var (
 		r, _, _ := procClipboardSequence.Call()
 		return uint32(r)
 	}
-	winClipboardHasText = func() bool {
-		r, _, _ := procClipboardFormatAvailable.Call(13) // CF_UNICODETEXT
-		return r != 0
-	}
-	winClipboardReadText  = func() string { return mygo.Clipboard.ReadText() }
+	winClipboardReadText  = readClipboardTextWin
 	winClipboardWriteText = func(l *launcher, text string) {
 		if l != nil && l.copyText != nil {
 			l.copyText(text)
@@ -58,6 +61,38 @@ var (
 
 var pasteClipboardBorrow clipboardBorrow
 
+// readClipboardTextWin reads CF_UNICODETEXT through OpenClipboard and
+// GlobalLock rather than normalizing line endings, as upstream's clipboard
+// restore does. It reports false when the clipboard holds no text.
+func readClipboardTextWin() (string, bool) {
+	if r, _, _ := procClipboardFormatAvailable.Call(13); r == 0 { // CF_UNICODETEXT
+		return "", false
+	}
+	if r, _, _ := procOpenClipboard.Call(0); r == 0 {
+		return "", false
+	}
+	defer procCloseClipboard.Call()
+	h, _, _ := procGetClipboardData.Call(13)
+	if h == 0 {
+		return "", false
+	}
+	size, _, _ := procGlobalSize.Call(h)
+	if size == 0 {
+		return "", false
+	}
+	ptr, _, _ := procGlobalLock.Call(h)
+	if ptr == 0 {
+		return "", false
+	}
+	defer procGlobalUnlock.Call(h)
+	units := unsafe.Slice((*uint16)(nativePtr(ptr)), int(size/2))
+	n := 0
+	for n < len(units) && units[n] != 0 {
+		n++
+	}
+	return syscall.UTF16ToString(units[:n]), true
+}
+
 // copyTextForPaste writes text to the clipboard for a paste. When restore is
 // true it borrows the previous plain-text clipboard and restores it after
 // clipboardRestoreDelay if nothing else replaced the clipboard.
@@ -68,9 +103,8 @@ func copyTextForPaste(l *launcher, text string, restore bool) {
 			write(saved)
 		}
 		previous, hasPrevious := "", false
-		if winClipboardHasText() {
-			previous = winClipboardReadText()
-			hasPrevious = true
+		if readPrevious, ok := winClipboardReadText(); ok {
+			previous, hasPrevious = readPrevious, true
 		}
 		pasteClipboardBorrow.remember(previous, hasPrevious)
 	}

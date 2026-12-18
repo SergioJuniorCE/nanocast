@@ -135,10 +135,10 @@ func TestPasteKeyInputs(t *testing.T) {
 }
 
 func TestCopyTextForPasteRestoresClipboard(t *testing.T) {
-	oldSeq, oldHas, oldRead, oldWrite := winClipboardSequence, winClipboardHasText, winClipboardReadText, winClipboardWriteText
+	oldSeq, oldRead, oldWrite := winClipboardSequence, winClipboardReadText, winClipboardWriteText
 	oldAfter := winClipboardAfterFunc
 	t.Cleanup(func() {
-		winClipboardSequence, winClipboardHasText, winClipboardReadText, winClipboardWriteText = oldSeq, oldHas, oldRead, oldWrite
+		winClipboardSequence, winClipboardReadText, winClipboardWriteText = oldSeq, oldRead, oldWrite
 		winClipboardAfterFunc = oldAfter
 		pasteClipboardBorrow = clipboardBorrow{}
 	})
@@ -148,8 +148,7 @@ func TestCopyTextForPasteRestoresClipboard(t *testing.T) {
 	seq := uint32(1)
 	var fire func()
 	winClipboardSequence = func() uint32 { return seq }
-	winClipboardHasText = func() bool { return clipboard != "" }
-	winClipboardReadText = func() string { return clipboard }
+	winClipboardReadText = func() (string, bool) { return clipboard, clipboard != "" }
 	winClipboardWriteText = func(_ *launcher, text string) { clipboard = text; seq++ }
 	winClipboardAfterFunc = func(d time.Duration, f func()) *time.Timer {
 		if d != clipboardRestoreDelay {
