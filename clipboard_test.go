@@ -528,6 +528,7 @@ func TestClipboardSettingsHelpers(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(l.configDir, "settings.ini"), []byte(ini), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	reloadSettingsFile()
 	if clipboardHistoryEnabled(l) {
 		t.Error("clipboardHistory=OFF should disable")
 	}
@@ -544,6 +545,7 @@ func TestClipboardStartRegistersWatcherAndHotkey(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(l.configDir, "settings.ini"), []byte("[General]\nclipboardHotkey=Ctrl+Alt+F19\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	reloadSettingsFile()
 	c := clipStateFor(l)
 	t.Cleanup(func() {
 		if c.watchOff != nil {
@@ -563,6 +565,7 @@ func TestClipboardStartRegistersWatcherAndHotkey(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(off.configDir, "settings.ini"), []byte("[General]\nclipboardHistory=off\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	reloadSettingsFile()
 	c2 := clipStateFor(off)
 	startClipboardFeature(off)
 	if c2.watchOff != nil {

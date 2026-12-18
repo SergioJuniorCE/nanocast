@@ -94,41 +94,14 @@ func (c *clipFeature) changed() {
 	c.tick.Update(func(v int) int { return v + 1 })
 }
 
-// ---- settings.ini [General] helpers (swap for settings.go when it lands) ----
+// ---- settings.ini [General] helpers ----
 
-func clipSetting(l *launcher, key string) string {
-	if l == nil || l.configDir == "" {
-		return ""
+func clipSetting(_ *launcher, key string) string {
+	val := settingString("General", key, "")
+	if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
+		val = val[1 : len(val)-1]
 	}
-	data, err := os.ReadFile(filepath.Join(l.configDir, "settings.ini"))
-	if err != nil {
-		return ""
-	}
-	section := ""
-	for _, line := range strings.Split(string(data), "\n") {
-		line = strings.TrimRight(line, "\r")
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, ";") || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
-			section = strings.TrimSpace(trimmed[1 : len(trimmed)-1])
-			continue
-		}
-		if !strings.EqualFold(section, "General") {
-			continue
-		}
-		eq := strings.IndexByte(trimmed, '=')
-		if eq < 0 || !strings.EqualFold(strings.TrimSpace(trimmed[:eq]), key) {
-			continue
-		}
-		val := strings.TrimSpace(trimmed[eq+1:])
-		if len(val) >= 2 && ((val[0] == '"' && val[len(val)-1] == '"') || (val[0] == '\'' && val[len(val)-1] == '\'')) {
-			val = val[1 : len(val)-1]
-		}
-		return val
-	}
-	return ""
+	return val
 }
 
 func clipboardHistoryEnabled(l *launcher) bool {
