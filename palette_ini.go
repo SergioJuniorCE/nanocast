@@ -180,8 +180,7 @@ func paletteWriteFavorite(path, appName, appID string, add bool) error {
 		maxKey := 0
 		insertAt := sectionStart + 1
 		for i := sectionStart + 1; i < sectionEnd; i++ {
-			if value, ok := paletteFavoriteValue(lines[i]); ok {
-				_ = value
+			if _, ok := paletteFavoriteValue(lines[i]); ok {
 				eq := strings.IndexByte(lines[i], '=')
 				if n, err := strconv.Atoi(strings.TrimSpace(lines[i][:eq])); err == nil && n > maxKey {
 					maxKey = n
