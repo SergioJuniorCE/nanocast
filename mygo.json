@@ -1,6 +1,7 @@
 {
   "name": "NanoCast",
   "identifier": "dev.nanocast.app",
+  "main": "./cmd/nanocast",
   "version": "0.1.0",
   "out": "build",
   "macos": {

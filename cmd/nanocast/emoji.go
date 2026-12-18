@@ -19,7 +19,7 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-//go:generate go run ./tools/genemoji -out resources/emoji.bin
+//go:generate go run ../../tools/genemoji -out ../../resources/emoji.bin
 
 type emojiEntry struct {
 	glyph    string
@@ -39,8 +39,8 @@ func emojiResourcePath() string {
 			return p
 		}
 	}
-	p := filepath.Join("resources", "emoji.bin")
-	if _, err := os.Stat(p); err == nil {
+	p := resourceFile("emoji.bin")
+	if p != "" {
 		return p
 	}
 	return ""
@@ -224,20 +224,21 @@ func emojiIsAlnum(r rune) bool {
 
 func emojiMatchTarget(qt SearchText, qv []rune, qLetters int, target string) (Outcome, bool) {
 	if emojiPlainLowerASCII(target) {
-		if qt.ascii {
-			if qt.folded == "" {
+		folded, letters := qt.Folded(), qt.Letters()
+		if qt.ASCII() {
+			if folded == "" {
 				return Outcome{}, false
 			}
-			if qt.folded == target {
+			if folded == target {
 				return Outcome{Exact: true}, true
 			}
-			if qt.letters > len(target) {
+			if letters > len(target) {
 				return Outcome{}, false
 			}
-			if qt.letters >= 1 && !roughSubsequenceASCII(qt.folded, target) {
+			if letters >= 1 && !RoughSubsequenceASCII(folded, target) {
 				return Outcome{}, false
 			}
-			return alignASCII(qt.folded, target, 0, nil, qt.letters)
+			return AlignASCII(folded, target, 0, nil, letters)
 		}
 		return MatchView(qv, []rune(target), nil)
 	}

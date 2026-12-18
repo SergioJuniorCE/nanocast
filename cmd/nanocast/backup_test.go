@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/SergioJuniorCE/nanocast/internal/lzfse"
 )
 
 func bkHexBytes(t *testing.T, s string) []byte {
@@ -221,15 +223,15 @@ func TestBackupLZFSE(t *testing.T) {
 	stream = append(stream, "hello"...)
 	putLe(0x24787662)
 	var out []byte
-	if !bkLzfseDecompress(stream, &out, 5) || string(out) != "hello" {
+	if !lzfse.Decompress(stream, &out, 5) || string(out) != "hello" {
 		t.Errorf("uncompressed = %q", out)
 	}
-	if bkLzfseDecompress(stream, &out, 6) {
+	if lzfse.Decompress(stream, &out, 6) {
 		t.Error("expected size mismatch accepted")
 	}
 	corrupt := append([]byte(nil), stream...)
 	corrupt[0] = 'x'
-	if bkLzfseDecompress(corrupt, &out, 5) {
+	if lzfse.Decompress(corrupt, &out, 5) {
 		t.Error("corrupt accepted")
 	}
 
@@ -237,7 +239,7 @@ func TestBackupLZFSE(t *testing.T) {
 		"001fea6c617a7920646f672e20382df012e120060000000000000062767824"
 	small := bkHexBytes(t, smallHex)
 	expectedSmall := strings.Repeat("The quick brown fox jumps over the lazy dog. ", 2)
-	if !bkLzfseDecompress(small, &out, len(expectedSmall)) || string(out) != expectedSmall {
+	if !lzfse.Decompress(small, &out, len(expectedSmall)) || string(out) != expectedSmall {
 		t.Errorf("LZVN stream failed: %q", out)
 	}
 
@@ -257,10 +259,10 @@ func TestBackupLZFSE(t *testing.T) {
 	for i := 0; i < 200; i++ {
 		expectedBig.WriteString("line " + padNum(i, 4) + ": backup format test data, repeated and repetitive.\n")
 	}
-	if !bkLzfseDecompress(big, &out, expectedBig.Len()) || string(out) != expectedBig.String() {
+	if !lzfse.Decompress(big, &out, expectedBig.Len()) || string(out) != expectedBig.String() {
 		t.Errorf("FSE v2 stream failed, got %d bytes want %d", len(out), expectedBig.Len())
 	}
-	if bkLzfseDecompress(big[:len(big)-4], &out, expectedBig.Len()) {
+	if lzfse.Decompress(big[:len(big)-4], &out, expectedBig.Len()) {
 		t.Error("truncated stream accepted")
 	}
 }

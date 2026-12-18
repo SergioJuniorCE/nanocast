@@ -1,7 +1,7 @@
 // Port of NanoCast's LauncherMatch/FuzzyMatch (src/match.h), itself a port of
 // Tinycast's Features/Launcher/Model/LauncherMatch.swift and FuzzyMatch.normalized.
 // Pure: no UI, no I/O.
-package main
+package fuzzy
 
 import (
 	"math"
@@ -30,6 +30,15 @@ func (s SearchText) Folded() string {
 	}
 	return string(s.Units)
 }
+
+// ASCII reports whether the folded text fits the ASCII fast path.
+func (s SearchText) ASCII() bool { return s.ascii }
+
+// Letters returns the number of non-separator runes.
+func (s SearchText) Letters() int { return s.letters }
+
+// Mask returns the non-separator character bitmask for O(1) rejection.
+func (s SearchText) Mask() uint64 { return s.mask }
 
 // Len returns the number of folded units (runes).
 func (s SearchText) Len() int {
@@ -352,7 +361,8 @@ func align(q, t []rune, humps []int, letters int) (Outcome, bool) {
 	return Outcome{Score: best, Skipped: skipped}, true
 }
 
-func countLetters(q []rune) int {
+// CountLetters counts the non-separator runes in q.
+func CountLetters(q []rune) int {
 	letters := 0
 	for _, u := range q {
 		if !isSeparator(u) {
@@ -362,7 +372,8 @@ func countLetters(q []rune) int {
 	return letters
 }
 
-func roughSubsequenceASCII(q, t string) bool {
+// RoughSubsequenceASCII rejects ASCII queries whose letters the target lacks.
+func RoughSubsequenceASCII(q, t string) bool {
 	if len(q) == 1 && !isSeparatorByte(q[0]) {
 		return strings.IndexByte(t, q[0]) >= 0
 	}
@@ -402,7 +413,8 @@ func wordPointsASCII(t string, column int, humpMask uint64, humps []int) int {
 	return 2
 }
 
-func alignASCII(q, t string, humpMask uint64, humps []int, letters int) (Outcome, bool) {
+// AlignASCII aligns an ASCII query over an ASCII target.
+func AlignASCII(q, t string, humpMask uint64, humps []int, letters int) (Outcome, bool) {
 	if len(q) == 1 && !isSeparatorByte(q[0]) {
 		ch := q[0]
 		if t[0] == ch {
@@ -511,7 +523,7 @@ func MatchView(q []rune, t []rune, humps []int) (Outcome, bool) {
 	if slices.Equal(q, t) {
 		return Outcome{Exact: true}, true
 	}
-	letters := countLetters(q)
+	letters := CountLetters(q)
 	if letters > len(t) {
 		return Outcome{}, false
 	}
@@ -536,10 +548,10 @@ func Match(query, target SearchText) (Outcome, bool) {
 		if query.letters > len(target.folded) {
 			return Outcome{}, false
 		}
-		if query.letters >= 1 && !roughSubsequenceASCII(query.folded, target.folded) {
+		if query.letters >= 1 && !RoughSubsequenceASCII(query.folded, target.folded) {
 			return Outcome{}, false
 		}
-		return alignASCII(query.folded, target.folded, target.humpMask, target.Humps, query.letters)
+		return AlignASCII(query.folded, target.folded, target.humpMask, target.Humps, query.letters)
 	}
 	if query.mask != 0 && target.mask != 0 && query.mask&^target.mask != 0 {
 		return Outcome{}, false

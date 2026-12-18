@@ -1,8 +1,8 @@
-package main
-
-// LZFSE / LZVN decoder for pbze-framed Apple Archive backups. Port of the
-// byte-precise decoder in the C++ reference (itself following Apple's lzfse
-// reference bitstream format). AGPL-3.0, as upstream Tinycast.
+// Package lzfse decodes LZFSE / LZVN streams used by pbze-framed Apple
+// Archive backups. Port of the byte-precise decoder in the C++ reference
+// (itself following Apple's lzfse reference bitstream format). AGPL-3.0, as
+// upstream Tinycast.
+package lzfse
 
 import (
 	"encoding/binary"
@@ -650,9 +650,9 @@ func bkLzvnBlock(src []byte, nRaw int, out *[]byte, limit int) bool {
 	return produced == nRaw && sp == len(src)
 }
 
-// bkLzfseDecompress decodes one complete LZFSE stream (a pbze chunk). expected
+// Decompress decodes one complete LZFSE stream (a pbze chunk). expected
 // zero means no expected size (limit falls back to maxInt).
-func bkLzfseDecompress(data []byte, out *[]byte, expected int) bool {
+func Decompress(data []byte, out *[]byte, expected int) bool {
 	*out = (*out)[:0]
 	if expected > 0 {
 		*out = make([]byte, 0, expected)
