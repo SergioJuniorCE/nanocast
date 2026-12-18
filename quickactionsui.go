@@ -206,6 +206,9 @@ func runQuickAction(l *launcher, id quickActionID) {
 	if action.Kind == qaKindAI && !aiEnabled() {
 		return
 	}
+	// A hotkey can run this with the palette hidden: the app in front then
+	// is the target, so refresh the capture (it skips NanoCast's own windows).
+	l.capturePreviousWindow()
 	prev := l.previousWindow()
 	if prev == 0 {
 		quickActionInfo("Select text in another app first.")
