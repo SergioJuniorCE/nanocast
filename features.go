@@ -3,6 +3,7 @@ package main
 import (
 	"log"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -21,6 +22,8 @@ type feature struct {
 	// start runs once on the main thread after the app is ready and not in
 	// --measure mode (hooks, watchers, tray items). Start goroutines for slow work.
 	start func(l *launcher)
+	// trayItems adds items to the tray menu (before the final separator and Quit).
+	trayItems func(l *launcher) []*mygo.MenuItem
 }
 
 var features []feature
@@ -101,6 +104,17 @@ func (l *launcher) featureResults(q string) []result {
 	for _, f := range features {
 		if f.results != nil {
 			out = append(out, f.results(l, q)...)
+		}
+	}
+	return out
+}
+
+// featureTrayItems collects every registered feature's tray items.
+func (l *launcher) featureTrayItems() []*mygo.MenuItem {
+	var out []*mygo.MenuItem
+	for _, f := range features {
+		if f.trayItems != nil {
+			out = append(out, f.trayItems(l)...)
 		}
 	}
 	return out
