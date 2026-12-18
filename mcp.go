@@ -1149,7 +1149,9 @@ func (c *mcpClient) startStdio() error {
 	c.exited = false
 	c.mu.Unlock()
 
-	lines, done := c.lines, c.stdioDone
+	// The goroutines use these channels, not c's fields: disconnect clears
+	// the fields as soon as waitDone closes.
+	lines, done, waitDone := c.lines, c.stdioDone, c.waitDone
 	go func() {
 		defer close(lines)
 		reader := bufio.NewReaderSize(outR, 64*1024)
@@ -1205,8 +1207,8 @@ func (c *mcpClient) startStdio() error {
 		c.exitCode = code
 		c.exited = true
 		c.mu.Unlock()
-		close(c.waitDone)
-		close(c.stdioDone)
+		close(done)
+		close(waitDone)
 	}()
 	return nil
 }
