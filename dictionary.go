@@ -675,13 +675,14 @@ func (st *dictionaryScreenState) items(q string) []result {
 		st.entry = entry
 		count := dict.senseCount(entry)
 		out := make([]result, 0, count)
+		word := st.word
 		for i := uint32(0); i < count; i++ {
 			sense, ok := dict.senseAt(entry, i)
 			if !ok {
 				continue
 			}
 			def := sense.Definition
-			out = append(out, result{
+			row := result{
 				key:    fmt.Sprintf("dict:sense:%d", i),
 				kind:   kindItem,
 				title:  def,
@@ -693,7 +694,28 @@ func (st *dictionaryScreenState) items(q string) []result {
 					}
 					return nil
 				},
-			})
+			}
+			row.actions = []action{
+				{id: "copy-word", label: "Copy word", icon: actionCopyIcon, group: 1, run: func() error {
+					if st.l.hide != nil {
+						st.l.hide()
+					}
+					if st.l.copyText != nil {
+						st.l.copyText(word)
+					}
+					return nil
+				}},
+				{id: "copy-definition", label: "Copy definition", icon: actionCopyIcon, group: 1, run: func() error {
+					if st.l.hide != nil {
+						st.l.hide()
+					}
+					if st.l.copyText != nil {
+						st.l.copyText(def)
+					}
+					return nil
+				}},
+			}
+			out = append(out, row)
 		}
 		if len(out) > 0 {
 			out[0].section = "Dictionary"

@@ -542,3 +542,31 @@ func TestDictionaryResourceAndScreen(t *testing.T) {
 		t.Error("dictionary screen did not pop")
 	}
 }
+
+func TestDictionaryRowActionMenu(t *testing.T) {
+	if dictionaryResourcePath() == "" {
+		t.Skip("resources/dictionary.bin missing")
+	}
+	l := testLauncher(t)
+	hidden := 0
+	copied := ""
+	l.hide = func() { hidden++ }
+	l.copyText = func(s string) { copied = s }
+	l.dictionaryOpenScreen()
+	l.query.Set("dog")
+	rs := l.filterResults()
+	if len(rs) == 0 {
+		t.Fatal("no dictionary sense rows")
+	}
+	acts := rs[0].actions
+	if len(acts) != 2 || acts[0].label != "Copy word" || acts[1].label != "Copy definition" {
+		t.Fatalf("dictionary actions = %v", actionLabels(acts))
+	}
+	if err := acts[0].run(); err != nil || copied != "dog" || hidden != 1 {
+		t.Errorf("copy word = %q hidden=%d err=%v", copied, hidden, err)
+	}
+	wantDef := rs[0].title
+	if err := acts[1].run(); err != nil || copied != wantDef || hidden != 2 {
+		t.Errorf("copy definition = %q hidden=%d err=%v", copied, hidden, err)
+	}
+}
