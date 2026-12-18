@@ -83,6 +83,19 @@ func (l *launcher) applySettings() {
 	st.aliasApps = nil
 	l.applyUninstallKey()
 	l.reloadUserLists() // home screen favorites and row keycaps
+	// [Appearance] blur follows C++ applyBackdrop's settingEnabled: on unless
+	// 0/off/false/no; absent/blank stays on. (main's --glass flag can force it.)
+	l.useGlass = blurSettingEnabled()
+}
+
+// blurSettingEnabled reads [Appearance] blur with C++ currency::settingEnabled
+// semantics: true unless the value is 0, off, false or no.
+func blurSettingEnabled() bool {
+	value := ""
+	if found, ok := lookupSetting(settingsSnapshot(), "Appearance", "blur"); ok {
+		value = found
+	}
+	return currencySettingEnabled(value)
 }
 
 // applyUninstallKey reads [General] uninstallKey: Delete when the line is

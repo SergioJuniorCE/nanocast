@@ -1157,7 +1157,9 @@ func main() {
 		return // the running launcher shows itself (OnSecondInstance)
 	}
 	l := newLauncher()
-	l.useGlass = glass
+	if glass {
+		l.useGlass = true
+	}
 	l.trimOnHide = !noTrim
 	mygo.App.SetName("NanoCast")
 	mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)
