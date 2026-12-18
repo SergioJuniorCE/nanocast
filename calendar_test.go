@@ -3,6 +3,8 @@ package main
 import (
 	"strings"
 	"testing"
+
+	"github.com/egoist/mygo/ui"
 	"time"
 )
 
@@ -349,5 +351,47 @@ func TestCalendarJoinNextMeeting(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("join next meeting did not notify")
+	}
+}
+
+func TestCalendarEventActionMenu(t *testing.T) {
+	l := testLauncher(t)
+	hidden, copied, opened := 0, "", ""
+	l.hide = func() { hidden++ }
+	l.copyText = func(s string) { copied = s }
+	savedOpen := calendarOpenURL
+	defer func() { calendarOpenURL = savedOpen }()
+	calendarOpenURL = func(url string) error { opened = url; return nil }
+	start := l.now() + 3600
+	st := &calendarScheduleState{
+		l: l, tick: ui.NewSignal(0), loaded: true, available: true,
+		events: []calendarEvent{{
+			Title: "Standup", Start: start, End: start + 900, LocalStart: calendarCivil{Year: 2026, Month: 1, Day: 1},
+			Link: &calendarLink{Provider: calendarProviderTeams, URL: "https://teams.example/meet"},
+		}},
+	}
+	rows := st.items("")
+	if len(rows) == 0 {
+		t.Fatal("no calendar rows")
+	}
+	var eventRow *result
+	for i := range rows {
+		if strings.HasPrefix(rows[i].key, "calendar:event:") {
+			eventRow = &rows[i]
+			break
+		}
+	}
+	if eventRow == nil {
+		t.Fatalf("no event row in %+v", rows)
+	}
+	acts := eventRow.actions
+	if len(acts) != 2 || acts[0].label != "Join meeting" || acts[1].label != "Copy link" {
+		t.Fatalf("calendar actions = %v", actionLabels(acts))
+	}
+	if err := acts[1].run(); err != nil || copied != "https://teams.example/meet" || hidden != 1 {
+		t.Errorf("copy link = %q hidden=%d err=%v", copied, hidden, err)
+	}
+	if err := acts[0].run(); err != nil || opened != "https://teams.example/meet" || hidden != 2 {
+		t.Errorf("join = %q hidden=%d err=%v", opened, hidden, err)
 	}
 }

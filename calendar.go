@@ -765,6 +765,23 @@ func (st *calendarScheduleState) items(q string) []result {
 				row.icon = calendarRowLinkIcon
 				linkURL := event.Link.URL
 				row.run = func() error { return calendarOpenURL(linkURL) }
+				row.actions = []action{
+					{id: "join-meeting", label: "Join meeting", icon: actionOpenIcon, keys: "↵", group: 0, run: func() error {
+						if st.l.hide != nil {
+							st.l.hide()
+						}
+						return calendarOpenURL(linkURL)
+					}},
+					{id: "copy-meeting-link", label: "Copy link", icon: actionCopyIcon, keys: "Ctrl ↵", group: 1, run: func() error {
+						if st.l.hide != nil {
+							st.l.hide()
+						}
+						if st.l.copyText != nil {
+							st.l.copyText(linkURL)
+						}
+						return nil
+					}},
+				}
 			} else {
 				row.keepOpen = true // nothing to open; Enter must not dismiss the screen
 			}
