@@ -253,7 +253,7 @@ func (s *weatherService) startFetch(l *launcher, query weatherQuery, key string)
 	}()
 }
 
-func weatherResultRow(key string, current weatherCurrent) result {
+func weatherResultRow(key string, current weatherCurrent, request weatherQuery) result {
 	if current.conditions == "" {
 		return result{
 			key: key, section: "Weather", kind: kindItem, title: "Weather unavailable",
@@ -261,9 +261,19 @@ func weatherResultRow(key string, current weatherCurrent) result {
 			run: func() error { return nil },
 		}
 	}
+	location := current.location
+	chip := "Location"
+	if request.location == "" {
+		if location == "" {
+			location = "Local weather"
+		}
+		chip = "Approximate location by IP"
+	}
 	return result{
 		key: key, section: "Weather", kind: kindCalc, title: current.conditions,
-		right: "Current weather", calcVal: current.location + ": " + current.conditions,
+		right: "Current weather", calcExpr: location, calcChip: chip,
+		calcVal:  current.location + ": " + current.conditions,
+		calcUnit: "Current weather", calcNote: "wttr.in",
 	}
 }
 
@@ -276,7 +286,7 @@ func weatherResults(l *launcher, query string) []result {
 	_ = svc.tick.Get() // let the results memo recompute when the fetch lands
 	key := Normalized(request.location)
 	if current, found := svc.cached(key); found {
-		return []result{weatherResultRow("weather:"+key, current)}
+		return []result{weatherResultRow("weather:"+key, current, request)}
 	}
 	svc.startFetch(l, request, key)
 	return []result{{

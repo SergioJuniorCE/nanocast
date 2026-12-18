@@ -4,6 +4,7 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -188,25 +189,45 @@ type aiChatState struct {
 
 var activeAIChat *aiChatState
 
+// chatServerToolsEnabled reads [MCP] tools.<slug> from the settings.go cache.
+func chatServerToolsEnabled(slug string) bool {
+	return mcpSettingEnabled(settingString("MCP", mcptoolsSettingKey(slug), ""))
+}
+
+func setChatServerToolsEnabled(slug string, on bool) {
+	value := "0"
+	if on {
+		value = "1"
+	}
+	_ = setSetting("MCP", mcptoolsSettingKey(slug), value)
+}
+
 func chatServerToolsEnabledFile(settingsPath, slug string) bool {
 	if settingsPath == "" {
 		return false
 	}
-	text := ncReadText(settingsPath)
-	return mcpServerToolsEnabled(ncIniSectionLines(text, "MCP"), slug)
+	data, err := os.ReadFile(settingsPath)
+	if err != nil {
+		return false
+	}
+	return mcpServerToolsEnabled(strings.Split(decodeSettingsText(data), "\n"), slug)
 }
 
 func setChatServerToolsEnabledFile(settingsPath, slug string, on bool) {
 	if settingsPath == "" {
 		return
 	}
-	text := ncReadText(settingsPath)
+	var text string
+	if data, err := os.ReadFile(settingsPath); err == nil {
+		text = decodeSettingsText(data)
+	}
 	value := "0"
 	if on {
 		value = "1"
 	}
-	updated := ncIniSetSectionKey(text, "MCP", mcptoolsSettingKey(slug), value)
-	_ = writeFileAtomic(settingsPath, []byte(updated))
+	lines := splitIniLines(text)
+	iniSetSectionKey(&lines, "MCP", mcptoolsSettingKey(slug), value)
+	_ = writeFileAtomic(settingsPath, []byte(joinIniLines(lines)))
 }
 
 func openAIChat(l *launcher) {
@@ -260,7 +281,7 @@ func newAIChatState(l *launcher) *aiChatState {
 		if !srv.Enabled {
 			continue
 		}
-		s.serverToggles[srv.Slug] = ui.NewSignal(chatServerToolsEnabledFile(s.settingsPath, srv.Slug))
+		s.serverToggles[srv.Slug] = ui.NewSignal(chatServerToolsEnabled(srv.Slug))
 	}
 	s.toolsLabel = ui.NewMemo(func() string {
 		count := 0
@@ -408,7 +429,7 @@ func (s *aiChatState) toolsPopover(panel ui.Element) {
 		}).Style(st.Of(st.Justify(st.Start), st.Background(st.Transparent), st.Width(st.Fill))).OnClick(func() {
 			on := !toggle.Peek()
 			toggle.Set(on)
-			setChatServerToolsEnabledFile(s.settingsPath, srv.Slug, on)
+			setChatServerToolsEnabled(srv.Slug, on)
 			s.toolsOpen.Set(false)
 		})
 		shown++
@@ -857,7 +878,7 @@ func (s *aiChatState) sendMessage() {
 	s.rebuildMessages()
 	var enabled []int
 	for i, srv := range s.mcpServers {
-		if srv.Enabled && chatServerToolsEnabledFile(s.settingsPath, srv.Slug) {
+		if srv.Enabled && chatServerToolsEnabled(srv.Slug) {
 			enabled = append(enabled, i)
 		}
 	}

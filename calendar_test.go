@@ -1,9 +1,12 @@
 package main
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/egoist/mygo/ui"
 )
 
 func calTestUTC(y, mo, d, h, mi, s int) float64 {
@@ -350,4 +353,38 @@ func TestCalendarJoinNextMeeting(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("join next meeting did not notify")
 	}
+}
+
+func TestCalendarScreenCopyLinkShortcut(t *testing.T) {
+	savedLoad := calendarLoadSource
+	defer func() { calendarLoadSource = savedLoad }()
+	now := calTestUTC(2026, 12, 14, 9, 0, 0)
+	event := calTestEvent("Call", 14, 9, 0, 10, 0, true, "Work")
+	event.Start = now + 300
+	event.End = now + 1800
+	event.Link = &calendarLink{Provider: calendarProviderZoom, URL: "https://zoom.us/j/123"}
+	calendarLoadSource = func(float64, int) calendarResult {
+		return calendarResult{Events: []calendarEvent{event}, HasCalendar: true}
+	}
+	l := testLauncher(t)
+	l.now = func() float64 { return now }
+	copied, hidden := "", 0
+	l.copyText = func(s string) { copied = s }
+	l.hide = func() { hidden++ }
+	l.showSchedule()
+	tt := ui.NewTester(l.view, width, height)
+	tt.Frame()
+	if rs := l.results.Peek(); len(rs) < 2 || rs[0].key != "calendar:day:"+strconv.FormatInt(calendarLocalDay(event.LocalStart), 10) {
+		t.Fatalf("calendar rows = %+v", rs)
+	}
+	l.chosen.Set("calendar:event:0")
+	tt.Frame()
+	tt.Key(ui.Ctrl, ui.KeyEnter)
+	if copied != "https://zoom.us/j/123" {
+		t.Errorf("Ctrl+Enter copied %q", copied)
+	}
+	if hidden != 1 {
+		t.Errorf("Ctrl+Enter hid %d times", hidden)
+	}
+	tt.Close()
 }

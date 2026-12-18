@@ -1,7 +1,7 @@
 package main
 
-func windowPerformCommand(c wlCommand) {
-	wlPerformImpl(c, nil)
+func windowPerformCommand(l *launcher, c wlCommand) {
+	wlPerformImpl(l, c, nil)
 }
 
 type windowCommandSpec struct {
@@ -49,9 +49,9 @@ func windowCommandCommands(l *launcher) []command {
 			title:    spec.title,
 			keepOpen: true,
 			run: func() error {
-				windowFocusPrevious()
+				windowFocusPrevious(l)
 				l.hide()
-				windowPerformCommand(cmd)
+				windowPerformCommand(l, cmd)
 				return nil
 			},
 		})
@@ -63,9 +63,9 @@ func windowCommandCommands(l *launcher) []command {
 			title:    preset.Name,
 			keepOpen: true,
 			run: func() error {
-				windowFocusPrevious()
+				windowFocusPrevious(l)
 				l.hide()
-				windowPerformPreset(preset)
+				windowPerformPreset(l, preset)
 				return nil
 			},
 		})

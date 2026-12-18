@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
 )
 
 func TestUninstallFindEntry(t *testing.T) {
@@ -139,5 +140,85 @@ func TestUninstallResultsFlow(t *testing.T) {
 	}
 	if rs := l.featureResults("uninstall zzzznoapp"); len(rs) != 0 {
 		t.Errorf("unexpected uninstall rows: %v", titleList(rs))
+	}
+}
+
+func TestUninstallKeyHotkey(t *testing.T) {
+	l := testLauncher(t)
+	l.apps.Set(installed())
+	hidden, uninstalled := 0, ""
+	l.hide = func() { hidden++ }
+	l.uninstall = func(app mygo.InstalledApp) error {
+		uninstalled = app.Name
+		return nil
+	}
+	tt := ui.NewTester(l.view, width, height)
+	t.Cleanup(tt.Close)
+	tt.Frame()
+	if err := tt.Focus("Search apps"); err != nil {
+		t.Fatal(err)
+	}
+	selectQuery := func(q, key string, caret int) {
+		t.Helper()
+		l.query.Set(q)
+		l.chosen.Set(key)
+		tt.Frame()
+		l.inputEl.SetTextSelection(caret, caret)
+		tt.Frame()
+	}
+	const vscKey = "app:/Visual Studio Code"
+	selectQuery("vsc", vscKey, 3)
+
+	// The default Delete acts on the selected app when the caret is at the end.
+	tt.Key(0, ui.KeyDelete)
+	tt.Frame()
+	if uninstalled != "Visual Studio Code" || hidden != 1 {
+		t.Fatalf("default Delete uninstall = %q hidden=%d", uninstalled, hidden)
+	}
+
+	// A bare key away from the end edits the query instead.
+	uninstalled, hidden = "", 0
+	selectQuery("vsc", vscKey, 0)
+	tt.Key(0, ui.KeyDelete)
+	tt.Frame()
+	if uninstalled != "" || hidden != 0 {
+		t.Fatalf("Delete with caret at start uninstalled %q hidden=%d", uninstalled, hidden)
+	}
+
+	// A configured modified key works anywhere on the row.
+	if err := setSetting("General", "uninstallKey", "Shift+Delete"); err != nil {
+		t.Fatal(err)
+	}
+	l.applySettings()
+	selectQuery("vsc", vscKey, 0)
+	tt.Key(ui.Shift, ui.KeyDelete)
+	tt.Frame()
+	if uninstalled != "Visual Studio Code" || hidden != 1 {
+		t.Fatalf("Shift+Delete uninstall = %q hidden=%d", uninstalled, hidden)
+	}
+
+	// Empty turns the key off.
+	uninstalled, hidden = "", 0
+	if err := setSetting("General", "uninstallKey", ""); err != nil {
+		t.Fatal(err)
+	}
+	l.applySettings()
+	selectQuery("vsc", vscKey, 3)
+	tt.Key(0, ui.KeyDelete)
+	tt.Frame()
+	if uninstalled != "" || hidden != 0 {
+		t.Fatalf("empty uninstallKey still uninstalled %q hidden=%d", uninstalled, hidden)
+	}
+
+	// It only applies to app rows, not commands.
+	if err := setSetting("General", "uninstallKey", "Delete"); err != nil {
+		t.Fatal(err)
+	}
+	l.applySettings()
+	selectQuery("quit", "command:quit", 4)
+	tt.Key(0, ui.KeyDelete)
+	tt.Frame()
+	if uninstalled != "" || hidden != 0 {
+		t.Fatalf("command row uninstalled %q hidden=%d", uninstalled, hidden)
 	}
 }

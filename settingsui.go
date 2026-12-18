@@ -462,10 +462,20 @@ func suiTextInput(sig *ui.Signal[string], label, placeholder string, width float
 	return t
 }
 
-func (w *settingsWindow) keycapField(title, placeholder string, sig, errSig *ui.Signal[string]) ui.Element {
+func (w *settingsWindow) keycapField(title, placeholder string, sig, errSig *ui.Signal[string], allowWin bool) ui.Element {
 	return ui.Box().Style(suiFieldStyle).Focusable().Role(ui.RoleButton).Label(title).
 		OnKey(func(k ui.KeyEvent) bool {
 			if k.Key == ui.KeyUnknown {
+				// C++ settingsui listens for a lone Win key on the launcher
+				// hotkey field through the low-level hook; the recorder's raw
+				// key event carries the same Super key code.
+				if allowWin && (k.Code == ui.CodeSuperLeft || k.Code == ui.CodeSuperRight) {
+					sig.Set("Win")
+					if errSig != nil {
+						errSig.Set("")
+					}
+					return true
+				}
 				return false
 			}
 			if (k.Key == ui.KeyTab || k.Key == ui.KeyEscape) && k.Mods == 0 {
@@ -494,10 +504,10 @@ func (w *settingsWindow) keycapField(title, placeholder string, sig, errSig *ui.
 		})
 }
 
-func (w *settingsWindow) keycapRow(title, desc, placeholder, clearLabel string, sig, err *ui.Signal[string]) {
+func (w *settingsWindow) keycapRow(title, desc, placeholder, clearLabel string, sig, err *ui.Signal[string], allowWin bool) {
 	suiControlRow(title, desc, err, func() {
 		ui.Row().Style(s.Gap(8), s.NoShrink(true)).Children(func() {
-			w.keycapField(title, placeholder, sig, err)
+			w.keycapField(title, placeholder, sig, err, allowWin)
 			ui.Button("Clear").Label(clearLabel).OnClick(func() {
 				sig.Set("")
 				if err != nil {
@@ -534,13 +544,13 @@ func (w *settingsWindow) hotkeysPage() {
 	suiPage("Hotkeys", func() {
 		suiSection("Shortcuts", func() {
 			w.keycapRow("Launcher hotkey", "Win alone replaces Start. Ctrl+Esc opens Start.",
-				"Alt+Space (or Ctrl+Alt+Space if taken)", "Clear launcher hotkey", w.hotkey, w.errHotkey)
+				"Alt+Space (or Ctrl+Alt+Space if taken)", "Clear launcher hotkey", w.hotkey, w.errHotkey, true)
 			suiDivider()
 			w.keycapRow("Clipboard hotkey", "Opens Clipboard History directly.",
-				"None", "Clear clipboard hotkey", w.clipHotkey, w.errClip)
+				"None", "Clear clipboard hotkey", w.clipHotkey, w.errClip, false)
 			suiDivider()
 			w.keycapRow("Uninstall key", "Uninstalls the selected app (asks first).",
-				"Off", "Clear uninstall key", w.uninstallKey, w.errUninstall)
+				"Off", "Clear uninstall key", w.uninstallKey, w.errUninstall, false)
 		})
 	})
 }

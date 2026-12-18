@@ -112,7 +112,9 @@ func TestWeatherResultCopiesOnEnter(t *testing.T) {
 	}
 	r := rs[0]
 	if r.kind != kindCalc || r.section != "Weather" || r.title != "23\u00b0C Sunny" ||
-		r.calcVal != "Ciudad Obreg\u00f3n, MX: 23\u00b0C Sunny" {
+		r.calcVal != "Ciudad Obreg\u00f3n, MX: 23\u00b0C Sunny" ||
+		r.calcExpr != "Ciudad Obreg\u00f3n, MX" || r.calcChip != "Approximate location by IP" ||
+		r.calcUnit != "Current weather" || r.calcNote != "wttr.in" {
 		t.Fatalf("weather row = %+v", r)
 	}
 	l.chosen.Set(r.key)

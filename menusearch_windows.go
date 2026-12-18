@@ -20,7 +20,6 @@ var (
 	procMenuGetMenuStringW       = menuUser32.NewProc("GetMenuStringW")
 	procMenuGetSystemMenu        = menuUser32.NewProc("GetSystemMenu")
 	procMenuPostMessageW         = menuUser32.NewProc("PostMessageW")
-	procMenuGetForegroundWindow  = menuUser32.NewProc("GetForegroundWindow")
 	procMenuGetWindowThreadPID   = menuUser32.NewProc("GetWindowThreadProcessId")
 	procMenuIsIconic             = menuUser32.NewProc("IsIconic")
 	procMenuShowWindow           = menuUser32.NewProc("ShowWindow")
@@ -55,22 +54,6 @@ type menuItemInfoW struct {
 	Cch          uint32
 	HbmItem      uintptr
 }
-
-var menuCapturedTarget uintptr
-
-// captureMenuTargetPlatform remembers the window in front before the palette
-// opens, so Search Menu Items can walk and later restore it.
-func (l *launcher) captureMenuTarget() {
-	fg, _, _ := procMenuGetForegroundWindow.Call()
-	if fg != 0 {
-		if l.panel != nil && fg == l.panel.NativeHandle() {
-			return
-		}
-		menuCapturedTarget = fg
-	}
-}
-
-func menuTargetWindowPlatform() uintptr { return menuCapturedTarget }
 
 func menuIsWindowPlatform(hwnd uintptr) bool {
 	if hwnd == 0 {

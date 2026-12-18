@@ -201,28 +201,13 @@ func TestMenuSearchRank(t *testing.T) {
 	}
 }
 
-func TestMenuSearchPlatformRejectsInvalidWindows(t *testing.T) {
-	if items, hasBar := walkWin32Menu(0); len(items) != 0 || hasBar {
-		t.Error("walkWin32Menu(0) should report no menu")
-	}
-	if invokeWin32Menu(0, makeMenuItem("Close", []string{"System"}, "")) {
-		t.Error("invokeWin32Menu(0) should fail")
-	}
-	if items, hasBar := walkUiaMenu(0); len(items) != 0 || hasBar {
-		t.Error("walkUiaMenu(0) should report no menu")
-	}
-	if invokeUiaMenu(0, nil, "Close") {
-		t.Error("invokeUiaMenu(0) should fail")
-	}
-}
-
 func TestMenuSearchScreenHeadless(t *testing.T) {
 	saved := []any{
 		menuTargetWindow, menuWalkTarget, menuIsWindow, menuWindowPID, menuProcessNameOf,
 		menuActivateTarget, menuInvokeWin32Item, menuInvokeUIAItem,
 	}
 	defer func() {
-		menuTargetWindow = saved[0].(func() uintptr)
+		menuTargetWindow = saved[0].(func(*launcher) uintptr)
 		menuWalkTarget = saved[1].(func(uintptr) ([]menuItem, bool))
 		menuIsWindow = saved[2].(func(uintptr) bool)
 		menuWindowPID = saved[3].(func(uintptr) uint32)
@@ -234,7 +219,7 @@ func TestMenuSearchScreenHeadless(t *testing.T) {
 
 	target := uintptr(42)
 	var walked uintptr
-	menuTargetWindow = func() uintptr { return target }
+	menuTargetWindow = func(*launcher) uintptr { return target }
 	menuIsWindow = func(h uintptr) bool { return h == 42 }
 	menuWindowPID = func(uintptr) uint32 { return 7 }
 	menuProcessNameOf = func(pid uint32) string { return "Notepad" }

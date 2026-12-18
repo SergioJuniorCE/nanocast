@@ -169,3 +169,88 @@ func TestCalculatorCardAndEmptyStates(t *testing.T) {
 		t.Errorf("no-results state texts %q", tt.Texts())
 	}
 }
+
+func TestHomeRecentResolvesCppRankingKeys(t *testing.T) {
+	l := testLauncher(t)
+	l.apps.Set(installed())
+	l.table = Table{}
+	now := l.now()
+	VisitOpen(l.table, "Visual Studio Code", "", now-10)
+	VisitOpen(l.table, "Search Emoji", "", now-20)
+	VisitOpen(l.table, "nanocast:settings", "", now-30)
+	l.query.Set("")
+	rs := l.filterResults()
+	if len(rs) < 3 {
+		t.Fatalf("home rows = %v", titleList(rs))
+	}
+	want := []string{"Visual Studio Code", "Search Emoji", "NanoCast Settings"}
+	if rs[0].section != "Recent" {
+		t.Errorf("first recent section = %q", rs[0].section)
+	}
+	for i, title := range want {
+		if rs[i].title != title {
+			t.Errorf("home row %d = %q, want %q (all %v)", i, rs[i].title, title, titleList(rs))
+		}
+		if i > 0 && rs[i].section != "" {
+			t.Errorf("home row %d repeated section %q", i, rs[i].section)
+		}
+	}
+}
+
+func TestRowHotkeyIgnoresInvalidBindingsAndMatchesLikeCpp(t *testing.T) {
+	dir := t.TempDir()
+	paletteWriteSettings(t, dir, "[Hotkeys]\nHyper+Space=Visual Studio Code\nCtrl+Alt+F9=Visual Studio Code\nCtrl+Shift+F8=Quit NanoCast\nCtrl+Alt+C=nanocast:clipboard\n")
+	l := newLauncherWith(dir)
+	l.now = func() float64 { return 1700000000 }
+	l.iconOf = func(mygo.InstalledApp) *ui.Bitmap { return nil }
+	l.apps.Set(installed())
+	if got := l.rowHotkey(result{kind: kindApp, app: mygo.InstalledApp{Name: "Visual Studio Code", ID: "vsc", Path: "/vsc"}}); got != "Ctrl+Alt+F9" {
+		t.Errorf("app row hotkey = %q, want valid binding only", got)
+	}
+	// C++ binds commands by ID, not display name.
+	if got := l.rowHotkey(result{kind: kindCommand, key: "command:quit", title: "Quit NanoCast"}); got != "" {
+		t.Errorf("command-title binding showed keycap %q", got)
+	}
+	if got := l.rowHotkey(result{kind: kindCommand, key: "command:other", title: "Other"}); got != "" {
+		t.Errorf("unrelated command row got keycap %q", got)
+	}
+}
+
+func TestPalettePageUpPageDownMoveSelection(t *testing.T) {
+	l := testLauncher(t)
+	keepCommandsWithoutSuggestions(l)
+	l.apps.Set(installed())
+	tt := ui.NewTester(l.view, width, height)
+	t.Cleanup(tt.Close)
+	tt.Frame()
+	if err := tt.Focus("Search apps"); err != nil {
+		t.Fatal(err)
+	}
+	rs := l.results.Peek()
+	if len(rs) < 10 {
+		t.Fatalf("need 10+ rows, got %d", len(rs))
+	}
+	tt.Key(0, ui.KeyPageDown)
+	if got := l.chosen.Peek(); got != rs[9].key {
+		t.Fatalf("PageDown chose %q, want %q", got, rs[9].key)
+	}
+	tt.Key(0, ui.KeyPageUp)
+	if got := l.chosen.Peek(); got != rs[0].key {
+		t.Fatalf("PageUp chose %q, want %q", got, rs[0].key)
+	}
+}
+
+func TestPaletteQueryInputLimitedTo255(t *testing.T) {
+	l := testLauncher(t)
+	l.apps.Set(installed())
+	tt := ui.NewTester(l.view, width, height)
+	t.Cleanup(tt.Close)
+	tt.Frame()
+	if err := tt.Focus("Search apps"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type(strings.Repeat("a", 300))
+	if got := len([]rune(l.query.Peek())); got != 255 {
+		t.Fatalf("query length = %d, want 255", got)
+	}
+}

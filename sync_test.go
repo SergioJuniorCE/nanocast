@@ -399,6 +399,7 @@ func TestSyncPartialPeerFile(t *testing.T) {
 }
 
 func TestSyncLocalScanAndTombstones(t *testing.T) {
+	requireWindowsDPAPI(t)
 	root := t.TempDir()
 	dataK := syncTestMachine(t, root, "k", "K=https://k.example", "")
 	s1 := syncScanLocal(dataK)

@@ -186,6 +186,9 @@ func (l *launcher) actionsFor(res result) []action {
 		}
 		return append(acts, res.actions...)
 	case kindCommand:
+		if len(res.actions) > 0 {
+			return res.actions
+		}
 		acts = []action{{id: "open", label: "Open", icon: actionOpenIcon, keys: "↵", group: 0, run: func() error {
 			l.openResult(res)
 			return nil
@@ -196,6 +199,13 @@ func (l *launcher) actionsFor(res result) []action {
 			l.openResult(res)
 			return nil
 		}}}
+		if res.calcDisplay != "" {
+			acts = append(acts, action{id: "copy-answer-grouped", label: "Copy with grouping", icon: actionCopyIcon, group: 0, run: func() error {
+				l.hide()
+				l.copyText(res.calcDisplay)
+				return nil
+			}})
+		}
 		return append(acts, res.actions...)
 	case kindItem:
 		if len(res.actions) > 0 {

@@ -76,8 +76,13 @@ func closeExtensionRuns(l *launcher) {
 	}
 }
 
+func extensionsEnabledSetting() bool {
+	v := strings.ToLower(strings.TrimSpace(settingString("Extensions", "enabled", "")))
+	return v == "1" || v == "on" || v == "true"
+}
+
 func extCommands(l *launcher) []command {
-	if !ext.ExtensionsEnabled(filepath.Join(l.configDir, "settings.ini")) {
+	if !extensionsEnabledSetting() {
 		return nil
 	}
 	root := filepath.Join(l.configDir, "extensions")

@@ -642,12 +642,29 @@ func mcpSettingEnabled(value string) bool {
 }
 
 func mcpKeyEnabledInSection(section []string, wanted string) bool {
-	v, ok := ncIniValueFromLines(section, wanted)
-	return ok && mcpSettingEnabled(v)
+	for _, raw := range section {
+		for _, entry := range strings.Split(raw, "\x00") {
+			line := strings.TrimSpace(entry)
+			if line == "" || line[0] == ';' || line[0] == '#' {
+				continue
+			}
+			eq := strings.IndexByte(line, '=')
+			if eq < 0 || !strings.EqualFold(strings.TrimSpace(line[:eq]), wanted) {
+				continue
+			}
+			return mcpSettingEnabled(strings.TrimSpace(line[eq+1:]))
+		}
+	}
+	return false
 }
 
 func mcpEnabledFromSection(section []string) bool {
 	return mcpKeyEnabledInSection(section, "enabled")
+}
+
+// mcpEnabledSetting reads [MCP] enabled from the settings.go cache.
+func mcpEnabledSetting() bool {
+	return mcpSettingEnabled(settingString("MCP", "enabled", ""))
 }
 
 // toolsSettingKey is the per-server opt-in for offering a server's tools to AI
@@ -1132,7 +1149,9 @@ func (c *mcpClient) startStdio() error {
 	c.exited = false
 	c.mu.Unlock()
 
-	lines, done := c.lines, c.stdioDone
+	// The goroutines use these channels, not c's fields: disconnect clears
+	// the fields as soon as waitDone closes.
+	lines, done, waitDone := c.lines, c.stdioDone, c.waitDone
 	go func() {
 		defer close(lines)
 		reader := bufio.NewReaderSize(outR, 64*1024)
@@ -1188,8 +1207,8 @@ func (c *mcpClient) startStdio() error {
 		c.exitCode = code
 		c.exited = true
 		c.mu.Unlock()
-		close(c.waitDone)
-		close(c.stdioDone)
+		close(done)
+		close(waitDone)
 	}()
 	return nil
 }

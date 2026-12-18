@@ -309,3 +309,29 @@ func TestQuickActionPanelPlacement(t *testing.T) {
 		t.Errorf("tiny work = %#v", r)
 	}
 }
+
+func TestQuickActionSettingsReloadCancelsActiveRun(t *testing.T) {
+	dir := t.TempDir()
+	l := newLauncherWith(dir)
+	if len(quickActionCommands(l)) != 0 {
+		t.Fatal("quick actions should default off")
+	}
+	if err := setSetting("QuickActions", "enabled", "1"); err != nil {
+		t.Fatal(err)
+	}
+	l.applyReloadedSettings()
+	if len(quickActionCommands(l)) != 8 {
+		t.Fatalf("quick action commands = %d", len(quickActionCommands(l)))
+	}
+	qaRun.busy = true
+	qaRun.action = quickActionFind(qaUppercase)
+	qaRun.result = "old"
+	gen := qaRun.generation
+	if err := setSetting("QuickActions", "enabled", "0"); err != nil {
+		t.Fatal(err)
+	}
+	applyQuickActionSettings(l)
+	if qaRun.busy || qaRun.action != nil || qaRun.result != "" || qaRun.generation == gen {
+		t.Errorf("disabled quick action state was not cancelled: %+v", qaRun)
+	}
+}

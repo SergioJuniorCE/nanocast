@@ -19,6 +19,7 @@ type command struct {
 	icon      *ui.SVG
 	run       func() error
 	keepOpen  bool // run without hiding the panel (commands that push a screen)
+	actions   []action
 }
 
 var (
@@ -52,7 +53,7 @@ func (l *launcher) buildCommands() []command {
 		if cmds[i].keywords != "" {
 			cmds[i].kwText = Text(cmds[i].keywords)
 		}
-		cmds[i].res = result{key: cmds[i].id, kind: kindCommand, title: cmds[i].title, right: "Command"}
+		cmds[i].res = result{key: cmds[i].id, kind: kindCommand, title: cmds[i].title, right: "Command", actions: cmds[i].actions}
 	}
 	sort.SliceStable(cmds, func(i, j int) bool {
 		return naturalCompare(cmds[i].title, cmds[j].title) < 0

@@ -297,7 +297,7 @@ func rankMenuItems(items []menuItem, query SearchText) []int {
 
 // Platform boundaries, swapped in tests.
 var (
-	menuTargetWindow    = menuTargetWindowPlatform
+	menuTargetWindow    = func(l *launcher) uintptr { return l.previousWindow() }
 	menuWalkTarget      = walkMenuTargetPlatform
 	menuIsWindow        = menuIsWindowPlatform
 	menuWindowPID       = menuWindowPIDPlatform
@@ -367,7 +367,7 @@ func (st *menuSearchState) close() {
 }
 
 func (st *menuSearchState) startWalk() {
-	target := menuTargetWindow()
+	target := menuTargetWindow(st.l)
 	if target == 0 || !menuIsWindow(target) {
 		st.target = 0
 		st.reading = false

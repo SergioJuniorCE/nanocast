@@ -31,7 +31,7 @@ func init() {
 		},
 		start: func(l *launcher) { startOnboardingFeature(l) },
 		trayItems: func(*launcher) []*mygo.MenuItem {
-			return []*mygo.MenuItem{{Label: "Onboarding…", Click: func(*mygo.MenuItem, *mygo.Window) { openOnboarding() }}}
+			return []*mygo.MenuItem{{Label: "Welcome to NanoCast", Click: func(*mygo.MenuItem, *mygo.Window) { openOnboarding() }}}
 		},
 	})
 }

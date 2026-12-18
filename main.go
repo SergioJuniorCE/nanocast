@@ -28,10 +28,14 @@ import (
 const (
 	width, height = 720, 460
 	iconSize      = 20 // DIPs
+
+	// maxRankedRows caps the ranked applications and commands together, as
+	// C++ NanoCast's kMaxAppRows does.
+	maxRankedRows = 50
 )
 
 // shortcuts are tried in turn: the first one free is the app's.
-var shortcuts = []string{"Alt+Space", "Ctrl+Alt+Space", "Alt+Shift+Space"}
+var shortcuts = []string{"Alt+Space", "Ctrl+Alt+Space"}
 
 type resultKind int
 
@@ -45,14 +49,18 @@ const (
 // result is one palette row. Only the first row of a section carries its
 // label, so headers scroll with the rows and are never selected or stuck.
 type result struct {
-	key      string
-	section  string // section label shown above this row, when it starts one
-	kind     resultKind
-	title    string
-	right    string // right-hand category label ("Application", "Command"…)
-	app      mygo.InstalledApp
-	calcVal  string
-	calcExpr string
+	key         string
+	section     string // section label shown above this row, when it starts one
+	kind        resultKind
+	title       string
+	right       string // right-hand category label ("Application", "Command"…)
+	app         mygo.InstalledApp
+	calcVal     string
+	calcExpr    string
+	calcChip    string // left card chip label; empty uses "Expression"
+	calcUnit    string // right card chip label; empty uses "Answer"
+	calcNote    string // small note under the answer card
+	calcDisplay string // grouped answer shown on the card; calcVal is what Enter copies
 
 	// Feature rows (kindItem).
 	icon     *ui.SVG
@@ -68,7 +76,8 @@ func resultsEqual(a, b []result) bool {
 	return slices.EqualFunc(a, b, func(x, y result) bool {
 		return x.key == y.key && x.section == y.section && x.kind == y.kind &&
 			x.title == y.title && x.right == y.right && x.calcVal == y.calcVal &&
-			x.calcExpr == y.calcExpr && x.app == y.app && x.icon == y.icon && x.image == y.image && x.action == y.action &&
+			x.calcExpr == y.calcExpr && x.calcChip == y.calcChip && x.calcUnit == y.calcUnit &&
+			x.calcNote == y.calcNote && x.calcDisplay == y.calcDisplay && x.app == y.app && x.icon == y.icon && x.image == y.image && x.action == y.action &&
 			actionsMetaEqual(x.actions, y.actions)
 	})
 }
@@ -101,6 +110,7 @@ type launcher struct {
 	chosen   *ui.Signal[string]
 	list     *ui.ListElement[result, string]
 	input    ui.Element
+	inputEl  *ui.TextInputElement
 	// icons is read and written on the main thread. Rows ask requestIcon
 	// for an icon; missing ones are queued to iconWorker so shell icon
 	// extraction runs on a background STA COM thread without stalling frames.
@@ -144,6 +154,10 @@ type launcher struct {
 	useGlass    bool
 	trimOnHide  bool
 	hideTimer   *time.Timer
+
+	// previousHWND is the window in front before the palette last opened;
+	// features act on it after hiding the panel.
+	previousHWND atomic.Uintptr
 
 	configDir string
 	appsPath  string
@@ -540,11 +554,12 @@ func (l *launcher) filterResults() []result {
 
 	var calcRes result
 	hasCalc := false
-	if val, ok := calcEval(q); ok {
+	if eval, ok := calcEvalFull(q); ok {
 		hasCalc = true
 		calcRes = result{
 			key: "calc", section: "Calculator", kind: kindCalc,
-			title: q + " = " + val, right: "Copy Result", calcVal: val, calcExpr: q,
+			title: q + " = " + eval.display, right: "Copy Result",
+			calcVal: eval.copy, calcExpr: q, calcDisplay: eval.display,
 		}
 	}
 
@@ -609,12 +624,6 @@ func (l *launcher) filterResults() []result {
 		cand.HasAlias = hasAlias
 		appMatches = append(appMatches, rankedResult{res: e.res, cand: cand})
 	}
-	if len(appMatches) > 1 {
-		slices.SortStableFunc(appMatches, func(a, b rankedResult) int {
-			return Compare(a.cand, b.cand, qLength)
-		})
-	}
-
 	cmdMatches := l.cmdMatchBuf[:0]
 	for i := range l.commands {
 		cmd := &l.commands[i]
@@ -656,45 +665,94 @@ func (l *launcher) filterResults() []result {
 		cand.HasAlias = hasAlias
 		cmdMatches = append(cmdMatches, rankedResult{res: cmd.res, cand: cand})
 	}
-	if len(cmdMatches) > 1 {
-		slices.SortStableFunc(cmdMatches, func(a, b rankedResult) int {
+	// Rank apps and commands together, like C++ appsCompute's scored list,
+	// then keep the best maxRankedRows before grouping sections by first use.
+	scored := append(appMatches, cmdMatches...)
+	if len(scored) > 1 {
+		slices.SortStableFunc(scored, func(a, b rankedResult) int {
 			return Compare(a.cand, b.cand, qLength)
 		})
+	}
+	if len(scored) > maxRankedRows {
+		scored = scored[:maxRankedRows]
 	}
 
 	featRes := l.featureResults(q)
 	afterRes := l.featureAfterResults(q)
-	total := len(appMatches) + len(cmdMatches) + len(featRes) + len(afterRes)
+	total := len(scored) + len(featRes) + len(afterRes)
 	if hasCalc {
 		total++
 	}
 	if total == 0 {
-		l.matchBuf = appMatches[:0]
+		l.matchBuf = scored[:0]
 		l.cmdMatchBuf = cmdMatches[:0]
 		return nil
 	}
-	out := make([]result, 0, total)
+	raw := make([]result, 0, total)
 	if hasCalc {
-		out = append(out, calcRes)
+		raw = append(raw, calcRes)
 	}
-	out = append(out, featRes...)
-	if len(appMatches) > 0 {
-		appStart := len(out)
-		for i := range appMatches {
-			out = append(out, appMatches[i].res)
-		}
-		out[appStart].section = "Applications"
+	raw = append(raw, featRes...)
+	for i := range scored {
+		raw = append(raw, scored[i].res)
 	}
-	if len(cmdMatches) > 0 {
-		cmdStart := len(out)
-		for i := range cmdMatches {
-			out = append(out, cmdMatches[i].res)
-		}
-		out[cmdStart].section = "Commands"
-	}
-	out = append(out, afterRes...)
-	l.matchBuf = appMatches[:0]
+	raw = append(raw, afterRes...)
+	out := groupByResultSection(raw)
+	l.matchBuf = scored[:0]
 	l.cmdMatchBuf = cmdMatches[:0]
+	return out
+}
+
+// resultGroup is the section a row belongs to for grouping, and the carried
+// label for subsequent rows of a feature block whose first row named it.
+func resultGroup(r result, carried string) (string, string) {
+	switch r.kind {
+	case kindApp:
+		return "Applications", carried
+	case kindCommand:
+		return "Commands", carried
+	}
+	if r.section != "" {
+		carried = r.section
+	}
+	return carried, carried
+}
+
+// groupByResultSection groups rows by section in the order each section first
+// appears, keeping rank order inside a section, as C++ listview::groupBySection
+// does. Only the first row of each section keeps the label.
+func groupByResultSection(rows []result) []result {
+	if len(rows) == 0 {
+		return rows
+	}
+	groups := make([]string, len(rows))
+	carried := ""
+	for i := range rows {
+		groups[i], carried = resultGroup(rows[i], carried)
+	}
+	out := make([]result, 0, len(rows))
+	seen := make(map[string]bool, len(rows))
+	for i := range rows {
+		g := groups[i]
+		if seen[g] {
+			continue
+		}
+		seen[g] = true
+		first := true
+		for j := range rows {
+			if groups[j] != g {
+				continue
+			}
+			r := rows[j]
+			if first {
+				r.section = g
+				first = false
+			} else {
+				r.section = ""
+			}
+			out = append(out, r)
+		}
+	}
 	return out
 }
 
@@ -957,11 +1015,8 @@ func (l *launcher) releaseIdleCaches() {
 // show shows the panel on the display with the pointer, a third of the way
 // down, with an empty query.
 func (l *launcher) show() {
-	snippetRememberPreviousApp()
-	l.captureMenuTarget()
-	l.ensurePanel()
-	rememberPreviousForeground(l.panel.NativeHandle())
 	l.capturePreviousWindow()
+	l.ensurePanel()
 	if l.hideTimer != nil {
 		l.hideTimer.Stop()
 	}
@@ -1021,6 +1076,7 @@ func (l *launcher) setUpTray() {
 		log.Print("no tray icon: ", err)
 		return
 	}
+	l.tray.OnClick(func() { l.show() })
 	items := []*mygo.MenuItem{
 		{Label: "Open NanoCast", Accelerator: l.shortcut, Click: func(*mygo.MenuItem, *mygo.Window) { l.show() }},
 		mygo.Separator(),
@@ -1105,7 +1161,9 @@ func main() {
 		return // the running launcher shows itself (OnSecondInstance)
 	}
 	l := newLauncher()
-	l.useGlass = glass
+	if glass {
+		l.useGlass = true
+	}
 	l.trimOnHide = !noTrim
 	mygo.App.SetName("NanoCast")
 	mygo.App.SetActivationPolicy(mygo.ActivationPolicyAccessory)

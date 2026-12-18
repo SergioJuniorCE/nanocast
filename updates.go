@@ -3,7 +3,8 @@ package main
 // Update checking and installation from GitHub Releases, adapted from the C++
 // updates.h to MyGo's release artifacts: the NSIS installer
 // (nanocast-setup-<version>-amd64.exe) for installed copies and the portable
-// exe (with legacy zip/MSI fallbacks for older releases).
+// executable (nanocast-<version>-amd64.exe), with the release workflow's
+// portable zip and legacy zip/MSI names kept as fallbacks for older releases.
 
 import (
 	"archive/zip"

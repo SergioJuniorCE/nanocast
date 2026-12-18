@@ -462,3 +462,40 @@ func TestSettingsAdvancedPage(t *testing.T) {
 	}
 	checkSUITesterClean(t, tt)
 }
+
+func TestSettingsWinOnlyLauncherHotkeyCapture(t *testing.T) {
+	installSUITestHooks(t)
+	l := testLauncher(t)
+	store := newSUIMemStore()
+	w := newSettingsWindow(l, store)
+	w.close = func() {}
+	tt := newSUITester(t, w)
+	if err := tt.Click("Hotkeys"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Focus("Launcher hotkey"); err != nil {
+		t.Fatal(err)
+	}
+	tt.CodeDown(ui.Super, ui.CodeSuperLeft)
+	tt.CodeUp(0, ui.CodeSuperLeft)
+	tt.Frame()
+	if got := w.hotkey.Peek(); got != "Win" {
+		t.Fatalf("launcher hotkey after lone Win = %q, want Win", got)
+	}
+	if err := tt.Focus("Clipboard hotkey"); err != nil {
+		t.Fatal(err)
+	}
+	tt.CodeDown(ui.Super, ui.CodeSuperLeft)
+	tt.CodeUp(0, ui.CodeSuperLeft)
+	tt.Frame()
+	if got := w.clipHotkey.Peek(); got != "" {
+		t.Errorf("clipboard hotkey captured lone Win as %q", got)
+	}
+	if err := tt.Click("OK"); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := store.Get("General", "hotkey"); v != "Win" {
+		t.Errorf("stored launcher hotkey = %q, want Win", v)
+	}
+	checkSUITesterClean(t, tt)
+}

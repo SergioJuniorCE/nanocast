@@ -438,6 +438,7 @@ func TestRaycastMergeClipboard(t *testing.T) {
 }
 
 func TestRaycastFileImport(t *testing.T) {
+	requireWindowsDPAPI(t)
 	dir := t.TempDir()
 	existing := "; keep\r\n[General]\r\nhotkey=Alt+Space\r\n\r\n[Quicklinks]\r\nExisting=https://existing.example/\r\n"
 	if err := os.WriteFile(filepath.Join(dir, "settings.ini"), []byte(existing), 0o644); err != nil {

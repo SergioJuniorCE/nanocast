@@ -717,6 +717,15 @@ func currencyRateAgeDays(sourceDate, todayDate string) int {
 	return int(difference)
 }
 
+func currencyNameFor(code string) string {
+	for _, def := range currencyDefs {
+		if def.code == code {
+			return def.name
+		}
+	}
+	return ""
+}
+
 func currencyRateNote(sourceDate string, offline bool, todayDate string) string {
 	if sourceDate == "" {
 		return "Currency"

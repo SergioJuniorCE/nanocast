@@ -17,33 +17,23 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// ---- Previous-app tracking and paste ----
-
 var (
 	snippetUser32 = windows.NewLazySystemDLL("user32.dll")
 	snippetKernel = windows.NewLazySystemDLL("kernel32.dll")
 	snippetOle32  = windows.NewLazySystemDLL("ole32.dll")
 
-	snippetProcSetForegroundWindow   = snippetUser32.NewProc("SetForegroundWindow")
-	snippetProcGetAncestor           = snippetUser32.NewProc("GetAncestor")
-	snippetProcKeybdEvent            = snippetUser32.NewProc("keybd_event")
 	snippetProcGetAsyncKeyState      = snippetUser32.NewProc("GetAsyncKeyState")
 	snippetProcGetKeyState           = snippetUser32.NewProc("GetKeyState")
 	snippetProcGetWindowLongPtr      = snippetUser32.NewProc("GetWindowLongPtrW")
 	snippetProcSetWindowsHookEx      = snippetUser32.NewProc("SetWindowsHookExW")
 	snippetProcUnhookWindowsHookEx   = snippetUser32.NewProc("UnhookWindowsHookEx")
 	snippetProcCallNextHookEx        = snippetUser32.NewProc("CallNextHookEx")
-	snippetProcClipboardFormatAvail  = snippetUser32.NewProc("IsClipboardFormatAvailable")
-	snippetProcClipboardSequence     = snippetUser32.NewProc("GetClipboardSequenceNumber")
 	snippetProcGetModuleHandle       = snippetKernel.NewProc("GetModuleHandleW")
 	snippetProcCoCreateInstance      = snippetOle32.NewProc("CoCreateInstance")
 	snippetProcCoFreeUnusedLibraries = snippetOle32.NewProc("CoFreeUnusedLibraries")
 )
 
 var (
-	snippetPreviousHWND    uintptr
-	snippetLastForeground  uintptr
-	snippetLastFocus       uintptr
 	snippetElevationCached struct {
 		pid      uint32
 		elevated bool
@@ -51,112 +41,6 @@ var (
 	}
 	snippetSelfElevated = -1
 )
-
-// snippetRememberPreviousApp records whatever app had focus before NaNoCast's
-// panel opened; rows paste into it after hiding the panel.
-func snippetRememberPreviousApp() {
-	hwnd := uintptr(windows.GetForegroundWindow())
-	if hwnd == 0 {
-		return
-	}
-	var pid uint32
-	_, _ = windows.GetWindowThreadProcessId(windows.HWND(hwnd), &pid)
-	if pid == windows.GetCurrentProcessId() {
-		return
-	}
-	snippetPreviousHWND = hwnd
-}
-
-func snippetPreviousApp() uintptr { return snippetPreviousHWND }
-
-func snippetSetForegroundWindow(hwnd uintptr) bool {
-	r, _, _ := snippetProcSetForegroundWindow.Call(hwnd)
-	return r != 0
-}
-
-func snippetGetAncestor(hwnd uintptr, flags uint32) uintptr {
-	r, _, _ := snippetProcGetAncestor.Call(hwnd, uintptr(flags))
-	return r
-}
-
-func snippetKeyEvent(vk uintptr, flags uint32) {
-	snippetProcKeybdEvent.Call(vk, 0, uintptr(flags), 0)
-}
-
-// snippetPasteInto hands focus to target, hides the panel and sends
-// backspaces + Ctrl+V + left arrows. It returns false when focus could not be
-// handed back, leaving the clipboard text copied.
-func snippetPasteInto(target uintptr, leftArrows, backspaces int, hide func()) bool {
-	isWindow := target != 0 && windows.IsWindow(windows.HWND(target))
-	back := isWindow && (uintptr(windows.GetForegroundWindow()) == target || snippetSetForegroundWindow(target))
-	if hide != nil {
-		hide()
-	}
-	if !back {
-		return false
-	}
-	fg := uintptr(windows.GetForegroundWindow())
-	if snippetGetAncestor(fg, 3) != snippetGetAncestor(target, 3) { // GA_ROOTOWNER
-		return false
-	}
-	for i := 0; i < backspaces; i++ {
-		snippetKeyEvent(vkBack, 0)
-		snippetKeyEvent(vkBack, 0x0002)
-	}
-	snippetKeyEvent(vkControl, 0)
-	snippetKeyEvent('V', 0)
-	snippetKeyEvent('V', 0x0002)
-	snippetKeyEvent(vkControl, 0x0002)
-	for i := 0; i < leftArrows; i++ {
-		snippetKeyEvent(vkLeft, 0x0001)        // KEYEVENTF_EXTENDEDKEY
-		snippetKeyEvent(vkLeft, 0x0001|0x0002) // up
-	}
-	return true
-}
-
-func snippetPastePrevious(l *launcher, leftArrows, backspaces int) {
-	snippetPasteInto(snippetPreviousApp(), leftArrows, backspaces, func() {
-		if l.hide != nil {
-			l.hide()
-		}
-	})
-}
-
-// ---- Clipboard restore ----
-
-func snippetReadClipboardWin() (string, bool) {
-	if r, _, _ := snippetProcClipboardFormatAvail.Call(13); r == 0 { // CF_UNICODETEXT
-		return "", false
-	}
-	return mygo.Clipboard.ReadText(), true
-}
-
-func snippetClipboardSequence() uint32 {
-	r, _, _ := snippetProcClipboardSequence.Call()
-	return uint32(r)
-}
-
-// snippetCopyForPaste copies text for a paste, optionally restoring the
-// previous plain-text clipboard after 400 ms if nothing else replaced it.
-// shortcut: only plain-text clipboard contents are restored; snapshot all
-// formats through OLE if images matter.
-func snippetCopyForPaste(l *launcher, text string, restore bool) {
-	saved, hadSaved := "", false
-	if restore {
-		saved, hadSaved = snippetReadClipboardWin()
-	}
-	if l.copyText != nil {
-		l.copyText(text)
-	}
-	if restore && hadSaved {
-		seq := snippetClipboardSequence()
-		time.AfterFunc(400*time.Millisecond, func() {
-			if snippetClipboardSequence() == seq && l.copyText != nil {
-				l.copyText(saved)
-			}
-		})
-	}
-}
 
 // ---- Keyword hook ----
 
@@ -435,8 +319,15 @@ func snippetKeywordFire() {
 	if expanded.CursorOffsetFromEnd != nil {
 		arrows = min(*expanded.CursorOffsetFromEnd, 200)
 	}
-	snippetCopyForPaste(l, expanded.Text, true)
-	snippetPasteInto(target, arrows, min(deletes, 256), nil)
+	text := expanded.Text
+	pasteInto(pasteRequest{
+		l:          l,
+		target:     target,
+		text:       &text,
+		restore:    true,
+		backspaces: min(deletes, 256),
+		leftArrows: arrows,
+	})
 }
 
 // ---- Focus / password checks ----

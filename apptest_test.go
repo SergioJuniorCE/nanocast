@@ -25,6 +25,18 @@ func TestMain(m *testing.M) {
 // panel; blur hides it; toggling shows it again with a cleared query.
 func TestAppWiringHeadless(t *testing.T) {
 	apptest.Reset()
+	// Starting the launcher registers a global settings reload hook and
+	// replaces the settings cache. Restore them when the test ends so later
+	// tests are not reloaded into this destroyed panel.
+	settingsMu.Lock()
+	savedPath, savedText := settingsFilePath, settingsCacheText
+	savedHooks := append([]func(){}, settingsReloadHooks...)
+	settingsMu.Unlock()
+	t.Cleanup(func() {
+		settingsMu.Lock()
+		settingsFilePath, settingsCacheText, settingsReloadHooks = savedPath, savedText, savedHooks
+		settingsMu.Unlock()
+	})
 	dir := t.TempDir()
 	onboardingMarkOnboarded(dir) // existing profile: the wizard stays closed
 	l := newLauncherWith(dir)

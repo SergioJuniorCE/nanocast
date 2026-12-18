@@ -3,6 +3,8 @@ package main
 import (
 	"strings"
 	"testing"
+
+	"github.com/egoist/mygo/ui"
 )
 
 func emojiTestTable(t *testing.T) *emojiTable {
@@ -135,4 +137,24 @@ func TestEmojiScreenAndPersistence(t *testing.T) {
 	if sc.onClose == nil {
 		t.Error("emoji screen has no onClose")
 	}
+}
+
+func TestEmojiCopyWithoutPaste(t *testing.T) {
+	l := testLauncher(t)
+	copied, hidden := "", 0
+	l.copyText = func(s string) { copied = s }
+	l.hide = func() { hidden++ }
+	l.emojiOpenScreen()
+	tt := ui.NewTester(l.view, width, height)
+	tt.Frame()
+	l.query.Set("grinning face")
+	tt.Frame()
+	tt.Key(ui.Ctrl, ui.KeyEnter)
+	if copied != "\U0001F600" {
+		t.Errorf("Ctrl+Enter copied %q", copied)
+	}
+	if hidden != 1 {
+		t.Errorf("Ctrl+Enter hid %d times", hidden)
+	}
+	tt.Close()
 }

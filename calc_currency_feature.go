@@ -188,9 +188,11 @@ func currencyFeatureResults(l *launcher, q string) []result {
 	}
 	busy := st.busy
 	rates := st.rates
+	offline := st.offline
 	st.mu.Unlock()
 
 	var res calcResult
+	note := "Currency"
 	if !rates.usable() {
 		if busy {
 			res = calcResult{display: "Fetching rates...", copy: ""}
@@ -199,6 +201,7 @@ func currencyFeatureResults(l *launcher, q string) []result {
 		}
 	} else if output, ok := rates.convert(query.amount, query.from, query.to); ok {
 		res = currencyMoneyResult(output, query.to)
+		note = currencyRateNote(rates.date, offline, currencyTodayISO())
 	} else {
 		missing := query.to
 		if _, ok := rates.rateFor(query.from); !ok {
@@ -207,12 +210,15 @@ func currencyFeatureResults(l *launcher, q string) []result {
 		res = calcResult{display: "No exchange rate for " + missing + ".", copy: ""}
 	}
 	return []result{{
-		key:     "calc",
-		section: "Calculator",
-		kind:    kindCalc,
-		title:   q + " = " + res.display,
-		right:   "Copy Result",
-		calcVal: res.copy,
+		key:         "calc",
+		section:     "Calculator",
+		kind:        kindCalc,
+		title:       q + " = " + res.display,
+		right:       "Copy Result",
+		calcVal:     res.copy,
+		calcUnit:    currencyNameFor(query.to),
+		calcNote:    note,
+		calcDisplay: res.display,
 	}}
 }
 

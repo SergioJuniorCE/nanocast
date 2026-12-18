@@ -28,6 +28,11 @@ type launcherSettings struct {
 	unregisterHotkey   func(acc string)
 	startWinTap        func(fn func()) error
 	stopWinTap         func()
+
+	uninstallKey   hotkey
+	uninstallKeyOn bool
+
+	hotkeyNotice string
 }
 
 func init() {
@@ -49,6 +54,8 @@ func (l *launcher) initSettings(configDir string) {
 		startWinTap:      startWinTapHook,
 		stopWinTap:       stopWinTapHook,
 	}
+	settingsUIHotkeyFreeHook = l.hotkeyFree
+	settingsUISettingsChangedHook = func() { l.applyReloadedSettings() }
 	l.applySettings()
 }
 
@@ -74,7 +81,43 @@ func (l *launcher) applySettings() {
 	st.aliasVersion++
 	st.aliasMap = nil
 	st.aliasApps = nil
+	l.applyUninstallKey()
 	l.reloadUserLists() // home screen favorites and row keycaps
+	// [Appearance] blur follows C++ applyBackdrop's settingEnabled: on unless
+	// 0/off/false/no; absent/blank stays on. (main's --glass flag can force it.)
+	l.useGlass = blurSettingEnabled()
+}
+
+// blurSettingEnabled reads [Appearance] blur with C++ currency::settingEnabled
+// semantics: true unless the value is 0, off, false or no.
+func blurSettingEnabled() bool {
+	value := ""
+	if found, ok := lookupSetting(settingsSnapshot(), "Appearance", "blur"); ok {
+		value = found
+	}
+	return currencySettingEnabled(value)
+}
+
+// applyUninstallKey reads [General] uninstallKey: Delete when the line is
+// missing, off when empty, parsed like hotkey::parse otherwise.
+func (l *launcher) applyUninstallKey() {
+	st := l.settings
+	if st == nil {
+		return
+	}
+	text := trimIni(settingString("General", "uninstallKey", "Delete"))
+	st.uninstallKeyOn = false
+	st.uninstallKey = hotkey{}
+	if text == "" {
+		return
+	}
+	key, ok := parseHotkey(text)
+	if !ok {
+		log.Printf("uninstallKey=%s is not a key, so it is off.", text)
+		return
+	}
+	st.uninstallKey = key
+	st.uninstallKeyOn = true
 }
 
 // applyReloadedSettings reapplies everything after settings.ini changed:
@@ -86,6 +129,7 @@ func (l *launcher) applyReloadedSettings() {
 	}
 	l.applySettings()
 	l.rebuildCommands()
+	l.reloadFeatureSettings()
 	if !st.hotkeysActive {
 		return
 	}
@@ -95,7 +139,27 @@ func (l *launcher) applyReloadedSettings() {
 	l.registerBindings()
 }
 
+// reloadFeatureSettings applies settings-owned toggles that are not commands,
+// matching the C++ applySettings(): clipboard watcher/hotkey, snippet keyword
+// hooks and quick action cancellation.
+func (l *launcher) reloadFeatureSettings() {
+	if v, ok := clipStates.Load(l); ok {
+		if c := v.(*clipFeature); c.started {
+			c.applySettings(l)
+		}
+	}
+	applySnippetKeywordSettings(l)
+	applyQuickActionSettings(l)
+	applyDictationSettings()
+}
+
 func (l *launcher) scheduleSettingsReload() {
+	// A reload hook belongs to the profile configured when its feature
+	// started; a launcher from an earlier profile in tests must not react to
+	// the new profile's settings.
+	if path := settingsFilePathSnapshot(); path != "" && path != filepath.Join(l.configDir, "settings.ini") {
+		return
+	}
 	fn := func() { l.applyReloadedSettings() }
 	if l.panel != nil {
 		l.panel.Update(fn)
@@ -104,10 +168,16 @@ func (l *launcher) scheduleSettingsReload() {
 	mygo.RunOnMain(fn)
 }
 
-// reloadSettings rereads settings.ini and applies it, called by the tray menu.
+// reloadSettings rereads settings.ini and applies it at once, called by the
+// tray menu, like C++ applySettings.
 func (l *launcher) reloadSettings() {
 	reloadSettingsFile()
-	if l.settings != nil && !l.settings.hotkeysActive {
+	if l.settings == nil {
+		return
+	}
+	if l.settings.hotkeysActive {
+		l.applyReloadedSettings()
+	} else {
 		l.applySettings()
 	}
 }
@@ -147,7 +217,7 @@ func (l *launcher) registerLauncherHotkey() {
 		return
 	}
 	l.unregisterLauncherHotkey()
-	saved := settingString("General", "hotkey", "")
+	saved := trimIni(settingString("General", "hotkey", ""))
 	candidates := make([]string, 0, 1+len(shortcuts))
 	if saved != "" {
 		candidates = append(candidates, saved)
@@ -157,6 +227,7 @@ func (l *launcher) registerLauncherHotkey() {
 			candidates = append(candidates, s)
 		}
 	}
+	registered := false
 	for _, text := range candidates {
 		if winOnly(text) {
 			trigger := func() {
@@ -174,8 +245,8 @@ func (l *launcher) registerLauncherHotkey() {
 			}
 			st.launcherIsWinTap = true
 			l.shortcut = text
-			l.updateTrayTooltip()
-			return
+			registered = true
+			break
 		}
 		key, ok := parseHotkey(text)
 		if !ok {
@@ -189,16 +260,67 @@ func (l *launcher) registerLauncherHotkey() {
 			continue
 		}
 		if err := st.registerHotkey(acc, l.toggle); err != nil {
-			log.Printf("shortcut %s: %v", text, err)
+			if text == saved {
+				log.Printf("shortcut %s: %v", text, err)
+			}
 			continue
 		}
 		st.registeredLauncher = acc
 		l.shortcut = text
-		l.updateTrayTooltip()
-		return
+		registered = true
+		break
 	}
-	l.shortcut = ""
+	if !registered {
+		l.shortcut = ""
+	}
+	if l.shortcut == "" {
+		st.hotkeyNotice = "Alt+Space and Ctrl+Alt+Space are taken by other apps. Pick another shortcut, or open NanoCast from the tray."
+	} else if saved != "" && !strings.EqualFold(saved, l.shortcut) {
+		st.hotkeyNotice = "\"" + saved + "\" isn't available, so NanoCast is using " + l.shortcut + " for now."
+	} else if saved == "" && !strings.EqualFold(l.shortcut, "Alt+Space") {
+		st.hotkeyNotice = "Alt+Space is taken, so NanoCast is using " + l.shortcut + "."
+	} else {
+		st.hotkeyNotice = ""
+	}
 	l.updateTrayTooltip()
+}
+
+// hotkeyFree mirrors C++ settingsHotkeyFree: a hotkey is free when it is the
+// launcher's current hotkey or, while clipboard history is on, its clipboard
+// hotkey, or when the system can register it.
+func (l *launcher) hotkeyFree(text string) bool {
+	if winOnly(text) {
+		return true
+	}
+	key, ok := parseHotkey(text)
+	if !ok {
+		return false
+	}
+	if l.shortcut != "" {
+		if cur, ok := parseHotkey(l.shortcut); ok && cur == key {
+			return true
+		}
+	}
+	if clipboardHistoryEnabled(l) {
+		clip := strings.TrimSpace(settingString("General", "clipboardHotkey", ""))
+		clip = strings.Trim(clip, "\"'")
+		if cur, ok := parseHotkey(clip); ok && cur == key {
+			return true
+		}
+	}
+	st := l.settings
+	if st == nil || st.registerHotkey == nil {
+		return true
+	}
+	acc := formatHotkey(key.Mods, key.VK)
+	if acc == "" {
+		return false
+	}
+	if err := st.registerHotkey(acc, func() {}); err != nil {
+		return false
+	}
+	st.unregisterHotkey(acc)
+	return true
 }
 
 func (l *launcher) unregisterLauncherHotkey() {
@@ -217,9 +339,20 @@ func (l *launcher) unregisterLauncherHotkey() {
 }
 
 func (l *launcher) bindingCommandIDs() []string {
-	ids := make([]string, len(l.commands))
+	ids := make([]string, 0, len(l.commands)+8)
 	for i := range l.commands {
-		ids[i] = l.commands[i].id
+		ids = append(ids, l.commands[i].id)
+	}
+	// C++ commandIds() also includes saved layouts and rooms by name/ID.
+	for _, layout := range layLoad(filepath.Join(l.configDir, "layouts.ini")) {
+		if layout.Name != "" {
+			ids = append(ids, layID(layout.Name))
+		}
+	}
+	for _, room := range roomLoadRooms(filepath.Join(l.configDir, "rooms.ini")) {
+		if room.Name != "" {
+			ids = append(ids, roomID(room.Name))
+		}
 	}
 	return ids
 }
@@ -286,8 +419,12 @@ func (l *launcher) fireBindingTarget(target string) {
 	case bindingCommand:
 		cmd := l.commandByID(resolved.Command)
 		if cmd == nil {
+			l.fireDynamicBinding(resolved.Command)
 			return
 		}
+		// The app in front is the command's target (window layouts, paste),
+		// not whatever was in front when the palette last opened.
+		l.capturePreviousWindow()
 		if cmd.keepOpen {
 			if l.panel == nil || !l.panel.IsVisible() {
 				l.show()
@@ -299,6 +436,43 @@ func (l *launcher) fireBindingTarget(target string) {
 		if err := cmd.run(); err != nil {
 			log.Printf("command %s: %v", cmd.title, err)
 		}
+	}
+}
+
+// fireDynamicBinding runs a [Hotkeys] target saved as a layout:<name> or
+// room:<name> command ID, which are not static palette commands.
+func (l *launcher) fireDynamicBinding(id string) {
+	lower := strings.ToLower(id)
+	if strings.HasPrefix(lower, "layout:") {
+		layouts := layLoad(filepath.Join(l.configDir, "layouts.ini"))
+		idx := layFindByID(layouts, id)
+		if idx < 0 {
+			return
+		}
+		if l.hide != nil {
+			l.hide()
+		} else {
+			l.hidePanel()
+		}
+		l.recordBindingOpen(layID(layouts[idx].Name))
+		layoutsRunRestore(layouts[idx])
+		return
+	}
+	if strings.HasPrefix(lower, "room:") {
+		st := windowStateFor(l)
+		st.reloadSettings()
+		st.rooms = roomLoadRooms(st.roomsPath)
+		idx := roomFindByID(st.rooms, id)
+		if idx < 0 {
+			return
+		}
+		if l.hide != nil {
+			l.hide()
+		} else {
+			l.hidePanel()
+		}
+		l.recordBindingOpen(roomID(st.rooms[idx].Name))
+		enterRoomAt(l, st, idx)
 	}
 }
 
