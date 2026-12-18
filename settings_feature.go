@@ -129,6 +129,13 @@ func (l *launcher) applyReloadedSettings() {
 	}
 	l.applySettings()
 	l.rebuildCommands()
+	if path := settingsFilePathSnapshot(); path == "" || path == filepath.Join(l.configDir, "settings.ini") {
+		if v, ok := clipStates.Load(l); ok {
+			if c, ok := v.(*clipFeature); ok && c.started {
+				c.applyLiveSettings(l)
+			}
+		}
+	}
 	if !st.hotkeysActive {
 		return
 	}
@@ -139,6 +146,12 @@ func (l *launcher) applyReloadedSettings() {
 }
 
 func (l *launcher) scheduleSettingsReload() {
+	// A reload hook belongs to the profile configured when its feature
+	// started; a launcher from an earlier profile in tests must not react to
+	// the new profile's settings.
+	if path := settingsFilePathSnapshot(); path != "" && path != filepath.Join(l.configDir, "settings.ini") {
+		return
+	}
 	fn := func() { l.applyReloadedSettings() }
 	if l.panel != nil {
 		l.panel.Update(fn)

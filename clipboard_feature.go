@@ -149,16 +149,42 @@ func startClipboardFeature(l *launcher) {
 		return
 	}
 	c.started = true
-	if !clipboardHistoryEnabled(l) {
+	c.applyLiveSettings(l)
+}
+
+// applyLiveSettings mirrors C++ applySettings for clipboard history: the
+// watcher and clipboardHotkey follow settings.ini changes without a restart.
+func (c *clipFeature) applyLiveSettings(l *launcher) {
+	enabled := clipboardHistoryEnabled(l)
+	if enabled {
+		if c.watchOff == nil {
+			c.watchOff = mygo.Clipboard.OnChanged(func() { c.captureClipboard(l) })
+		}
+	} else if c.watchOff != nil {
+		c.watchOff()
+		c.watchOff = nil
+	}
+	if c.hotkey != "" {
+		mygo.GlobalShortcut.Unregister(c.hotkey)
+		c.hotkey = ""
+	}
+	if !enabled {
 		return
 	}
-	c.watchOff = mygo.Clipboard.OnChanged(func() { c.captureClipboard(l) })
-	if hotkey := strings.TrimSpace(clipSetting(l, "clipboardHotkey")); hotkey != "" {
-		if err := mygo.GlobalShortcut.Register(hotkey, func() { c.toggleHotkey(l) }); err != nil {
-			log.Printf("clipboard hotkey %q: %v", hotkey, err)
-		} else {
-			c.hotkey = hotkey
+	hotkey := strings.TrimSpace(clipSetting(l, "clipboardHotkey"))
+	if hotkey == "" {
+		return
+	}
+	acc := hotkey
+	if key, ok := parseHotkey(hotkey); ok {
+		if formatted := formatHotkey(key.Mods, key.VK); formatted != "" {
+			acc = formatted
 		}
+	}
+	if err := mygo.GlobalShortcut.Register(acc, func() { c.toggleHotkey(l) }); err != nil {
+		log.Printf("clipboard hotkey %q: %v", hotkey, err)
+	} else {
+		c.hotkey = acc
 	}
 }
 

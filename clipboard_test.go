@@ -852,3 +852,43 @@ func TestClipboardScreenAndKeys(t *testing.T) {
 		t.Errorf("delete hid the panel %d times", hidden)
 	}
 }
+
+func TestClipboardHotkeyReloadsWithSettings(t *testing.T) {
+	l := testLauncher(t)
+	if err := os.WriteFile(filepath.Join(l.configDir, "settings.ini"), []byte("[General]\nclipboardHotkey=Ctrl+Alt+F19\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reloadSettingsFile()
+	c := clipStateFor(l)
+	t.Cleanup(func() {
+		if c.watchOff != nil {
+			c.watchOff()
+		}
+		mygo.GlobalShortcut.Unregister("Ctrl+Alt+F19")
+		mygo.GlobalShortcut.Unregister("Ctrl+Alt+F18")
+	})
+	startClipboardFeature(l)
+	if !mygo.GlobalShortcut.IsRegistered("Ctrl+Alt+F19") {
+		t.Fatal("initial clipboard hotkey not registered")
+	}
+	if err := os.WriteFile(filepath.Join(l.configDir, "settings.ini"), []byte("[General]\nclipboardHotkey=Ctrl+Alt+F18\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reloadSettingsFile()
+	l.applyReloadedSettings()
+	if mygo.GlobalShortcut.IsRegistered("Ctrl+Alt+F19") {
+		t.Error("old clipboard hotkey still registered")
+	}
+	if !mygo.GlobalShortcut.IsRegistered("Ctrl+Alt+F18") || c.hotkey == "" {
+		t.Error("new clipboard hotkey not registered")
+	}
+	// Turning history off removes the watcher and hotkey, as C++ applySettings does.
+	if err := os.WriteFile(filepath.Join(l.configDir, "settings.ini"), []byte("[General]\nclipboardHistory=off\nclipboardHotkey=Ctrl+Alt+F18\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reloadSettingsFile()
+	l.applyReloadedSettings()
+	if c.watchOff != nil || c.hotkey != "" || mygo.GlobalShortcut.IsRegistered("Ctrl+Alt+F18") {
+		t.Errorf("disabled history kept watcher/hotkey: watch=%v hotkey=%q", c.watchOff != nil, c.hotkey)
+	}
+}
