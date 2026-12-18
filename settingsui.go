@@ -524,7 +524,7 @@ func (w *settingsWindow) generalPage() {
 		})
 		suiSection("Setup", func() {
 			suiButtonRow("Welcome screen", "Revisit setup for the hotkey, launch at login and importing from Raycast.", "Show welcome screen", func() {
-				openOnboarding()
+				settingsUIOpenOnboardingHook()
 			})
 		})
 	})

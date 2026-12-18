@@ -16,8 +16,8 @@ import (
 var (
 	// saveAIKey stores an AI provider key (the AI feature owns DPAPI storage).
 	saveAIKey = func(provider, key string) error { return nil }
-	// openOnboarding reopens the welcome / setup wizard.
-	openOnboarding = func() {}
+	// settingsUIOpenOnboardingHook reopens the welcome / setup wizard.
+	settingsUIOpenOnboardingHook = func() { openOnboarding() }
 	// settingsUISettingsChangedHook applies saved settings (the settings.go reload hook).
 	settingsUISettingsChangedHook = func() {}
 	// settingsUIHotkeyFreeHook reports whether a hotkey can be registered (or is already ours).

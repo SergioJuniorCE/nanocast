@@ -57,7 +57,7 @@ func TestSettingsGeneralPage(t *testing.T) {
 	closed, applied, onboarded := 0, 0, 0
 	loginSet := false
 	settingsUISettingsChangedHook = func() { applied++ }
-	openOnboarding = func() { onboarded++ }
+	settingsUIOpenOnboardingHook = func() { onboarded++ }
 	settingsUISetStartAtLoginHook = func(on bool) error { loginSet = on; return nil }
 
 	w := newSettingsWindow(l, store)

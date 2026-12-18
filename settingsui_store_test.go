@@ -307,7 +307,7 @@ func TestSUISpeechAndLanguageHelpers(t *testing.T) {
 func installSUITestHooks(t *testing.T) {
 	t.Helper()
 	savedSaveAIKey := saveAIKey
-	savedOpenOnboarding := openOnboarding
+	savedOpenOnboarding := settingsUIOpenOnboardingHook
 	savedChanged := settingsUISettingsChangedHook
 	savedHotkeyFree := settingsUIHotkeyFreeHook
 	savedStartGet := settingsUIStartAtLoginHook
@@ -321,7 +321,7 @@ func installSUITestHooks(t *testing.T) {
 	savedOpenQuicklink := settingsUIOpenQuicklinkHook
 	savedClipboard := settingsUIClipboardTextHook
 	saveAIKey = func(provider, key string) error { return nil }
-	openOnboarding = func() {}
+	settingsUIOpenOnboardingHook = func() {}
 	settingsUISettingsChangedHook = func() {}
 	settingsUIHotkeyFreeHook = func(string) bool { return true }
 	settingsUIStartAtLoginHook = func() bool { return false }
@@ -336,7 +336,7 @@ func installSUITestHooks(t *testing.T) {
 	settingsUIClipboardTextHook = func() string { return "" }
 	t.Cleanup(func() {
 		saveAIKey = savedSaveAIKey
-		openOnboarding = savedOpenOnboarding
+		settingsUIOpenOnboardingHook = savedOpenOnboarding
 		settingsUISettingsChangedHook = savedChanged
 		settingsUIHotkeyFreeHook = savedHotkeyFree
 		settingsUIStartAtLoginHook = savedStartGet

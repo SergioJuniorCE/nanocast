@@ -6,6 +6,7 @@ package main
 
 import (
 	"log"
+	"path/filepath"
 	"strings"
 
 	"github.com/egoist/mygo"
@@ -36,6 +37,11 @@ func init() {
 // initSettings is called while newLauncherWith builds the launcher, before
 // commands are built, so features can read settings during construction.
 func (l *launcher) initSettings(configDir string) {
+	// Decide first run before configureSettings writes the template, which
+	// would make every profile look existing; the pending marker carries it.
+	if onboardingNeeded(filepath.Join(configDir, "settings.ini"), configDir) {
+		onboardingBegin(configDir)
+	}
 	configureSettings(configDir)
 	l.settings = &launcherSettings{
 		registerHotkey:   mygo.GlobalShortcut.Register,

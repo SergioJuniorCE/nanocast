@@ -938,7 +938,7 @@ func (l *launcher) ready(hidden, measure bool) {
 	}
 	l.setUpTray()
 	l.startFeatures()
-	if !hidden && !mygo.App.WasOpenedAtLogin() {
+	if !hidden && !mygo.App.WasOpenedAtLogin() && !onboardingOpen() {
 		l.ensurePanel()
 		l.show()
 	}
