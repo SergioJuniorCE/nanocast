@@ -548,6 +548,9 @@ func aiProviderID(p string) string {
 }
 
 func normalizeSettings(v settingsValues) settingsValues {
+	if v.AIProvider == "" {
+		v.AIProvider = aiProviderOpenAICompatible
+	}
 	v.Hotkey = trimIni(v.Hotkey)
 	v.ClipboardHotkey = trimIni(v.ClipboardHotkey)
 	v.UninstallKey = trimIni(v.UninstallKey)
