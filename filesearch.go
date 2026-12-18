@@ -310,7 +310,8 @@ func (st *fileSearchState) items(q string) []result {
 	out := make([]result, 0, len(st.hits))
 	for _, h := range st.hits {
 		hit := h
-		out = append(out, result{
+		path := hit.Path
+		row := result{
 			key:    "file:" + hit.Path,
 			kind:   kindItem,
 			title:  hit.Name,
@@ -318,7 +319,34 @@ func (st *fileSearchState) items(q string) []result {
 			icon:   fileSearchRowIcon,
 			action: "Open File",
 			run:    func() error { return fileOpenPath(hit.Path) },
-		})
+		}
+		row.actions = []action{
+			{id: "open", label: "Open", icon: actionOpenIcon, keys: "↵", group: 0, run: func() error {
+				if st.l.hide != nil {
+					st.l.hide()
+				}
+				return fileOpenPath(path)
+			}},
+			{id: "open-file-location", label: "Open File Location", icon: actionFolderIcon, group: 0, run: func() error {
+				if st.l.hide != nil {
+					st.l.hide()
+				}
+				if fileRevealInDir != nil {
+					fileRevealInDir(path)
+				}
+				return nil
+			}},
+			{id: "copy-path", label: "Copy Path", icon: actionCopyIcon, group: 1, run: func() error {
+				if st.l.hide != nil {
+					st.l.hide()
+				}
+				if st.l.copyText != nil {
+					st.l.copyText(path)
+				}
+				return nil
+			}},
+		}
+		out = append(out, row)
 	}
 	return out
 }

@@ -1,6 +1,10 @@
 package main
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/egoist/mygo/ui"
+)
 
 func TestFileSearchQueryBuilding(t *testing.T) {
 	if fileWantsSearch("") || fileWantsSearch(" a ") {
@@ -146,4 +150,44 @@ func fileTestContains(s, sub string) bool {
 		}
 	}
 	return false
+}
+
+func TestFileRowActionMenu(t *testing.T) {
+	savedQuery := fileSearchQuery
+	savedOpen := fileOpenPath
+	savedReveal := fileRevealInDir
+	defer func() {
+		fileSearchQuery = savedQuery
+		fileOpenPath = savedOpen
+		fileRevealInDir = savedReveal
+	}()
+	opened, revealed := "", ""
+	fileSearchQuery = func(string, string, int) fileQueryResult {
+		return fileQueryResult{OK: true, Hits: []fileHit{{Path: `C:\Docs\report.pdf`, Name: "report.pdf", Parent: `C:\Docs`}}}
+	}
+	fileOpenPath = func(p string) error { opened = p; return nil }
+	fileRevealInDir = func(p string) { revealed = p }
+	l := testLauncher(t)
+	hidden := 0
+	copied := ""
+	l.hide = func() { hidden++ }
+	l.copyText = func(s string) { copied = s }
+	st := &fileSearchState{l: l, tick: ui.NewSignal(0), query: ""}
+	rows := st.items("report")
+	if len(rows) != 1 {
+		t.Fatalf("rows = %d", len(rows))
+	}
+	acts := rows[0].actions
+	if len(acts) != 3 || acts[0].label != "Open" || acts[1].label != "Open File Location" || acts[2].label != "Copy Path" {
+		t.Fatalf("file actions = %v", actionLabels(acts))
+	}
+	if err := acts[1].run(); err != nil || revealed != `C:\Docs\report.pdf` || hidden != 1 {
+		t.Errorf("reveal = %q hidden=%d err=%v", revealed, hidden, err)
+	}
+	if err := acts[2].run(); err != nil || copied != `C:\Docs\report.pdf` || hidden != 2 {
+		t.Errorf("copy path = %q hidden=%d err=%v", copied, hidden, err)
+	}
+	if err := acts[0].run(); err != nil || opened != `C:\Docs\report.pdf` || hidden != 3 {
+		t.Errorf("open = %q hidden=%d err=%v", opened, hidden, err)
+	}
 }
