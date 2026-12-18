@@ -11,12 +11,12 @@ import (
 )
 
 var (
-	fileOle32                           = syscall.NewLazyDLL("ole32.dll")
-	procFileCoInitializeEx              = fileOle32.NewProc("CoInitializeEx")
-	procFileCoUninitialize              = fileOle32.NewProc("CoUninitialize")
-	procFileCoCreateInstance            = fileOle32.NewProc("CoCreateInstance")
-	procFileCoTaskMemFree               = fileOle32.NewProc("CoTaskMemFree")
-	procFileCoFreeUnusedLibrariesEx     = fileOle32.NewProc("CoFreeUnusedLibrariesEx")
+	fileOle32                       = syscall.NewLazyDLL("ole32.dll")
+	procFileCoInitializeEx          = fileOle32.NewProc("CoInitializeEx")
+	procFileCoUninitialize          = fileOle32.NewProc("CoUninitialize")
+	procFileCoCreateInstance        = fileOle32.NewProc("CoCreateInstance")
+	procFileCoTaskMemFree           = fileOle32.NewProc("CoTaskMemFree")
+	procFileCoFreeUnusedLibrariesEx = fileOle32.NewProc("CoFreeUnusedLibrariesEx")
 )
 
 var (
@@ -163,8 +163,8 @@ func queryFileIndex(userQuery, profile string, limit int) fileQueryResult {
 		if hAccessor != 0 {
 			comCall(accessor, 6, uintptr(hAccessor), 0) // ReleaseAccessor
 		}
+		comRelease(accessor)
 	}()
-	defer comRelease(accessor)
 
 	var bindings [2]fileDBBinding
 	var zero fileDBRow
