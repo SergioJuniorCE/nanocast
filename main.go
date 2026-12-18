@@ -211,7 +211,7 @@ func newLauncherWith(configDir string) *launcher {
 		reveal:        openFileLocation,
 		uninstall:     uninstallApp,
 	}
-	l.rankPath = filepath.Join(configDir, "ranking.tsv")
+	l.rankPath = filepath.Join(configDir, "launcher-ranking.tsv") // the C++ app's file name
 	l.initSettings(configDir)
 	l.table = LoadRanking(l.rankPath, l.now())
 	l.commands = l.buildCommands()

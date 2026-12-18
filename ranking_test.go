@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"math"
 	"path/filepath"
 	"strings"
@@ -162,5 +163,19 @@ func TestRanking(t *testing.T) {
 	keys := MostRecent(recent)
 	if len(keys) != 3 || keys[0] != "b" || keys[1] != "c" || keys[2] != "a" {
 		t.Errorf("MostRecent = %v", keys)
+	}
+}
+
+// The C++ app wrote launcher-ranking.tsv with a UTF-8 BOM; its first entry
+// must survive the move to the Go app.
+func TestLoadRankingSkipsCppBOM(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "launcher-ranking.tsv")
+	data := "\uFEFF1803130805.358\t1797378110.637\tnanocast:window\r\n1803130800.705\t1797378105.984\tnanocast:emoji\temo\r\n"
+	if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	loaded := LoadRanking(path, 1797400000)
+	if loaded["nanocast:window"] == nil || loaded["nanocast:emoji"] == nil || loaded["nanocast:emoji"].Terms[0] != "emo" {
+		t.Fatalf("loaded = %v", loaded)
 	}
 }

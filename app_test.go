@@ -218,7 +218,7 @@ func TestPanel(t *testing.T) {
 	}
 
 	// The open was recorded with the folded query as a term.
-	loaded := LoadRanking(filepath.Join(l.configDir, "ranking.tsv"), l.now())
+	loaded := LoadRanking(filepath.Join(l.configDir, "launcher-ranking.tsv"), l.now())
 	if v := loaded["app:/Visual Studio Code"]; v == nil || len(v.Terms) != 1 || v.Terms[0] != "vsc" {
 		t.Errorf("ranking after open = %+v", v)
 	}

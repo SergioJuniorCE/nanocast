@@ -117,7 +117,7 @@ func LoadRanking(path string, now float64) Table {
 	defer f.Close()
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
-		line := strings.TrimRight(sc.Text(), "\r")
+		line := strings.TrimPrefix(strings.TrimRight(sc.Text(), "\r"), "\uFEFF") // the C++ app wrote a BOM
 		fields := strings.Split(line, "\t")
 		if len(fields) < 3 || fields[2] == "" {
 			continue
