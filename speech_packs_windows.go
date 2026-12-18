@@ -31,7 +31,6 @@ type speechShellExecuteInfo struct {
 	lpClass      *uint16
 	hkeyClass    uintptr
 	dwHotKey     uint32
-	_            uint32
 	hIconMonitor uintptr
 	hProcess     uintptr
 }
