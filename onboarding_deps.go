@@ -2,6 +2,7 @@ package main
 
 import (
 	"log"
+	"strings"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -47,32 +48,55 @@ func (d *onboardingLauncherDeps) HotkeyNotice() string {
 	return d.l.settings.hotkeyNotice
 }
 
-func (d *onboardingLauncherDeps) SaveHotkey(text string) string {
-	// shortcut: replace with settings.go hotkey API at merge (validate,
-	// write [General] hotkey in place and re-register through applySettings)
+// hotkeyTextFromShortcut turns a shortcut recorder accelerator ("Super+Shift+K",
+// "Escape") into the C++ settings.ini spelling ("Win+Shift+K", "Esc").
+func hotkeyTextFromShortcut(text string) (string, bool) {
+	text = strings.TrimSpace(text)
 	if text == "" {
-		return "Not a hotkey NanoCast can read."
+		return "", false
 	}
-	if _, err := ui.ParseKeyShortcut(text); err != nil {
-		return "Not a hotkey NanoCast can read."
+	if k, err := ui.ParseKeyShortcut(text); err == nil && !k.IsZero() {
+		if converted := formatSUIHotkey(k.Mods, k.Key); converted != "" {
+			if _, ok := parseHotkey(converted); ok {
+				return converted, true
+			}
+		}
 	}
+	if key, ok := parseHotkey(text); ok {
+		if formatted := formatHotkey(key.Mods, key.VK); formatted != "" {
+			return formatted, true
+		}
+		return text, true
+	}
+	return "", false
+}
+
+func (d *onboardingLauncherDeps) SaveHotkey(text string) string {
 	if d.l == nil {
 		return "That hotkey couldn't be registered."
 	}
-	if d.l.shortcut == text {
-		return ""
+	canon, ok := hotkeyTextFromShortcut(text)
+	if !ok {
+		return "Not a hotkey NanoCast can read."
 	}
-	old := d.l.shortcut
-	if old != "" {
-		mygo.GlobalShortcut.Unregister(old)
-	}
-	if err := mygo.GlobalShortcut.Register(text, d.l.toggle); err != nil {
-		if old != "" {
-			_ = mygo.GlobalShortcut.Register(old, d.l.toggle)
+	key, _ := parseHotkey(canon)
+	if clipboardHistoryEnabled(d.l) {
+		clip := strings.TrimSpace(settingString("General", "clipboardHotkey", ""))
+		clip = strings.Trim(clip, "\"'")
+		if ck, ok := parseHotkey(clip); ok && ck == key {
+			return "Already used by Clipboard History."
 		}
+	}
+	if !d.l.hotkeyFree(canon) {
 		return "That hotkey is taken by another app."
 	}
-	d.l.shortcut = text
+	if err := setSetting("General", "hotkey", canon); err != nil {
+		return "Couldn't write settings.ini."
+	}
+	d.l.registerLauncherHotkey()
+	if !strings.EqualFold(d.l.shortcut, canon) {
+		return "That hotkey couldn't be registered."
+	}
 	return ""
 }
 
