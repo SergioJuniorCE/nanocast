@@ -2,7 +2,7 @@
 
 package main
 
-func captureMenuTarget() {}
+func (l *launcher) captureMenuTarget() {}
 
 func menuTargetWindowPlatform() uintptr { return 0 }
 

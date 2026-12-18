@@ -58,11 +58,14 @@ type menuItemInfoW struct {
 
 var menuCapturedTarget uintptr
 
-// captureMenuTarget remembers the window in front before the palette opens, so
-// Search Menu Items can walk and later restore it.
-func captureMenuTarget() {
+// captureMenuTargetPlatform remembers the window in front before the palette
+// opens, so Search Menu Items can walk and later restore it.
+func (l *launcher) captureMenuTarget() {
 	fg, _, _ := procMenuGetForegroundWindow.Call()
 	if fg != 0 {
+		if l.panel != nil && fg == l.panel.NativeHandle() {
+			return
+		}
 		menuCapturedTarget = fg
 	}
 }
