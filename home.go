@@ -157,19 +157,21 @@ func (l *launcher) toggleFavorite(app mygo.InstalledApp) error {
 	return nil
 }
 
-// rowHotkey returns the [Hotkeys] text bound to the row's app or command.
+// rowHotkey returns the [Hotkeys] text bound to the row's app or command,
+// matching C++ rowHotkey: an app by its ID or case-blind name, a command or
+// feature row by its ID.
 func (l *launcher) rowHotkey(res result) string {
 	var id, name string
 	switch res.kind {
 	case kindApp:
 		id, name = res.app.ID, res.app.Name
 	case kindCommand:
-		id, name = res.key, res.title
+		id = res.key
 		if cmd := l.commandByID(res.key); cmd != nil {
-			id, name = cmd.id, cmd.title
+			id = cmd.id
 		}
 	case kindItem:
-		id, name = res.key, res.title
+		id = res.key
 	default:
 		return ""
 	}
@@ -177,8 +179,7 @@ func (l *launcher) rowHotkey(res result) string {
 		if i >= len(l.hotkeyKeys) {
 			break
 		}
-		if strings.EqualFold(target, id) || (name != "" && strings.EqualFold(target, name)) ||
-			(id != "" && paletteIDMatches(id, target)) {
+		if (id != "" && target == id) || (res.kind == kindApp && name != "" && strings.EqualFold(target, name)) {
 			return l.hotkeyKeys[i]
 		}
 	}

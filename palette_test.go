@@ -196,3 +196,22 @@ func TestHomeRecentResolvesCppRankingKeys(t *testing.T) {
 		}
 	}
 }
+
+func TestRowHotkeyIgnoresInvalidBindingsAndMatchesLikeCpp(t *testing.T) {
+	dir := t.TempDir()
+	paletteWriteSettings(t, dir, "[Hotkeys]\nHyper+Space=Visual Studio Code\nCtrl+Alt+F9=Visual Studio Code\nCtrl+Shift+F8=Quit NanoCast\nCtrl+Alt+C=nanocast:clipboard\n")
+	l := newLauncherWith(dir)
+	l.now = func() float64 { return 1700000000 }
+	l.iconOf = func(mygo.InstalledApp) *ui.Bitmap { return nil }
+	l.apps.Set(installed())
+	if got := l.rowHotkey(result{kind: kindApp, app: mygo.InstalledApp{Name: "Visual Studio Code", ID: "vsc", Path: "/vsc"}}); got != "Ctrl+Alt+F9" {
+		t.Errorf("app row hotkey = %q, want valid binding only", got)
+	}
+	// C++ binds commands by ID, not display name.
+	if got := l.rowHotkey(result{kind: kindCommand, key: "command:quit", title: "Quit NanoCast"}); got != "" {
+		t.Errorf("command-title binding showed keycap %q", got)
+	}
+	if got := l.rowHotkey(result{kind: kindCommand, key: "command:other", title: "Other"}); got != "" {
+		t.Errorf("unrelated command row got keycap %q", got)
+	}
+}
