@@ -730,6 +730,7 @@ func TestBackupSettingsIniEditing(t *testing.T) {
 }
 
 func TestBackupDiskRoundTrip(t *testing.T) {
+	requireWindowsDPAPI(t)
 	dir := t.TempDir()
 	settingsText := "; keep this comment\r\n[General]\r\nhotkey=Ctrl+Shift+Space\r\nclipboardHotkey=Alt+Shift+V\r\n" +
 		"clipboardHistory=off\r\n\r\n[Aliases]\r\nvs=Visual Studio Code\r\n\r\n[Favorites]\r\n1=Calculator\r\n\r\n" +

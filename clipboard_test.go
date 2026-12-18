@@ -10,7 +10,6 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -19,13 +18,6 @@ import (
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 )
-
-func requireWindowsDPAPI(t *testing.T) {
-	t.Helper()
-	if runtime.GOOS != "windows" {
-		t.Skip("DPAPI clipboard persistence is Windows-only")
-	}
-}
 
 func TestClipboardHistoryBasic(t *testing.T) {
 	var h clipHistory
