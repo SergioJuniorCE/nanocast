@@ -303,7 +303,11 @@ func (l *launcher) row(res result, lr ui.ListRow) {
 					})
 					ui.Box().Style(calcVDividerStyle)
 					ui.Column().Style(calcHalfStyle).Children(func() {
-						ui.Text(res.calcVal).Style(calcBigStyle)
+						answer := res.calcDisplay
+						if answer == "" {
+							answer = res.calcVal
+						}
+						ui.Text(answer).Style(calcBigStyle)
 						ui.Box().Style(calcChipStyle).Children(func() {
 							ui.Text("Answer").Style(calcChipTextStyle)
 						})

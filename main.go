@@ -49,14 +49,15 @@ const (
 // result is one palette row. Only the first row of a section carries its
 // label, so headers scroll with the rows and are never selected or stuck.
 type result struct {
-	key      string
-	section  string // section label shown above this row, when it starts one
-	kind     resultKind
-	title    string
-	right    string // right-hand category label ("Application", "Command"…)
-	app      mygo.InstalledApp
-	calcVal  string
-	calcExpr string
+	key         string
+	section     string // section label shown above this row, when it starts one
+	kind        resultKind
+	title       string
+	right       string // right-hand category label ("Application", "Command"…)
+	app         mygo.InstalledApp
+	calcVal     string
+	calcExpr    string
+	calcDisplay string // grouped answer shown on the card and copied by grouping
 
 	// Feature rows (kindItem).
 	icon     *ui.SVG
@@ -72,7 +73,8 @@ func resultsEqual(a, b []result) bool {
 	return slices.EqualFunc(a, b, func(x, y result) bool {
 		return x.key == y.key && x.section == y.section && x.kind == y.kind &&
 			x.title == y.title && x.right == y.right && x.calcVal == y.calcVal &&
-			x.calcExpr == y.calcExpr && x.app == y.app && x.icon == y.icon && x.image == y.image && x.action == y.action &&
+			x.calcExpr == y.calcExpr && x.calcDisplay == y.calcDisplay && x.app == y.app && x.icon == y.icon &&
+			x.image == y.image && x.action == y.action &&
 			actionsMetaEqual(x.actions, y.actions)
 	})
 }
@@ -545,11 +547,12 @@ func (l *launcher) filterResults() []result {
 
 	var calcRes result
 	hasCalc := false
-	if val, ok := calcEval(q); ok {
+	if eval, ok := calcEvalFull(q); ok {
 		hasCalc = true
 		calcRes = result{
 			key: "calc", section: "Calculator", kind: kindCalc,
-			title: q + " = " + val, right: "Copy Result", calcVal: val, calcExpr: q,
+			title: q + " = " + eval.display, right: "Copy Result",
+			calcVal: eval.copy, calcExpr: q, calcDisplay: eval.display,
 		}
 	}
 

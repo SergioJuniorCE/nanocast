@@ -353,3 +353,35 @@ func TestPaletteIniHelpers(t *testing.T) {
 		t.Errorf("fresh favorites = %v", favs)
 	}
 }
+
+func TestCalcAnswerGroupingAndAction(t *testing.T) {
+	l := testLauncher(t)
+	l.hide = func() {}
+	copied := ""
+	l.copyText = func(s string) { copied = s }
+	l.query.Set("2^10")
+	var calc result
+	for _, r := range l.filterResults() {
+		if r.kind == kindCalc {
+			calc = r
+			break
+		}
+	}
+	if calc.calcVal != "1024" || calc.calcDisplay != "1,024" || !strings.Contains(calc.title, "1,024") {
+		t.Fatalf("calc row = %+v", calc)
+	}
+	acts := l.actionsFor(calc)
+	if len(acts) != 2 || acts[0].label != "Copy Answer" || acts[1].label != "Copy with grouping" {
+		t.Fatalf("calc actions = %v", actionLabels(acts))
+	}
+	if err := acts[1].run(); err != nil {
+		t.Fatal(err)
+	}
+	if copied != "1,024" {
+		t.Errorf("Copy with grouping copied %q", copied)
+	}
+	l.openResult(calc)
+	if copied != "1024" {
+		t.Errorf("Enter copied %q, want ungrouped 1024", copied)
+	}
+}
