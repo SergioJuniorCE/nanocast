@@ -1,0 +1,422 @@
+// Launcher glue for the settings core: reload notifications, launcher and
+// per-command hotkey registration, aliases in search and favorites first on an
+// empty query. Kept out of main.go/features.go; the only main.go changes are
+// small calls into this file.
+package main
+
+import (
+	"log"
+	"path/filepath"
+	"strings"
+
+	"github.com/egoist/mygo"
+)
+
+type launcherSettings struct {
+	aliases   []userAlias
+	favorites []string
+
+	aliasVersion       int
+	builtAliasVersion  int
+	aliasApps          []mygo.InstalledApp
+	aliasMap           map[string]SearchText
+	hotkeysActive      bool
+	registeredLauncher string // accelerator registered with mygo.GlobalShortcut
+	launcherIsWinTap   bool
+	registeredBindings []string
+	registerHotkey     func(acc string, fn func()) error
+	unregisterHotkey   func(acc string)
+	startWinTap        func(fn func()) error
+	stopWinTap         func()
+}
+
+func init() {
+	registerFeature(feature{name: "settings", start: startSettingsFeature})
+}
+
+// initSettings is called while newLauncherWith builds the launcher, before
+// commands are built, so features can read settings during construction.
+func (l *launcher) initSettings(configDir string) {
+	// Decide first run before configureSettings writes the template, which
+	// would make every profile look existing; the pending marker carries it.
+	if onboardingNeeded(filepath.Join(configDir, "settings.ini"), configDir) {
+		onboardingBegin(configDir)
+	}
+	configureSettings(configDir)
+	l.settings = &launcherSettings{
+		registerHotkey:   mygo.GlobalShortcut.Register,
+		unregisterHotkey: mygo.GlobalShortcut.Unregister,
+		startWinTap:      startWinTapHook,
+		stopWinTap:       stopWinTapHook,
+	}
+	l.applySettings()
+}
+
+func startSettingsFeature(l *launcher) {
+	st := l.settings
+	if st == nil {
+		return
+	}
+	st.hotkeysActive = true
+	l.registerBindings()
+	onSettingsReload(func() { l.scheduleSettingsReload() })
+}
+
+// applySettings reloads aliases and favorites from the cached settings text.
+func (l *launcher) applySettings() {
+	st := l.settings
+	if st == nil {
+		return
+	}
+	text := settingsSnapshot()
+	st.aliases = parseAliases(strings.Join(iniSectionLines(text, "Aliases"), "\n"))
+	st.favorites = parseFavorites(strings.Join(iniSectionLines(text, "Favorites"), "\n"))
+	st.aliasVersion++
+	st.aliasMap = nil
+	st.aliasApps = nil
+	l.reloadUserLists() // home screen favorites and row keycaps
+}
+
+// applyReloadedSettings reapplies everything after settings.ini changed:
+// aliases, favorites, the launcher hotkey and per-command bindings.
+func (l *launcher) applyReloadedSettings() {
+	st := l.settings
+	if st == nil {
+		return
+	}
+	l.applySettings()
+	l.rebuildCommands()
+	if !st.hotkeysActive {
+		return
+	}
+	l.unregisterBindings()
+	l.unregisterLauncherHotkey()
+	l.registerLauncherHotkey()
+	l.registerBindings()
+}
+
+func (l *launcher) scheduleSettingsReload() {
+	fn := func() { l.applyReloadedSettings() }
+	if l.panel != nil {
+		l.panel.Update(fn)
+		return
+	}
+	mygo.RunOnMain(fn)
+}
+
+// reloadSettings rereads settings.ini and applies it, called by the tray menu.
+func (l *launcher) reloadSettings() {
+	reloadSettingsFile()
+	if l.settings != nil && !l.settings.hotkeysActive {
+		l.applySettings()
+	}
+}
+
+func (l *launcher) openSettingsFile() {
+	settingsMu.RLock()
+	path := settingsFilePath
+	settingsMu.RUnlock()
+	if path == "" {
+		return
+	}
+	if err := ensureSettingsTemplate(path); err != nil {
+		log.Print(err)
+		return
+	}
+	if err := mygo.Shell.OpenPath(path); err != nil {
+		log.Print(err)
+	}
+}
+
+func (l *launcher) updateTrayTooltip() {
+	if l.tray == nil {
+		return
+	}
+	tip := "NanoCast (no hotkey: click to open)"
+	if l.shortcut != "" {
+		tip = "NanoCast (" + l.shortcut + ")"
+	}
+	l.tray.SetToolTip(tip)
+}
+
+// registerLauncherHotkey registers [General] hotkey, falling back to the
+// built-in shortcuts when it is unset or unavailable.
+func (l *launcher) registerLauncherHotkey() {
+	st := l.settings
+	if st == nil {
+		return
+	}
+	l.unregisterLauncherHotkey()
+	saved := settingString("General", "hotkey", "")
+	candidates := make([]string, 0, 1+len(shortcuts))
+	if saved != "" {
+		candidates = append(candidates, saved)
+	}
+	for _, s := range shortcuts {
+		if s != saved {
+			candidates = append(candidates, s)
+		}
+	}
+	for _, text := range candidates {
+		if winOnly(text) {
+			trigger := func() {
+				if l.panel != nil {
+					l.panel.Update(l.toggle)
+				} else {
+					mygo.RunOnMain(l.toggle)
+				}
+			}
+			if err := st.startWinTap(trigger); err != nil {
+				if text == saved {
+					log.Printf("hotkey %q: %v", text, err)
+				}
+				continue
+			}
+			st.launcherIsWinTap = true
+			l.shortcut = text
+			l.updateTrayTooltip()
+			return
+		}
+		key, ok := parseHotkey(text)
+		if !ok {
+			if text == saved {
+				log.Printf("hotkey %q: not a hotkey NanoCast can read", text)
+			}
+			continue
+		}
+		acc := formatHotkey(key.Mods, key.VK)
+		if acc == "" {
+			continue
+		}
+		if err := st.registerHotkey(acc, l.toggle); err != nil {
+			log.Printf("shortcut %s: %v", text, err)
+			continue
+		}
+		st.registeredLauncher = acc
+		l.shortcut = text
+		l.updateTrayTooltip()
+		return
+	}
+	l.shortcut = ""
+	l.updateTrayTooltip()
+}
+
+func (l *launcher) unregisterLauncherHotkey() {
+	st := l.settings
+	if st == nil {
+		return
+	}
+	if st.launcherIsWinTap {
+		st.stopWinTap()
+		st.launcherIsWinTap = false
+	}
+	if st.registeredLauncher != "" {
+		st.unregisterHotkey(st.registeredLauncher)
+		st.registeredLauncher = ""
+	}
+}
+
+func (l *launcher) bindingCommandIDs() []string {
+	ids := make([]string, len(l.commands))
+	for i := range l.commands {
+		ids[i] = l.commands[i].id
+	}
+	return ids
+}
+
+func (l *launcher) registerBindings() {
+	st := l.settings
+	if st == nil || !st.hotkeysActive {
+		return
+	}
+	l.unregisterBindings()
+	parsed := parseBindingsSection(settingSectionText("Hotkeys"))
+	for _, line := range parsed.Invalid {
+		log.Printf("hotkeys: [Hotkeys] line %q is not one NanoCast can read", line)
+	}
+	apps := l.apps.Peek()
+	ids := l.bindingCommandIDs()
+	for _, b := range parsed.Bindings {
+		acc := formatHotkey(b.Key.Mods, b.Key.VK)
+		if acc == "" {
+			log.Printf("hotkeys: %q is not one NanoCast can register", b.HotkeyText)
+			continue
+		}
+		target := b.Target
+		if err := st.registerHotkey(acc, func() { l.fireBindingTarget(target) }); err != nil {
+			log.Printf("hotkeys: %s: %v", b.HotkeyText, err)
+			continue
+		}
+		st.registeredBindings = append(st.registeredBindings, acc)
+		if len(apps) > 0 && resolveBindingTarget(b.Target, apps, ids).Kind == bindingNone {
+			log.Printf("hotkeys: %q is for %q, which matches no app or command", b.HotkeyText, b.Target)
+		}
+	}
+}
+
+func (l *launcher) unregisterBindings() {
+	st := l.settings
+	if st == nil {
+		return
+	}
+	for _, acc := range st.registeredBindings {
+		st.unregisterHotkey(acc)
+	}
+	st.registeredBindings = st.registeredBindings[:0]
+}
+
+// fireBindingTarget resolves a [Hotkeys] target at press time, since the app
+// list may have refreshed since registration.
+func (l *launcher) fireBindingTarget(target string) {
+	apps := l.apps.Peek()
+	resolved := resolveBindingTarget(target, apps, l.bindingCommandIDs())
+	switch resolved.Kind {
+	case bindingApp:
+		if resolved.App < 0 || resolved.App >= len(apps) {
+			return
+		}
+		app := apps[resolved.App]
+		if l.hide != nil {
+			l.hide()
+		}
+		l.recordBindingOpen("app:" + app.Path)
+		if err := l.launch(app); err != nil {
+			log.Printf("launching %s: %v", app.Name, err)
+		}
+	case bindingCommand:
+		cmd := l.commandByID(resolved.Command)
+		if cmd == nil {
+			return
+		}
+		if cmd.keepOpen {
+			if l.panel == nil || !l.panel.IsVisible() {
+				l.show()
+			}
+		} else if l.hide != nil {
+			l.hide()
+		}
+		l.recordBindingOpen(cmd.id)
+		if err := cmd.run(); err != nil {
+			log.Printf("command %s: %v", cmd.title, err)
+		}
+	}
+}
+
+func (l *launcher) recordBindingOpen(key string) {
+	VisitOpen(l.table, key, "", l.now())
+	if l.rankTick != nil {
+		l.rankTick.Update(func(v int) int { return v + 1 })
+	}
+	if l.rankPath != "" {
+		if err := SaveRanking(l.table, l.rankPath); err != nil {
+			log.Print(err)
+		}
+	}
+}
+
+// ---- Aliases in search and favorites on the empty view ----
+
+func (l *launcher) ensureAliasMap(apps []mygo.InstalledApp) {
+	st := l.settings
+	if st == nil {
+		return
+	}
+	if len(st.aliases) == 0 {
+		if st.aliasMap != nil {
+			st.aliasMap = nil
+		}
+		st.aliasApps = nil
+		st.builtAliasVersion = st.aliasVersion
+		return
+	}
+	if st.builtAliasVersion == st.aliasVersion && st.aliasMap != nil &&
+		len(st.aliasApps) == len(apps) && (len(apps) == 0 || &st.aliasApps[0] == &apps[0]) {
+		return
+	}
+	m := make(map[string]SearchText, len(st.aliases))
+	for _, a := range st.aliases {
+		key, ok := resolveUserListTarget(a.Target, apps, l.commands)
+		if !ok {
+			continue
+		}
+		if _, exists := m[key]; exists {
+			continue // the first alias listed wins
+		}
+		m[key] = Text(a.Name)
+	}
+	st.aliasMap = m
+	st.aliasApps = apps
+	st.builtAliasVersion = st.aliasVersion
+}
+
+func (l *launcher) hasFavorites() bool {
+	return l.settings != nil && len(l.settings.favorites) > 0
+}
+
+func (l *launcher) prependFavorites(out []result) []result {
+	st := l.settings
+	if st == nil || len(st.favorites) == 0 || len(out) == 0 {
+		return out
+	}
+	byKey := make(map[string]result, len(out))
+	for _, r := range out {
+		if _, exists := byKey[r.key]; !exists {
+			byKey[r.key] = r
+		}
+	}
+	apps := l.apps.Peek()
+	seen := make(map[string]bool, len(st.favorites))
+	var favs []result
+	for _, target := range st.favorites {
+		key, ok := resolveUserListTarget(target, apps, l.commands)
+		if !ok || seen[key] {
+			continue
+		}
+		r, ok := byKey[key]
+		if !ok {
+			continue
+		}
+		seen[key] = true
+		r.section = ""
+		favs = append(favs, r)
+	}
+	if len(favs) == 0 {
+		return out
+	}
+	favs[0].section = "Favorites"
+	res := make([]result, 0, len(out))
+	res = append(res, favs...)
+	firstApp, firstCmd := -1, -1
+	for _, r := range out {
+		if seen[r.key] {
+			continue
+		}
+		r.section = ""
+		switch r.kind {
+		case kindApp:
+			if firstApp < 0 {
+				firstApp = len(res)
+			}
+		case kindCommand:
+			if firstCmd < 0 {
+				firstCmd = len(res)
+			}
+		}
+		res = append(res, r)
+	}
+	if firstApp >= 0 {
+		res[firstApp].section = "Applications"
+	}
+	if firstCmd >= 0 {
+		res[firstCmd].section = "Commands"
+	}
+	return res
+}
+
+// rebuildCommands re-reads feature configuration (quicklinks, custom commands,
+// fallbacks) and the command list after settings.ini changed.
+func (l *launcher) rebuildCommands() {
+	featureConfigs.Delete(l)
+	l.commands = l.buildCommands()
+	l.rankTick.Update(func(v int) int { return v + 1 })
+}
