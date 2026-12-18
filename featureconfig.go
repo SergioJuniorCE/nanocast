@@ -27,13 +27,11 @@ func featureConfigFor(l *launcher) *featureConfig {
 
 func loadFeatureConfig(l *launcher) *featureConfig {
 	cfg := &featureConfig{}
-	cfg.quicklinks = parseQuicklinks(localIniSectionText(l, "Quicklinks"))
-	cfg.custom = customcommandsParseSection(localIniSectionText(l, "Commands"))
+	cfg.quicklinks = parseQuicklinks(settingSectionText("Quicklinks"))
+	cfg.custom = customcommandsParseSection(settingSectionText("Commands"))
 	scriptsDir := filepath.Join(l.configDir, "scripts")
 	_ = os.MkdirAll(scriptsDir, 0o755)
 	cfg.custom = customcommandsAppendScripts(cfg.custom, scriptsDir)
-	if items, ok := localIniGet(l, "Fallbacks", "items"); ok {
-		cfg.fallbackItems = items
-	}
+	cfg.fallbackItems = settingString("Fallbacks", "items", "")
 	return cfg
 }
