@@ -464,18 +464,18 @@ func unitSplitTrailingUnit(text string, allowEmptyPrefix bool) (unitSplit, bool)
 }
 
 func unitConnectorWord(s []rune, at int, word string) bool {
-	w := []rune(word)
-	if at+len(w) > len(s) {
+	w := len(word)
+	if at+w > len(s) {
 		return false
 	}
 	if at > 0 && unitStartChar(s[at-1]) {
 		return false
 	}
-	if at+len(w) < len(s) && unitStartChar(s[at+len(w)]) {
+	if at+w < len(s) && unitStartChar(s[at+w]) {
 		return false
 	}
-	for i := range w {
-		if unitLowerChar(s[at+i]) != w[i] {
+	for i := 0; i < w; i++ {
+		if unitLowerChar(s[at+i]) != rune(word[i]) {
 			return false
 		}
 	}
