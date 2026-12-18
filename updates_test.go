@@ -238,6 +238,43 @@ func TestUpdateReleaseJSON(t *testing.T) {
 	}
 }
 
+// The release workflow publishes the MyGo NSIS installer and a portable
+// executable (plus a portable zip for manual downloads); the updater must pick
+// those exact asset names and their .sha256 checksum sidecars.
+func TestUpdateReleaseWorkflowAssets(t *testing.T) {
+	releaseJSON := `{
+  "tag_name": "v0.2.0",
+  "draft": false,
+  "prerelease": false,
+  "assets": [
+    {"name": "nanocast-setup-0.2.0-amd64.exe.sha256", "size": 88, "browser_download_url": "https://x/nanocast-setup-0.2.0-amd64.exe.sha256"},
+    {"name": "nanocast-setup-0.2.0-amd64.exe", "size": 1500000, "browser_download_url": "https://x/nanocast-setup-0.2.0-amd64.exe"},
+    {"name": "nanocast-0.2.0-amd64.exe.sha256", "size": 88, "browser_download_url": "https://x/nanocast-0.2.0-amd64.exe.sha256"},
+    {"name": "nanocast-0.2.0-amd64.exe", "size": 900000, "browser_download_url": "https://x/nanocast-0.2.0-amd64.exe"},
+    {"name": "nanocast-v0.2.0-x64.zip.sha256", "size": 88, "browser_download_url": "https://x/nanocast-v0.2.0-x64.zip.sha256"},
+    {"name": "nanocast-v0.2.0-x64.zip", "size": 1000000, "browser_download_url": "https://x/nanocast-v0.2.0-x64.zip"}
+  ]
+}`
+	installer := mustParseRelease(t, releaseJSON, true)
+	if installer.assetName != "nanocast-setup-0.2.0-amd64.exe" ||
+		installer.assetURL != "https://x/nanocast-setup-0.2.0-amd64.exe" ||
+		installer.checksumURL != "https://x/nanocast-setup-0.2.0-amd64.exe.sha256" {
+		t.Errorf("installer asset = %+v", installer)
+	}
+	portable := mustParseRelease(t, releaseJSON, false)
+	if portable.assetName != "nanocast-0.2.0-amd64.exe" ||
+		portable.assetURL != "https://x/nanocast-0.2.0-amd64.exe" ||
+		portable.checksumURL != "https://x/nanocast-0.2.0-amd64.exe.sha256" {
+		t.Errorf("portable asset = %+v", portable)
+	}
+
+	if got := updPickAsset([]updRawAsset{
+		{name: "nanocast-v0.2.0-x64.zip", url: "https://x/zip"},
+	}, "v0.2.0", "0.2.0", false); got == nil || got.name != "nanocast-v0.2.0-x64.zip" {
+		t.Errorf("portable zip pick = %+v", got)
+	}
+}
+
 func TestUpdateInstallDetectionAndStaging(t *testing.T) {
 	local := `C:\Users\me\AppData\Local`
 	if !updIsInstall(local+`\Programs\NanoCast\nanocast.exe`, local) ||
@@ -283,8 +320,8 @@ func TestUpdateInstallDetectionAndStaging(t *testing.T) {
 		!updReleaseAlreadyStaged("junk", false, &r) || updReleaseAlreadyStaged("junk", true, &r) {
 		t.Error("releaseAlreadyStaged")
 	}
-	if updStagedInstallerPath(`C:\x\update`) != `C:\x\update\download-setup.exe` ||
-		updPendingInstallerMarkerPath(`C:\x\update`) != `C:\x\update\pending-installer.txt` ||
+	if updStagedInstallerPath(`C:\x\update`) != filepath.Join(`C:\x\update`, "download-setup.exe") ||
+		updPendingInstallerMarkerPath(`C:\x\update`) != filepath.Join(`C:\x\update`, "pending-installer.txt") ||
 		updStagedInstallerPath("") != "" {
 		t.Error("staged paths")
 	}
