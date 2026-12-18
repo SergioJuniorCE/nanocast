@@ -36,9 +36,10 @@ var (
 
 func init() {
 	registerFeature(feature{
-		name:     "clipboard",
-		commands: clipboardFeatureCommands,
-		start:    startClipboardFeature,
+		name:      "clipboard",
+		commands:  clipboardFeatureCommands,
+		start:     startClipboardFeature,
+		trayItems: clipboardTrayItems,
 	})
 }
 
@@ -109,6 +110,19 @@ func clipboardHistoryEnabled(l *launcher) bool {
 }
 
 // ---- feature entry points ----
+
+func clipboardTrayItems(l *launcher) []*mygo.MenuItem {
+	return []*mygo.MenuItem{{
+		Label: "Clear clipboard history",
+		Click: func(*mygo.MenuItem, *mygo.Window) {
+			c := clipStateFor(l)
+			c.ensureLoaded()
+			c.store.clear()
+			c.persist()
+			c.changed()
+		},
+	}}
+}
 
 func clipboardFeatureCommands(l *launcher) []command {
 	if !clipboardHistoryEnabled(l) {

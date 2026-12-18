@@ -1072,6 +1072,7 @@ func (l *launcher) setUpTray() {
 		log.Print("no tray icon: ", err)
 		return
 	}
+	l.tray.OnClick(func() { l.show() })
 	items := []*mygo.MenuItem{
 		{Label: "Open NanoCast", Accelerator: l.shortcut, Click: func(*mygo.MenuItem, *mygo.Window) { l.show() }},
 		mygo.Separator(),
