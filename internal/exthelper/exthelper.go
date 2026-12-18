@@ -197,11 +197,21 @@ func writeStateFile(path, text string) bool {
 	return os.WriteFile(path, []byte(text), 0o644) == nil
 }
 
+// hostPath maps the Windows separators the embedded extension runtime uses
+// onto the host filesystem when the helper runs off Windows (tests on Linux
+// and macOS). Windows builds keep the path unchanged.
+func hostPath(input string) string {
+	if runtime.GOOS == "windows" {
+		return input
+	}
+	return strings.ReplaceAll(input, `\`, "/")
+}
+
 func normalizePath(input string) (string, bool) {
 	if input == "" {
 		return "", false
 	}
-	abs, err := filepath.Abs(input)
+	abs, err := filepath.Abs(hostPath(input))
 	if err != nil {
 		return "", false
 	}
@@ -395,7 +405,7 @@ func (h *helper) installNative() error {
 		if len(call.Arguments) < 1 {
 			return goja.Null()
 		}
-		path := argString(call, 0)
+		path := hostPath(argString(call, 0))
 		if !h.allowedFilePath(path) {
 			return goja.Null()
 		}
@@ -409,7 +419,7 @@ func (h *helper) installNative() error {
 		if len(call.Arguments) < 1 {
 			return h.vm.ToValue(false)
 		}
-		path := argString(call, 0)
+		path := hostPath(argString(call, 0))
 		if !h.allowedFilePath(path) {
 			return h.vm.ToValue(false)
 		}
