@@ -27,6 +27,9 @@ func calcEval(input string) (string, bool) {
 // order, matching the C++ launcher. Currency is wired through its feature
 // because rates need the launcher's config directory and background fetch.
 func calcEvalFull(input string) (calcResult, bool) {
+	if res, ok := datesEvaluate(input, defaultDateContext()); ok {
+		return res, true
+	}
 	if res, ok := unitsEvaluate(input); ok {
 		return res, true
 	}
