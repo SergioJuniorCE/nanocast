@@ -17,3 +17,4 @@ func snippetCopyForPaste(l *launcher, text string, restore bool) {
 }
 
 func snippetHooksEnable(l *launcher) {}
+func snippetHooksDisable()           {}

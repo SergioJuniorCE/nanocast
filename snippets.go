@@ -1178,11 +1178,21 @@ func snippetSettingEnabled(v string) bool {
 		strings.EqualFold(strings.TrimSpace(v), "true")
 }
 
+func snippetKeywordExpansionEnabled() bool {
+	return snippetSettingEnabled(settingString("General", "snippetKeywords", ""))
+}
+
+func applySnippetKeywordSettings(l *launcher) {
+	if snippetKeywordExpansionEnabled() {
+		snippetHooksEnable(l)
+	} else {
+		snippetHooksDisable()
+	}
+}
+
 func snippetsStart(l *launcher) {
 	snippetEnsureIni(filepath.Join(l.configDir, "snippets.ini"))
-	if snippetSettingEnabled(snippetSetting(l.configDir, "General", "snippetKeywords")) {
-		snippetHooksEnable(l)
-	}
+	applySnippetKeywordSettings(l)
 }
 
 type snippetScreenState struct {

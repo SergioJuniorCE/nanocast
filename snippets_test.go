@@ -372,3 +372,24 @@ func TestSnippetClipboardHistoryAndCopyShortcut(t *testing.T) {
 	}
 	tt.Close()
 }
+
+func TestSnippetKeywordSettingReloadsFromCache(t *testing.T) {
+	dir := t.TempDir()
+	l := newLauncherWith(dir)
+	if snippetKeywordExpansionEnabled() {
+		t.Fatal("snippet keywords should default off")
+	}
+	if err := setSetting("General", "snippetKeywords", "on"); err != nil {
+		t.Fatal(err)
+	}
+	if !snippetKeywordExpansionEnabled() {
+		t.Error("snippetKeywords=on not seen through settings cache")
+	}
+	if err := setSetting("General", "snippetKeywords", "0"); err != nil {
+		t.Fatal(err)
+	}
+	if snippetKeywordExpansionEnabled() {
+		t.Error("snippetKeywords=0 still enabled")
+	}
+	_ = l
+}

@@ -86,6 +86,7 @@ func (l *launcher) applyReloadedSettings() {
 	}
 	l.applySettings()
 	l.rebuildCommands()
+	l.reloadFeatureSettings()
 	if !st.hotkeysActive {
 		return
 	}
@@ -93,6 +94,19 @@ func (l *launcher) applyReloadedSettings() {
 	l.unregisterLauncherHotkey()
 	l.registerLauncherHotkey()
 	l.registerBindings()
+}
+
+// reloadFeatureSettings applies settings-owned toggles that are not commands,
+// matching the C++ applySettings(): clipboard watcher/hotkey, snippet keyword
+// hooks and quick action cancellation.
+func (l *launcher) reloadFeatureSettings() {
+	if v, ok := clipStates.Load(l); ok {
+		if c := v.(*clipFeature); c.started {
+			c.applySettings(l)
+		}
+	}
+	applySnippetKeywordSettings(l)
+	applyQuickActionSettings(l)
 }
 
 func (l *launcher) scheduleSettingsReload() {

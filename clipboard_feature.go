@@ -135,11 +135,34 @@ func startClipboardFeature(l *launcher) {
 		return
 	}
 	c.started = true
-	if !clipboardHistoryEnabled(l) {
+	c.applySettings(l)
+}
+
+// applySettings re-reads clipboard history and hotkey settings, attaching or
+// detaching the clipboard watcher and registering the hotkey like the C++
+// launcher's applySettings().
+func (c *clipFeature) applySettings(l *launcher) {
+	enabled := clipboardHistoryEnabled(l)
+	if enabled {
+		if c.watchOff == nil {
+			c.watchOff = mygo.Clipboard.OnChanged(func() { c.captureClipboard(l) })
+		}
+	} else if c.watchOff != nil {
+		c.watchOff()
+		c.watchOff = nil
+	}
+	hotkey := ""
+	if enabled {
+		hotkey = strings.TrimSpace(clipSetting(l, "clipboardHotkey"))
+	}
+	if hotkey == c.hotkey {
 		return
 	}
-	c.watchOff = mygo.Clipboard.OnChanged(func() { c.captureClipboard(l) })
-	if hotkey := strings.TrimSpace(clipSetting(l, "clipboardHotkey")); hotkey != "" {
+	if c.hotkey != "" {
+		mygo.GlobalShortcut.Unregister(c.hotkey)
+		c.hotkey = ""
+	}
+	if hotkey != "" {
 		if err := mygo.GlobalShortcut.Register(hotkey, func() { c.toggleHotkey(l) }); err != nil {
 			log.Printf("clipboard hotkey %q: %v", hotkey, err)
 		} else {

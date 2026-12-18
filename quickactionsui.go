@@ -23,10 +23,31 @@ func quickActionSettingEnabled() bool {
 	return quickActionEnabled(settingString("QuickActions", "enabled", ""))
 }
 
-func quickActionStart(l *launcher) {
+func applyQuickActionSettings(l *launcher) {
 	if quickActionSettingEnabled() {
 		qaStartForegroundTracker()
+		return
 	}
+	// C++ cancelQuickAction(): restore a borrowed clipboard, drop any late
+	// reply and close a result panel still open.
+	if qaRun.lease.Active {
+		endQuickBorrow(qaClipboard(), &qaRun.lease)
+	}
+	if qaRun.stream != nil {
+		qaRun.stream.cancel()
+		qaRun.stream = nil
+	}
+	if qaRun.busy || qaRun.action != nil || qaRun.result != "" || qaPanel.visible() {
+		qaRun.busy = false
+		qaRun.action = nil
+		qaRun.result = ""
+		qaRun.generation++
+		qaPanel.close()
+	}
+}
+
+func quickActionStart(l *launcher) {
+	applyQuickActionSettings(l)
 }
 
 func quickActionCommands(l *launcher) []command {
@@ -34,11 +55,7 @@ func quickActionCommands(l *launcher) []command {
 	if !quickActionSettingEnabled() {
 		return nil
 	}
-	if l.panel != nil || l.commands == nil {
-		// Commands are rebuilt after a settings reload; a running launcher
-		// also starts the foreground tracker at startup.
-		qaStartForegroundTracker()
-	}
+	qaStartForegroundTracker()
 	cmds := make([]command, 0, len(quickActions))
 	for _, action := range quickActions {
 		def := action
