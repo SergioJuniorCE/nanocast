@@ -16,8 +16,8 @@ func uninstallConfirmDialog(name string) bool {
 }
 
 var (
-	uninstallKernel32  = syscall.NewLazyDLL("kernel32.dll")
-	uninstallProcEnv   = uninstallKernel32.NewProc("ExpandEnvironmentStringsW")
+	uninstallKernel32 = syscall.NewLazyDLL("kernel32.dll")
+	uninstallProcEnv  = uninstallKernel32.NewProc("ExpandEnvironmentStringsW")
 )
 
 func uninstallExpandEnv(s string) string {

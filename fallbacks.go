@@ -130,7 +130,7 @@ func fallbacksResolve(items string, aiEnabled bool, quicklinks []fallbacksQuickl
 // Hooks for features owned by other files (Quick AI): set fallbackAIEnabledHook
 // when AI is on and fallbackQuickAIRunHook to answer a query.
 var (
-	fallbackAIEnabledHook func(*launcher) bool
+	fallbackAIEnabledHook  func(*launcher) bool
 	fallbackQuickAIRunHook func(*launcher, string) error
 )
 
