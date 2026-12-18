@@ -28,6 +28,10 @@ import (
 const (
 	width, height = 720, 460
 	iconSize      = 20 // DIPs
+
+	// maxRankedRows caps the ranked applications and commands together, as
+	// C++ NanoCast's kMaxAppRows does.
+	maxRankedRows = 50
 )
 
 // shortcuts are tried in turn: the first one free is the app's.
@@ -610,12 +614,6 @@ func (l *launcher) filterResults() []result {
 		cand.HasAlias = hasAlias
 		appMatches = append(appMatches, rankedResult{res: e.res, cand: cand})
 	}
-	if len(appMatches) > 1 {
-		slices.SortStableFunc(appMatches, func(a, b rankedResult) int {
-			return Compare(a.cand, b.cand, qLength)
-		})
-	}
-
 	cmdMatches := l.cmdMatchBuf[:0]
 	for i := range l.commands {
 		cmd := &l.commands[i]
@@ -657,45 +655,94 @@ func (l *launcher) filterResults() []result {
 		cand.HasAlias = hasAlias
 		cmdMatches = append(cmdMatches, rankedResult{res: cmd.res, cand: cand})
 	}
-	if len(cmdMatches) > 1 {
-		slices.SortStableFunc(cmdMatches, func(a, b rankedResult) int {
+	// Rank apps and commands together, like C++ appsCompute's scored list,
+	// then keep the best maxRankedRows before grouping sections by first use.
+	scored := append(appMatches, cmdMatches...)
+	if len(scored) > 1 {
+		slices.SortStableFunc(scored, func(a, b rankedResult) int {
 			return Compare(a.cand, b.cand, qLength)
 		})
+	}
+	if len(scored) > maxRankedRows {
+		scored = scored[:maxRankedRows]
 	}
 
 	featRes := l.featureResults(q)
 	afterRes := l.featureAfterResults(q)
-	total := len(appMatches) + len(cmdMatches) + len(featRes) + len(afterRes)
+	total := len(scored) + len(featRes) + len(afterRes)
 	if hasCalc {
 		total++
 	}
 	if total == 0 {
-		l.matchBuf = appMatches[:0]
+		l.matchBuf = scored[:0]
 		l.cmdMatchBuf = cmdMatches[:0]
 		return nil
 	}
-	out := make([]result, 0, total)
+	raw := make([]result, 0, total)
 	if hasCalc {
-		out = append(out, calcRes)
+		raw = append(raw, calcRes)
 	}
-	out = append(out, featRes...)
-	if len(appMatches) > 0 {
-		appStart := len(out)
-		for i := range appMatches {
-			out = append(out, appMatches[i].res)
-		}
-		out[appStart].section = "Applications"
+	raw = append(raw, featRes...)
+	for i := range scored {
+		raw = append(raw, scored[i].res)
 	}
-	if len(cmdMatches) > 0 {
-		cmdStart := len(out)
-		for i := range cmdMatches {
-			out = append(out, cmdMatches[i].res)
-		}
-		out[cmdStart].section = "Commands"
-	}
-	out = append(out, afterRes...)
-	l.matchBuf = appMatches[:0]
+	raw = append(raw, afterRes...)
+	out := groupByResultSection(raw)
+	l.matchBuf = scored[:0]
 	l.cmdMatchBuf = cmdMatches[:0]
+	return out
+}
+
+// resultGroup is the section a row belongs to for grouping, and the carried
+// label for subsequent rows of a feature block whose first row named it.
+func resultGroup(r result, carried string) (string, string) {
+	switch r.kind {
+	case kindApp:
+		return "Applications", carried
+	case kindCommand:
+		return "Commands", carried
+	}
+	if r.section != "" {
+		carried = r.section
+	}
+	return carried, carried
+}
+
+// groupByResultSection groups rows by section in the order each section first
+// appears, keeping rank order inside a section, as C++ listview::groupBySection
+// does. Only the first row of each section keeps the label.
+func groupByResultSection(rows []result) []result {
+	if len(rows) == 0 {
+		return rows
+	}
+	groups := make([]string, len(rows))
+	carried := ""
+	for i := range rows {
+		groups[i], carried = resultGroup(rows[i], carried)
+	}
+	out := make([]result, 0, len(rows))
+	seen := make(map[string]bool, len(rows))
+	for i := range rows {
+		g := groups[i]
+		if seen[g] {
+			continue
+		}
+		seen[g] = true
+		first := true
+		for j := range rows {
+			if groups[j] != g {
+				continue
+			}
+			r := rows[j]
+			if first {
+				r.section = g
+				first = false
+			} else {
+				r.section = ""
+			}
+			out = append(out, r)
+		}
+	}
 	return out
 }
 
