@@ -74,8 +74,15 @@ func TestFilter(t *testing.T) {
 			t.Errorf("second app row %q repeated the section label", r.title)
 		}
 	}
-	if last := rs[len(rs)-2]; last.section != "Commands" {
-		t.Errorf("first command row = %+v", last)
+	cmdStart := -1
+	for i, r := range rs {
+		if r.right == "Command" {
+			cmdStart = i
+			break
+		}
+	}
+	if cmdStart < 0 || rs[cmdStart].section != "Commands" {
+		t.Errorf("first command row = index %d in %+v", cmdStart, rs)
 	}
 	l.query.Set("2+2")
 	if rs := l.filterResults(); len(rs) == 0 || rs[0].section != "Calculator" {
