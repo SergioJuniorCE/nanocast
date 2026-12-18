@@ -31,3 +31,23 @@ func TestDictationCommandFollowsSettings(t *testing.T) {
 		t.Error("dictation command shown when disabled")
 	}
 }
+
+func TestDictationSettingsReloadCancelsSession(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "settings.ini"), []byte("[Dictation]\nenabled=1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	l := newLauncherWith(dir)
+	src := &dictationSource{state: newDictationSessionState()}
+	src.state.start()
+	saved := dictationActive
+	dictationActive = src
+	t.Cleanup(func() { dictationActive = saved })
+	if err := setSetting("Dictation", "enabled", "0"); err != nil {
+		t.Fatal(err)
+	}
+	l.applyReloadedSettings()
+	if !src.cancelRequested.Load() || src.snapshot().phase != dictationCancelled {
+		t.Fatalf("disabled dictation left session active: cancel=%v phase=%v", src.cancelRequested.Load(), src.snapshot().phase)
+	}
+}

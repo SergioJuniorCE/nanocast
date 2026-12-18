@@ -95,6 +95,14 @@ func dictationPanelCancel() {
 	}
 }
 
+// applyDictationSettings cancels an active session when settings turn
+// dictation off, matching C++ applySettings().
+func applyDictationSettings() {
+	if dictationActive != nil && !dictationLoadSettings().enabled {
+		dictationActive.cancel()
+	}
+}
+
 func dictationPost(l *launcher, fn func()) {
 	if l != nil && l.panel != nil {
 		l.panel.Update(fn)

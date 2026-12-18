@@ -107,6 +107,7 @@ func (l *launcher) reloadFeatureSettings() {
 	}
 	applySnippetKeywordSettings(l)
 	applyQuickActionSettings(l)
+	applyDictationSettings()
 }
 
 func (l *launcher) scheduleSettingsReload() {
