@@ -25,14 +25,14 @@ func init() {
 }
 
 var (
-	noteIcon = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>`))
+	noteIcon    = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>`))
 	newNoteIcon = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M9 15h6"/><path d="M12 18v-6"/></svg>`))
 )
 
 // activeNotes is the open notes window's session, nil while it is closed.
 var activeNotes *noteSession
 
-func notesDir(l *launcher) string     { return filepath.Join(l.configDir, "notes") }
+func notesDir(l *launcher) string      { return filepath.Join(l.configDir, "notes") }
 func notesLastPath(l *launcher) string { return filepath.Join(l.configDir, "notes-last.txt") }
 
 func notesCommands(l *launcher) []command {
@@ -58,23 +58,30 @@ func notesCommands(l *launcher) []command {
 	}
 }
 
+var noteConfirmTrash = func(title string) bool {
+	return messageBoxYesNo("NanoCast", "Move \""+title+"\" to the Recycle Bin?")
+}
+
 // notesSearchScreen lists and searches the notes folder from the palette;
 // its cache lives only while the screen is pushed.
 func notesSearchScreen(l *launcher) *screen {
 	dir := notesDir(l)
 	var cache noteSearchCache
+	tick := ui.NewSignal(0)
 	return &screen{
 		title:       "Notes",
 		placeholder: "Search notes…",
+		tick:        tick,
 		items: func(q string) []result {
 			summaries := noteSearchCached(dir, &cache, q)
 			out := make([]result, 0, len(summaries))
 			for _, summary := range summaries {
 				id := summary.id
+				title := summary.displayTitle()
 				res := result{
 					key:    "note:" + id,
 					kind:   kindItem,
-					title:  summary.displayTitle(),
+					title:  title,
 					right:  "Note",
 					action: "Open Note",
 					icon:   noteIcon,
@@ -82,6 +89,38 @@ func notesSearchScreen(l *launcher) *screen {
 						openNoteByID(l, id)
 						return nil
 					},
+				}
+				res.actions = []action{
+					{id: "open", label: "Open", icon: actionOpenIcon, keys: "↵", group: 0, run: func() error {
+						if l.hide != nil {
+							l.hide()
+						}
+						openNoteByID(l, id)
+						return nil
+					}},
+					{id: "copy-contents", label: "Copy contents", icon: actionCopyIcon, group: 1, run: func() error {
+						text, ok := noteRead(dir, id)
+						if !ok {
+							return nil
+						}
+						if l.hide != nil {
+							l.hide()
+						}
+						if l.copyText != nil {
+							l.copyText(text)
+						}
+						return nil
+					}},
+					{id: "delete-note", label: "Delete note", icon: actionTrashIcon, group: 3, run: func() error {
+						if !noteConfirmTrash(title) {
+							return nil
+						}
+						if noteTrash(dir, id) {
+							cache.clear()
+							tick.Update(func(v int) int { return v + 1 })
+						}
+						return nil
+					}},
 				}
 				if len(out) == 0 {
 					res.section = "Notes"

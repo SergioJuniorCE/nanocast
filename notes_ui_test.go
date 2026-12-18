@@ -337,3 +337,42 @@ func TestNotesOpenFolderAndSwitch(t *testing.T) {
 		t.Errorf("after switch id=%q find=%v rename=%v", s.id, s.findOpen.Peek(), s.renameOpen.Peek())
 	}
 }
+
+func TestNotesRowActionMenu(t *testing.T) {
+	savedConfirm := noteConfirmTrash
+	t.Cleanup(func() { noteConfirmTrash = savedConfirm })
+	l := testLauncher(t)
+	dir := notesDir(l)
+	if !noteSave(dir, "Alpha.md", "Alpha body") {
+		t.Fatal("save note failed")
+	}
+	hidden := 0
+	copied := ""
+	l.hide = func() { hidden++ }
+	l.copyText = func(s string) { copied = s }
+	sc := notesSearchScreen(l)
+	l.push(sc)
+	rows := l.filterResults()
+	if len(rows) != 1 {
+		t.Fatalf("notes rows = %+v", rows)
+	}
+	acts := rows[0].actions
+	if len(acts) != 3 || acts[0].label != "Open" || acts[1].label != "Copy contents" || acts[2].label != "Delete note" {
+		t.Fatalf("notes actions = %v", actionLabels(acts))
+	}
+	if err := acts[1].run(); err != nil || copied != "Alpha body" || hidden != 1 {
+		t.Errorf("copy contents = %q hidden=%d err=%v", copied, hidden, err)
+	}
+	// Cancelling the delete confirmation leaves the note in place.
+	asked := ""
+	noteConfirmTrash = func(title string) bool { asked = title; return false }
+	if err := acts[2].run(); err != nil {
+		t.Fatal(err)
+	}
+	if asked != "Alpha" {
+		t.Errorf("delete confirmation asked for %q", asked)
+	}
+	if _, ok := noteRead(dir, "Alpha.md"); !ok {
+		t.Error("cancelled delete removed note")
+	}
+}
