@@ -274,3 +274,104 @@ func TestQuicklinkAppearsAfterSettingsReload(t *testing.T) {
 		t.Errorf("quicklink missing after reload: %v", titleList(l.filterResults()))
 	}
 }
+
+func TestLauncherHotkeyNoticeAndNoFallback(t *testing.T) {
+	l := testLauncher(t)
+	fake := &fakeHotkeys{taken: map[string]bool{}}
+	fake.install(l)
+
+	// Both built-in fallbacks taken: no hotkey, no Alt+Shift+Space third choice.
+	fake.taken["Alt+Space"] = true
+	fake.taken["Ctrl+Alt+Space"] = true
+	l.registerLauncherHotkey()
+	if l.shortcut != "" || len(fake.registered) != 0 {
+		t.Fatalf("no fallback: shortcut=%q registered=%v", l.shortcut, fake.registered)
+	}
+	if got := l.settings.hotkeyNotice; got != "Alt+Space and Ctrl+Alt+Space are taken by other apps. Pick another shortcut, or open NanoCast from the tray." {
+		t.Errorf("no-hotkey notice = %q", got)
+	}
+
+	// A saved hotkey that another app holds falls back with a notice naming it.
+	delete(fake.taken, "Alt+Space")
+	if err := setSetting("General", "hotkey", "Ctrl+Alt+Space"); err != nil {
+		t.Fatal(err)
+	}
+	l.registerLauncherHotkey()
+	if l.shortcut != "Alt+Space" {
+		t.Fatalf("fallback shortcut = %q", l.shortcut)
+	}
+	if got := l.settings.hotkeyNotice; got != `"Ctrl+Alt+Space" isn't available, so NanoCast is using Alt+Space for now.` {
+		t.Errorf("saved-unavailable notice = %q", got)
+	}
+
+	// Unset Alt+Space taken uses Ctrl+Alt+Space with the Alt+Space notice.
+	delete(fake.taken, "Ctrl+Alt+Space")
+	fake.taken["Alt+Space"] = true
+	if err := setSetting("General", "hotkey", ""); err != nil {
+		t.Fatal(err)
+	}
+	l.registerLauncherHotkey()
+	if l.shortcut != "Ctrl+Alt+Space" {
+		t.Fatalf("unset fallback = %q", l.shortcut)
+	}
+	if got := l.settings.hotkeyNotice; got != "Alt+Space is taken, so NanoCast is using Ctrl+Alt+Space." {
+		t.Errorf("Alt+Space notice = %q", got)
+	}
+}
+
+func TestHotkeyFreeAndSettingsHook(t *testing.T) {
+	savedHook := settingsUIHotkeyFreeHook
+	savedChanged := settingsUISettingsChangedHook
+	t.Cleanup(func() {
+		settingsUIHotkeyFreeHook = savedHook
+		settingsUISettingsChangedHook = savedChanged
+	})
+	l := testLauncher(t)
+	fake := &fakeHotkeys{taken: map[string]bool{}}
+	fake.install(l)
+	l.registerLauncherHotkey() // Alt+Space
+
+	if !l.hotkeyFree("Alt+Space") {
+		t.Error("current launcher hotkey reported taken")
+	}
+	if !l.hotkeyFree("Win") {
+		t.Error("Win-only reported taken")
+	}
+	if l.hotkeyFree("Hyper+Space") {
+		t.Error("unreadable hotkey reported free")
+	}
+	if !l.hotkeyFree("Ctrl+Alt+K") {
+		t.Error("free hotkey reported taken")
+	}
+	if len(fake.registered) != 1 || fake.registered["Alt+Space"] == nil {
+		t.Errorf("probe left a registration: %v", fake.registered)
+	}
+	fake.taken["Ctrl+Alt+K"] = true
+	if l.hotkeyFree("Ctrl+Alt+K") {
+		t.Error("taken hotkey reported free")
+	}
+	if err := setSetting("General", "clipboardHotkey", "Alt+Shift+V"); err != nil {
+		t.Fatal(err)
+	}
+	fake.taken["Alt+Shift+V"] = true
+	if !l.hotkeyFree("Alt+Shift+V") {
+		t.Error("clipboard hotkey reported taken")
+	}
+
+	// initSettings wired the Settings window's hooks to this launcher.
+	if settingsUIHotkeyFreeHook("Ctrl+Alt+K") {
+		t.Error("settings hotkey hook accepted a taken hotkey")
+	}
+	if !settingsUIHotkeyFreeHook("Ctrl+Alt+J") {
+		t.Error("settings hotkey hook rejected a free hotkey")
+	}
+	if err := setSetting("Aliases", "zz", "Calculator"); err != nil {
+		t.Fatal(err)
+	}
+	settingsUISettingsChangedHook()
+	l.apps.Set(installed())
+	l.query.Set("zz")
+	if rs := l.filterResults(); len(rs) == 0 || rs[0].title != "Calculator" {
+		t.Errorf("settings changed hook did not apply settings: %v", titleList(rs))
+	}
+}

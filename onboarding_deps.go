@@ -41,11 +41,10 @@ func (d *onboardingLauncherDeps) ReadHotkey() string {
 }
 
 func (d *onboardingLauncherDeps) HotkeyNotice() string {
-	// shortcut: replace with settings.go hotkey warning API at merge
-	if d.l == nil || d.l.shortcut == "" || d.l.shortcut == "Alt+Space" {
+	if d.l == nil || d.l.settings == nil {
 		return ""
 	}
-	return "Alt+Space is taken, so NanoCast is using " + d.l.shortcut + "."
+	return d.l.settings.hotkeyNotice
 }
 
 func (d *onboardingLauncherDeps) SaveHotkey(text string) string {

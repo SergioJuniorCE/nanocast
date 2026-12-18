@@ -31,6 +31,8 @@ type launcherSettings struct {
 
 	uninstallKey   hotkey
 	uninstallKeyOn bool
+
+	hotkeyNotice string
 }
 
 func init() {
@@ -52,6 +54,8 @@ func (l *launcher) initSettings(configDir string) {
 		startWinTap:      startWinTapHook,
 		stopWinTap:       stopWinTapHook,
 	}
+	settingsUIHotkeyFreeHook = l.hotkeyFree
+	settingsUISettingsChangedHook = func() { l.applyReloadedSettings() }
 	l.applySettings()
 }
 
@@ -173,7 +177,7 @@ func (l *launcher) registerLauncherHotkey() {
 		return
 	}
 	l.unregisterLauncherHotkey()
-	saved := settingString("General", "hotkey", "")
+	saved := trimIni(settingString("General", "hotkey", ""))
 	candidates := make([]string, 0, 1+len(shortcuts))
 	if saved != "" {
 		candidates = append(candidates, saved)
@@ -183,6 +187,7 @@ func (l *launcher) registerLauncherHotkey() {
 			candidates = append(candidates, s)
 		}
 	}
+	registered := false
 	for _, text := range candidates {
 		if winOnly(text) {
 			trigger := func() {
@@ -200,8 +205,8 @@ func (l *launcher) registerLauncherHotkey() {
 			}
 			st.launcherIsWinTap = true
 			l.shortcut = text
-			l.updateTrayTooltip()
-			return
+			registered = true
+			break
 		}
 		key, ok := parseHotkey(text)
 		if !ok {
@@ -215,16 +220,67 @@ func (l *launcher) registerLauncherHotkey() {
 			continue
 		}
 		if err := st.registerHotkey(acc, l.toggle); err != nil {
-			log.Printf("shortcut %s: %v", text, err)
+			if text == saved {
+				log.Printf("shortcut %s: %v", text, err)
+			}
 			continue
 		}
 		st.registeredLauncher = acc
 		l.shortcut = text
-		l.updateTrayTooltip()
-		return
+		registered = true
+		break
 	}
-	l.shortcut = ""
+	if !registered {
+		l.shortcut = ""
+	}
+	if l.shortcut == "" {
+		st.hotkeyNotice = "Alt+Space and Ctrl+Alt+Space are taken by other apps. Pick another shortcut, or open NanoCast from the tray."
+	} else if saved != "" && !strings.EqualFold(saved, l.shortcut) {
+		st.hotkeyNotice = "\"" + saved + "\" isn't available, so NanoCast is using " + l.shortcut + " for now."
+	} else if saved == "" && !strings.EqualFold(l.shortcut, "Alt+Space") {
+		st.hotkeyNotice = "Alt+Space is taken, so NanoCast is using " + l.shortcut + "."
+	} else {
+		st.hotkeyNotice = ""
+	}
 	l.updateTrayTooltip()
+}
+
+// hotkeyFree mirrors C++ settingsHotkeyFree: a hotkey is free when it is the
+// launcher's current hotkey or, while clipboard history is on, its clipboard
+// hotkey, or when the system can register it.
+func (l *launcher) hotkeyFree(text string) bool {
+	if winOnly(text) {
+		return true
+	}
+	key, ok := parseHotkey(text)
+	if !ok {
+		return false
+	}
+	if l.shortcut != "" {
+		if cur, ok := parseHotkey(l.shortcut); ok && cur == key {
+			return true
+		}
+	}
+	if clipboardHistoryEnabled(l) {
+		clip := strings.TrimSpace(settingString("General", "clipboardHotkey", ""))
+		clip = strings.Trim(clip, "\"'")
+		if cur, ok := parseHotkey(clip); ok && cur == key {
+			return true
+		}
+	}
+	st := l.settings
+	if st == nil || st.registerHotkey == nil {
+		return true
+	}
+	acc := formatHotkey(key.Mods, key.VK)
+	if acc == "" {
+		return false
+	}
+	if err := st.registerHotkey(acc, func() {}); err != nil {
+		return false
+	}
+	st.unregisterHotkey(acc)
+	return true
 }
 
 func (l *launcher) unregisterLauncherHotkey() {

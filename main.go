@@ -31,7 +31,7 @@ const (
 )
 
 // shortcuts are tried in turn: the first one free is the app's.
-var shortcuts = []string{"Alt+Space", "Ctrl+Alt+Space", "Alt+Shift+Space"}
+var shortcuts = []string{"Alt+Space", "Ctrl+Alt+Space"}
 
 type resultKind int
 
