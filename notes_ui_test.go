@@ -337,3 +337,21 @@ func TestNotesOpenFolderAndSwitch(t *testing.T) {
 		t.Errorf("after switch id=%q find=%v rename=%v", s.id, s.findOpen.Peek(), s.renameOpen.Peek())
 	}
 }
+
+func TestReadNoteLastIDRejectsInvalidUTF8(t *testing.T) {
+	dir := t.TempDir()
+	good := filepath.Join(dir, "good.txt")
+	if err := os.WriteFile(good, []byte("Note.md"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := readNoteLastID(good); got != "Note.md" {
+		t.Errorf("valid id = %q, want Note.md", got)
+	}
+	bad := filepath.Join(dir, "bad.txt")
+	if err := os.WriteFile(bad, []byte{'N', 'o', 't', 'e', 0xff, '.', 'm', 'd'}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := readNoteLastID(bad); got != "" {
+		t.Errorf("invalid UTF-8 id = %q, want empty", got)
+	}
+}

@@ -267,7 +267,7 @@ func readNoteLastID(path string) string {
 		return ""
 	}
 	id := string(bytes)
-	if !noteValidNoteID(id) {
+	if !utf8.ValidString(id) || !noteValidNoteID(id) {
 		return ""
 	}
 	return id
