@@ -451,6 +451,5 @@ func (st *emojiScreenState) paste(index uint32) {
 		return
 	}
 	glyph := st.table.at(index).glyph
-	snippetCopyForPaste(st.l, glyph, false)
-	snippetPastePrevious(st.l, 0, 0)
+	pasteTextIntoPrevious(st.l, glyph, false, 0, 0)
 }

@@ -361,7 +361,8 @@ func quickPanelReplace(l *launcher) {
 		l.copyText(result)
 		return
 	}
-	if qaReplaceInPrevious(prev, result) {
+	text := result
+	if pasteInto(pasteRequest{l: l, target: prev, text: &text}) {
 		return
 	}
 	l.copyText(result)

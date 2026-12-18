@@ -4,13 +4,10 @@ package main
 
 import "time"
 
-func qaNowMs() uint64                          { return uint64(time.Now().UnixMilli()) }
-func qaSetForeground(uintptr) bool             { return false }
-func qaAnchorPoint(uintptr) qaPoint            { return qaPoint{} }
-func qaSendCtrlC() bool                        { return false }
-func qaSendCtrlV() bool                        { return false }
-func qaClipboardWriteText(string)              {}
-func qaReplaceInPrevious(uintptr, string) bool { return false }
+func qaNowMs() uint64               { return uint64(time.Now().UnixMilli()) }
+func qaSetForeground(uintptr) bool  { return false }
+func qaAnchorPoint(uintptr) qaPoint { return qaPoint{} }
+func qaSendCtrlC() bool             { return false }
 
 func qaClipboard() quickClipboard {
 	return quickClipboard{

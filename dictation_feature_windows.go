@@ -52,15 +52,21 @@ func init() {
 }
 
 func dictationCurrentTarget(l *launcher) uintptr {
-	fg := dictForegroundWindow()
+	fg := winForegroundWindow()
 	panel := uintptr(0)
 	if l != nil && l.panel != nil {
 		panel = l.panel.NativeHandle()
 	}
-	if fg != 0 && fg != panel && !dictOwnsWindow(fg) {
+	if fg != 0 && fg != panel && winThreadProcessID(fg) != winGetCurrentProcessID() {
 		return fg
 	}
 	return l.previousWindow()
+}
+
+func dictationRestoreTarget(target uintptr) {
+	if wmIsWindow(target) {
+		wmSetForegroundWindow(target)
+	}
 }
 
 func dictationPanelFinish() {
@@ -132,26 +138,28 @@ func dictationFinishSession(l *launcher, done dictationSourceDone) {
 	switch {
 	case done.err == dictationErrNone:
 		if done.text != "" {
-			if dictIsWindow(target) {
-				dictSetForegroundWindow(target)
-			}
-			dictationCopyForPaste(l, done.text, true)
-			dictationPasteInto(l, target)
+			dictationRestoreTarget(target)
+			text := done.text
+			pasteInto(pasteRequest{
+				l:       l,
+				target:  target,
+				text:    &text,
+				restore: true,
+				hide: func() {
+					if l != nil && l.hide != nil {
+						l.hide()
+					}
+				},
+			})
 		} else {
-			if dictIsWindow(target) {
-				dictSetForegroundWindow(target)
-			}
+			dictationRestoreTarget(target)
 			dictationMessage(mygo.MessageInfo, "No speech was recorded.")
 		}
 	case done.err != dictationErrCancelled:
-		if dictIsWindow(target) {
-			dictSetForegroundWindow(target)
-		}
+		dictationRestoreTarget(target)
 		dictationMessage(mygo.MessageWarning, dictationErrorMessage(done.err))
 	default:
-		if dictIsWindow(target) {
-			dictSetForegroundWindow(target)
-		}
+		dictationRestoreTarget(target)
 	}
 }
 

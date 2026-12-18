@@ -13,22 +13,15 @@ import (
 var (
 	qaUser32 = windows.NewLazySystemDLL("user32.dll")
 
-	qaGetForegroundWindowProc      = qaUser32.NewProc("GetForegroundWindow")
 	qaSetForegroundWindowProc      = qaUser32.NewProc("SetForegroundWindow")
 	qaGetWindowThreadProcessIdProc = qaUser32.NewProc("GetWindowThreadProcessId")
 	qaIsWindowProc                 = qaUser32.NewProc("IsWindow")
 	qaGetGUIThreadInfoProc         = qaUser32.NewProc("GetGUIThreadInfo")
 	qaClientToScreenProc           = qaUser32.NewProc("ClientToScreen")
 	qaGetCursorPosProc             = qaUser32.NewProc("GetCursorPos")
-	qaSendInputProc                = qaUser32.NewProc("SendInput")
 	qaOpenClipboardProc            = qaUser32.NewProc("OpenClipboard")
 	qaCloseClipboardProc           = qaUser32.NewProc("CloseClipboard")
 	qaGetClipboardSequenceNumProc  = qaUser32.NewProc("GetClipboardSequenceNumber")
-)
-
-const (
-	inputKeyboard = 1
-	vkC           = 0x43
 )
 
 type qaWinPoint struct{ X, Y int32 }
@@ -47,32 +40,12 @@ type qaGuiThreadInfo struct {
 	RcCaret       qaWinRect
 }
 
-type qaKeybdInput struct {
-	Vk        uint16
-	Scan      uint16
-	Flags     uint32
-	Time      uint32
-	ExtraInfo uintptr
-}
-
-// qaInput matches the Windows INPUT struct for keyboard events (40 bytes on x64).
-type qaInput struct {
-	Type uint32
-	_    uint32
-	Ki   qaKeybdInput
-	_    [8]byte
-}
-
 func qaCall(proc *windows.LazyProc, args ...uintptr) uintptr {
 	r, _, _ := proc.Call(args...)
 	return r
 }
 
 func qaNowMs() uint64 { return uint64(time.Now().UnixMilli()) }
-
-func qaCurrentForeground() uintptr {
-	return qaCall(qaGetForegroundWindowProc)
-}
 
 func qaSetForeground(hwnd uintptr) bool {
 	if hwnd == 0 || qaCall(qaIsWindowProc, hwnd) == 0 {
@@ -104,23 +77,7 @@ func qaAnchorPoint(prev uintptr) qaPoint {
 	return qaPoint{}
 }
 
-func qaSendCtrlKey(vk byte) bool {
-	var inputs [4]qaInput
-	for i := range inputs {
-		inputs[i].Type = inputKeyboard
-	}
-	inputs[0].Ki.Vk = vkControl
-	inputs[1].Ki.Vk = uint16(vk)
-	inputs[2].Ki.Vk = uint16(vk)
-	inputs[2].Ki.Flags = keyEventKeyUp
-	inputs[3].Ki.Vk = vkControl
-	inputs[3].Ki.Flags = keyEventKeyUp
-	r := qaCall(qaSendInputProc, 4, uintptr(unsafe.Pointer(&inputs[0])), unsafe.Sizeof(inputs[0]))
-	return r == 4
-}
-
-func qaSendCtrlC() bool { return qaSendCtrlKey(vkC) }
-func qaSendCtrlV() bool { return qaSendCtrlKey(vkV) }
+func qaSendCtrlC() bool { return sendCtrlC() }
 
 func qaClipboardOpen() bool {
 	for i := 0; i < 5; i++ {
@@ -174,20 +131,4 @@ func qaClipboard() quickClipboard {
 		Clear:     qaClipboardClear,
 		Sequence:  qaClipboardSequence,
 	}
-}
-
-// qaReplaceInPrevious is a minimal private paste-into-previous-app helper:
-// focus the target, put the result on the clipboard and send Ctrl+V.
-func qaReplaceInPrevious(prev uintptr, text string) bool {
-	if prev == 0 || qaCall(qaIsWindowProc, prev) == 0 {
-		return false
-	}
-	qaCall(qaSetForegroundWindowProc, prev)
-	time.Sleep(30 * time.Millisecond)
-	if qaCurrentForeground() != prev {
-		return false
-	}
-	qaClipboardWriteText(text)
-	time.Sleep(20 * time.Millisecond)
-	return qaSendCtrlV()
 }
