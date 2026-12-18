@@ -269,3 +269,16 @@ func TestLauncherWritesSettingsTemplate(t *testing.T) {
 		t.Errorf("reloadSettings alias query = %v", titleList(rs))
 	}
 }
+
+func TestQuicklinkAppearsAfterSettingsReload(t *testing.T) {
+	l := testLauncher(t)
+	l.apps.Set(installed())
+	if err := setSetting("Quicklinks", "Zebra Docs", "https://example.com/{query}"); err != nil {
+		t.Fatal(err)
+	}
+	l.applyReloadedSettings()
+	l.query.Set("zebra docs")
+	if !slices.Contains(titleList(l.filterResults()), "Zebra Docs") {
+		t.Errorf("quicklink missing after reload: %v", titleList(l.filterResults()))
+	}
+}

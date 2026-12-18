@@ -84,6 +84,7 @@ func (l *launcher) applyReloadedSettings() {
 		return
 	}
 	l.applySettings()
+	l.rebuildCommands()
 	if !st.hotkeysActive {
 		return
 	}
@@ -409,4 +410,12 @@ func (l *launcher) prependFavorites(out []result) []result {
 		res[firstCmd].section = "Commands"
 	}
 	return res
+}
+
+// rebuildCommands re-reads feature configuration (quicklinks, custom commands,
+// fallbacks) and the command list after settings.ini changed.
+func (l *launcher) rebuildCommands() {
+	featureConfigs.Delete(l)
+	l.commands = l.buildCommands()
+	l.rankTick.Update(func(v int) int { return v + 1 })
 }

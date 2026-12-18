@@ -16,9 +16,12 @@ type feature struct {
 	// commands are static palette entries, ranked and searched like apps.
 	commands func(l *launcher) []command
 	// results adds rows for a non-empty root query (calculator-style
-	// answers, fallbacks). Give the first row a section label. Runs on the
+	// answers, weather). Give the first row a section label. Runs on the
 	// main thread on every keystroke: keep it fast, never block.
 	results func(l *launcher, q string) []result
+	// afterResults adds rows after apps and commands for a non-empty root
+	// query (fallback rows). Give the first row a section label.
+	afterResults func(l *launcher, q string) []result
 	// start runs once on the main thread after the app is ready and not in
 	// --measure mode (hooks, watchers, tray items). Start goroutines for slow work.
 	start func(l *launcher)
@@ -126,6 +129,17 @@ func (l *launcher) featureTrayItems() []*mygo.MenuItem {
 	for _, f := range features {
 		if f.trayItems != nil {
 			out = append(out, f.trayItems(l)...)
+		}
+	}
+	return out
+}
+
+// featureAfterResults collects every registered feature's trailing rows.
+func (l *launcher) featureAfterResults(q string) []result {
+	var out []result
+	for _, f := range features {
+		if f.afterResults != nil {
+			out = append(out, f.afterResults(l, q)...)
 		}
 	}
 	return out
