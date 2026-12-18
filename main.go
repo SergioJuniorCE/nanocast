@@ -575,7 +575,8 @@ func (l *launcher) filterResults() []result {
 	}
 
 	featRes := l.featureResults(q)
-	total := len(appMatches) + len(cmdMatches) + len(featRes)
+	afterRes := l.featureAfterResults(q)
+	total := len(appMatches) + len(cmdMatches) + len(featRes) + len(afterRes)
 	if hasCalc {
 		total++
 	}
@@ -603,6 +604,7 @@ func (l *launcher) filterResults() []result {
 		}
 		out[cmdStart].section = "Commands"
 	}
+	out = append(out, afterRes...)
 	l.matchBuf = appMatches[:0]
 	l.cmdMatchBuf = cmdMatches[:0]
 	return out

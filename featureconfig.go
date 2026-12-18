@@ -9,8 +9,9 @@ import (
 // featureConfig caches settings.ini-derived configuration per launcher so
 // root results never touch disk on every keystroke.
 type featureConfig struct {
-	quicklinks []quicklinkEntry
-	custom     []customCommandEntry
+	quicklinks    []quicklinkEntry
+	custom        []customCommandEntry
+	fallbackItems string
 }
 
 var featureConfigs sync.Map // *launcher -> *featureConfig
@@ -31,5 +32,8 @@ func loadFeatureConfig(l *launcher) *featureConfig {
 	scriptsDir := filepath.Join(l.configDir, "scripts")
 	_ = os.MkdirAll(scriptsDir, 0o755)
 	cfg.custom = customcommandsAppendScripts(cfg.custom, scriptsDir)
+	if items, ok := localIniGet(l, "Fallbacks", "items"); ok {
+		cfg.fallbackItems = items
+	}
 	return cfg
 }
