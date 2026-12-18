@@ -21,7 +21,9 @@ func TestMain(m *testing.M) {
 // panel; blur hides it; toggling shows it again with a cleared query.
 func TestAppWiringHeadless(t *testing.T) {
 	apptest.Reset()
-	l := newLauncherWith(t.TempDir())
+	dir := t.TempDir()
+	onboardingMarkOnboarded(dir) // existing profile: the wizard stays closed
+	l := newLauncherWith(dir)
 	l.now = func() float64 { return 1700000000 }
 	l.iconOf = func(mygo.InstalledApp) *ui.Bitmap { return nil }
 

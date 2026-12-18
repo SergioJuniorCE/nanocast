@@ -887,7 +887,7 @@ func (l *launcher) ready(hidden, measure bool) {
 	}
 	l.setUpTray()
 	l.startFeatures()
-	if !hidden && !mygo.App.WasOpenedAtLogin() {
+	if !hidden && !mygo.App.WasOpenedAtLogin() && !onboardingOpen() {
 		l.ensurePanel()
 		l.show()
 	}
@@ -911,6 +911,7 @@ func (l *launcher) setUpTray() {
 					log.Print(err)
 				}
 			}},
+		{Label: "Onboarding…", Click: func(*mygo.MenuItem, *mygo.Window) { openOnboarding() }},
 		mygo.Separator(),
 		{Role: mygo.RoleQuit},
 	})
