@@ -22,7 +22,7 @@ func TestCalcEval(t *testing.T) {
 			t.Errorf("calcEval(%q) = %q, %v; want %q", in, got, ok, want)
 		}
 	}
-	for _, bad := range []string{"", "2", "2+", "1/0", "5%0", "settings", "--", "2a", "(2+3", "1.2.3"} {
+	for _, bad := range []string{"", "2", "2+", "1/0", "5%0", "settings", "--", "2z", "(2+3", "1.2.3"} {
 		if got, ok := calcEval(bad); ok {
 			t.Errorf("calcEval(%q) = %q, want rejection", bad, got)
 		}
