@@ -943,6 +943,9 @@ func trayIcon() []byte {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "--dictation-helper" {
+		os.Exit(runDictationHelper())
+	}
 	hidden, measure, glass, noTrim := false, false, false, false
 	for _, a := range os.Args[1:] {
 		switch a {

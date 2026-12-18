@@ -4,6 +4,7 @@ package main
 
 import (
 	"strings"
+	"sync"
 	"syscall"
 	"unicode/utf16"
 	"unsafe"
@@ -68,6 +69,9 @@ var (
 	dictIIDIUnknown                 = dictGuid("00000000-0000-0000-c000-000000000046")
 	dictIIDIAsyncInfo               = dictGuid("00000036-0000-0000-c000-000000000046")
 	dictIIDIClosable                = dictGuid("30d5a829-7fa4-4026-83bb-d75bae4ea99e")
+	dictIIDIMarshal                 = dictGuid("00000003-0000-0000-c000-000000000046")
+	dictIIDIAgileObject             = dictGuid("94ea2b94-e9cc-49e0-c0ff-ee64ca8f5b90")
+	dictIIDINoMarshal               = dictGuid("ecc8691b-c1db-4dc0-855e-65f6c551af49")
 )
 
 func dictFailed(hr uintptr) bool { return int32(uint32(hr)) < 0 }
@@ -94,14 +98,20 @@ func dictCOMRelease(obj uintptr) {
 }
 
 func dictCOMQI(obj uintptr, iid *dictGUID) uintptr {
+	ptr, _ := dictCOMQIHR(obj, iid)
+	return ptr
+}
+
+func dictCOMQIHR(obj uintptr, iid *dictGUID) (uintptr, uintptr) {
 	if obj == 0 {
-		return 0
+		return 0, dictENoInterface
 	}
 	var out uintptr
-	if dictFailed(dictCOMCall(obj, 0, uintptr(unsafe.Pointer(iid)), uintptr(unsafe.Pointer(&out)))) {
-		return 0
+	hr := dictCOMCall(obj, 0, uintptr(unsafe.Pointer(iid)), uintptr(unsafe.Pointer(&out)))
+	if dictFailed(hr) {
+		return 0, hr
 	}
-	return out
+	return out, 0
 }
 
 func dictRoInitialize() uintptr {
@@ -156,29 +166,114 @@ func dictWithHString(s string, fn func(h uintptr)) {
 }
 
 func dictActivationFactory(class string, iid *dictGUID) uintptr {
+	factory, _ := dictActivationFactoryHR(class, iid)
+	return factory
+}
+
+func dictActivationFactoryHR(class string, iid *dictGUID) (uintptr, uintptr) {
 	var factory uintptr
+	var result uintptr = 0x8007000E // E_OUTOFMEMORY when CreateString fails
 	dictWithHString(class, func(h uintptr) {
 		if h == 0 {
 			return
 		}
 		hr, _, _ := procDictGetFactory.Call(h, uintptr(unsafe.Pointer(iid)), uintptr(unsafe.Pointer(&factory)))
+		result = hr
 		if dictFailed(hr) {
 			factory = 0
 		}
 	})
-	return factory
+	if dictFailed(result) {
+		return 0, result
+	}
+	return factory, result
 }
 
 func dictActivateInstance(class string) uintptr {
+	instance, _ := dictActivateInstanceHR(class)
+	return instance
+}
+
+func dictActivateInstanceHR(class string) (uintptr, uintptr) {
 	var instance uintptr
+	var result uintptr = 0x8007000E
 	dictWithHString(class, func(h uintptr) {
 		if h == 0 {
 			return
 		}
 		hr, _, _ := procDictActivate.Call(h, uintptr(unsafe.Pointer(&instance)))
+		result = hr
 		if dictFailed(hr) {
 			instance = 0
 		}
 	})
-	return instance
+	if dictFailed(result) {
+		return 0, result
+	}
+	return instance, result
+}
+
+// A handler is a COM object with IUnknown and one Invoke method, used for the
+// speech recognition events. Each object routes Invoke to its Go function and
+// stays reachable until COM releases its last reference.
+type dictCOMHandler struct {
+	vtbl *[4]uintptr
+	refs int32
+	fn   func(a, b uintptr)
+}
+
+var (
+	dictHandlerVtbl [4]uintptr
+	dictHandlersMu  sync.Mutex
+	dictHandlers    = map[uintptr]*dictCOMHandler{}
+)
+
+func init() {
+	dictHandlerVtbl = [4]uintptr{
+		syscall.NewCallback(func(this, riid, out uintptr) uintptr {
+			iid := *(*dictGUID)(dictNative(riid))
+			if iid == dictIIDIMarshal || iid == dictIIDIAgileObject || iid == dictIIDINoMarshal {
+				*(*uintptr)(dictNative(out)) = 0
+				return dictENoInterface
+			}
+			*(*uintptr)(dictNative(out)) = this
+			dictHandlerRef(this, 1)
+			return dictSOK
+		}),
+		syscall.NewCallback(func(this uintptr) uintptr { return uintptr(dictHandlerRef(this, 1)) }),
+		syscall.NewCallback(func(this uintptr) uintptr { return uintptr(dictHandlerRef(this, -1)) }),
+		syscall.NewCallback(func(this, a, b uintptr) uintptr {
+			dictHandlersMu.Lock()
+			h := dictHandlers[this]
+			dictHandlersMu.Unlock()
+			if h != nil {
+				h.fn(a, b)
+			}
+			return dictSOK
+		}),
+	}
+}
+
+func dictHandlerRef(this uintptr, delta int32) int32 {
+	dictHandlersMu.Lock()
+	defer dictHandlersMu.Unlock()
+	h := dictHandlers[this]
+	if h == nil {
+		return 0
+	}
+	h.refs += delta
+	if h.refs <= 0 {
+		delete(dictHandlers, this)
+		return 0
+	}
+	return h.refs
+}
+
+func dictNewHandler(fn func(a, b uintptr)) uintptr {
+	h := &dictCOMHandler{vtbl: &dictHandlerVtbl, refs: 1, fn: fn}
+	p := uintptr(unsafe.Pointer(h))
+	dictHandlersMu.Lock()
+	dictHandlers[p] = h
+	dictHandlersMu.Unlock()
+	return p
 }
