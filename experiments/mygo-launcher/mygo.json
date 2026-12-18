@@ -1,9 +1,0 @@
-{
-  "name": "NanoCast MyGo",
-  "identifier": "dev.nanocast.mygo-explore",
-  "version": "0.1.0",
-  "out": "build",
-  "macos": {
-    "infoPlist": { "LSUIElement": true }
-  }
-}

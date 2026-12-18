@@ -1,0 +1,64 @@
+package main
+
+import (
+	"os"
+	"testing"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/apptest"
+	"github.com/egoist/mygo/ui"
+)
+
+// TestMain runs every test inside the app on MyGo's fake desktop, so the
+// app's real wiring (windows, tray, shortcuts, load/update) is exercised with
+// no window on screen.
+func TestMain(m *testing.M) {
+	os.Exit(apptest.Run(m))
+}
+
+// TestAppWiringHeadless drives the app lifecycle against the fake desktop:
+// ready() creates the panel, registers the shortcut and tray, shows the
+// panel; blur hides it; toggling shows it again with a cleared query.
+func TestAppWiringHeadless(t *testing.T) {
+	apptest.Reset()
+	l := newLauncherWith(t.TempDir())
+	l.now = func() float64 { return 1700000000 }
+	l.iconOf = func(mygo.InstalledApp) *ui.Bitmap { return nil }
+
+	l.ready(false, false)
+	if l.panel == nil {
+		t.Fatal("ready did not create a panel")
+	}
+	if title := l.panel.Title(); title != "NanoCast" {
+		t.Errorf("panel title = %q", title)
+	}
+	if !l.panel.IsVisible() {
+		t.Error("panel is not visible after ready")
+	}
+	if l.shortcut != "Alt+Space" {
+		t.Errorf("shortcut = %q, want Alt+Space", l.shortcut)
+	}
+	if l.tray == nil {
+		t.Error("no tray was created")
+	}
+
+	// Losing focus hides the panel, as clicking elsewhere should.
+	l.panel.Blur()
+	if l.panel.IsVisible() {
+		t.Error("panel is still visible after blur")
+	}
+
+	// Toggling shows it again with a fresh query, then hides it.
+	l.query.Set("stale")
+	l.toggle()
+	if !l.panel.IsVisible() {
+		t.Error("panel did not show on toggle")
+	}
+	if q := l.query.Peek(); q != "" {
+		t.Errorf("query after show = %q, want cleared", q)
+	}
+	l.toggle()
+	if l.panel.IsVisible() {
+		t.Error("panel did not hide on second toggle")
+	}
+}

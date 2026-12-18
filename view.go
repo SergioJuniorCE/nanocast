@@ -1,0 +1,256 @@
+package main
+
+import (
+	"runtime"
+	"strings"
+
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+)
+
+var (
+	pageStyle = s.Of(s.Width(s.Fill), s.Height(s.Fill))
+
+	searchRowStyle  = s.Of(s.Direction(s.Horizontal), s.Padding(16, 18), s.Gap(12), s.Align(s.Center))
+	searchIconStyle = s.Of(s.Width(18), s.Height(18), s.NoShrink(true), s.TextColor(s.Palette.TextMuted))
+	inputStyle      = s.Of(
+		s.Grow(1), s.FontSize(17), s.Background(s.Transparent),
+		s.BorderColor(s.Transparent), s.Focused(s.BorderColor(s.Transparent)),
+	)
+	resultsStyle = s.Of(s.Grow(1), s.Height(0))
+	listStyle    = s.Of(s.Grow(1), s.Padding(6), s.Background(s.Transparent))
+	emptyStyle   = s.Of(s.Position(s.Absolute), s.Top(10), s.Left(16), s.Padding(8), s.TextColor(s.Palette.TextMuted))
+	footerStyle  = s.Of(s.Direction(s.Horizontal), s.Padding(8, 16), s.Gap(10), s.Align(s.Center))
+	hintStyle    = s.Of(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+	actionStyle  = s.Of(s.FontSize(12), s.FontWeight(s.Semibold))
+	keycapStyle  = s.Of(
+		s.Padding(1, 7), s.Radius(5), s.Background(s.Palette.Surface),
+		s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+	)
+	keycapTextStyle = s.Of(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+	vDividerStyle   = s.Of(s.Width(1), s.Height(14), s.Background(s.Palette.Border))
+
+	rowStyle = s.Of(
+		s.Direction(s.Horizontal), s.Padding(0, 10), s.Gap(10), s.Align(s.Center),
+		s.Radius(8), s.Width(s.Fill), s.Height(38),
+		s.Hover(s.Background(s.RGBA(255, 255, 255, 0.05))),
+	)
+	rowSelectedStyle = s.Of(
+		rowStyle, s.Background(s.RGBA(255, 255, 255, 0.10)),
+		s.Hover(s.Background(s.RGBA(255, 255, 255, 0.10))),
+	)
+	listRowStyle = s.Of(s.Width(s.Fill), s.Padding(0), s.Background(s.Transparent))
+	sectionStyle = s.Of(s.Padding(10, 12, 4, 12), s.FontSize(11), s.FontWeight(s.Medium), s.TextColor(s.Palette.TextMuted))
+
+	breadcrumbStyle = s.Of(s.Padding(2, 8), s.Radius(6), s.FontSize(12), s.Background(s.Palette.Surface), s.NoShrink(true))
+
+	rowIconStyle = s.Of(s.Width(iconSize), s.Height(iconSize), s.NoShrink(true))
+	rowSVGStyle  = s.Of(s.Width(18), s.Height(18), s.NoShrink(true), s.TextColor(s.Palette.TextMuted))
+	rowTitle     = s.Of(s.Grow(1), s.SingleLine(true), s.FontSize(14))
+	rowRight     = s.Of(s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.NoShrink(true))
+)
+
+func (l *launcher) view() {
+	c := ui.Current()
+	t := *ui.DarkTheme()
+	t.Background = s.Hex("#1f1f1f")
+	t.Surface = s.Hex("#2a2a2c")
+	t.SurfaceHover = s.Hex("#333336")
+	t.SurfacePressed = s.Hex("#3f3f42")
+	t.Border = s.RGBA(255, 255, 255, 0.08)
+	t.Text = s.Hex("#f5f5f5")
+	t.TextMuted = s.Hex("#8e8e93")
+	t.Accent = s.Hex("#6b8afd")
+	t.AccentHover = s.Hex("#7d98ff")
+	t.AccentPressed = s.Hex("#5a79ec")
+	t.AccentText = s.Hex("#ffffff")
+	t.Focus = s.Transparent // the palette has no focus ring around its search field
+	t.Radius = 8
+	t.FontSize = 14
+	c.SetTheme(&t)
+
+	l.results = ui.NewMemoFunc(l.filterResults, resultsEqual)
+	// Keep the chosen row when it is still in the results (a silent app
+	// refresh, a new ranking); when it disappeared (a query change), fall
+	// back to the first result.
+	ui.WatchFunc(l.results.Get, func(rs, _ []result) {
+		if cur := l.chosen.Peek(); cur != "" && selectableIndex(rs, cur) >= 0 {
+			return
+		}
+		l.chosen.Set(firstSelectable(rs))
+	}, resultsEqual)
+
+	vibrant := c.Vibrancy()
+	c.Root().Style(s.Dynamic(func() s.Attr {
+		if vibrant.Get() {
+			return s.Background(s.Transparent) // the material shows through
+		}
+		return s.Attr{}
+	}))
+
+	// An Escape left to the panel clears the query, or hides the panel.
+	ui.Shortcut(0, ui.KeyEscape, func() {
+		switch {
+		case l.query.Peek() != "":
+			l.resetQuery()
+		case l.pop():
+		default:
+			l.hide()
+		}
+	})
+	ui.Shortcut(0, ui.KeyDown, func() { l.move(1) })
+	ui.Shortcut(0, ui.KeyUp, func() { l.move(-1) })
+	ui.Shortcut(0, ui.KeyEnter, l.open)
+	ui.Shortcut(ui.Cmd, ui.KeyQ, l.quit)
+
+	ui.Column().Style(pageStyle).Children(func() {
+		ui.Row().Style(searchRowStyle).Children(func() {
+			ui.Icon(searchIcon).Style(searchIconStyle)
+			ui.Show(func() bool { return l.topScreen() != nil }, func() {
+				ui.Text(func() string { return l.topScreen().title }).Style(breadcrumbStyle)
+			})
+			l.input = ui.TextInput(l.query).
+				Placeholder(func() string {
+					if sc := l.topScreen(); sc != nil && sc.placeholder != "" {
+						return sc.placeholder
+					}
+					return "Search for apps and commands..."
+				}).
+				OnSubmit(l.open).
+				OnChange(func() {
+					// A new query starts at its best result and at the top.
+					l.dropWantedIcons()
+					l.chosen.Set(firstSelectable(l.results.Peek()))
+					if l.list != nil {
+						l.list.ScrollTo(0, s.Start)
+					}
+				}).
+				Label("Search apps").
+				Style(inputStyle)
+			if l.shortcut != "" {
+				ui.Text(keys(l.shortcut)).Style(hintStyle)
+			}
+		})
+		ui.Divider()
+		ui.Box().Style(resultsStyle).Children(func() {
+			l.list = ui.List(l.results, func(r result) string { return r.key }, l.row).
+				Select(l.chosen).
+				SelectionColor(s.Transparent).
+				EstimatedRowHeight(38).
+				RowLabel(func(r result) string { return r.title }).
+				RowStyle(listRowStyle).
+				OnActivate(func(result) { l.open() }).
+				Style(listStyle)
+			ui.Show(func() bool { return len(l.results.Get()) == 0 }, func() {
+				ui.Text(func() string {
+					if l.loading.Get() {
+						return "Finding apps…"
+					}
+					return "No results"
+				}).Style(emptyStyle)
+			})
+		})
+		ui.Divider()
+		ui.Row().Style(footerStyle).Children(func() {
+			ui.Text(l.footerHint()).Style(hintStyle, s.Grow(1))
+			ui.Text(func() string { return l.actionLabel() }).Style(actionStyle)
+			ui.Box().Style(keycapStyle).Children(func() {
+				ui.Text("↵").Style(keycapTextStyle)
+			})
+			ui.Box().Style(vDividerStyle)
+			ui.Text("esc Close").Style(hintStyle)
+		})
+	})
+}
+
+func (l *launcher) row(res result, lr ui.ListRow) {
+	ui.Column().Style(listRowStyle).Children(func() {
+		if res.section != "" {
+			ui.Text(res.section).Style(sectionStyle)
+		}
+		ui.Row().Style(s.Dynamic(func() s.Attr {
+			if lr.Selected() {
+				return rowSelectedStyle
+			}
+			return rowStyle
+		})).Children(func() {
+			switch res.kind {
+			case kindApp:
+				// The icon is drawn in the background; the avatar shows first
+				// and the image swaps in when the tick changes.
+				ui.Dynamic(func() {
+					_ = l.iconTick.Get()
+					if bitmap := l.iconOf(res.app); bitmap != nil {
+						ui.Image(bitmap).Style(rowIconStyle)
+					} else {
+						ui.Avatar(res.title, nil).Style(rowIconStyle)
+					}
+				})
+			case kindCalc:
+				ui.Icon(calcIcon).Style(rowSVGStyle, s.TextColor(s.Palette.Accent))
+			case kindItem:
+				if res.icon != nil {
+					ui.Icon(res.icon).Style(rowSVGStyle)
+				} else {
+					ui.Avatar(res.title, nil).Style(rowIconStyle)
+				}
+			case kindCommand:
+				if cmd := l.commandByID(res.key); cmd != nil && cmd.icon != nil {
+					ui.Icon(cmd.icon).Style(rowSVGStyle)
+				} else {
+					ui.Avatar(res.title, nil).Style(rowIconStyle)
+				}
+			}
+			ui.Text(res.title).Style(rowTitle)
+			ui.Text(res.right).Style(rowRight)
+		})
+	})
+}
+
+// actionLabel is the footer verb for the chosen row.
+func (l *launcher) actionLabel() string {
+	if l.results == nil {
+		return "Open"
+	}
+	res, _ := l.selected()
+	switch res.kind {
+	case kindApp:
+		return "Open Application"
+	case kindCommand:
+		return "Run Command"
+	case kindCalc:
+		return "Copy Result"
+	case kindItem:
+		if res.action != "" {
+			return res.action
+		}
+	}
+	return "Open"
+}
+
+func (l *launcher) footerHint() string {
+	if l.shortcut != "" {
+		return keys(l.shortcut) + " to show or hide"
+	}
+	return "NanoCast · MyGo"
+}
+
+// keys spells a shortcut as the platform does: ⌥Space on macOS.
+func keys(shortcut string) string {
+	if runtime.GOOS != "darwin" {
+		return shortcut
+	}
+	return strings.NewReplacer("CmdOrCtrl+", "⌘", "Cmd+", "⌘", "Ctrl+", "⌃", "Alt+", "⌥", "Shift+", "⇧").Replace(shortcut)
+}
+
+// resetQuery empties the search field and scrolls to the first row.
+func (l *launcher) resetQuery() {
+	l.query.Set("")
+	l.dropWantedIcons()
+	if l.results != nil {
+		l.chosen.Set(firstSelectable(l.results.Peek()))
+	}
+	if l.list != nil {
+		l.list.ScrollTo(0, s.Start)
+	}
+}
