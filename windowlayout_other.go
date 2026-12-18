@@ -2,10 +2,8 @@
 
 package main
 
-func (l *launcher) capturePreviousWindow()      {}
-func windowFocusPrevious()                      {}
-func windowTargetHandle() uintptr               { return 0 }
-func windowCloseHandle(hwnd uintptr)            {}
-func windowMinimizeHandle(hwnd uintptr)         {}
-func wlPerformImpl(c wlCommand, target *wlRect) {}
-func windowPerformPreset(preset wsPreset)       {}
+func windowFocusPrevious(l *launcher)                        {}
+func windowCloseHandle(l *launcher, hwnd uintptr)            {}
+func windowMinimizeHandle(l *launcher, hwnd uintptr)         {}
+func wlPerformImpl(l *launcher, c wlCommand, target *wlRect) {}
+func windowPerformPreset(l *launcher, preset wsPreset)       {}

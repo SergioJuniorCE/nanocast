@@ -1247,6 +1247,5 @@ func (st *snippetScreenState) activate(index int) {
 	if expanded.CursorOffsetFromEnd != nil {
 		arrows = min(*expanded.CursorOffsetFromEnd, 200)
 	}
-	snippetCopyForPaste(st.l, expanded.Text, true)
-	snippetPastePrevious(st.l, arrows, 0)
+	pasteTextIntoPrevious(st.l, expanded.Text, true, arrows, 0)
 }

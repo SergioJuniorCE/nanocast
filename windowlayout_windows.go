@@ -2,55 +2,35 @@
 
 package main
 
-import "sync/atomic"
+var wlWinMemory = newWlMemory[uintptr](64)
 
-var (
-	wlPreviousWindow atomic.Uintptr
-	wlWinMemory      = newWlMemory[uintptr](64)
-)
-
-// capturePreviousWindow remembers the window that was in front before the
-// palette opened; window commands act on it after the panel hides.
-func (l *launcher) capturePreviousWindow() {
-	fg := winForegroundWindow()
-	if fg == 0 {
-		return
-	}
-	if l.panel != nil {
-		if own := l.panel.NativeHandle(); own != 0 && own == fg {
-			return
-		}
-	}
-	wlPreviousWindow.Store(fg)
-}
-
-func wlTargetWindow() uintptr {
-	if h := wlPreviousWindow.Load(); h != 0 && wmIsWindow(h) {
+// wlTargetWindow prefers the window remembered before the palette opened,
+// falling back to the current foreground if it is gone.
+func wlTargetWindow(l *launcher) uintptr {
+	if h := l.previousWindow(); h != 0 && wmIsWindow(h) {
 		return h
 	}
 	return winForegroundWindow()
 }
 
-func windowFocusPrevious() {
-	if h := wlTargetWindow(); h != 0 {
+func windowFocusPrevious(l *launcher) {
+	if h := wlTargetWindow(l); h != 0 {
 		wmSetForegroundWindow(h)
 	}
 }
 
-func windowTargetHandle() uintptr { return wlTargetWindow() }
-
-func windowCloseHandle(hwnd uintptr) {
+func windowCloseHandle(l *launcher, hwnd uintptr) {
 	if hwnd == 0 {
-		hwnd = wlTargetWindow()
+		hwnd = wlTargetWindow(l)
 	}
 	if wmIsWindow(hwnd) {
 		winPostClose(hwnd)
 	}
 }
 
-func windowMinimizeHandle(hwnd uintptr) {
+func windowMinimizeHandle(l *launcher, hwnd uintptr) {
 	if hwnd == 0 {
-		hwnd = wlTargetWindow()
+		hwnd = wlTargetWindow(l)
 	}
 	if wmIsWindow(hwnd) {
 		winShowWindow(hwnd, wlSWMinimize)
@@ -66,8 +46,8 @@ func wlDisplays() []wlScreen {
 	return out
 }
 
-func wlPerformImpl(command wlCommand, explicitTarget *wlRect) {
-	hwnd := wlTargetWindow()
+func wlPerformImpl(l *launcher, command wlCommand, explicitTarget *wlRect) {
+	hwnd := wlTargetWindow(l)
 	if hwnd == 0 {
 		return
 	}
@@ -138,8 +118,8 @@ func wlPerformImpl(command wlCommand, explicitTarget *wlRect) {
 	wlWinMemory.commit(hwnd, restore, winVisibleBounds(hwnd), tile)
 }
 
-func windowPerformPreset(preset wsPreset) {
-	hwnd := wlTargetWindow()
+func windowPerformPreset(l *launcher, preset wsPreset) {
+	hwnd := wlTargetWindow(l)
 	if hwnd == 0 {
 		return
 	}
@@ -148,5 +128,5 @@ func windowPerformPreset(preset wsPreset) {
 		return
 	}
 	target := wsResolve(preset, work)
-	wlPerformImpl(wlCenter, &target)
+	wlPerformImpl(l, wlCenter, &target)
 }

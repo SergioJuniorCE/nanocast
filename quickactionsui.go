@@ -16,15 +16,7 @@ func init() {
 	registerFeature(feature{
 		name:     "quick-actions",
 		commands: quickActionCommands,
-		start:    quickActionStart,
 	})
-}
-
-func quickActionStart(l *launcher) {
-	text := ncReadText(filepath.Join(l.configDir, "settings.ini"))
-	if quickActionEnabled(ncIniValue(text, "QuickActions", "enabled")) {
-		qaStartForegroundTracker()
-	}
 }
 
 func quickActionCommands(l *launcher) []command {
@@ -214,7 +206,7 @@ func runQuickAction(l *launcher, id quickActionID) {
 	if action.Kind == qaKindAI && !aiEnabled() {
 		return
 	}
-	prev := qaPreviousAppWindow()
+	prev := l.previousWindow()
 	if prev == 0 {
 		quickActionInfo("Select text in another app first.")
 		return
@@ -369,7 +361,8 @@ func quickPanelReplace(l *launcher) {
 		l.copyText(result)
 		return
 	}
-	if qaReplaceInPrevious(prev, result) {
+	text := result
+	if pasteInto(pasteRequest{l: l, target: prev, text: &text}) {
 		return
 	}
 	l.copyText(result)

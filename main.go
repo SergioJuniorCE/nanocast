@@ -145,6 +145,10 @@ type launcher struct {
 	trimOnHide  bool
 	hideTimer   *time.Timer
 
+	// previousHWND is the window in front before the palette last opened;
+	// features act on it after hiding the panel.
+	previousHWND atomic.Uintptr
+
 	configDir string
 	appsPath  string
 	rankPath  string
@@ -957,11 +961,8 @@ func (l *launcher) releaseIdleCaches() {
 // show shows the panel on the display with the pointer, a third of the way
 // down, with an empty query.
 func (l *launcher) show() {
-	snippetRememberPreviousApp()
-	l.captureMenuTarget()
-	l.ensurePanel()
-	rememberPreviousForeground(l.panel.NativeHandle())
 	l.capturePreviousWindow()
+	l.ensurePanel()
 	if l.hideTimer != nil {
 		l.hideTimer.Stop()
 	}
