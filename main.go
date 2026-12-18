@@ -132,6 +132,7 @@ type launcher struct {
 	configDir string
 	appsPath  string
 	rankPath  string
+	settings  *launcherSettings
 	table     Table
 	now       func() float64
 
@@ -184,6 +185,7 @@ func newLauncherWith(configDir string) *launcher {
 		quit:       mygo.App.Quit,
 	}
 	l.rankPath = filepath.Join(configDir, "ranking.tsv")
+	l.initSettings(configDir)
 	l.table = LoadRanking(l.rankPath, l.now())
 	l.commands = l.buildCommands()
 	l.hide = func() { l.hidePanel() }
@@ -429,7 +431,12 @@ func (l *launcher) filterResults() []result {
 
 	if q == "" {
 		if len(l.table) == 0 {
-			return l.baseResults
+			if !l.hasFavorites() {
+				return l.baseResults
+			}
+			out := make([]result, len(l.baseResults))
+			copy(out, l.baseResults)
+			return l.prependFavorites(out)
 		}
 		out := make([]result, 0, len(entries)+len(l.commands))
 		now := l.now()
@@ -496,7 +503,7 @@ func (l *launcher) filterResults() []result {
 		if len(out) > cmdStart {
 			out[cmdStart].section = "Commands"
 		}
-		return out
+		return l.prependFavorites(out)
 	}
 
 	var calcRes result
@@ -520,21 +527,55 @@ func (l *launcher) filterResults() []result {
 	qLength := query.Len()
 	qMask := query.mask
 
+	l.ensureAliasMap(apps)
+	var aliasMap map[string]SearchText
+	if l.settings != nil {
+		aliasMap = l.settings.aliasMap
+	}
+	aliasActive := len(aliasMap) > 0
+
 	appMatches := l.matchBuf[:0]
 	for i, m := range l.appMasks {
-		if qMask&^m != 0 {
-			continue
-		}
 		e := &entries[i]
-		o, hit := Match(query, e.text)
-		if !hit || !Accepts(o, qLength) {
+		var alias SearchText
+		hasAlias := false
+		if aliasActive {
+			alias, hasAlias = aliasMap[e.key]
+		}
+		if !hasAlias && qMask&^m != 0 {
 			continue
 		}
-		prefix := strings.HasPrefix(e.text.Folded(), qText)
-		appMatches = append(appMatches, rankedResult{
-			res:  e.res,
-			cand: l.candidateFor(e.key, e.app.Name, o.Value(), o.Exact, prefix, qText, now),
-		})
+		var o Outcome
+		oOK := false
+		if qMask&^m == 0 {
+			o, oOK = Match(query, e.text)
+		}
+		titleHit := oOK && Accepts(o, qLength)
+		hit, alt, altOK, altHit, altPrefix := AliasNone, Outcome{}, false, false, false
+		if hasAlias {
+			hit = AliasHitOf(alias.Folded(), qText)
+			if hit == AliasNone {
+				alt, altOK = Match(query, alias)
+				altHit = altOK && Accepts(alt, qLength)
+				altPrefix = strings.HasPrefix(alias.Folded(), qText)
+			}
+		}
+		if hit == AliasNone && !titleHit && !altHit {
+			continue
+		}
+		best := int64(-1 << 62)
+		if oOK {
+			best = o.Value()
+		}
+		if altOK {
+			best = max(best, alt.Value())
+		}
+		exact := (oOK && o.Exact) || (altOK && alt.Exact)
+		prefix := strings.HasPrefix(e.text.Folded(), qText) || (altOK && altPrefix)
+		cand := l.candidateFor(e.key, e.app.Name, best, exact, prefix, qText, now)
+		cand.Alias = hit
+		cand.HasAlias = hasAlias
+		appMatches = append(appMatches, rankedResult{res: e.res, cand: cand})
 	}
 	if len(appMatches) > 1 {
 		slices.SortStableFunc(appMatches, func(a, b rankedResult) int {
@@ -560,13 +601,28 @@ func (l *launcher) filterResults() []result {
 				prefix = prefix || strings.HasPrefix(cmd.kwText.Folded(), qText)
 			}
 		}
-		if !matched {
+		hit, hasAlias := AliasNone, false
+		if aliasActive {
+			if alias, ok := aliasMap[cmd.id]; ok {
+				hasAlias = true
+				hit = AliasHitOf(alias.Folded(), qText)
+				if hit == AliasNone {
+					if alt, ok := Match(query, alias); ok && Accepts(alt, qLength) {
+						matched = true
+						best = max(best, alt.Value())
+						exact = exact || alt.Exact
+						prefix = prefix || strings.HasPrefix(alias.Folded(), qText)
+					}
+				}
+			}
+		}
+		if !matched && hit == AliasNone {
 			continue
 		}
-		cmdMatches = append(cmdMatches, rankedResult{
-			res:  cmd.res,
-			cand: l.candidateFor(cmd.id, cmd.title, best, exact, prefix, qText, now),
-		})
+		cand := l.candidateFor(cmd.id, cmd.title, best, exact, prefix, qText, now)
+		cand.Alias = hit
+		cand.HasAlias = hasAlias
+		cmdMatches = append(cmdMatches, rankedResult{res: cmd.res, cand: cand})
 	}
 	if len(cmdMatches) > 1 {
 		slices.SortStableFunc(cmdMatches, func(a, b rankedResult) int {
@@ -870,14 +926,7 @@ func (l *launcher) ready(hidden, measure bool) {
 	if !measure {
 		// Register before the view is made, so the footer shows the shortcut
 		// the app actually got.
-		for _, s := range shortcuts {
-			if err := mygo.GlobalShortcut.Register(s, l.toggle); err == nil {
-				l.shortcut = s
-				break
-			} else {
-				log.Printf("shortcut %s: %v", s, err)
-			}
-		}
+		l.registerLauncherHotkey()
 	}
 	if measure {
 		// Keep the window hidden; preload apps so idle memory includes the index.
@@ -905,7 +954,9 @@ func (l *launcher) setUpTray() {
 	menu := mygo.NewMenu([]*mygo.MenuItem{
 		{Label: "Open NanoCast", Accelerator: l.shortcut, Click: func(*mygo.MenuItem, *mygo.Window) { l.show() }},
 		mygo.Separator(),
-		{Label: "Open at Login", Type: mygo.MenuItemCheckbox, ID: "login", Checked: mygo.App.OpenAtLogin(),
+		{Label: "Reload settings", Click: func(*mygo.MenuItem, *mygo.Window) { l.reloadSettings() }},
+		{Label: "Open settings.ini", Click: func(*mygo.MenuItem, *mygo.Window) { l.openSettingsFile() }},
+		{Label: "Start at login", Type: mygo.MenuItemCheckbox, ID: "login", Checked: mygo.App.OpenAtLogin(),
 			Click: func(it *mygo.MenuItem, _ *mygo.Window) {
 				if err := mygo.App.SetOpenAtLogin(it.Checked); err != nil {
 					log.Print(err)
@@ -915,6 +966,7 @@ func (l *launcher) setUpTray() {
 		{Role: mygo.RoleQuit},
 	})
 	l.tray.SetMenu(menu)
+	l.updateTrayTooltip()
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) { l.tray.Destroy() })
 }
 
