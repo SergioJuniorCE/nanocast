@@ -300,3 +300,22 @@ func TestSettingsStoreAPI(t *testing.T) {
 		t.Errorf("UTF-16 read = %q", got)
 	}
 }
+
+func TestAppearanceBlurSetting(t *testing.T) {
+	dir := t.TempDir()
+	paletteWriteSettings(t, dir, "[Appearance]\r\nblur=0\r\n")
+	if l := newLauncherWith(dir); l.useGlass {
+		t.Error("blur=0 left glass on")
+	}
+	paletteWriteSettings(t, dir, "[Appearance]\r\nblur=1\r\n")
+	if l := newLauncherWith(dir); !l.useGlass {
+		t.Error("blur=1 left glass off")
+	}
+	paletteWriteSettings(t, dir, "[Appearance]\r\n")
+	if l := newLauncherWith(dir); !l.useGlass {
+		t.Error("blank blur should keep glass on")
+	}
+	if l := newLauncherWith(t.TempDir()); !l.useGlass {
+		t.Error("missing blur line should default to on")
+	}
+}

@@ -220,9 +220,23 @@ func paletteWriteLines(path string, lines []string, crlf bool) error {
 	return os.Rename(tmp, path)
 }
 
-// reloadUserLists reads [Favorites] and [Hotkeys] from settings.ini.
+// reloadUserLists reads [Favorites] and [Hotkeys] from settings.ini. Invalid
+// [Hotkeys] lines are not bound, so they show no row keycap.
 func (l *launcher) reloadUserLists() {
 	text := settingsSnapshot() // no disk read on every show
 	l.favorites = paletteParseFavorites(text)
-	l.hotkeyTargets, l.hotkeyKeys = paletteParseHotkeys(text)
+	var section strings.Builder
+	for _, entry := range settingSection("Hotkeys") {
+		section.WriteString(entry[0])
+		section.WriteByte('=')
+		section.WriteString(entry[1])
+		section.WriteByte('\n')
+	}
+	parsed := parseBindingsSection(section.String())
+	l.hotkeyTargets = l.hotkeyTargets[:0]
+	l.hotkeyKeys = l.hotkeyKeys[:0]
+	for _, b := range parsed.Bindings {
+		l.hotkeyTargets = append(l.hotkeyTargets, b.Target)
+		l.hotkeyKeys = append(l.hotkeyKeys, b.HotkeyText)
+	}
 }

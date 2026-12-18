@@ -223,6 +223,14 @@ func writeSettingsFileAtomic(path, text string) error {
 	return nil
 }
 
+// settingsFilePathSnapshot returns the settings.ini path currently configured.
+func settingsFilePathSnapshot() string {
+	settingsMu.RLock()
+	path := settingsFilePath
+	settingsMu.RUnlock()
+	return path
+}
+
 func settingsSnapshot() string {
 	settingsMu.RLock()
 	text := settingsCacheText

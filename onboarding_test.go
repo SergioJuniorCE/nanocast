@@ -168,3 +168,66 @@ func TestFreshProfileSurvivesSettingsTemplate(t *testing.T) {
 		t.Fatal("existing profile was flagged for onboarding")
 	}
 }
+
+func TestOnboardingLauncherDepsSaveHotkey(t *testing.T) {
+	l := testLauncher(t)
+	fake := &fakeHotkeys{taken: map[string]bool{}}
+	fake.install(l)
+	l.registerLauncherHotkey()
+	deps := newOnboardingLauncherDeps(l)
+	if deps.ReadHotkey() != "Alt+Space" {
+		t.Fatalf("initial ReadHotkey = %q", deps.ReadHotkey())
+	}
+
+	// A new shortcut is written in the C++ settings.ini spelling and registered at once.
+	if msg := deps.SaveHotkey("Ctrl+Alt+K"); msg != "" {
+		t.Fatalf("SaveHotkey(Ctrl+Alt+K) = %q", msg)
+	}
+	if got := settingString("General", "hotkey", ""); got != "Ctrl+Alt+K" {
+		t.Errorf("saved hotkey = %q", got)
+	}
+	if l.shortcut != "Ctrl+Alt+K" || fake.registered["Ctrl+Alt+K"] == nil {
+		t.Errorf("registered = %q %v", l.shortcut, fake.registered)
+	}
+	if fake.registered["Alt+Space"] != nil {
+		t.Error("old launcher hotkey stayed registered")
+	}
+	if got := deps.ReadHotkey(); got != "Ctrl+Alt+K" {
+		t.Errorf("ReadHotkey after save = %q", got)
+	}
+
+	// Recorder accelerators use Super/Escape; settings.ini keeps Win/Esc.
+	if msg := deps.SaveHotkey("Super+Shift+K"); msg != "" {
+		t.Fatalf("SaveHotkey(Super+Shift+K) = %q", msg)
+	}
+	if got := settingString("General", "hotkey", ""); got != "Shift+Win+K" {
+		t.Errorf("Super spelling saved as %q, want Shift+Win+K", got)
+	}
+	if l.shortcut != "Shift+Win+K" {
+		t.Errorf("shortcut after Super save = %q", l.shortcut)
+	}
+
+	// Clipboard History sharing the key is refused.
+	if err := setSetting("General", "clipboardHotkey", "Alt+Shift+V"); err != nil {
+		t.Fatal(err)
+	}
+	if msg := deps.SaveHotkey("Alt+Shift+V"); msg != "Already used by Clipboard History." {
+		t.Errorf("clipboard conflict = %q", msg)
+	}
+
+	// A hotkey another app holds is refused without changing settings.
+	fake.taken["Ctrl+Alt+T"] = true
+	if msg := deps.SaveHotkey("Ctrl+Alt+T"); msg != "That hotkey is taken by another app." {
+		t.Errorf("taken = %q", msg)
+	}
+	if got := settingString("General", "hotkey", ""); got != "Shift+Win+K" {
+		t.Errorf("failed save changed hotkey to %q", got)
+	}
+
+	if msg := deps.SaveHotkey("Hyper+Space"); msg != "Not a hotkey NanoCast can read." {
+		t.Errorf("invalid = %q", msg)
+	}
+	if msg := deps.SaveHotkey(""); msg != "Not a hotkey NanoCast can read." {
+		t.Errorf("empty = %q", msg)
+	}
+}

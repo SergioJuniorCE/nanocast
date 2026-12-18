@@ -210,14 +210,15 @@ func currencyFeatureResults(l *launcher, q string) []result {
 		res = calcResult{display: "No exchange rate for " + missing + ".", copy: ""}
 	}
 	return []result{{
-		key:      "calc",
-		section:  "Calculator",
-		kind:     kindCalc,
-		title:    q + " = " + res.display,
-		right:    "Copy Result",
-		calcVal:  res.copy,
-		calcUnit: currencyNameFor(query.to),
-		calcNote: note,
+		key:         "calc",
+		section:     "Calculator",
+		kind:        kindCalc,
+		title:       q + " = " + res.display,
+		right:       "Copy Result",
+		calcVal:     res.copy,
+		calcUnit:    currencyNameFor(query.to),
+		calcNote:    note,
+		calcDisplay: res.display,
 	}}
 }
 
