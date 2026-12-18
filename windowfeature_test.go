@@ -77,3 +77,53 @@ func TestWindowSettingsUseSettingsCache(t *testing.T) {
 		t.Errorf("reloaded window sizes = %+v", st.windowSizes)
 	}
 }
+
+func TestSavedLayoutsAndRoomsAreCommands(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "layouts.ini"), []byte(
+		"; layouts\r\n[Office]\r\n1.app=C:\\Apps\\Code.exe\r\n1.display=\\\\.\\DISPLAY1\r\n1.work=0,0,1920,1040\r\n1.rect=0,0,0.5,1\r\n1.state=normal\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "rooms.ini"), []byte(
+		"; rooms\r\n[Design]\r\nlayout=auto\r\n1.app=figma.exe\r\n1.appName=Figma\r\n1.frame=0,0,1,1\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	l := newLauncherWith(dir)
+	l.apps.Set(installed())
+	for _, id := range []string{"layout:Office", "room:Design"} {
+		if l.commandByID(id) == nil {
+			t.Errorf("missing dynamic command %s", id)
+		}
+		found := false
+		for _, cmdID := range l.bindingCommandIDs() {
+			if cmdID == id {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("binding command IDs missing %s", id)
+		}
+	}
+	l.query.Set("office")
+	rs := l.filterResults()
+	foundLayout := false
+	for _, r := range rs {
+		if r.key == "layout:Office" {
+			foundLayout = true
+		}
+	}
+	if !foundLayout {
+		t.Errorf("search did not find layout command: %v", titleList(rs))
+	}
+	// Aliases can name the dynamic command IDs too.
+	if err := setSetting("Aliases", "desk", "layout:Office"); err != nil {
+		t.Fatal(err)
+	}
+	l.applySettings()
+	l.query.Set("desk")
+	rs = l.filterResults()
+	if len(rs) == 0 || rs[0].key != "layout:Office" {
+		t.Errorf("alias query = %+v", titleList(rs))
+	}
+}

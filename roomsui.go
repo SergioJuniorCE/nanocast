@@ -48,7 +48,9 @@ func init() {
 }
 
 func roomCommands(l *launcher) []command {
-	return []command{
+	st := windowStateFor(l)
+	st.rooms = roomLoadRooms(st.roomsPath)
+	out := []command{
 		{
 			id: "nanocast:switch-room", title: "Switch Room", keepOpen: true,
 			run: func() error { openRoomsScreen(l); return nil },
@@ -66,6 +68,25 @@ func roomCommands(l *launcher) []command {
 			run: func() error { tidyCurrentRoom(l); return nil },
 		},
 	}
+	// Saved rooms are addressable by their C++ command ID (room:<name>) for
+	// root search, hotkeys, deeplinks, aliases and favorites.
+	for _, roomVal := range st.rooms {
+		name := roomVal.Name
+		out = append(out, command{
+			id: roomID(name), title: name, keywords: "room windows",
+			run: func() error {
+				state := windowStateFor(l)
+				rooms := roomLoadRooms(state.roomsPath)
+				state.rooms = rooms
+				if i := roomFindByName(rooms, name); i >= 0 {
+					l.hide()
+					enterRoomAt(l, state, i)
+				}
+				return nil
+			},
+		})
+	}
+	return out
 }
 
 func roomsStart(l *launcher) {
@@ -596,6 +617,7 @@ func saveRoomPicker(l *launcher, st *windowState) {
 		return
 	}
 	st.picker = roomPickerState{}
+	l.rebuildCommands()
 	l.hide()
 	index := roomFindByName(st.rooms, savedName)
 	if index >= 0 {

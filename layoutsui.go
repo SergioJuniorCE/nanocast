@@ -14,7 +14,9 @@ func init() {
 }
 
 func layoutCommands(l *launcher) []command {
-	return []command{
+	st := windowStateFor(l)
+	st.layouts = layLoad(st.layoutsPath)
+	out := []command{
 		{
 			id: "nanocast:save-window-layout", title: "Save Window Layout", keepOpen: true,
 			run: func() error { saveWindowLayout(l); return nil },
@@ -24,6 +26,23 @@ func layoutCommands(l *launcher) []command {
 			run: func() error { openLayoutsScreen(l); return nil },
 		},
 	}
+	// Saved layouts are addressable by their C++ command ID (layout:<name>)
+	// for hotkeys, deeplinks, aliases and favorites.
+	for _, layout := range st.layouts {
+		name := layout.Name
+		out = append(out, command{
+			id: layID(name), title: name, keywords: "layout restore windows",
+			run: func() error {
+				state := windowStateFor(l)
+				layouts := layLoad(state.layoutsPath)
+				if i := layFindByName(layouts, name); i >= 0 {
+					layoutsRunRestore(layouts[i])
+				}
+				return nil
+			},
+		})
+	}
+	return out
 }
 
 func layoutsStart(l *launcher) {
@@ -94,6 +113,7 @@ func saveLayoutNamed(l *launcher, rawName string) bool {
 	}
 	st.layouts = updated
 	st.layoutDraft = layLayout{}
+	l.rebuildCommands()
 	return true
 }
 
