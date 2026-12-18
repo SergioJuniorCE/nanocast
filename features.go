@@ -48,6 +48,12 @@ type screen struct {
 	// keys handles extra shortcuts while this screen is on top (Ctrl+Enter,
 	// Ctrl+1–0…). It returns true when it took the key.
 	keys func(mods ui.Modifiers, key ui.Key) bool
+	// body, when set, replaces the default results list: extension views
+	// (List, Detail, Form, Grid) build their own content and keys.
+	body func()
+	// textKey, when set, sees keys pressed in the search field before it
+	// takes them (Grid's left/right arrows, ActionPanel's menu keys).
+	textKey func(ui.TextKey) bool
 	// onClose runs when the screen is popped or the panel hides.
 	onClose func()
 }

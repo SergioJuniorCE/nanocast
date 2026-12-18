@@ -4,6 +4,7 @@ import (
 	"os"
 	"testing"
 
+	"github.com/SergioJuniorCE/nanocast/internal/exthelper"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/apptest"
 	"github.com/egoist/mygo/ui"
@@ -13,6 +14,9 @@ import (
 // app's real wiring (windows, tray, shortcuts, load/update) is exercised with
 // no window on screen.
 func TestMain(m *testing.M) {
+	if os.Getenv("NANOCAST_EXT_HELPER") == "1" {
+		os.Exit(exthelper.Run(os.Args[1:]))
+	}
 	os.Exit(apptest.Run(m))
 }
 

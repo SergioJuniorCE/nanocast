@@ -143,6 +143,12 @@ func (l *launcher) view() {
 						l.list.ScrollTo(0, s.Start)
 					}
 				}).
+				OnTextKey(func(k ui.TextKey) bool {
+					if sc := l.topScreen(); sc != nil && sc.textKey != nil {
+						return sc.textKey(k)
+					}
+					return false
+				}).
 				Label("Search apps").
 				Style(inputStyle).
 				OnKey(func(k ui.KeyEvent) bool { return l.screenKey(k.Mods, k.Key) })
@@ -158,21 +164,33 @@ func (l *launcher) view() {
 		})
 		ui.Divider()
 		ui.Box().Style(resultsStyle).Children(func() {
-			l.list = ui.List(l.results, func(r result) string { return r.key }, l.row).
-				Select(l.chosen).
-				SelectionColor(s.Transparent).
-				EstimatedRowHeight(38).
-				RowLabel(func(r result) string { return r.title }).
-				RowStyle(listRowStyle).
-				OnActivate(func(result) { l.open() }).
-				Style(listStyle)
-			ui.Show(func() bool { return len(l.results.Get()) == 0 }, func() {
-				ui.Text(func() string {
-					if l.loading.Get() {
-						return "Finding apps…"
+			ui.Show(func() bool {
+				sc := l.topScreen()
+				return sc != nil && sc.body != nil
+			}, func() {
+				ui.Dynamic(func() {
+					l.list = nil
+					if sc := l.topScreen(); sc != nil && sc.body != nil {
+						sc.body()
 					}
-					return "No results"
-				}).Style(emptyStyle)
+				})
+			}, func() {
+				l.list = ui.List(l.results, func(r result) string { return r.key }, l.row).
+					Select(l.chosen).
+					SelectionColor(s.Transparent).
+					EstimatedRowHeight(38).
+					RowLabel(func(r result) string { return r.title }).
+					RowStyle(listRowStyle).
+					OnActivate(func(result) { l.open() }).
+					Style(listStyle)
+				ui.Show(func() bool { return len(l.results.Get()) == 0 }, func() {
+					ui.Text(func() string {
+						if l.loading.Get() {
+							return "Finding apps…"
+						}
+						return "No results"
+					}).Style(emptyStyle)
+				})
 			})
 		})
 		ui.Divider()
