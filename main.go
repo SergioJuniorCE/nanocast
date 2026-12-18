@@ -60,13 +60,15 @@ type result struct {
 	run      func() error // what Enter does
 	keepOpen bool         // run without hiding the panel (push a screen…)
 	record   bool         // count the open in frecency ranking
+	actions  []action     // extra Ctrl+K actions; kinds get defaults too
 }
 
 func resultsEqual(a, b []result) bool {
 	return slices.EqualFunc(a, b, func(x, y result) bool {
 		return x.key == y.key && x.section == y.section && x.kind == y.kind &&
 			x.title == y.title && x.right == y.right && x.calcVal == y.calcVal &&
-			x.calcExpr == y.calcExpr && x.app == y.app && x.icon == y.icon && x.action == y.action
+			x.calcExpr == y.calcExpr && x.app == y.app && x.icon == y.icon && x.action == y.action &&
+			actionsMetaEqual(x.actions, y.actions)
 	})
 }
 
@@ -128,6 +130,14 @@ type launcher struct {
 	hotkeyTargets []string // [Hotkeys] targets
 	hotkeyKeys    []string // matching hotkey text, shown as row keycaps
 
+	actionOpen    *ui.Signal[bool]
+	actionQuery   *ui.Signal[string]
+	actionChosen  *ui.Signal[int]
+	actionEntries *ui.Signal[[]action]
+	actionShown   *ui.Memo[[]actionMenuEntry]
+	actionTitle   string
+	actionRows    []ui.Element
+
 	loadingApps bool
 	lastLoaded  time.Time
 	useGlass    bool
@@ -141,11 +151,14 @@ type launcher struct {
 	now       func() float64
 
 	// System boundaries, swapped in tests.
-	launch   func(mygo.InstalledApp) error
-	hide     func()
-	copyText func(string)
-	quit     func()
-	iconOf   func(mygo.InstalledApp) *ui.Bitmap
+	launch    func(mygo.InstalledApp) error
+	hide      func()
+	copyText  func(string)
+	quit      func()
+	iconOf    func(mygo.InstalledApp) *ui.Bitmap
+	runAs     func(mygo.InstalledApp) error
+	reveal    func(mygo.InstalledApp) error
+	uninstall func(mygo.InstalledApp) error
 }
 
 func defaultConfigDir() string {
@@ -168,25 +181,33 @@ func newLauncherWith(configDir string) *launcher {
 	}
 	appsPath := filepath.Join(configDir, "apps.json")
 	l := &launcher{
-		apps:       ui.NewSignalFunc(loadAppsCache(appsPath), nil),
-		query:      ui.NewSignal(""),
-		loading:    ui.NewSignal(false),
-		rankTick:   ui.NewSignal(0),
-		chosen:     ui.NewSignal(""),
-		screens:    ui.NewSignalFunc[[]*screen](nil, nil),
-		iconTick:   ui.NewSignal(0),
-		icons:      map[string]*ui.Bitmap{},
-		iconSigs:   map[string]*ui.Signal[*ui.Bitmap]{},
-		iconQueued: map[string]bool{},
-		iconWanted: map[string]mygo.InstalledApp{},
-		iconQueue:  make(chan iconJob, 512),
-		appTexts:   map[string]SearchText{},
-		configDir:  configDir,
-		appsPath:   appsPath,
-		now:        func() float64 { return float64(time.Now().UnixNano()) / 1e9 },
-		launch:     mygo.Shell.LaunchApp,
-		copyText:   mygo.Clipboard.WriteText,
-		quit:       mygo.App.Quit,
+		apps:     ui.NewSignalFunc(loadAppsCache(appsPath), nil),
+		query:    ui.NewSignal(""),
+		loading:  ui.NewSignal(false),
+		rankTick: ui.NewSignal(0),
+		chosen:   ui.NewSignal(""),
+		screens:  ui.NewSignalFunc[[]*screen](nil, nil),
+		iconTick: ui.NewSignal(0),
+
+		actionOpen:    ui.NewSignal(false),
+		actionQuery:   ui.NewSignal(""),
+		actionChosen:  ui.NewSignal(0),
+		actionEntries: ui.NewSignalFunc[[]action](nil, actionsMetaEqual),
+		icons:         map[string]*ui.Bitmap{},
+		iconSigs:      map[string]*ui.Signal[*ui.Bitmap]{},
+		iconQueued:    map[string]bool{},
+		iconWanted:    map[string]mygo.InstalledApp{},
+		iconQueue:     make(chan iconJob, 512),
+		appTexts:      map[string]SearchText{},
+		configDir:     configDir,
+		appsPath:      appsPath,
+		now:           func() float64 { return float64(time.Now().UnixNano()) / 1e9 },
+		launch:        mygo.Shell.LaunchApp,
+		copyText:      mygo.Clipboard.WriteText,
+		quit:          mygo.App.Quit,
+		runAs:         runAsAdmin,
+		reveal:        openFileLocation,
+		uninstall:     uninstallApp,
 	}
 	l.rankPath = filepath.Join(configDir, "ranking.tsv")
 	l.table = LoadRanking(l.rankPath, l.now())
@@ -683,6 +704,10 @@ func (l *launcher) open() {
 	if res.key == "" {
 		return
 	}
+	l.openResult(res)
+}
+
+func (l *launcher) openResult(res result) {
 	switch res.kind {
 	case kindCalc:
 		l.hide()
@@ -800,6 +825,7 @@ func (l *launcher) hidePanel() {
 		l.iconTimer.Stop()
 	}
 	clear(l.iconWanted)
+	l.closeActionMenu()
 	l.popAll()
 	l.panel.Hide()
 	if l.trimOnHide {
@@ -851,6 +877,7 @@ func (l *launcher) show() {
 		l.hideTimer.Stop()
 	}
 	l.reloadUserLists()
+	l.closeActionMenu()
 	d := mygo.Screen.DisplayNearestPoint(mygo.Screen.CursorScreenPoint())
 	w, h := l.panel.Size()
 	l.panel.SetPosition(d.WorkArea.X+(d.WorkArea.Width-w)/2, d.WorkArea.Y+(d.WorkArea.Height-h)/3)

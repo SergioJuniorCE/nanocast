@@ -17,13 +17,14 @@ var (
 		s.Grow(1), s.FontSize(17), s.Background(s.Transparent),
 		s.BorderColor(s.Transparent), s.Focused(s.BorderColor(s.Transparent)),
 	)
-	resultsStyle = s.Of(s.Grow(1), s.Height(0))
-	listStyle    = s.Of(s.Grow(1), s.Padding(6), s.Background(s.Transparent))
-	emptyStyle   = s.Of(s.Position(s.Absolute), s.Top(10), s.Left(16), s.Padding(8), s.TextColor(s.Palette.TextMuted))
-	footerStyle  = s.Of(s.Direction(s.Horizontal), s.Padding(8, 16), s.Gap(10), s.Align(s.Center))
-	hintStyle    = s.Of(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
-	actionStyle  = s.Of(s.FontSize(12), s.FontWeight(s.Semibold))
-	keycapStyle  = s.Of(
+	resultsStyle       = s.Of(s.Grow(1), s.Height(0))
+	listStyle          = s.Of(s.Grow(1), s.Padding(6), s.Background(s.Transparent))
+	emptyStyle         = s.Of(s.Position(s.Absolute), s.Top(10), s.Left(16), s.Padding(8), s.TextColor(s.Palette.TextMuted))
+	footerStyle        = s.Of(s.Direction(s.Horizontal), s.Padding(8, 16), s.Gap(10), s.Align(s.Center))
+	footerActionsStyle = s.Of(s.Direction(s.Horizontal), s.Gap(6), s.Align(s.Center), s.Padding(3, 6), s.Radius(6))
+	hintStyle          = s.Of(s.FontSize(11), s.TextColor(s.Palette.TextMuted))
+	actionStyle        = s.Of(s.FontSize(12), s.FontWeight(s.Semibold))
+	keycapStyle        = s.Of(
 		s.Padding(1, 7), s.Radius(5), s.Background(s.Palette.Surface),
 		s.BorderWidth(1), s.BorderColor(s.Palette.Border),
 	)
@@ -71,6 +72,9 @@ func (l *launcher) view() {
 	c.SetTheme(&t)
 
 	l.results = ui.NewMemoFunc(l.filterResults, resultsEqual)
+	l.actionShown = ui.NewMemoFunc(func() []actionMenuEntry {
+		return filterActions(l.actionEntries.Get(), l.actionQuery.Get())
+	}, actionEntriesEqual)
 	// Keep the chosen row when it is still in the results (a silent app
 	// refresh, a new ranking); when it disappeared (a query change), fall
 	// back to the first result.
@@ -91,6 +95,10 @@ func (l *launcher) view() {
 
 	// An Escape left to the panel clears the query, or hides the panel.
 	ui.Shortcut(0, ui.KeyEscape, func() {
+		if l.actionOpen.Peek() {
+			l.closeActionMenu()
+			return
+		}
 		switch {
 		case l.query.Peek() != "":
 			l.resetQuery()
@@ -99,9 +107,28 @@ func (l *launcher) view() {
 			l.hide()
 		}
 	})
-	ui.Shortcut(0, ui.KeyDown, func() { l.move(1) })
-	ui.Shortcut(0, ui.KeyUp, func() { l.move(-1) })
-	ui.Shortcut(0, ui.KeyEnter, l.open)
+	ui.Shortcut(0, ui.KeyDown, func() {
+		if l.actionOpen.Peek() {
+			l.moveAction(1)
+			return
+		}
+		l.move(1)
+	})
+	ui.Shortcut(0, ui.KeyUp, func() {
+		if l.actionOpen.Peek() {
+			l.moveAction(-1)
+			return
+		}
+		l.move(-1)
+	})
+	ui.Shortcut(0, ui.KeyEnter, func() {
+		if l.actionOpen.Peek() {
+			l.runSelectedAction()
+			return
+		}
+		l.open()
+	})
+	ui.Shortcut(ui.Ctrl, ui.KeyK, l.toggleActionMenu)
 	ui.Shortcut(ui.Cmd, ui.KeyQ, l.quit)
 
 	ui.Column().Style(pageStyle).Children(func() {
@@ -152,15 +179,30 @@ func (l *launcher) view() {
 			})
 		})
 		ui.Divider()
+		var actionsAnchor ui.Element
 		ui.Row().Style(footerStyle).Children(func() {
 			ui.Text(l.footerHint()).Style(hintStyle, s.Grow(1))
-			ui.Text(func() string { return l.actionLabel() }).Style(actionStyle)
-			ui.Box().Style(keycapStyle).Children(func() {
-				ui.Text("↵").Style(keycapTextStyle)
+			ui.Show(func() bool {
+				res, _ := l.selected()
+				return res.key != ""
+			}, func() {
+				ui.Text(func() string { return l.actionLabel() }).Style(actionStyle)
+				keycapView("↵")
+				ui.Box().Style(vDividerStyle)
 			})
-			ui.Box().Style(vDividerStyle)
-			ui.Text("esc Close").Style(hintStyle)
+			actionsAnchor = ui.Row().Style(footerActionsStyle, s.Dynamic(func() s.Attr {
+				if l.actionOpen.Get() {
+					return s.Background(s.RGBA(255, 255, 255, 0.10))
+				}
+				return s.Attr{}
+			})).OnClick(l.toggleActionMenu)
+			actionsAnchor.Children(func() {
+				ui.Text("Actions").Style(hintStyle)
+				keycapView("Ctrl")
+				keycapView("K")
+			})
 		})
+		ui.PopoverBase(actionsAnchor, l.actionOpen, l.actionMenuView, ui.Placement{Side: ui.SideTop, Align: s.End, Offset: 8})
 	})
 }
 
@@ -237,7 +279,7 @@ func (l *launcher) actionLabel() string {
 	case kindCommand:
 		return "Run Command"
 	case kindCalc:
-		return "Copy Result"
+		return "Copy Answer"
 	case kindItem:
 		if res.action != "" {
 			return res.action
@@ -263,6 +305,7 @@ func keys(shortcut string) string {
 
 // resetQuery empties the search field and scrolls to the first row.
 func (l *launcher) resetQuery() {
+	l.closeActionMenu()
 	l.query.Set("")
 	l.dropWantedIcons()
 	if l.results != nil {
