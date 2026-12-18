@@ -24,7 +24,9 @@ var (
 	procGetMessageW         = user32Hotkey.NewProc("GetMessageW")
 	procPeekMessageW        = user32Hotkey.NewProc("PeekMessageW")
 	procPostThreadMessageW  = user32Hotkey.NewProc("PostThreadMessageW")
-	procGetCurrentThreadID  = syscall.NewLazyDLL("kernel32.dll").NewProc("GetCurrentThreadId")
+	kernel32Hotkey          = syscall.NewLazyDLL("kernel32.dll")
+	procGetModuleHandleW    = kernel32Hotkey.NewProc("GetModuleHandleW")
+	procGetCurrentThreadID  = kernel32Hotkey.NewProc("GetCurrentThreadId")
 )
 
 func init() {
@@ -89,13 +91,18 @@ var (
 	winHookThread  uint32
 	winHookHandle  uintptr
 	winHookFn      func()
+	winHookDone    chan struct{}
 	winHookTap     winTap
 	winHookProcPtr = syscall.NewCallback(winKeyProc)
 )
 
+func lparamPointer(p uintptr) unsafe.Pointer {
+	return *(*unsafe.Pointer)(unsafe.Pointer(&p))
+}
+
 func winKeyProc(code, wparam, lparam uintptr) uintptr {
 	if code == hcAction && lparam != 0 {
-		k := (*kbdLLHookStruct)(unsafe.Pointer(lparam))
+		k := (*kbdLLHookStruct)(lparamPointer(lparam))
 		down := wparam == wmKeyDown || wparam == wmSysKeyDown
 		win := k.VkCode == vkLWin || k.VkCode == vkRWin
 		modified := false
@@ -138,21 +145,26 @@ func startWinTapHook(fn func()) error {
 		winHookMu.Unlock()
 		return errors.New("Win key listener is already running")
 	}
+	done := make(chan struct{})
 	winHookFn = fn
 	winHookTap = winTap{}
+	winHookDone = done
 	winHookMu.Unlock()
 
 	ready := make(chan error, 1)
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
+		defer close(done)
 		var msg [64]byte // at least sizeof(MSG) on every architecture
 		procPeekMessageW.Call(uintptr(unsafe.Pointer(&msg[0])), 0, 0, 0, 0)
 		tid, _, _ := procGetCurrentThreadID.Call()
-		hhk, _, callErr := procSetWindowsHookExW.Call(whKeyboardLL, winHookProcPtr, 0, 0)
+		hmod, _, _ := procGetModuleHandleW.Call(0)
+		hhk, _, callErr := procSetWindowsHookExW.Call(whKeyboardLL, winHookProcPtr, hmod, 0)
 		if hhk == 0 {
 			winHookMu.Lock()
 			winHookFn = nil
+			winHookDone = nil
 			winHookMu.Unlock()
 			ready <- fmt.Errorf("SetWindowsHookEx: %v", callErr)
 			return
@@ -173,6 +185,7 @@ func startWinTapHook(fn func()) error {
 		if winHookHandle == hhk {
 			winHookThread = 0
 			winHookHandle = 0
+			winHookDone = nil
 		}
 		winHookMu.Unlock()
 	}()
@@ -182,9 +195,13 @@ func startWinTapHook(fn func()) error {
 func stopWinTapHook() {
 	winHookMu.Lock()
 	tid := winHookThread
+	done := winHookDone
 	winHookFn = nil
 	winHookMu.Unlock()
 	if tid != 0 {
 		procPostThreadMessageW.Call(uintptr(tid), wmQuit, 0, 0)
+	}
+	if done != nil {
+		<-done
 	}
 }
