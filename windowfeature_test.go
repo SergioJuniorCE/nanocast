@@ -53,3 +53,27 @@ func TestRoomsScreenRows(t *testing.T) {
 		t.Errorf("new room rows = %+v", rows)
 	}
 }
+
+func TestWindowSettingsUseSettingsCache(t *testing.T) {
+	dir := t.TempDir()
+	writeUTF16Settings(t, dir,
+		"[General]\r\nwindowGap=24\r\n[WindowSizes]\r\nHalf=0,0,50%,100%\r\nEditor=800,600\r\n")
+	l := newLauncherWith(dir)
+	st := windowStateFor(l)
+	if st.windowGap != 24 || len(st.windowSizes) != 2 || st.windowSizes[0].ID != "windowsize:Half" {
+		t.Fatalf("window state from UTF-16 settings = gap %d sizes %+v", st.windowGap, st.windowSizes)
+	}
+	if err := setSetting("General", "windowGap", "99"); err != nil {
+		t.Fatal(err)
+	}
+	if err := setSetting("WindowSizes", "Terminal", "960,540"); err != nil {
+		t.Fatal(err)
+	}
+	st.reloadSettings()
+	if st.windowGap != 64 {
+		t.Errorf("windowGap clamp = %d, want 64", st.windowGap)
+	}
+	if len(st.windowSizes) != 3 || st.windowSizes[2].ID != "windowsize:Terminal" {
+		t.Errorf("reloaded window sizes = %+v", st.windowSizes)
+	}
+}
