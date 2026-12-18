@@ -234,7 +234,7 @@ JPY 150
 	}
 
 	// [Calculator] currency=0 turns currency answers off.
-	if err := os.WriteFile(filepath.Join(dir, "settings.ini"), []byte("[Calculator]\ncurrency=0\n"), 0o644); err != nil {
+	if err := setSetting("Calculator", "currency", "0"); err != nil {
 		t.Fatal(err)
 	}
 	l.query.Set("100 usd to eur")

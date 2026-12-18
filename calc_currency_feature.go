@@ -91,42 +91,10 @@ func fetchCurrencyXML() (currencyRates, bool) {
 	return currencyParseEcbXML(string(body))
 }
 
-// currencyConfigEnabled reads [Calculator] currency from settings.ini. This is
-// a tiny local helper until settings.go exposes the shared settings API.
-func currencyConfigEnabled(configDir string) bool {
-	if configDir == "" {
-		return true
-	}
-	data, err := os.ReadFile(filepath.Join(configDir, "settings.ini"))
-	if err != nil {
-		return true
-	}
-	text := strings.TrimPrefix(string(data), "\ufeff")
-	section := ""
-	value := ""
-	found := false
-	for _, raw := range strings.Split(text, "\n") {
-		line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
-		if line == "" || strings.HasPrefix(line, ";") || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
-			section = strings.ToLower(strings.TrimSpace(line[1 : len(line)-1]))
-			continue
-		}
-		eq := strings.IndexByte(line, '=')
-		if eq < 0 || section != "calculator" {
-			continue
-		}
-		if strings.ToLower(strings.TrimSpace(line[:eq])) == "currency" {
-			value = strings.TrimSpace(line[eq+1:])
-			found = true
-		}
-	}
-	if !found {
-		return true
-	}
-	return currencySettingEnabled(value)
+// currencyConfigEnabled reads [Calculator] currency from the settings.go
+// cache (no file read per keystroke). configDir is kept for callers.
+func currencyConfigEnabled(string) bool {
+	return currencySettingEnabled(settingString("Calculator", "currency", "1"))
 }
 
 func currencyTodayISO() string {
