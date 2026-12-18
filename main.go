@@ -837,6 +837,7 @@ func (l *launcher) releaseIdleCaches() {
 // show shows the panel on the display with the pointer, a third of the way
 // down, with an empty query.
 func (l *launcher) show() {
+	captureMenuTarget()
 	l.ensurePanel()
 	if l.hideTimer != nil {
 		l.hideTimer.Stop()
