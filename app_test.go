@@ -162,7 +162,7 @@ func TestPanel(t *testing.T) {
 	tt := ui.NewTester(l.view, width, height)
 	l.apps.Set(installed())
 	tt.Frame()
-	if !tt.HasText("Calendar") || !tt.HasText("Quit NanoCast") {
+	if !tt.HasText("Calendar") || !tt.HasText("Commands") {
 		t.Fatalf("texts %q", tt.Texts())
 	}
 	if err := tt.Focus("Search apps"); err != nil {
