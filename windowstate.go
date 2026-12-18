@@ -15,8 +15,12 @@ type windowState struct {
 	l *launcher
 
 	settingsPath string
+	layoutsPath  string
 	windowGap    int
 	windowSizes  []wsPreset
+
+	layouts     []layLayout
+	layoutDraft layLayout
 }
 
 var windowStates sync.Map // *launcher -> *windowState
@@ -28,6 +32,7 @@ func windowStateFor(l *launcher) *windowState {
 	st := &windowState{
 		l:            l,
 		settingsPath: filepath.Join(l.configDir, "settings.ini"),
+		layoutsPath:  filepath.Join(l.configDir, "layouts.ini"),
 	}
 	st.reloadSettings()
 	actual, _ := windowStates.LoadOrStore(l, st)
