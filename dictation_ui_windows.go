@@ -90,6 +90,7 @@ func (p *dictationIndicator) close() {
 }
 
 func (p *dictationIndicator) view() {
+	statusSig, textSig := p.status, p.text
 	c := ui.Current()
 	t := *ui.DarkTheme()
 	t.Background = s.Hex("#1f1f1f")
@@ -117,9 +118,9 @@ func (p *dictationIndicator) view() {
 		s.Gap(4),
 		s.Background(s.Hex("#1f1f1f")),
 	).Children(func() {
-		ui.Text(func() string { return p.status.Get() }).
+		ui.Text(func() string { return statusSig.Get() }).
 			Style(s.FontSize(13), s.TextColor(s.Hex("#8e8e93")))
-		ui.Text(func() string { return p.text.Get() }).
+		ui.Text(func() string { return textSig.Get() }).
 			Style(s.FontSize(16), s.TextColor(s.Hex("#f5f5f5")), s.Wrap(true), s.MaxLines(2))
 	})
 }
