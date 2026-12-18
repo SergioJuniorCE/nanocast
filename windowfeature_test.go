@@ -53,3 +53,23 @@ func TestRoomsScreenRows(t *testing.T) {
 		t.Errorf("new room rows = %+v", rows)
 	}
 }
+
+func TestWindowRowActionMenu(t *testing.T) {
+	l := testLauncher(t)
+	hidden := 0
+	l.hide = func() { hidden++ }
+	row := windowSwitcherRow(l, windowSwitcherInfo{hwnd: 7, title: "Notepad", app: "Notepad"})
+	acts := row.actions
+	if len(acts) != 2 || acts[0].label != "Close Window" || acts[1].label != "Minimize Window" {
+		t.Fatalf("window actions = %v", actionLabels(acts))
+	}
+	if acts[0].group != 3 || acts[1].group != 2 {
+		t.Errorf("window action groups = %d %d, want 3 2", acts[0].group, acts[1].group)
+	}
+	if err := acts[0].run(); err != nil || hidden != 1 {
+		t.Errorf("close window err=%v hidden=%d", err, hidden)
+	}
+	if err := acts[1].run(); err != nil || hidden != 2 {
+		t.Errorf("minimize window err=%v hidden=%d", err, hidden)
+	}
+}
