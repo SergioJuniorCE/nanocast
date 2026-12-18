@@ -37,6 +37,12 @@ type screen struct {
 	// tick, when set, re-runs items on change: bump it when data arrives
 	// from a goroutine (through l.panel.Update).
 	tick *ui.Signal[int]
+	// body, when set, replaces the default results list: extension views
+	// (List, Detail, Form, Grid) build their own content and keys.
+	body func()
+	// textKey, when set, sees keys pressed in the search field before it
+	// takes them (Grid's left/right arrows, ActionPanel's menu keys).
+	textKey func(ui.TextKey) bool
 	// onClose runs when the screen is popped or the panel hides.
 	onClose func()
 }

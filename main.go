@@ -792,6 +792,7 @@ func (l *launcher) hidePanel() {
 	}
 	clear(l.iconWanted)
 	l.popAll()
+	closeExtensionRuns(l)
 	l.panel.Hide()
 	if l.trimOnHide {
 		l.scheduleHideTrim()
