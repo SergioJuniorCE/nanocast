@@ -114,10 +114,24 @@ func (st *mcpScreenState) items(q string) []result {
 			if right == "" {
 				right = "Tool"
 			}
-			out = append(out, result{
+			name := tool.Name
+			row := result{
 				key: fmt.Sprintf("mcp:tool:%d", i), kind: kindItem, title: tool.Name,
 				right: right, icon: mcpIcon, keepOpen: true,
-			})
+			}
+			row.actions = []action{{
+				id: "copy-tool-name", label: "Copy tool name", icon: actionCopyIcon, group: 1,
+				run: func() error {
+					if st.l.hide != nil {
+						st.l.hide()
+					}
+					if st.l.copyText != nil {
+						st.l.copyText(name)
+					}
+					return nil
+				},
+			}}
+			out = append(out, row)
 		}
 		if len(out) == 0 {
 			title := "No tools"

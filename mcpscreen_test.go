@@ -43,3 +43,23 @@ func TestMCPFeatureAndScreen(t *testing.T) {
 	}
 	l.pop()
 }
+
+func TestMCPToolRowCopyAction(t *testing.T) {
+	l := testLauncher(t)
+	hidden := 0
+	copied := ""
+	l.hide = func() { hidden++ }
+	l.copyText = func(s string) { copied = s }
+	st := &mcpScreenState{l: l, servers: []mcpServer{{Name: "Files"}}, toolsView: true, tools: []mcpTool{{Name: "read_file", Description: "Read a file"}}}
+	rows := st.items("")
+	if len(rows) != 1 {
+		t.Fatalf("tool rows = %+v", rows)
+	}
+	acts := rows[0].actions
+	if len(acts) != 1 || acts[0].label != "Copy tool name" {
+		t.Fatalf("tool actions = %v", actionLabels(acts))
+	}
+	if err := acts[0].run(); err != nil || copied != "read_file" || hidden != 1 {
+		t.Errorf("copy tool name = %q hidden=%d err=%v", copied, hidden, err)
+	}
+}
