@@ -2,7 +2,8 @@
   "name": "NanoCast",
   "identifier": "dev.nanocast.app",
   "main": "./cmd/nanocast",
-  "version": "0.1.0",
+  "version": "0.4.0",
+  "publisher": "SergioJuniorCE",
   "out": "build",
   "macos": {
     "infoPlist": { "LSUIElement": true }
