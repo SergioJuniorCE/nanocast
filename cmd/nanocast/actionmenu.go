@@ -135,6 +135,13 @@ func filterActions(entries []action, query string) []actionMenuEntry {
 	return out
 }
 
+func (l *launcher) adminAction(res result) action {
+	return action{id: "run-as-admin", label: "Run as Administrator", icon: actionShieldIcon, run: func() error {
+		l.hide()
+		return l.runAs(res.app)
+	}}
+}
+
 func (l *launcher) actionsFor(res result) []action {
 	var acts []action
 	switch res.kind {
@@ -149,10 +156,7 @@ func (l *launcher) actionsFor(res result) []action {
 				l.openResult(res)
 				return nil
 			}},
-			{id: "run-as-admin", label: "Run as Administrator", icon: actionShieldIcon, group: 0, run: func() error {
-				l.hide()
-				return l.runAs(app)
-			}},
+			l.adminAction(res),
 			{id: "open-file-location", label: "Open File Location", icon: actionFolderIcon, group: 0, run: func() error {
 				l.hide()
 				return l.reveal(app)
