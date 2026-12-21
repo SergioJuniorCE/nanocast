@@ -1,7 +1,6 @@
 package main
 
 import (
-	"image/png"
 	"os"
 	"path/filepath"
 	"testing"
@@ -375,6 +374,9 @@ func TestOnboardingScenesRender(t *testing.T) {
 			"Alt+Space is taken, so NanoCast is using Ctrl+Alt+Space."},
 	}
 	outDir := os.Getenv("ONBOARDING_SNAP_DIR")
+	if outDir == "" {
+		outDir = screenshotDir
+	}
 	for _, sc := range scenes {
 		deps := &fakeOnboardingDeps{hotkey: sc.hotkey, notice: sc.notice}
 		st := newOnboarding(t.TempDir(), deps)
@@ -384,21 +386,6 @@ func TestOnboardingScenesRender(t *testing.T) {
 		if got := img.Bounds().Size(); got.X != onboardingWidth || got.Y != onboardingHeight {
 			t.Errorf("%s rendered %v, want %dx%d", sc.name, got, onboardingWidth, onboardingHeight)
 		}
-		if outDir != "" {
-			if err := os.MkdirAll(outDir, 0o755); err != nil {
-				t.Fatal(err)
-			}
-			f, err := os.Create(filepath.Join(outDir, sc.name+".png"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := png.Encode(f, img); err != nil {
-				f.Close()
-				t.Fatal(err)
-			}
-			if err := f.Close(); err != nil {
-				t.Fatal(err)
-			}
-		}
+		saveScreenshot(t, filepath.Join(outDir, sc.name+".png"), img)
 	}
 }

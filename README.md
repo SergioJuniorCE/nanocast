@@ -56,12 +56,14 @@ Requires Go 1.27+ (the module pins 1.27.3; `GOTOOLCHAIN=auto` fetches it).
 
 ```powershell
 go generate ./...        # dictionary data and the extension helper
-go test ./...
+go test -count=1 ./...   # headless tests and fresh screenshots
 go tool mygo vet .
-go run ./cmd/nanocast    # or: go tool mygo dev
 go tool mygo build       # build\windows-amd64\NanoCast.exe + NSIS installer
-.\dev-update.ps1         # local dev channel: build this checkout and replace the installed app
 ```
+
+### Local dev channel
+
+Run `.\dev-update.ps1` to build this checkout and replace the installed app.
 
 `dev-update.ps1` stamps the build `-dev.<sha>` so GitHub release updates never
 replace it; rerun the script after pulling or switching branches. It can also
@@ -76,12 +78,22 @@ Unchanged clean checkouts are skipped without restarting the app; dirty trees
 still rebuild. If `go`/`git` are not on the scheduler's PATH use their full
 paths.
 
-Headless screenshot:
+### Headless screenshots
+
+Tests use MyGo's fake desktop. The palette and onboarding tests save PNGs
+in `build/screenshots/`. To refresh just those images, bypass the Go test cache.
 
 ```powershell
-$env:SNAP_PATH = "..\..\docs\palette.png"; $env:SNAP_QUERY = "" # or "2+2"
-go test -run TestRenderSnap ./cmd/nanocast
+go test -count=1 -run '^(TestRenderSnap|TestOnboardingScenesRender)$' ./cmd/nanocast
 ```
+
+Set `SNAP_QUERY` to try a search such as `2+2` or `SNAP_ACTIONS=1` to open
+the action menu in the render. `SNAP_PATH` overrides the palette PNG path
+and `ONBOARDING_SNAP_DIR` overrides the onboarding folder. Relative paths
+start in `cmd/nanocast`.
+
+For an interactive session, `go run ./cmd/nanocast` or `go tool mygo dev`
+opens the real app.
 
 ## Layout
 
