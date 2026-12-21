@@ -60,7 +60,21 @@ go test ./...
 go tool mygo vet .
 go run ./cmd/nanocast    # or: go tool mygo dev
 go tool mygo build       # build\windows-amd64\NanoCast.exe + NSIS installer
+.\dev-update.ps1         # local dev channel: build this checkout and replace the installed app
 ```
+
+`dev-update.ps1` stamps the build `-dev.<sha>` so GitHub release updates never
+replace it; rerun the script after pulling or switching branches. It can also
+register itself with Task Scheduler to track the current branch's upstream:
+
+```powershell
+.\dev-update.ps1 -InstallTask   # hourly while logged on; -Minutes 30 to change
+.\dev-update.ps1 -RemoveTask
+```
+
+Unchanged clean checkouts are skipped without restarting the app; dirty trees
+still rebuild. If `go`/`git` are not on the scheduler's PATH use their full
+paths.
 
 Headless screenshot:
 
