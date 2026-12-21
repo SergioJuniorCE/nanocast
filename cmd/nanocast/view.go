@@ -447,7 +447,7 @@ func (l *launcher) resetQuery() {
 }
 
 // paletteKey is the search field's key handler: the top screen sees keys
-// first, then the selected app's uninstall hotkey runs on the root view.
+// first, then app shortcuts run on the root view.
 func (l *launcher) paletteKey(k ui.KeyEvent) bool {
 	if l.screenKey(k.Mods, k.Key) {
 		return true
@@ -457,6 +457,13 @@ func (l *launcher) paletteKey(k ui.KeyEvent) bool {
 	}
 	if l.actionOpen != nil && l.actionOpen.Peek() {
 		return false
+	}
+	if runtime.GOOS == "windows" && k.Mods == ui.Ctrl|ui.Shift && k.Key == ui.KeyEnter {
+		res, idx := l.selected()
+		if idx >= 0 && res.kind == kindApp {
+			l.runAction(l.adminAction(res))
+			return true
+		}
 	}
 	return l.tryUninstallKey(k)
 }
