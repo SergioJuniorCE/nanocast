@@ -11,6 +11,8 @@ permissions:
 jobs:
   release:
     runs-on: windows-latest
+    env:
+      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -112,3 +114,18 @@ jobs:
           $ghArgs = @('release', 'create', $tag) + $files + @('--generate-notes')
           if ($version -match '-') { $ghArgs += '--prerelease' }
           & gh @ghArgs
+      - name: Update winget manifest
+        if: ${{ env.WINGET_TOKEN != '' }}
+        shell: pwsh
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $version = ($tag -replace '^v', '') -replace '-.*$', ''
+          $installerUrl = "https://github.com/SergioJuniorCE/nanocast/releases/download/$tag/nanocast-setup-$version-amd64.exe"
+          $wingetcreate = Join-Path $env:RUNNER_TEMP 'wingetcreate.exe'
+          Invoke-WebRequest -UseBasicParsing 'https://github.com/microsoft/winget-create/releases/latest/download/wingetcreate.exe' -OutFile $wingetcreate
+          & $wingetcreate update SergioJuniorCE.NanoCast --version $version --urls $installerUrl --submit --token $env:WINGET_TOKEN
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Skip winget update
+        if: ${{ env.WINGET_TOKEN == '' }}
+        shell: pwsh
+        run: Write-Output "::notice::WINGET_TOKEN is not set; skipping winget manifest update."
