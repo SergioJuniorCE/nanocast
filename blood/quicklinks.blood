@@ -1,0 +1,351 @@
+// Quicklinks: user-defined URL/path templates from settings.ini [Quicklinks], with placeholder expansion.
+// Pure: no UI or settings I/O. AGPL-3.0, as Tinycast.
+// shortcut: no {selection}, {uuid}, {clipboard offset=N}, {date offset=...} or {argument options=...};
+// add them when launcher quicklinks need more than {query}, {clipboard} and date tokens.
+namespace nanocast.quicklinks
+
+/// The date and time a `{date}`, `{time}`, `{datetime}` or `{day}` token formats.
+/// `weekday` is 0 = Sunday through 6 = Saturday, as SYSTEMTIME has it.
+@derive(Copy, Eq)
+pub struct DateTime {
+    pub year: u64 = 0
+    pub month: u64 = 0
+    pub weekday: u64 = 0
+    pub day: u64 = 0
+    pub hour: u64 = 0
+    pub minute: u64 = 0
+    pub second: u64 = 0
+    pub millisecond: u64 = 0
+}
+
+/// What placeholder expansion fills in.
+pub struct Context {
+    pub argument: str = ""
+    pub clipboard: str = ""
+    pub now: DateTime = DateTime {}
+}
+
+/// [Quicklinks] lines: "Name=url-or-path". Blank and comment lines are skipped, as in [Aliases].
+pub fn parse(section: view str) -> Vec<nanocast.userlists.Pair> { nanocast.userlists.parse(section) }
+
+priv fn quicklinks_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0b || b == 0x0c
+}
+
+priv fn quicklinks_find_byte(s: view str, b: u8, from: u64) -> Option<u64> {
+    let i = from
+    while i < s.len() {
+        if s.byte(i) == b { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn quicklinks_has_prefix_fold(s: view str, prefix: str) -> bool {
+    if s.len() < prefix.len() || !s.is_char_boundary(prefix.len()) { return false }
+    std.text.eq_fold(s[..prefix.len()], prefix)
+}
+
+/// Values in http(s) targets are percent-encoded; local paths and other schemes are passed raw.
+pub fn is_web_target(target: str) -> bool {
+    let t = nanocast.userlists.trim(target)
+    quicklinks_has_prefix_fold(t, "http://") || quicklinks_has_prefix_fold(t, "https://")
+}
+
+priv fn quicklinks_push_hex(mut out: str, nibble: u8) {
+    let c: u8 = if nibble < 10 { '0' + nibble } else { 'A' + nibble - 10 }
+    out.push_scalar(c.to_u32())
+}
+
+/// UTF-8 percent-encoding with space as %20; RFC 3986 unreserved characters stay literal.
+pub fn percent_encode(s: str) -> str {
+    let out: str = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let keep = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+            || c == '-' || c == '_' || c == '.' || c == '~'
+        if keep {
+            out.push_scalar(c.to_u32())
+        } else {
+            out.push("%")
+            quicklinks_push_hex(mut out, c >> 4)
+            quicklinks_push_hex(mut out, c & 15)
+        }
+    }
+    out
+}
+
+/// Splits a launcher query of the form "name argument" against one quicklink name.
+/// `None` when the query is neither the name nor the name followed by whitespace.
+pub fn argument_for(query: str, name: str) -> Option<str> {
+    let q = nanocast.userlists.trim(query)
+    let n = nanocast.userlists.trim(name)
+    if n.is_empty() || q.len() < n.len() { return .None }
+    if !q.is_char_boundary(n.len()) || !std.text.eq_fold(q[..n.len()], n) { return .None }
+    if q.len() == n.len() { return .Some("") }
+    if !quicklinks_is_space(q.byte(n.len())) { return .None }
+    .Some(nanocast.userlists.trim(q[n.len()..]))
+}
+
+priv struct QuicklinkToken {
+    command: str = ""
+    params: Vec<(str, str)> = []
+    modifiers: Vec<str> = []
+    valid: bool = false
+}
+
+priv fn split_pipes(body: str) -> Vec<str> {
+    let parts: Vec<str> = [""]
+    let quoted = false
+    for c in body.chars() {
+        let unit: u32 = c
+        if unit == '"' { quoted = !quoted }
+        if unit == '|' && !quoted {
+            parts.push("")
+        } else {
+            let last = parts.len() - 1
+            parts[last].push_scalar(unit)
+        }
+    }
+    parts
+}
+
+priv fn param_allowed(command: str, key: str) -> bool {
+    if command == "argument" || command == "query" {
+        key == "name" || key == "default" || key == "options"
+    } else if command == "clipboard" {
+        key == "offset"
+    } else if command == "date" || command == "time" || command == "datetime" || command == "day" {
+        key == "offset" || key == "format" || key == "locale"
+    } else {
+        false
+    }
+}
+
+priv fn is_command(command: str) -> bool {
+    match command {
+        "argument" | "query" | "clipboard" | "date" | "time" | "datetime" | "day" => true
+        _ => false
+    }
+}
+
+priv fn is_modifier(m: str) -> bool {
+    m == "raw" || m == "percent-encode" || m == "uppercase" || m == "lowercase" || m == "trim"
+}
+
+priv fn parse_token(body: str) -> QuicklinkToken {
+    let token = QuicklinkToken {}
+    let parts = split_pipes(body)
+    let head = nanocast.userlists.trim(parts[0])
+    if head.is_empty() { return token }
+    let i: u64 = 0
+    while i < head.len() && !quicklinks_is_space(head.byte(i)) { i += 1 }
+    token.command = std.text.ascii_lower_str(head[..i].clone())
+    if !is_command(token.command) { return token }
+    while i < head.len() {
+        while i < head.len() && quicklinks_is_space(head.byte(i)) { i += 1 }
+        if i >= head.len() { break }
+        let key_start = i
+        while i < head.len() && head.byte(i) != '=' && !quicklinks_is_space(head.byte(i)) { i += 1 }
+        let key = std.text.ascii_lower_str(head[key_start..i].clone())
+        if i >= head.len() || head.byte(i) != '=' { return token }
+        i += 1
+        let value: str = ""
+        if i < head.len() && head.byte(i) == '"' {
+            let .Some(close) = quicklinks_find_byte(head, '"', i + 1) else { return token }
+            value = head[i + 1..close].clone()
+            i = close + 1
+            if i < head.len() && !quicklinks_is_space(head.byte(i)) { return token }
+        } else {
+            let value_start = i
+            while i < head.len() && !quicklinks_is_space(head.byte(i)) { i += 1 }
+            value = head[value_start..i].clone()
+        }
+        if !param_allowed(token.command, key) { return token }
+        token.params.push((key, value))
+    }
+    for p in 1..parts.len() {
+        let m = std.text.ascii_lower_str(nanocast.userlists.trim(parts[p]))
+        if !is_modifier(m) { return token }
+        token.modifiers.push(m)
+    }
+    token.valid = true
+    token
+}
+
+priv fn param(token: QuicklinkToken, key: str) -> str {
+    for pair in token.params {
+        if pair.0 == key { return pair.1.clone() }
+    }
+    ""
+}
+
+priv fn has_param(token: QuicklinkToken, key: str) -> bool {
+    for pair in token.params {
+        if pair.0 == key { return true }
+    }
+    false
+}
+
+priv fn zero_pad(v: u64, width: u64) -> str {
+    let digits: str = ""
+    digits.push_u64(v)
+    let out: str = ""
+    if digits.len() < width {
+        for _ in 0..width - digits.len() { out.push("0") }
+    }
+    out.push(digits)
+    out
+}
+
+// C++ reads localized names from GetLocaleInfoW; this pure port answers English names until a locale layer exists.
+priv fn month_name(month: u64, abbreviated: bool) -> str {
+    if month < 1 || month > 12 { return "" }
+    let m: std.time.Month = std.time.Month(month.to_u8())
+    if abbreviated { std.time.month_short(m) } else { std.time.month_long(m) }
+}
+
+priv fn weekday_name(weekday: u64, abbreviated: bool) -> str {
+    let w: std.time.Weekday = match (weekday + 6) % 7 {
+        0 => .Mon
+        1 => .Tue
+        2 => .Wed
+        3 => .Thu
+        4 => .Fri
+        5 => .Sat
+        _ => .Sun
+    }
+    if abbreviated { std.time.weekday_short(w) } else { std.time.weekday_long(w) }
+}
+
+// Windows-style picture strings: yyyy, yy, MMMM, MMM, MM, M, dd, d, HH, H, hh, h, mm, m, ss, s.
+priv fn format_date(command: str, pattern: str, now: DateTime) -> str {
+    if pattern.is_empty() {
+        if command == "day" { return weekday_name(now.weekday, false) }
+        if command == "time" { return format_date(command, "HH:mm", now) }
+        if command == "datetime" { return format_date(command, "yyyy-MM-dd HH:mm", now) }
+        return format_date(command, "yyyy-MM-dd", now)
+    }
+    let chars: Vec<u32> = []
+    for c in pattern.chars() {
+        let unit: u32 = c
+        chars.push(unit)
+    }
+    let out: str = ""
+    let i: u64 = 0
+    while i < chars.len() {
+        let c = chars[i]
+        let run: u64 = 1
+        while i + run < chars.len() && chars[i + run] == c { run += 1 }
+        if c == 'y' {
+            let year = if run == 2 { now.year % 100 } else { now.year }
+            out.push(zero_pad(year, if run == 2 { 2 } else { 4 }))
+        } else if c == 'M' {
+            if run >= 4 {
+                out.push(month_name(now.month, false))
+            } else if run == 3 {
+                out.push(month_name(now.month, true))
+            } else if run == 2 {
+                out.push(zero_pad(now.month, 2))
+            } else {
+                out.push_u64(now.month)
+            }
+        } else if c == 'd' {
+            if run >= 4 {
+                out.push(weekday_name(now.weekday, false))
+            } else if run == 3 {
+                out.push(weekday_name(now.weekday, true))
+            } else if run == 2 {
+                out.push(zero_pad(now.day, 2))
+            } else {
+                out.push_u64(now.day)
+            }
+        } else if c == 'H' {
+            if run == 2 { out.push(zero_pad(now.hour, 2)) } else { out.push_u64(now.hour) }
+        } else if c == 'h' {
+            let hour = now.hour % 12
+            if hour == 0 { hour = 12 }
+            if run == 2 { out.push(zero_pad(hour, 2)) } else { out.push_u64(hour) }
+        } else if c == 'm' {
+            if run == 2 { out.push(zero_pad(now.minute, 2)) } else { out.push_u64(now.minute) }
+        } else if c == 's' {
+            if run == 2 { out.push(zero_pad(now.second, 2)) } else { out.push_u64(now.second) }
+        } else {
+            for _ in 0..run { out.push_scalar(c) }
+        }
+        i += run
+    }
+    out
+}
+
+/// Replaces the known {token} placeholders; unknown or malformed tokens stay literal, as upstream does.
+pub fn expand(target: str, ctx: Context) -> str {
+    let web = is_web_target(target)
+    let out: str = ""
+    let i: u64 = 0
+    while i < target.len() {
+        if target.byte(i) != '{' {
+            let start = i
+            while i < target.len() && target.byte(i) != '{' { i += 1 }
+            out.push(target[start..i].clone())
+            continue
+        }
+        let .Some(close) = quicklinks_find_byte(target, '}', i + 1) else {
+            out.push(target[i..].clone())
+            break
+        }
+        let token = parse_token(target[i + 1..close])
+        if !token.valid {
+            out.push(target[i..close + 1].clone())
+            i = close + 1
+            continue
+        }
+        let value: str = ""
+        if token.command == "query" || token.command == "argument" {
+            value = ctx.argument.clone()
+            if value.is_empty() && has_param(token, "default") { value = param(token, "default") }
+        } else if token.command == "clipboard" {
+            value = ctx.clipboard.clone()
+        } else {
+            value = format_date(token.command, param(token, "format"), ctx.now)
+        }
+        let raw = false
+        let already_encoded = false
+        for m in token.modifiers {
+            if m == "uppercase" {
+                value = std.text.ascii_upper_str(value)
+            } else if m == "lowercase" {
+                value = std.text.ascii_lower_str(value)
+            } else if m == "trim" {
+                value = nanocast.userlists.trim(value)
+            } else if m == "percent-encode" {
+                value = percent_encode(value)
+                already_encoded = true
+            } else if m == "raw" {
+                raw = true
+            }
+        }
+        if web && !raw && !already_encoded { value = percent_encode(value) }
+        out.push(value)
+        i = close + 1
+    }
+    out
+}
+
+priv fn uses_token(target: str, command: str) -> bool {
+    let i: u64 = 0
+    while i < target.len() {
+        let .Some(open_at) = quicklinks_find_byte(target, '{', i) else { return false }
+        let .Some(close_at) = quicklinks_find_byte(target, '}', open_at + 1) else { return false }
+        let token = parse_token(target[open_at + 1..close_at])
+        if token.valid && token.command == command { return true }
+        i = close_at + 1
+    }
+    false
+}
+
+/// True when the target still needs a {query}/{argument} value before it can open.
+pub fn has_query(target: str) -> bool { uses_token(target, "query") || uses_token(target, "argument") }
+
+/// True when expansion reads the clipboard, so the caller only opens it when needed.
+pub fn has_clipboard(target: str) -> bool { uses_token(target, "clipboard") }

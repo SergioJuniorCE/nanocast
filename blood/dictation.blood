@@ -1,0 +1,371 @@
+// Port of src/dictation.h: settings, upstream text formatting, transcript assembly and error mapping.
+// AGPL-3.0, as Tinycast. The WinRT speech binding lives in dictationsource.h.
+namespace nanocast.dictation
+
+pub struct Settings {
+    pub enabled: bool = false
+    /// Empty uses the Windows speech language.
+    pub language: str = ""
+}
+
+priv fn dictation_is_space(c: u32) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0B || c == 0x0C
+}
+
+pub fn trim(text: view str) -> str {
+    let a: u64 = 0
+    let b = text.len()
+    while a < b && dictation_is_space(text.byte(a).to_u32()) { a += 1 }
+    while b > a && dictation_is_space(text.byte(b - 1).to_u32()) { b -= 1 }
+    text[a..b].clone()
+}
+
+pub fn truthy(value: str) -> bool {
+    let v = trim(value)
+    let lower_text = ""
+    for c in v.chars() {
+        let unit: u32 = c
+        lower_text.push_scalar(lower(unit))
+    }
+    lower_text == "1" || lower_text == "on" || lower_text == "true" || lower_text == "yes"
+}
+
+/// [Dictation] comes from GetPrivateProfileSectionW: NUL-separated "key=value" lines.
+pub fn parse_settings(section: str) -> Settings {
+    let out = Settings {}
+    let pos: u64 = 0
+    while pos < section.len() {
+        let end = pos
+        while end < section.len() && section.byte(end) != 0 && section.byte(end) != '\n' && section.byte(end) != '\r' {
+            end += 1
+        }
+        let entry = section[pos..end]
+        let eq = entry.find("=") ?? entry.len()
+        if eq < entry.len() {
+            let key = ""
+            let raw_key = trim(entry[0..eq])
+            for c in raw_key.chars() {
+                let unit: u32 = c
+                key.push_scalar(lower(unit))
+            }
+            let value = trim(entry[eq + 1..entry.len()])
+            if key == "enabled" {
+                out.enabled = truthy(value)
+            } else if key == "language" {
+                out.language = value
+            }
+        }
+        pos = end
+        while pos < section.len() && (section.byte(pos) == 0 || section.byte(pos) == '\n' || section.byte(pos) == '\r') {
+            pos += 1
+        }
+    }
+    out
+}
+
+pub fn is_newline(c: u32) -> bool {
+    c == '\n' || c == '\r' || c == 0x85 || c == 0x2028 || c == 0x2029
+}
+
+pub fn is_whitespace(c: u32) -> bool { dictation_is_space(c) || is_newline(c) || c == 0xFEFF }
+
+pub fn is_letter(c: u32) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+pub fn is_alphanumeric(c: u32) -> bool { is_letter(c) || (c >= '0' && c <= '9') }
+
+pub fn upper(c: u32) -> u32 {
+    if c >= 'a' && c <= 'z' { c - 32 } else { c }
+}
+
+pub fn lower(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+/// Port of DictationTextFormatter.Context (Upstream DictationTextFormatter.swift).
+@derive(Copy)
+pub struct Context {
+    pub trailing: Option<u32> = .None
+    pub last_non_whitespace: Option<u32> = .None
+    pub new_paragraph: bool = false
+    pub following: Option<u32> = .None
+}
+
+pub fn Context.from(before: str, after: str) -> Context {
+    let context = Context {}
+    if !before.is_empty() {
+        let last = std.text.scalar_at(before, std.text.char_start_before(before, before.len()))
+        context.trailing = .Some(last)
+    }
+    if !after.is_empty() {
+        context.following = .Some(std.text.scalar_at(after, 0))
+    }
+    if !before.is_empty() {
+        let units = dictation_scalars(before)
+        let i = units.len()
+        while i > 0 {
+            let c = units[i - 1]
+            if !is_whitespace(c) {
+                context.last_non_whitespace = .Some(c)
+                break
+            }
+            if is_newline(c) { context.new_paragraph = true }
+            i -= 1
+        }
+    }
+    context
+}
+
+priv fn dictation_scalars(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in text.chars() {
+        let unit: u32 = c
+        out.push(unit)
+    }
+    out
+}
+
+priv fn dictation_contains(set: str, c: u32) -> bool {
+    for ch in set.chars() {
+        let unit: u32 = ch
+        if unit == c { return true }
+    }
+    false
+}
+
+pub fn plain_word(word: str) -> str {
+    let trimmed = trim(word)
+    let chars = dictation_scalars(trimmed)
+    let a: u64 = 0
+    let b = chars.len()
+    while a < b && !is_alphanumeric(chars[a]) { a += 1 }
+    while b > a && !is_alphanumeric(chars[b - 1]) { b -= 1 }
+    let out = ""
+    for i in a..b { out.push_scalar(lower(chars[i])) }
+    out
+}
+
+pub fn split_spaces(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let pos: u64 = 0
+    while pos < text.len() {
+        while pos < text.len() && text.byte(pos) == ' ' { pos += 1 }
+        let end = pos
+        while end < text.len() && text.byte(end) != ' ' { end += 1 }
+        if end > pos { words.push(text[pos..end].clone()) }
+        pos = end
+    }
+    words
+}
+
+/// Port of DictationTextFormatter.stripEcho: drops overlapped words repeated from previous chunk.
+pub fn strip_echo(text: str, previous: str) -> str {
+    if text.is_empty() || previous.is_empty() { return text.clone() }
+    let previous_words = split_spaces(previous)
+    let head = split_spaces(text)
+    let tail_count = std.num.min(previous_words.len(), 8u64)
+    let tail_start = previous_words.len() - tail_count
+    let drop: u64 = 0
+    for skip in 0..std.num.min(3u64, head.len()) {
+        let minimum = if skip == 0 { 1 } else { skip + 1 }
+        let run = std.num.min(tail_count, head.len() - skip)
+        while run >= minimum {
+            let same = for i in 0..run {
+                if plain_word(head[skip + i]) != plain_word(previous_words[tail_start + tail_count - run + i]) {
+                    break false
+                }
+            } else { true }
+            if !same {
+                run -= 1
+                continue
+            }
+            if skip + run > drop { drop = skip + run }
+            break
+        }
+    }
+    if drop == 0 { return text.clone() }
+    let chars = dictation_scalars(text)
+    let index: u64 = 0
+    for _ in 0..drop {
+        while index < chars.len() && is_whitespace(chars[index]) { index += 1 }
+        while index < chars.len() && !is_whitespace(chars[index]) { index += 1 }
+    }
+    let rest = ""
+    for i in index..chars.len() { rest.push_scalar(chars[i]) }
+    if trim(rest).is_empty() { "" } else { rest }
+}
+
+/// Port of DictationTextFormatter.format: capitalization adaptation and spacing around the caret.
+pub fn format_text(transcription: str, context: Option<Context>, adapt_capitalization: bool) -> str {
+    let text = trim(transcription)
+    let ctx = match context {
+        .Some(value) => value
+        .None => return text
+    }
+    if text.is_empty() { return text }
+    let chars = dictation_scalars(text)
+    if adapt_capitalization && is_letter(chars[0]) {
+        let sentence_start = ctx.last_non_whitespace is .None || ctx.new_paragraph
+            || (ctx.last_non_whitespace is .Some(last) && dictation_contains(".!?", last))
+        chars[0] = if sentence_start { upper(chars[0]) } else { lower(chars[0]) }
+    }
+    let adapted = ""
+    for c in chars { adapted.push_scalar(c) }
+    let out = adapted
+    if ctx.trailing is .Some(trailing) && !is_whitespace(trailing)
+        && !dictation_contains("([{/\"'\u{2018}\u{2019}\u{201C}\u{2014}-", trailing) {
+        let leading = std.text.scalar_at(out, 0)
+        if !dictation_contains(".,!?;:)]}/\"'\u{201D}", leading) {
+            let padded = " "
+            padded.push(out)
+            out = padded
+        }
+    }
+    if ctx.following is .Some(following) && !is_whitespace(following)
+        && !is_whitespace(std.text.scalar_at(out, std.text.char_start_before(out, out.len()))) {
+        if !dictation_contains(".,!?;:)]}/\"'\u{201D}", following) { out.push(" ") }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    None
+    Cancelled
+    OnlineSpeechOff
+    MicrophoneDenied
+    NoMicrophone
+    LanguageNotInstalled
+    Network
+    Generic
+}
+
+/// Windows speech errors: SPERR_SPEECH_PRIVACY_POLICY_NOT_ACCEPTED, E_ACCESSDENIED,
+/// MF_E_NO_CAPTURE_DEVICES_AVAILABLE, SPERR_AUDIO_NOT_FOUND/NO_DRIVER/DEVICE_NOT_ENABLED,
+/// SPERR_NOT_FOUND/UNSUPPORTED_LANG/RECOGNIZER_NOT_FOUND, WinINet 12000..12175.
+pub fn error_from_hresult(code: u32) -> Error {
+    match code {
+        0x80045509 => Error.OnlineSpeechOff
+        0x80070005 => Error.MicrophoneDenied
+        0xC00DABE0 | 0x80045078 | 0x80045009 | 0x80045008 | 0x80045007 => Error.NoMicrophone
+        0x8004503A | 0x80045059 | 0x80045077 => Error.LanguageNotInstalled
+        _ => if code >= 0x80072EE0 && code <= 0x80072F8F { Error.Network } else { Error.Generic }
+    }
+}
+
+pub fn error_from_status(status: i32) -> Error {
+    match status {
+        0 => Error.None
+        1 | 2 => Error.LanguageNotInstalled
+        5 => Error.Cancelled
+        9 => Error.Network
+        10 => Error.NoMicrophone
+        _ => Error.Generic
+    }
+}
+
+pub fn message(error: Error) -> str {
+    match error {
+        Error.None => ""
+        Error.Cancelled => ""
+        Error.OnlineSpeechOff => "Online speech recognition is off. Turn it on in Settings > Privacy & security > Speech."
+        Error.MicrophoneDenied => "Microphone access is denied. Allow desktop apps to use the microphone in Settings > Privacy & security > Microphone."
+        Error.NoMicrophone => "No microphone was found. Connect a microphone and try again."
+        Error.LanguageNotInstalled => "The dictation language is not installed. Add its speech pack in Settings > Time & language > Language & region."
+        Error.Network => "Could not reach Windows speech recognition. Check your internet connection."
+        Error.Generic => "Dictation failed. Check Windows speech settings and try again."
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Phase { Idle, Starting, Listening, Stopping, Finished, Cancelled, Error }
+
+/// Partial hypotheses replace one another; final results append with the formatter's spacing.
+pub struct Session {
+    pub phase: Phase = .Idle
+    pub error: Error = .None
+    pub final_text: str = ""
+    pub partial_text: str = ""
+    pub adapt_capitalization: bool = true
+}
+
+pub fn Session.start(mut s: Session) -> bool {
+    if s.phase != .Idle { return false }
+    s.phase = .Starting
+    s.error = .None
+    s.final_text = ""
+    s.partial_text = ""
+    true
+}
+
+pub fn Session.started(mut s: Session) {
+    if s.phase == .Starting { s.phase = .Listening }
+}
+
+pub fn Session.hypothesis(mut s: Session, text: str) {
+    if s.phase != .Starting && s.phase != .Listening { return }
+    s.partial_text = trim(text)
+}
+
+pub fn Session.result(mut s: Session, text: str) -> bool {
+    if s.phase != .Starting && s.phase != .Listening && s.phase != .Stopping { return false }
+    s.partial_text = ""
+    let formatted = if s.final_text.is_empty() {
+        format_text(text, .None, s.adapt_capitalization)
+    } else {
+        format_text(text, .Some(Context.from(s.final_text, "")), s.adapt_capitalization)
+    }
+    if formatted.is_empty() { return false }
+    s.final_text.push(formatted)
+    true
+}
+
+pub fn Session.finish(mut s: Session) -> bool {
+    if s.phase != .Starting && s.phase != .Listening { return false }
+    s.phase = .Stopping
+    true
+}
+
+pub fn Session.cancel(mut s: Session) -> bool {
+    if s.phase == .Idle || s.phase == .Finished || s.phase == .Cancelled || s.phase == .Error { return false }
+    s.phase = .Cancelled
+    s.error = .Cancelled
+    s.final_text = ""
+    s.partial_text = ""
+    true
+}
+
+pub fn Session.complete(mut s: Session, result: Error) -> bool {
+    if s.phase == .Idle || s.phase == .Finished || s.phase == .Cancelled || s.phase == .Error { return false }
+    if result == .OnlineSpeechOff || result == .MicrophoneDenied || result == .NoMicrophone
+        || result == .LanguageNotInstalled || result == .Network || result == .Generic {
+        s.error = result
+        s.phase = .Error
+        s.partial_text = ""
+        return true
+    }
+    if result == .Cancelled || s.phase == .Cancelled {
+        s.error = .Cancelled
+        s.phase = .Cancelled
+        s.partial_text = ""
+        return true
+    }
+    s.error = .None
+    s.phase = .Finished
+    s.partial_text = ""
+    true
+}
+
+pub fn Session.complete_status(mut s: Session, status: i32) -> bool { s.complete(error_from_status(status)) }
+
+pub fn Session.fail_hresult(mut s: Session, hresult: u32) -> bool { s.complete(error_from_hresult(hresult)) }
+
+pub fn Session.display_text(s: Session) -> str {
+    if s.partial_text.is_empty() { return s.final_text.clone() }
+    if s.final_text.is_empty() { return s.partial_text.clone() }
+    let context = Context.from(s.final_text, "")
+    let out = s.final_text.clone()
+    out.push(format_text(s.partial_text, .Some(context), false))
+    out
+}

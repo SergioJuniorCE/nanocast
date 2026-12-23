@@ -1,0 +1,77 @@
+// The keyword hook's pure decisions: injected input, key routing, password edits and the command gates.
+namespace nanocast.windows
+
+test "hook ignores injected keys and classifies every key branch" {
+    assert hook_is_injected_key(0x10) && !hook_is_injected_key(0)
+    assert hook_is_injected_mouse(0x01) && !hook_is_injected_mouse(0x02)
+    assert hook_is_key_down(WM_KEYDOWN) && hook_is_key_down(WM_SYSKEYDOWN) && !hook_is_key_down(WM_CHAR)
+    assert hook_is_mouse_click(WM_LBUTTONDOWN) && hook_is_mouse_click(WM_RBUTTONDOWN)
+    assert hook_is_mouse_click(WM_MBUTTONDOWN) && !hook_is_mouse_click(WM_MOUSEWHEEL)
+
+    // Shortcuts reset before the modifier-key check, as snippetKeyProc does.
+    assert hook_key_action(nanocast.snippets.KEY_CONTROL, HookKeyState { shortcut: true }, "") == .Reset
+    assert hook_key_action('A', HookKeyState { shortcut: true }, "a") == .Reset
+    assert hook_key_action(nanocast.snippets.KEY_SHIFT, HookKeyState {}, "A") == .Ignore
+    assert hook_key_action(nanocast.snippets.KEY_CAPITAL, HookKeyState {}, "A") == .Ignore
+    assert hook_key_action(nanocast.snippets.KEY_BACK, HookKeyState {}, "") == .Delete
+    assert hook_key_action(nanocast.snippets.KEY_RETURN, HookKeyState {}, "") == .Reset
+    assert hook_key_action(nanocast.snippets.KEY_ESCAPE, HookKeyState {}, "") == .Reset
+    assert hook_key_action(nanocast.snippets.KEY_LEFT, HookKeyState {}, "") == .Reset
+    assert hook_key_action('A', HookKeyState { dead_key: true }, "") == .Reset
+    assert hook_key_action('A', HookKeyState {}, "") == .Ignore
+    match hook_key_action('A', HookKeyState {}, "a") {
+        .Type(text) => assert text == "a"
+        _ => assert false
+    }
+}
+
+test "password edit guard follows class and ES_PASSWORD" {
+    assert hook_password_edit("Edit", 0x20)
+    assert hook_password_edit("EDIT", 0x80 | 0x20)
+    assert !hook_password_edit("Edit", 0x80)
+    assert !hook_password_edit("Button", 0x20)
+    assert !hook_password_edit("Edit", 0)
+}
+
+test "quick action commands are gated by [QuickActions] and need AI" {
+    let found_snippets = false
+    for command in COMMANDS {
+        if command.id == "nanocast:snippets" { found_snippets = true }
+    }
+    assert found_snippets
+    assert command_needs_ai(.Quick(.FixGrammar))
+    assert command_needs_ai(.Quick(.Rewrite))
+    assert command_needs_ai(.Quick(.Summarize))
+    assert command_needs_ai(.Quick(.Translate))
+    assert !command_needs_ai(.Quick(.Uppercase))
+    assert !command_needs_ai(.Quick(.TitleCase))
+    assert !command_needs_ai(.Show(Screen.Snippets))
+    assert !quick_action_needs_ai(.SentenceCase)
+}
+
+test "snippets screen lists, describes and opens with cursor arrows" {
+    let items: Vec<nanocast.snippets.Snippet> = [
+        nanocast.snippets.Snippet { name: "Signature", keyword: "!sig", text: "Best,\nAlex" },
+        nanocast.snippets.Snippet { name: "Cursor", keyword: "!cur", text: "Hello {cursor}!" },
+    ]
+    let screen = SnippetsScreen { snippets: items, dirty: false }
+    let rows = screen.list("sig")
+    assert rows.len() == 1 && rows[0].section == "Snippets"
+    assert screen.list("zzz").is_empty()
+    let view = screen.describe(0)
+    assert view.title == "Signature" && view.detail == "Best, Alex" && view.enter == "Paste Snippet"
+    let context = nanocast.snippets.Context {}
+    match screen.open(0, context) {
+        Next.PastePlaced(text, arrows) => assert text == "Best,\nAlex" && arrows == 0
+        _ => assert false
+    }
+    let context2 = nanocast.snippets.Context {}
+    match screen.open(1, context2) {
+        Next.PastePlaced(text, arrows) => assert text == "Hello !" && arrows == 1
+        _ => assert false
+    }
+    match screen.open(5, nanocast.snippets.Context {}) {
+        Next.Stay => ()
+        _ => assert false
+    }
+}

@@ -1,0 +1,77 @@
+// tests/bindings_test.cpp, case for case.
+namespace nanocast.bindings
+
+priv struct TestApp {
+    name: str
+    id: str
+}
+
+impl AppInfo for TestApp {
+    fn app_id(app: TestApp) -> str { app.id.clone() }
+    fn app_name(app: TestApp) -> str { app.name.clone() }
+}
+
+test "parseSection reads entries and keeps the offending lines" {
+    let raw: str = "Ctrl+Alt+T=Windows Terminal\0; comment\0 Ctrl+Alt+C = nanocast:clipboard \0badline\0Hyper+Space=Notepad\0Ctrl+F5=\0Ctrl+Shift+N=My=App\0"
+    let parsed = parse_section(raw)
+    assert parsed.bindings.len() == 3
+    assert parsed.bindings[0].hotkey_text == "Ctrl+Alt+T"
+    assert parsed.bindings[0].target == "Windows Terminal"
+    assert parsed.bindings[0].key.mods == (nanocast.hotkey.MOD_CONTROL | nanocast.hotkey.MOD_ALT)
+    assert parsed.bindings[0].key.vk == 'T'
+    assert parsed.bindings[1].hotkey_text == "Ctrl+Alt+C"
+    assert parsed.bindings[1].target == "nanocast:clipboard"
+    assert parsed.bindings[2].target == "My=App"  // only the first '=' separates
+    assert parsed.invalid.len() == 3
+    assert parsed.invalid[0] == "badline"
+    assert parsed.invalid[1] == "Hyper+Space=Notepad"
+    assert parsed.invalid[2] == "Ctrl+F5="
+
+    assert parse_section("").bindings.is_empty()
+    let single = parse_section("Alt+1=Notepad")
+    assert single.bindings.len() == 1
+    assert single.invalid.is_empty()
+}
+
+test "resolve tries app ID, command ID, then app name case-blind" {
+    let apps = [
+        TestApp { name: "Windows Terminal", id: "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App" },
+        TestApp { name: "Notepad", id: "notepad-id" },
+    ]
+    let commands: Vec<str> = ["nanocast:clipboard"]
+
+    let r = resolve("notepad-id", apps, commands)
+    assert r.kind == .App && r.app == 1
+    let r = resolve("nanocast:clipboard", apps, commands)
+    assert r.kind == .Command && r.command == "nanocast:clipboard"
+    let r = resolve("windows terminal", apps, commands)
+    assert r.kind == .App && r.app == 0
+    let r = resolve("Windows Term", apps, commands)
+    assert r.kind == .None
+    let r = resolve("missing", apps, commands)
+    assert r.kind == .None
+
+    // Saved layout ids resolve like any other command id for [Hotkeys].
+    let with_layout: Vec<str> = ["nanocast:clipboard", "layout:Office"]
+    let r = resolve("layout:Office", apps, with_layout)
+    assert r.kind == .Command && r.command == "layout:Office"
+    let r = resolve("layout:Missing", apps, with_layout)
+    assert r.kind == .None
+
+    // An exact app ID beats a command ID of the same text.
+    let id_wins = [TestApp { name: "Other", id: "nanocast:clipboard" }]
+    let r = resolve("nanocast:clipboard", id_wins, commands)
+    assert r.kind == .App && r.app == 0
+    // A command ID beats an app name of the same text.
+    let command_wins = [TestApp { name: "nanocast:clipboard", id: "other-id" }]
+    let r = resolve("nanocast:clipboard", command_wins, commands)
+    assert r.kind == .Command
+}
+
+test "a section may have a line for each entry" {
+    let parsed = parse_section("Ctrl+Alt+1=nanocast:window-left-half\nCtrl+Alt+2=Notepad\n")
+    assert parsed.invalid.is_empty()
+    assert parsed.bindings.len() == 2
+    assert parsed.bindings[0].target == "nanocast:window-left-half"
+    assert parsed.bindings[1].hotkey_text == "Ctrl+Alt+2"
+}

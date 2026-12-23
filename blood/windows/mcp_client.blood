@@ -1,0 +1,754 @@
+// MCP client transport over stdio pipes and WinHTTP, plus the Manager that keeps one connection per server.
+// Port of the Windows half of src/mcp.h. AGPL-3.0, as Tinycast.
+namespace nanocast.windows
+
+const MCP_SECURE: u32 = 0x0080_0000
+const MCP_QUERY_STATUS: u32 = 19 | 0x2000_0000
+const MCP_QUERY_CUSTOM: u32 = 0xFFFF
+const MCP_OPTION_REDIRECT: u32 = 88
+const MCP_REDIRECT_NEVER: u32 = 0
+const MCP_OPTION_TLS: u32 = 84
+const MCP_TLS_12: u32 = 0x800
+const MCP_TLS_13: u32 = 0x2000
+const MCP_ACCESS_AUTOMATIC: u32 = 4
+const MCP_ACCESS_DEFAULT: u32 = 0
+const MCP_ERR_TIMEOUT: u32 = 12002
+const MCP_ERR_NAME: u32 = 12007
+const MCP_ERR_CONNECT: u32 = 12029
+const MCP_ERR_CONNECTION: u32 = 12030
+const MCP_HOST_ROOM: u64 = 256
+const MCP_PATH_ROOM: u64 = 2048
+const MCP_EXTRA_ROOM: u64 = 1024
+const MCP_SESSION_ROOM: u64 = 512
+const MCP_TYPE_ROOM: u64 = 256
+const MCP_ERR_TAIL: u64 = 8192
+const MCP_PIPE_CHUNK: u32 = 65536
+const MCP_STDERR_CHUNK: u32 = 4096
+const MCP_OUTPUT_LIMIT: u64 = nanocast.mcp.OUTPUT_LIMIT
+const MCP_JOB_KILL_ON_CLOSE: u32 = 0x2000
+const MCP_JOB_EXTENDED: i32 = 9
+const MCP_CREATE_NO_WINDOW: u32 = 0x0800_0000
+const MCP_CREATE_UNICODE: u32 = 0x0000_0400
+const MCP_EXTENDED_STARTUP: u32 = 0x0008_0000
+const MCP_STARTF_USESTDHANDLES: u32 = 0x0000_0100
+const MCP_HANDLE_LIST: u64 = 0x0002_0002
+const MCP_STARTUP_SIZE: u32 = 104
+const MCP_STARTUP_EX_SIZE: u32 = 112
+const MCP_WAIT_OBJECT_ZERO: u32 = 0
+
+/// One tool offered to the AI, and the MCP tool it maps to.
+pub struct ToolBinding {
+    pub ai_name: str = ""
+    pub mcp_name: str = ""
+    pub server_index: u64 = 0
+    pub server_name: str = ""
+}
+
+pub struct McpClient {
+    pub server: nanocast.mcp.Server = nanocast.mcp.Server {}
+    pub connected: bool = false
+    pub next_id: i32 = 1
+    pub session_id: str = ""
+    pub process: u64 = 0
+    pub job: u64 = 0
+    pub stdin: u64 = 0
+    pub stdout: u64 = 0
+    pub stderr: u64 = 0
+    pub out_buf: Vec<u8> = []
+    pub err_buf: Vec<u8> = []
+}
+
+pub struct McpManager {
+    pub servers: Vec<nanocast.mcp.Server> = []
+    pub clients: Map<u64, McpClient> = Map.new()
+}
+
+pub struct McpToolList {
+    pub tools: Vec<nanocast.ai.Tool> = []
+    pub bindings: Vec<ToolBinding> = []
+    pub warning: str = ""
+}
+
+pub struct McpCallResult {
+    pub content: str = ""
+    pub is_error: bool = false
+}
+
+pub struct McpSession {
+    pub manager: McpManager = McpManager {}
+}
+
+pub fn mcp_session_new(servers: [nanocast.mcp.Server]) -> McpSession {
+    McpSession { manager: McpManager { servers: servers.to_vec(), clients: Map.new() } }
+}
+
+priv fn mcp_failure(code: u32) -> str {
+    if code == MCP_ERR_TIMEOUT { return "The server took too long to respond." }
+    if code == MCP_ERR_NAME || code == MCP_ERR_CONNECT || code == MCP_ERR_CONNECTION {
+        return "The server could not be reached."
+    }
+    "The request to the server failed."
+}
+
+priv fn mcp_quote(text: str) -> str {
+    nanocast.json.dump(nanocast.json.Json.Text(text.clone()))
+}
+
+priv fn mcp_http_close(request: u64, connect: u64, session: u64) needs { Win } {
+    if request != 0 { let _ = Win.http_close(request) }
+    if connect != 0 { let _ = Win.http_close(connect) }
+    if session != 0 { let _ = Win.http_close(session) }
+}
+
+/// Reads a CRLF or LF line from a byte buffer; returns the line and the rest.
+priv fn mcp_take_line(buffer: Vec<u8>) -> Option<(str, Vec<u8>)> {
+    let at: Option<u64> = .None
+    for i in 0..buffer.len() {
+        if buffer[i] == '\n' {
+            at = .Some(i)
+            break
+        }
+    }
+    let end_at = at ?? return .None
+    let end = if end_at > 0 && buffer[end_at - 1] == '\r' { end_at - 1 } else { end_at }
+    let line = std.text.from_utf8_lossy(buffer[0..end])
+    .Some((line, buffer[end_at + 1..buffer.len()].to_vec()))
+}
+
+priv fn mcp_write_all(handle: u64, data: str) -> bool needs { Win } {
+    let bytes = std.bytes.of_str(data)
+    let at: u64 = 0
+    while at < bytes.len() {
+        let want = std.num.min(bytes.len() - at, 1_048_576)
+        let part = bytes.view_of()[at..at + want]
+        let written: u32 = 0
+        if Win.write_file(handle, part, want.to_u32(), mut written, 0) == 0 || written == 0 { return false }
+        at += written.to_u64()
+    }
+    true
+}
+
+priv fn mcp_environment_block(extra: [nanocast.userlists.Pair]) -> Vec<u16> needs { Win } {
+    let units: Vec<u16> = []
+    if extra.is_empty() { return units }
+    let entries: Vec<str> = []
+    let block = Win.environment_strings()
+    if block != 0 {
+        let at = block
+        while half_at(at) != 0 {
+            entries.push(text_at(at))
+            at += (Win.text_length(at) + 1) * 2
+        }
+        let _ = Win.free_environment_strings(block)
+    }
+    for pair in extra {
+        let key = pair.first.clone()
+        let value = pair.second.clone()
+        let replaced = for i in 0..entries.len() {
+            let entry = entries[i].clone()
+            let eq = entry.find("=") ?? entry.len()
+            if std.text.eq_fold(entry[0..eq].clone(), key) {
+                entries[i] = "${key}=${value}"
+                break true
+            }
+        } else {
+            false
+        }
+        if !replaced { entries.push("${key}=${value}") }
+    }
+    for entry in entries {
+        for unit in std.utf16.utf8_to_utf16(entry) { units.push(unit) }
+        units.push(0)
+    }
+    units.push(0)
+    units
+}
+
+priv fn mcp_drain_stdout(mut client: McpClient) needs { Win } {
+    if client.stdout == 0 { return }
+    loop {
+        let available: u32 = 0
+        if Win.peek_pipe(client.stdout, 0, 0, 0, mut available, 0) == 0 || available == 0 { break }
+        let want = std.num.min(available, 4096u32)
+        let chunk: Vec<u8> = Vec.filled(want.to_u64(), 0)
+        let got: u32 = 0
+        if Win.read_file(client.stdout, mut chunk, want, mut got, 0) == 0 || got == 0 { break }
+        client.out_buf.push_bytes(chunk.view_of()[0..got.to_u64()])
+        if client.out_buf.len() > MCP_OUTPUT_LIMIT { break }
+    }
+}
+
+priv fn mcp_drain_stderr(mut client: McpClient) needs { Win } {
+    if client.stderr == 0 { return }
+    loop {
+        let available: u32 = 0
+        if Win.peek_pipe(client.stderr, 0, 0, 0, mut available, 0) == 0 || available == 0 { break }
+        let want = std.num.min(available, MCP_STDERR_CHUNK)
+        let chunk: Vec<u8> = Vec.filled(want.to_u64(), 0)
+        let got: u32 = 0
+        if Win.read_file(client.stderr, mut chunk, want, mut got, 0) == 0 || got == 0 { break }
+        client.err_buf.push_bytes(chunk.view_of()[0..got.to_u64()])
+        if client.err_buf.len() > MCP_ERR_TAIL {
+            let keep = client.err_buf.len() - MCP_ERR_TAIL
+            client.err_buf = client.err_buf[keep..client.err_buf.len()].to_vec()
+        }
+    }
+}
+
+priv fn mcp_exited_message(mut client: McpClient) -> str needs { Win } {
+    mcp_drain_stdout(mut client)
+    mcp_drain_stderr(mut client)
+    let detail = nanocast.userlists.trim(std.text.from_utf8_lossy(client.err_buf.view_of()))
+    if !detail.is_empty() { return detail.clone() }
+    let code: u32 = 0
+    if client.process != 0 && Win.wait_for_single(client.process, 500) == MCP_WAIT_OBJECT_ZERO {
+        let _ = Win.exit_code(client.process, mut code)
+    }
+    "The server exited with status $code."
+}
+
+priv fn mcp_start_stdio(mut client: McpClient) -> Result<(), str> needs { Win } {
+    let command_line = nanocast.mcp.quote_arg(client.server.command)
+    for arg in client.server.args {
+        command_line.push(" ")
+        command_line.push(nanocast.mcp.quote_arg(arg))
+    }
+    let cmd = std.utf16.utf8_to_utf16(command_line)
+    cmd.push(0)
+    let security = SecurityAttributes { inherit: 1 }
+    let in_read: u64 = 0
+    let in_write: u64 = 0
+    if Win.create_pipe(mut in_read, mut in_write, security, 0) == 0 {
+        return .Err("Could not start the MCP server.")
+    }
+    let out_read: u64 = 0
+    let out_write: u64 = 0
+    if Win.create_pipe(mut out_read, mut out_write, security, 0) == 0 {
+        let _ = Win.close_handle(in_read)
+        let _ = Win.close_handle(in_write)
+        return .Err("Could not start the MCP server.")
+    }
+    let err_read: u64 = 0
+    let err_write: u64 = 0
+    if Win.create_pipe(mut err_read, mut err_write, security, 0) == 0 {
+        let _ = Win.close_handle(in_read)
+        let _ = Win.close_handle(in_write)
+        let _ = Win.close_handle(out_read)
+        let _ = Win.close_handle(out_write)
+        return .Err("Could not start the MCP server.")
+    }
+    client.stdin = in_write
+    client.stdout = out_read
+    client.stderr = err_read
+    let env_units = mcp_environment_block(client.server.env)
+    let env_opt: Option<[u16]> = if env_units.is_empty() { .None } else { .Some(env_units) }
+    let profile_buf: Vec<u16> = Vec.filled(260, 0)
+    let profile_length = Win.environment_variable(wide("USERPROFILE"), mut profile_buf, 260)
+    let profile = if profile_length > 0 && profile_length < 260 { until_nul(profile_buf) } else { "" }
+    let folder_units = wide(profile)
+    let folder_opt: Option<[u16]> = if profile.is_empty() { .None } else { .Some(folder_units) }
+    let child = start_child(mut cmd, [in_read, out_write, err_write], env_opt, folder_opt)
+    let launch_error = child.error
+    if child.process == 0 {
+        client.disconnect()
+        let message = "Could not start \"${client.server.command}\""
+        if launch_error != 0 { message.push(" (error $launch_error)") }
+        message.push(".")
+        return .Err(message)
+    }
+    client.process = child.process
+    client.job = child.job
+    client.out_buf = []
+    client.err_buf = []
+    .Ok(())
+}
+
+pub fn McpClient.disconnect(mut client: McpClient) needs { Win } {
+    if client.stdin != 0 {
+        let _ = Win.close_handle(client.stdin)
+        client.stdin = 0
+    }
+    if client.process != 0 {
+        let _ = Win.wait_for_single(client.process, 300)
+        let _ = Win.terminate_process(client.process, 1)
+        let _ = Win.close_handle(client.process)
+        client.process = 0
+    }
+    if client.job != 0 {
+        let _ = Win.close_handle(client.job)
+        client.job = 0
+    }
+    if client.stdout != 0 {
+        let _ = Win.close_handle(client.stdout)
+        client.stdout = 0
+    }
+    if client.stderr != 0 {
+        let _ = Win.close_handle(client.stderr)
+        client.stderr = 0
+    }
+    client.out_buf = []
+    client.err_buf = []
+    client.session_id = ""
+    client.connected = false
+    client.next_id = 1
+}
+
+priv fn mcp_request_stdio(mut client: McpClient, body: str, timeout_seconds: i32,
+    want_id: i32) -> Result<nanocast.json.Json, str> needs { Win } {
+    if client.stdin == 0 { return .Err("The server is not running.") }
+    if !mcp_write_all(client.stdin, "$body\n") { return .Err(mcp_exited_message(mut client)) }
+    let deadline = Win.ticks() + timeout_seconds.to_u64() * 1000
+    loop {
+        let closed = false
+        loop {
+            let available: u32 = 0
+            if Win.peek_pipe(client.stdout, 0, 0, 0, mut available, 0) == 0 {
+                closed = true
+                break
+            }
+            if available == 0 { break }
+            let want = std.num.min(available, MCP_PIPE_CHUNK)
+            let chunk: Vec<u8> = Vec.filled(want.to_u64(), 0)
+            let got: u32 = 0
+            if Win.read_file(client.stdout, mut chunk, want, mut got, 0) == 0 || got == 0 {
+                closed = true
+                break
+            }
+            client.out_buf.push_bytes(chunk.view_of()[0..got.to_u64()])
+            if client.out_buf.len() > MCP_OUTPUT_LIMIT {
+                return .Err("The server sent an unterminated oversized response and was disconnected.")
+            }
+        }
+        loop {
+            let taken = mcp_take_line(client.out_buf)
+            if taken is .None { break }
+            let .Some((line, rest)) = taken else { break }
+            client.out_buf = rest
+            if line.is_empty() { continue }
+            let message = nanocast.mcp.parse_message(line)
+            if message.kind == .Request {
+                let _ = mcp_write_all(client.stdin, nanocast.mcp.decline_json(message.id_json, .Newline))
+            } else if (message.kind == .Response || message.kind == .Failure) && message.id == want_id {
+                if message.kind == .Failure { return .Err(message.error.clone()) }
+                return .Ok(message.result.clone())
+            }
+        }
+        mcp_drain_stderr(mut client)
+        if closed { return .Err(mcp_exited_message(mut client)) }
+        if Win.ticks() >= deadline { return .Err("The server did not respond in time.") }
+        Win.sleep(5)
+    }
+}
+
+priv fn mcp_http_post(mut client: McpClient, body: str, timeout_seconds: i32) -> Result<McpHttpReply, str> needs { Win } {
+    let url = nanocast.userlists.trim(client.server.url)
+    if url.len() >= 4096 { return .Err("The server address is not valid.") }
+    let host_buf: Vec<u16> = Vec.filled(MCP_HOST_ROOM, 0)
+    let path_buf: Vec<u16> = Vec.filled(MCP_PATH_ROOM, 0)
+    let extra_buf: Vec<u16> = Vec.filled(MCP_EXTRA_ROOM, 0)
+    let parts = UrlComponents {
+        host_name: Win.address(host_buf, 0, 0)
+        host_name_length: MCP_HOST_ROOM.to_u32()
+        url_path: Win.address(path_buf, 0, 0)
+        url_path_length: MCP_PATH_ROOM.to_u32()
+        extra_info: Win.address(extra_buf, 0, 0)
+        extra_info_length: MCP_EXTRA_ROOM.to_u32()
+    }
+    let url_units = wide(url)
+    if Win.crack_url(url_units, 0, 0, mut parts) == 0 { return .Err("The server address is not valid.") }
+    if parts.scheme_kind != 1 && parts.scheme_kind != 2 { return .Err("The server address is not valid.") }
+    let host = until_nul(host_buf)
+    let path = until_nul(path_buf)
+    let extra = until_nul(extra_buf)
+    let target = path.clone()
+    target.push(extra)
+    if target.is_empty() { target.push("/") }
+    let port: u32 = if parts.port != 0 {
+        parts.port.to_u32()
+    } else if parts.scheme_kind == 2 {
+        443
+    } else {
+        80
+    }
+    let agent = wide(nanocast.ai.USER_AGENT)
+    let session = Win.http_open(agent, MCP_ACCESS_AUTOMATIC, .None, .None, 0)
+    if session == 0 { session = Win.http_open(agent, MCP_ACCESS_DEFAULT, .None, .None, 0) }
+    if session == 0 { return .Err("The request to the server failed.") }
+    let _ = Win.http_set_timeouts(session, 10000, 10000, timeout_seconds * 1000, timeout_seconds * 1000)
+    let host_units = wide(host)
+    let connect = Win.http_connect(session, host_units, port, 0)
+    if connect == 0 {
+        let code = Win.last_error()
+        let _ = Win.http_close(session)
+        return .Err(mcp_failure(code))
+    }
+    let request = Win.http_open_request(connect, wide("POST"), wide(target), .None, .None, 0,
+        if parts.scheme_kind == 2 { MCP_SECURE } else { 0 })
+    if request == 0 {
+        let code = Win.last_error()
+        mcp_http_close(0, connect, session)
+        return .Err(mcp_failure(code))
+    }
+    let redirect = MCP_REDIRECT_NEVER
+    if Win.http_set_option(request, MCP_OPTION_REDIRECT, mut redirect, 4) == 0 {
+        mcp_http_close(request, connect, session)
+        return .Err("The request to the server failed.")
+    }
+    if parts.scheme_kind == 2 {
+        let both = MCP_TLS_12 | MCP_TLS_13
+        if Win.http_set_option(request, MCP_OPTION_TLS, mut both, 4) == 0 {
+            let tls12 = MCP_TLS_12
+            let _ = Win.http_set_option(request, MCP_OPTION_TLS, mut tls12, 4)
+        }
+    }
+    let headers = "Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: ${nanocast.mcp.PROTOCOL_VERSION}\r\n"
+    if !client.session_id.is_empty() {
+        headers.push("Mcp-Session-Id: ")
+        headers.push(nanocast.mcp.header_safe(client.session_id))
+        headers.push("\r\n")
+    }
+    let header_name = nanocast.mcp.header_safe(client.server.header_name)
+    let header_value = nanocast.mcp.header_safe(client.server.header_value)
+    if !header_name.is_empty() && !header_value.is_empty() {
+        headers.push(header_name)
+        headers.push(": ")
+        headers.push(header_value)
+        headers.push("\r\n")
+    }
+    let header_units = wide(headers)
+    let body_units = std.bytes.of_str(body)
+    let sent = Win.http_send_bytes(request, .Some(header_units), header_units.len().to_u32() - 1, body_units,
+        body_units.len().to_u32(), body_units.len().to_u32(), 0)
+    if sent == 0 {
+        let code = Win.last_error()
+        mcp_http_close(request, connect, session)
+        return .Err(mcp_failure(code))
+    }
+    let received = Win.http_receive(request, 0)
+    if received == 0 {
+        let code = Win.last_error()
+        mcp_http_close(request, connect, session)
+        return .Err(mcp_failure(code))
+    }
+    let status: u32 = 0
+    let status_size: u32 = 4
+    if Win.http_query_status(request, MCP_QUERY_STATUS, 0, mut status, mut status_size, 0) == 0 {
+        let code = Win.last_error()
+        mcp_http_close(request, connect, session)
+        return .Err(mcp_failure(code))
+    }
+    let type_buf: Vec<u16> = Vec.filled(MCP_TYPE_ROOM, 0)
+    let type_size: u32 = (MCP_TYPE_ROOM * 2).to_u32()
+    let content_type = ""
+    if Win.http_query_header(request, MCP_QUERY_CUSTOM, wide("Content-Type"), mut type_buf, mut type_size, 0) != 0 {
+        content_type = until_nul(type_buf)
+    }
+    let session_buf: Vec<u16> = Vec.filled(MCP_SESSION_ROOM, 0)
+    let session_size: u32 = (MCP_SESSION_ROOM * 2).to_u32()
+    if Win.http_query_header(request, MCP_QUERY_CUSTOM, wide("Mcp-Session-Id"), mut session_buf, mut session_size, 0) != 0 {
+        let sid = nanocast.userlists.trim(until_nul(session_buf))
+        if !sid.is_empty() { client.session_id = sid.clone() }
+    }
+    let response: Vec<u8> = []
+    let ok = true
+    let read_error = ""
+    while ok {
+        let available: u32 = 0
+        if Win.http_data_available(request, mut available) == 0 {
+            read_error = mcp_failure(Win.last_error())
+            break
+        }
+        if available == 0 { break }
+        if available.to_u64() > MCP_OUTPUT_LIMIT - response.len() {
+            read_error = "The server sent an oversized response."
+            break
+        }
+        let chunk: Vec<u8> = Vec.filled(available.to_u64(), 0)
+        let got: u32 = 0
+        if Win.http_read(request, mut chunk, available, mut got) == 0 {
+            read_error = mcp_failure(Win.last_error())
+            break
+        }
+        if got == 0 { break }
+        response.push_bytes(chunk.view_of()[0..got.to_u64()])
+    }
+    mcp_http_close(request, connect, session)
+    if !ok || !read_error.is_empty() {
+        return .Err(if read_error.is_empty() { "The request to the server failed." } else { read_error.clone() })
+    }
+    if status == 401 || status == 403 { return .Err("The server rejected NanoCast's credentials.") }
+    if status == 404 && !client.session_id.is_empty() {
+        client.session_id = ""
+        return .Err("The server ended the session.")
+    }
+    if status < 200 || status >= 300 { return .Err("The server answered HTTP $status.") }
+    .Ok(McpHttpReply { body: std.text.from_utf8_lossy(response.view_of()), content_type })
+}
+
+pub struct McpHttpReply {
+    pub body: str = ""
+    pub content_type: str = ""
+}
+
+priv fn mcp_request_http(mut client: McpClient, body: str, timeout_seconds: i32,
+    want_id: i32) -> Result<nanocast.json.Json, str> needs { Win } {
+    let reply = match mcp_http_post(mut client, body, timeout_seconds) {
+        .Ok(value) => value
+        .Err(message) => return .Err(message)
+    }
+    let messages = nanocast.mcp.messages_from_http(reply.body, reply.content_type)
+    let match_response = nanocast.mcp.find_response(messages, want_id) ?? return .Err("The server sent a response NanoCast could not read.")
+    if match_response.kind == .Failure { return .Err(match_response.error.clone()) }
+    .Ok(match_response.result.clone())
+}
+
+priv fn mcp_request(mut client: McpClient, method: str, params_json: str) -> Result<nanocast.json.Json, str> needs { Win } {
+    if !client.connected { return .Err("The server is not running.") }
+    let id = client.next_id
+    client.next_id += 1
+    let body = nanocast.mcp.request_json(id, method, params_json, .Bare)
+    let timeout: i32 = if method == "tools/call" { 60 } else { 15 }
+    if client.server.transport == .Http { return mcp_request_http(mut client, body, timeout, id) }
+    mcp_request_stdio(mut client, body, timeout, id)
+}
+
+priv fn mcp_notify(mut client: McpClient, method: str) -> bool needs { Win } {
+    if !client.connected { return false }
+    let body = nanocast.mcp.notification_json(method, "", .Bare)
+    if client.server.transport == .Http {
+        match mcp_http_post(mut client, body, 15) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+    } else {
+        mcp_write_all(client.stdin, "$body\n")
+    }
+}
+
+pub fn McpClient.connect(mut client: McpClient) -> Result<(), str> needs { Win } {
+    if client.connected { return .Ok(()) }
+    client.next_id = 1
+    client.session_id = ""
+    if client.server.transport == .Http {
+        let url = nanocast.userlists.trim(client.server.url)
+        if url.len() >= 4096 || !(url.starts_with("http://") || url.starts_with("https://")) {
+            return .Err("The server address is not valid.")
+        }
+        client.connected = true
+    } else {
+        match mcp_start_stdio(mut client) {
+            .Ok(()) => {}
+            .Err(message) => return .Err(message)
+        }
+        client.connected = true
+    }
+    let handshake = "{\"protocolVersion\":\"${nanocast.mcp.PROTOCOL_VERSION}\",\"capabilities\":{},\"clientInfo\":{\"name\":\"nanocast\",\"version\":\"$APP_VERSION\"}}"
+    match mcp_request(mut client, "initialize", handshake) {
+        .Ok(_) => {}
+        .Err(message) => {
+            client.disconnect()
+            return .Err(message)
+        }
+    }
+    if !mcp_notify(mut client, "notifications/initialized") {
+        client.disconnect()
+        return .Err("The server could not be reached.")
+    }
+    .Ok(())
+}
+
+pub fn McpClient.list_tools(mut client: McpClient) -> Result<Vec<nanocast.mcp.Tool>, str> needs { Win } {
+    match mcp_request(mut client, "tools/list", "") {
+        .Ok(result) => .Ok(nanocast.mcp.parse_tools(result))
+        .Err(message) => .Err(message)
+    }
+}
+
+pub fn McpClient.call_tool(mut client: McpClient, name: str, args_json: str) -> Result<nanocast.mcp.ToolOutput, str> needs { Win } {
+    let args = if args_json.is_empty() {
+        "{}"
+    } else {
+        match nanocast.mcp.parse_json(args_json) {
+            .Some(parsed) => if parsed.is_object() { nanocast.mcp.serialize_json(parsed) } else { "{}" }
+            .None => "{}"
+        }
+    }
+    let params = "{\"name\":${mcp_quote(name)},\"arguments\":$args}"
+    match mcp_request(mut client, "tools/call", params) {
+        .Ok(result) => .Ok(nanocast.mcp.flatten_tool_result(result))
+        .Err(message) => .Err(message)
+    }
+}
+
+pub fn McpManager.connected(manager: McpManager, index: u64) -> bool {
+    if manager.clients.get_view(index) is .Some(client) { client.connected } else { false }
+}
+
+pub fn McpManager.connect(mut manager: McpManager, index: u64) -> Result<(), str> needs { Win } {
+    if index >= manager.servers.len() { return .Err("The server is not configured.") }
+    if manager.connected(index) { return .Ok(()) }
+    if manager.clients.remove(index) is .Some(old) { old.disconnect() }
+    let client = McpClient { server: manager.servers[index].clone() }
+    match client.connect() {
+        .Ok(()) => {
+            manager.clients.insert(index, client)
+            .Ok(())
+        }
+        .Err(message) => .Err(message)
+    }
+}
+
+pub fn McpManager.list_tools(mut manager: McpManager, index: u64) -> Result<Vec<nanocast.mcp.Tool>, str> needs { Win } {
+    if !manager.connected(index) { return .Err("The server is not running.") }
+    let .Some(client) = manager.clients.remove(index) else { return .Err("The server is not running.") }
+    let outcome = client.list_tools()
+    manager.clients.insert(index, client)
+    outcome
+}
+
+pub fn McpManager.call_tool(mut manager: McpManager, index: u64, name: str,
+    args_json: str) -> Result<nanocast.mcp.ToolOutput, str> needs { Win } {
+    if !manager.connected(index) { return .Err("The server is not running.") }
+    let .Some(client) = manager.clients.remove(index) else { return .Err("The server is not running.") }
+    let outcome = client.call_tool(name, args_json)
+    manager.clients.insert(index, client)
+    outcome
+}
+
+pub fn McpManager.disconnect_all(mut manager: McpManager) needs { Win } {
+    for i in 0..manager.servers.len() {
+        if manager.clients.remove(i) is .Some(client) { client.disconnect() }
+    }
+}
+
+pub fn McpSession.connect_and_list(mut session: McpSession, indices: [u64]) -> McpToolList needs { Win } {
+    let out = McpToolList {}
+    let used: Vec<str> = []
+    for index in indices {
+        if index >= session.manager.servers.len() { continue }
+        let server_name = session.manager.servers[index].name.clone()
+        match session.manager.connect(index) {
+            .Ok(()) => {}
+            .Err(message) => {
+                if !out.warning.is_empty() { out.warning.push("\n") }
+                out.warning.push("Could not use MCP server \"$server_name\": $message")
+                continue
+            }
+        }
+        let listed = match session.manager.list_tools(index) {
+            .Ok(tools) => tools
+            .Err(message) => {
+                if !out.warning.is_empty() { out.warning.push("\n") }
+                out.warning.push("Could not list tools of \"$server_name\": $message")
+                continue
+            }
+        }
+        let slug = session.manager.servers[index].slug.clone()
+        for tool in listed {
+            let raw = std.bytes.Bytes.new()
+            raw.push_str("mcp__")
+            raw.push_str(slug)
+            raw.push_str("__")
+            for byte in std.bytes.of_str(tool.name) {
+                let allowed = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
+                    || (byte >= '0' && byte <= '9') || byte == '_' || byte == '-'
+                raw.push_byte(if allowed { byte } else { '_' })
+            }
+            let raw_text = std.text.from_utf8_lossy(raw.view_of())
+            let base = if raw_text.len() > 64 { raw_text[0..64].clone() } else { raw_text.clone() }
+            let name = base.clone()
+            if used.contains(name) {
+                let suffix: u64 = 2
+                loop {
+                    let tail = "_$suffix"
+                    let room = std.num.min(base.len(), 64 - tail.len())
+                    let candidate = base[0..room].clone()
+                    candidate.push(tail)
+                    if !used.contains(candidate) {
+                        name = candidate
+                        break
+                    }
+                    suffix += 1
+                }
+            }
+            used.push(name.clone())
+            out.tools.push(nanocast.ai.Tool { name: name.clone(), description: tool.description.clone(),
+                parameters_json: tool.input_schema.clone() })
+            out.bindings.push(ToolBinding { ai_name: name, mcp_name: tool.name.clone(), server_index: index,
+                server_name: server_name.clone() })
+        }
+    }
+    out
+}
+
+pub fn McpSession.call(mut session: McpSession, binding: ToolBinding, args_json: str) -> McpCallResult needs { Win } {
+    let out = McpCallResult {}
+    match session.manager.call_tool(binding.server_index, binding.mcp_name, args_json) {
+        .Ok(value) => {
+            out.content = value.content
+            out.is_error = value.is_error
+        }
+        .Err(message) => {
+            out.content = if message.is_empty() { "The tool failed." } else { message }
+            out.is_error = true
+        }
+    }
+    out
+}
+
+/// Takes the session from its box. An earlier call that was cancelled may still have it, and lets go within its own time
+/// limit. A session that is gone gives nothing.
+priv fn mcp_session_lease(session: u64) -> Option<(std.hot.BoxLease<McpSession>, McpSession)> needs { Win } {
+    loop {
+        match move std.hot.try_box_lease<McpSession>(session, std.hot.box_key<McpSession>()) {
+            .Claimed(pair) => return .Some(move pair)
+            .Invalid => return .None
+            .Busy => Win.sleep(20)
+        }
+    }
+}
+
+/// Connects the servers at `indices` that are not running yet, and lists the tools of each.
+pub fn mcp_session_tools(session: u64, indices: [u64]) -> McpToolList needs { Win } {
+    let .Some((lease, held)) = mcp_session_lease(session) else {
+        return McpToolList { warning: "The tool server is not running." }
+    }
+    let value = held
+    let found = value.connect_and_list(indices)
+    std.hot.box_restore(lease, move value)
+    found
+}
+
+pub fn mcp_session_call(session: u64, binding: ToolBinding, args_json: str) -> McpCallResult needs { Win } {
+    let .Some((lease, held)) = mcp_session_lease(session) else {
+        return McpCallResult { content: "The tool server is not running.", is_error: true }
+    }
+    let value = held
+    let said = value.call(binding, args_json)
+    std.hot.box_restore(lease, move value)
+    said
+}
+
+pub struct McpConnectOutcome {
+    pub ok: bool = false
+    pub tools: Vec<nanocast.mcp.Tool> = []
+    pub error: str = ""
+}
+
+/// Connects one client box and lists its tools; leaves the client connected on success.
+pub fn mcp_client_connect_list(handle: u64) -> McpConnectOutcome needs { Win } {
+    let .Claimed((lease, held)) = std.hot.try_box_lease<McpClient>(handle, std.hot.box_key<McpClient>()) else {
+        return McpConnectOutcome { error: "The server could not connect." }
+    }
+    let client = held
+    let out = match client.connect() {
+        .Ok(()) => match client.list_tools() {
+            .Ok(tools) => McpConnectOutcome { ok: true, tools }
+            .Err(message) => McpConnectOutcome { error: message }
+        }
+        .Err(message) => McpConnectOutcome { error: message }
+    }
+    if !out.ok { client.disconnect() }
+    std.hot.box_restore(lease, move client)
+    out
+}

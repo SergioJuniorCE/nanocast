@@ -1,0 +1,944 @@
+// The backup model, bundle, restore and snippet cases of tests/backup_test.cpp.
+namespace nanocast.backup
+
+priv layer BackupTestCipher: nanocast.clipboard.Protector {
+    fn protect(plain: [u8]) -> Vec<u8> fails { nanocast.clipboard.CipherError } {
+        let key: u8 = 0x5A
+        let out: Vec<u8> = Vec.with_capacity(plain.len())
+        for b in plain { out.push(b ^ key) }
+        out
+    }
+    fn unprotect(sealed: [u8]) -> Vec<u8> fails { nanocast.clipboard.CipherError } {
+        let key: u8 = 0x5A
+        let out: Vec<u8> = Vec.with_capacity(sealed.len())
+        for b in sealed { out.push(b ^ key) }
+        out
+    }
+}
+
+priv fn backup_test_push_be32(mut p: Vec<u8>, v: u32) {
+    p.push((v >> 24).to_u8())
+    p.push((v >> 16).to_u8())
+    p.push((v >> 8).to_u8())
+    p.push(v.to_u8())
+}
+
+priv fn backup_test_png(w: i32, h: i32, tail: str) -> Vec<u8> {
+    let p: Vec<u8> = [0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A]
+    backup_test_push_be32(mut p, 13)
+    p.push('I')
+    p.push('H')
+    p.push('D')
+    p.push('R')
+    backup_test_push_be32(mut p, w.to_u32())
+    backup_test_push_be32(mut p, h.to_u32())
+    for b in std.bytes.of_str(tail) { p.push(b) }
+    p
+}
+
+priv fn backup_test_file_index(files: [nanocast.backuparchive.BundleFile], path: str) -> Option<u64> {
+    for i in 0..files.len() {
+        if files[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+priv fn backup_test_has_file(files: [nanocast.backuparchive.BundleFile], path: str) -> bool {
+    backup_test_file_index(files, path).is_some()
+}
+
+priv fn backup_test_file_text(files: [nanocast.backuparchive.BundleFile], path: str) -> str {
+    let i = backup_test_file_index(files, path) ?? return ""
+    (try std.text.from_utf8_slice(files[i].data)).ok() ?? ""
+}
+
+priv fn backup_test_file_mtime(files: [nanocast.backuparchive.BundleFile], path: str) -> i64 {
+    let i = backup_test_file_index(files, path) ?? return -1
+    files[i].mtime
+}
+
+priv fn backup_test_json_file(files: [nanocast.backuparchive.BundleFile], path: str) -> nanocast.json.Json {
+    nanocast.json.parse(backup_test_file_text(files, path)) ?? nanocast.json.Json.Null
+}
+
+priv fn backup_test_at(json: nanocast.json.Json, name: str) -> nanocast.json.Json {
+    json.get(name) ?? nanocast.json.Json.Null
+}
+
+priv fn backup_test_bundle_file(path: str, text: str, mtime: i64 = 0) -> nanocast.backuparchive.BundleFile {
+    nanocast.backuparchive.BundleFile { path: path.clone(), data: std.bytes.of_str(text), mtime }
+}
+
+priv fn backup_test_same_sorted_hotkeys(a: Model, b: Model) -> bool {
+    let x = a.hotkeys.clone()
+    let y = b.hotkeys.clone()
+    x.sort_by { p, q => p.second.cmp(q.second) }
+    y.sort_by { p, q => p.second.cmp(q.second) }
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() {
+        if x[i].first != y[i].first || x[i].second != y[i].second { return false }
+    }
+    true
+}
+
+priv fn backup_test_is_uuid_string(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if c != '-' { return false }
+        } else if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn backup_test_check_combo(binding: nanocast.json.Json) {
+    assert binding.is_object()
+    assert binding.fields().len() == 1
+    let combo = backup_test_at(binding, "combo")
+    assert combo.is_object()
+    let zero = backup_test_at(combo, "_0")
+    assert zero.is_object() && zero.fields().len() == 2
+    assert backup_test_at(zero, "carbonKeyCode").as_int().is_some()
+    assert backup_test_at(zero, "carbonModifiers").as_int().is_some()
+}
+
+test "Windows and upstream hotkey bindings round-trip" {
+    let parsed = binding_from_windows_text("Ctrl+Alt+K")
+    assert parsed == .Some(Binding { carbon_key: 0x28, carbon_mods: CARBON_CONTROL | CARBON_OPTION })
+    let chained = windows_text_from_binding(Binding { carbon_key: 0x28, carbon_mods: CARBON_CONTROL | CARBON_OPTION })
+    assert chained == .Some("Ctrl+Alt+K")
+    assert binding_from_windows_text("Alt+Space") == .Some(Binding { carbon_key: 0x31, carbon_mods: CARBON_OPTION })
+    assert windows_text_from_binding(Binding { carbon_key: 0x31, carbon_mods: CARBON_OPTION }) == .Some("Alt+Space")
+    let f5 = binding_from_windows_text("Ctrl+Shift+F5")
+    assert f5 is .Some(_)
+    assert f5 == .Some(Binding { carbon_key: 0x60, carbon_mods: CARBON_CONTROL | CARBON_SHIFT })
+    assert windows_text_from_binding(f5 ?? Binding {}) == .Some("Ctrl+Shift+F5")
+    assert binding_from_windows_text("Ctrl+Unknown").is_none()
+    let combo = composer_hotkey_json(0x28, CARBON_CONTROL | CARBON_OPTION)
+    assert binding_from_json(combo) == .Some(Binding { carbon_key: 0x28, carbon_mods: CARBON_CONTROL | CARBON_OPTION })
+    let double_tap = nanocast.json.parse("{\"doubleTap\":{\"_0\":\"command\"}}") ?? nanocast.json.Json.Null
+    assert binding_from_json(double_tap).is_none()
+    let root = nanocast.json.parse("{\"combo\":{\"_0\":{\"carbonKeyCode\":96,\"carbonModifiers\":0}}}") ?? nanocast.json.Json.Null
+    let root_binding = binding_from_json(root)
+    assert root_binding is .Some(_)
+    let rb = root_binding ?? Binding {}
+    assert windows_text_from_binding(rb) == .Some("F5")
+    assert windows_text_from_binding(Binding { carbon_key: 0x7A, carbon_mods: 0 }) == .Some("F1")
+}
+
+test "snippet Markdown serializes and parses front matter" {
+    let s = nanocast.snippets.Snippet {
+        name: "Meeting \"Notes\""
+        keyword: "!notes"
+        text: "Line one\nLine two\tend"
+    }
+    let md = serialize_snippet_markdown(s)
+    assert md.contains("name: \"Meeting \\\"Notes\\\"\"\n")
+    assert md.contains("keyword: \"!notes\"\n")
+    let parsed = parse_snippet_markdown(md, "meeting-notes.md")
+    assert parsed is .Some(_)
+    let ps = parsed ?? ParsedSnippet {}
+    assert ps.snippet.name == s.name && ps.snippet.keyword == s.keyword && ps.snippet.text == s.text
+
+    let plain = parse_snippet_markdown("plain body\nline 2", "hello-world.md")
+    assert plain is .Some(_)
+    let p = plain ?? ParsedSnippet {}
+    assert p.snippet.name == "Hello World"
+    assert p.snippet.text == "plain body\nline 2" && p.snippet.keyword.is_empty()
+
+    assert parse_snippet_markdown("---\nname: \"Caf\\u00e9\"\n---\n", "x.md").is_none()
+    assert parse_snippet_markdown("---\nname: \"Caf\\n\\u00e9\"\n---\nok", "x.md").is_none()
+    let escaped = parse_snippet_markdown("---\nname: \"Caf\\nline\"\n---\nok", "x.md")
+    assert escaped is .Some(_)
+    let e = escaped ?? ParsedSnippet {}
+    assert e.snippet.name == "Caf\nline" && e.snippet.text == "ok"
+    assert parse_snippet_markdown("---\nunknown: \"x\"\n---\n", "x.md").is_none()
+    assert parse_snippet_markdown("---\nname: \"A\"\nname: \"B\"\n---\n", "x.md").is_none()
+    let flags = parse_snippet_markdown(
+        "---\nname: \"A\"\nkeyword: \"k\"\nenabled: false\nshow_confirmation: true\npinned: true\n---\nbody",
+        "a.md",
+    )
+    assert flags is .Some(_)
+    let f = flags ?? ParsedSnippet {}
+    assert !f.enabled && f.shows_confirmation && f.pinned && f.snippet.text == "body"
+}
+
+test "full model export unpacks parses and applies back to identical data" {
+    provide { std.sys.MemFs, BackupTestCipher } {
+        let t0: f64 = 1700000000.0
+        let m = Model {}
+        m.hotkey = "Ctrl+Shift+Space"
+        m.clipboard_hotkey = "Alt+Shift+V"
+        m.clipboard_history = false
+        m.aliases.push(nanocast.userlists.Alias { name: "aa", target: "Visual Studio Code" })
+        m.aliases.push(nanocast.userlists.Alias { name: "zz", target: "nanocast:clipboard" })
+        m.favorites.push("Visual Studio Code")
+        m.favorites.push("Calculator")
+        m.quicklinks.push(nanocast.userlists.Pair {
+            first: "Search Google"
+            second: "https://www.google.com/search?q={query}"
+        })
+        m.quicklinks.push(nanocast.userlists.Pair { first: "Notes", second: "C:\\Users\\me\\Notes" })
+        m.commands.push(nanocast.customcommands.Entry {
+            name: "Silent"
+            line: "notepad.exe {query}"
+            id: "command:Silent"
+        })
+        m.commands.push(nanocast.customcommands.Entry {
+            name: "Say"
+            line: "!cmd.exe /d /c echo {query}"
+            id: "command:Say"
+        })
+        m.hotkeys.push(nanocast.userlists.Pair { first: "Ctrl+Alt+G", second: "quicklink:Search Google" })
+        m.hotkeys.push(nanocast.userlists.Pair { first: "Ctrl+Alt+L", second: "nanocast:lock-screen" })
+        m.hotkeys.push(nanocast.userlists.Pair { first: "Ctrl+Alt+S", second: "command:Say" })
+        m.hotkeys.push(nanocast.userlists.Pair { first: "Ctrl+Alt+T", second: "Windows Terminal" })
+        m.hotkeys.push(nanocast.userlists.Pair { first: "Ctrl+Alt+W", second: "nanocast:window-left-half" })
+        m.snippets.push(nanocast.snippets.Snippet { name: "Café", keyword: "", text: "line1\nline2" })
+        m.snippets.push(nanocast.snippets.Snippet { name: "Signature", keyword: "!sig", text: "Best,\nMe" })
+        m.notes.push(NoteFile { name: "Café.md", data: std.bytes.of_str("note"), mtime: 1700000005 })
+        m.notes.push(NoteFile { name: "Hello.md", data: std.bytes.of_str("# Hello\nworld\n"), mtime: 1700000010 })
+        let index_terms: Vec<str> = ["term", "win"]
+        m.ranking.insert("server:index", nanocast.ranking.Visit {
+            anchor: t0 + 1000.0
+            opened_at: t0
+            terms: index_terms
+        })
+        let clipboard_terms: Vec<str> = []
+        m.ranking.insert("nanocast:clipboard", nanocast.ranking.Visit {
+            anchor: t0 +2000.0
+            opened_at: t0 + 5.0
+            terms: clipboard_terms
+        })
+        let png = backup_test_png(2, 3, "image-payload")
+        let hash = nanocast.clipboard.hash_bytes(png)
+        m.images.insert(hash.clone(), png.clone())
+        let text_entry = nanocast.clipboard.Entry {
+            kind: .Text
+            text: "second\nline"
+            copied_at: t0 + 20.0
+        }
+        let pinned_entry = nanocast.clipboard.Entry {
+            kind: .Text
+            text: "pinned first"
+            copied_at: t0 + 10.0
+            pinned_at: t0 + 30.0
+        }
+        let image_entry = nanocast.clipboard.Entry {
+            kind: .Image
+            hash: hash.clone()
+            width: 2
+            height: 3
+            bytes: png.len().to_u32()
+            copied_at: t0 + 15.0
+            pinned_at: t0 + 40.0
+        }
+        let file_entry = nanocast.clipboard.Entry { kind: .Files, copied_at: t0 + 5.0 }
+        file_entry.paths.push("C:\\Temp\\file.txt")
+        m.clips.entries = [text_entry, image_entry, pinned_entry, file_entry]
+
+        let build = build_bundle(m, "0.1.0", t0)
+        let exported = build.files
+        let exp = build.summary
+        for path in ["manifest.json", "settings.json", "quicklinks.json", "custom-commands.json",
+                     "window-management.json", "clipboard/items.jsonl", "learning/ranking.json",
+                     "learning/emoji.json", "learning/calculator.json"] {
+            assert backup_test_has_file(exported, path)
+        }
+        assert backup_test_has_file(exported, "clipboard/images/${hash}.png")
+        assert backup_test_has_file(exported, "snippets/café.md")
+        assert backup_test_has_file(exported, "snippets/signature.md")
+        assert backup_test_has_file(exported, "notes/Café.md")
+        assert backup_test_has_file(exported, "notes/Hello.md")
+        assert exp.manifest.format == 2 && exp.manifest.count("configuration") == 1
+        assert exp.manifest.count("quicklinks") == 2 && exp.manifest.count("customCommands") == 2
+        assert exp.manifest.count("snippets") == 2 && exp.manifest.count("notes") == 2
+        assert exp.manifest.count("clipboard") == 4 && exp.manifest.count("learning") == 2
+        assert exp.missing_images == 0 && exp.skipped_hotkeys == 0
+        let manifest = backup_test_json_file(exported, "manifest.json")
+        assert backup_test_at(manifest, "format").as_int() == .Some(2)
+        let clip_lines = backup_test_file_text(exported, "clipboard/items.jsonl")
+        assert clip_lines.contains("\\n")
+        assert std.text.count(clip_lines, "\n") == 4
+        assert !clip_lines.contains("/Users") && !clip_lines.contains("/Library")
+        assert clip_lines.contains("${hash}.png")
+
+        let archive_bytes = nanocast.backuparchive.pack(exported) ?? []
+        assert !archive_bytes.is_empty()
+        let unpacked = nanocast.backuparchive.unpack(archive_bytes) ?? []
+        let parsed = match parse_bundle(unpacked) {
+            .Ok(value) => value,
+            .Err(_) => {
+                assert false
+                ParsedBundle {}
+            }
+        }
+        let summary = parsed.summary
+        let restored = Model {}
+        apply_patch(mut restored, parsed.patch, mut summary, t0)
+        assert restored.hotkey == m.hotkey && restored.clipboard_hotkey == m.clipboard_hotkey
+        assert restored.clipboard_history == m.clipboard_history
+        assert restored.aliases.len() == m.aliases.len()
+        for i in 0..m.aliases.len() {
+            assert restored.aliases[i].name == m.aliases[i].name
+            assert restored.aliases[i].target == m.aliases[i].target
+        }
+        assert restored.favorites == m.favorites
+        assert restored.quicklinks == m.quicklinks
+        assert restored.commands.len() == m.commands.len()
+        for i in 0..m.commands.len() {
+            assert restored.commands[i].name == m.commands[i].name
+            assert restored.commands[i].line == m.commands[i].line
+            assert restored.commands[i].id == m.commands[i].id
+        }
+        assert backup_test_same_sorted_hotkeys(restored, m)
+        assert restored.hotkeys.len() == m.hotkeys.len()
+        assert restored.snippets.len() == m.snippets.len()
+        for i in 0..m.snippets.len() {
+            assert restored.snippets[i].name == m.snippets[i].name
+            assert restored.snippets[i].keyword == m.snippets[i].keyword
+            assert restored.snippets[i].text == m.snippets[i].text
+        }
+        assert restored.notes.len() == m.notes.len()
+        for i in 0..m.notes.len() {
+            assert restored.notes[i].name == m.notes[i].name
+            assert restored.notes[i].data == m.notes[i].data
+        }
+        assert restored.ranking.len() == m.ranking.len()
+        let ranking_keys: Vec<str> = []
+        m.ranking.for_each { key, _visit => ranking_keys.push(key.clone()) }
+        for key in ranking_keys {
+            let want = m.ranking.lookup(key) ?? nanocast.ranking.Visit {}
+            let got = restored.ranking.lookup(key) ?? nanocast.ranking.Visit {}
+            assert got.anchor == want.anchor && got.opened_at == want.opened_at && got.terms == want.terms
+        }
+        assert restored.clips.entries.len() == 4
+        for i in 0..4 {
+            assert restored.clips.entries[i].kind == m.clips.entries[i].kind
+            assert restored.clips.entries[i].text == m.clips.entries[i].text
+            assert restored.clips.entries[i].hash == m.clips.entries[i].hash
+            assert restored.clips.entries[i].paths == m.clips.entries[i].paths
+            assert restored.clips.entries[i].copied_at == m.clips.entries[i].copied_at
+            assert restored.clips.entries[i].pinned_at == m.clips.entries[i].pinned_at
+            assert restored.clips.entries[i].width == m.clips.entries[i].width
+            assert restored.clips.entries[i].height == m.clips.entries[i].height
+        }
+        assert restored.images.lookup(hash) == .Some(png.clone())
+        assert summary.clipboard == 4 && summary.snippets == 2 && summary.notes == 2 && summary.learning == 2
+        assert summary.quicklinks == 2 && summary.custom_commands == 2 && summary.settings_fields == 1
+        assert summary.favorites == 2 && summary.aliases == 2
+        assert summary.ignored_hotkeys == 0 && summary.ignored_settings == 0 && summary.ignored_window_items == 0
+
+        // Applying the same backup again merges without duplicating snippets, notes or clips.
+        let again = ImportSummary {}
+        apply_patch(mut restored, parsed.patch, mut again, t0)
+        assert restored.snippets.len() == 2 && restored.notes.len() == 4 && restored.clips.entries.len() == 4
+        assert again.clipboard == 0 && again.snippets == 0 && again.notes == 2
+    }
+}
+
+test "export output matches the upstream JSON shapes and date strategies" {
+    provide { std.sys.MemFs, BackupTestCipher } {
+    let t0: f64 = 1700000000.5
+    let ref_epoch: f64 = 978307200.0
+    let m = Model {}
+    m.hotkey = "Ctrl+Shift+Space"
+    m.clipboard_hotkey = "Alt+Shift+V"
+    m.clipboard_history = false
+    m.aliases.push(nanocast.userlists.Alias { name: "vs", target: "Visual Studio Code" })
+    m.favorites.push("Calculator")
+    m.quicklinks.push(nanocast.userlists.Pair { first: "Search", second: "https://example.com/?q={query}" })
+    m.commands.push(nanocast.customcommands.Entry {
+        name: "Say"
+        line: "!cmd.exe /d /c echo {query}"
+        id: "command:Say"
+    })
+    m.hotkeys.push(nanocast.userlists.Pair { first: "Ctrl+Alt+G", second: "quicklink:Search" })
+    m.hotkeys.push(nanocast.userlists.Pair { first: "Ctrl+Alt+S", second: "command:Say" })
+    m.hotkeys.push(nanocast.userlists.Pair { first: "Ctrl+Alt+L", second: "nanocast:lock-screen" })
+    m.hotkeys.push(nanocast.userlists.Pair { first: "Ctrl+Alt+W", second: "nanocast:window-left-half" })
+    m.hotkeys.push(nanocast.userlists.Pair { first: "Ctrl+Alt+T", second: "Windows Terminal" })
+    m.snippets.push(nanocast.snippets.Snippet { name: "Meeting Notes", keyword: "!sig", text: "Line 1\nLine 2" })
+    m.notes.push(NoteFile { name: "Upper.MD", data: std.bytes.of_str("upper note"), mtime: 1700000000 })
+    m.notes.push(NoteFile { name: "Hello.md", data: std.bytes.of_str("# Hello"), mtime: 1700000001 })
+    let rank_terms: Vec<str> = ["term"]
+    m.ranking.insert("server:index", nanocast.ranking.Visit {
+        anchor: t0 + 1000.0
+        opened_at: t0
+        terms: rank_terms
+    })
+    let png = backup_test_png(2, 3, "shape")
+    let hash = nanocast.clipboard.hash_bytes(png)
+    m.images.insert(hash.clone(), png.clone())
+    let te = nanocast.clipboard.Entry { kind: .Text, text: "one\ntwo", copied_at: t0 }
+    let ie = nanocast.clipboard.Entry {
+        kind: .Image
+        hash: hash.clone()
+        width: 2
+        height: 3
+        bytes: png.len().to_u32()
+        copied_at: t0 + 1.0
+        pinned_at: t0 + 2.0
+    }
+    let fe = nanocast.clipboard.Entry { kind: .Files, copied_at: t0 + 3.0 }
+    fe.paths.push("C:\\Temp\\f.txt")
+    m.clips.entries = [te, ie, fe]
+    let build = build_bundle(m, "0.1.1", t0)
+    let b = build.files
+
+    let manifest = backup_test_json_file(b, "manifest.json")
+    assert manifest.is_object() && manifest.fields().len() == 4
+    assert backup_test_at(manifest, "format").as_int() == .Some(2)
+    assert backup_test_at(manifest, "appVersion").as_text() == .Some("0.1.1")
+    let created = backup_test_at(manifest, "createdAt").as_text() ?? ""
+    assert nanocast.backuparchive.parse_iso_time(created).is_some()
+    let counts = backup_test_at(manifest, "counts")
+    assert counts.is_object()
+    for key in ["configuration", "clipboard", "snippets", "notes", "quicklinks", "customCommands",
+                "windowManagement", "learning"] {
+        assert backup_test_at(counts, key).as_int().is_some()
+    }
+    assert backup_test_at(counts, "notes").as_int() == .Some(2)
+
+    let settings = backup_test_json_file(b, "settings.json")
+    assert settings.is_object()
+    for key in ["favoriteApps", "hiddenLauncherItems", "hiddenLauncherKinds", "hotkeys",
+                "launcherAliases", "pinnedEmoji", "settings"] {
+        assert settings.get(key).is_some()
+    }
+    assert backup_test_at(settings, "favoriteApps").is_list()
+    assert backup_test_at(settings, "hiddenLauncherItems").is_list()
+    assert backup_test_at(settings, "hiddenLauncherKinds").is_list()
+    assert backup_test_at(settings, "pinnedEmoji").is_list()
+    assert backup_test_at(backup_test_at(settings, "launcherAliases"), "vs").as_text()
+        == .Some("Visual Studio Code")
+    let clip_flag = backup_test_at(backup_test_at(settings, "settings"), "clipboardEnabled")
+    assert clip_flag.as_bool() == .Some(false)
+    let hk = backup_test_at(settings, "hotkeys")
+    assert hk.is_object()
+    backup_test_check_combo(backup_test_at(hk, "togglePalette"))
+    backup_test_check_combo(backup_test_at(backup_test_at(hk, "apps"), "Windows Terminal"))
+    backup_test_check_combo(backup_test_at(backup_test_at(hk, "commands"), "command:clipboard-history"))
+    backup_test_check_combo(backup_test_at(backup_test_at(hk, "systemActions"), "lock-screen"))
+    backup_test_check_combo(backup_test_at(backup_test_at(hk, "windowCommands"), "left-half"))
+
+    let ql = backup_test_json_file(b, "quicklinks.json")
+    assert ql.is_object()
+    assert backup_test_at(backup_test_at(ql, "hotkeys"), "quicklinks").is_object()
+    let qlist = backup_test_at(ql, "quicklinks")
+    assert qlist.is_list() && qlist.items().len() == 1
+    let q = qlist.items()[0]
+    let qcreated = backup_test_at(q, "createdAt").as_number()
+    assert qcreated is .Some(v) && (v - (t0 - ref_epoch)).abs() < 1e-6
+    let qid = backup_test_at(q, "id").as_text() ?? ""
+    assert backup_test_is_uuid_string(qid)
+    assert backup_test_at(q, "name").as_text() == .Some("Search")
+    assert backup_test_at(q, "link").as_text() == .Some("https://example.com/?q={query}")
+    assert backup_test_at(q, "isEnabled").as_bool() == .Some(true)
+    assert backup_test_at(q, "showsInRootSearch").as_bool() == .Some(true)
+    let q_hotkeys = backup_test_at(backup_test_at(ql, "hotkeys"), "quicklinks")
+    assert q_hotkeys.fields().len() == 1
+    backup_test_check_combo(backup_test_at(q_hotkeys, qid))
+
+    let cc = backup_test_json_file(b, "custom-commands.json")
+    assert cc.is_object()
+    let cclist = backup_test_at(cc, "customCommands")
+    assert cclist.is_list() && cclist.items().len() == 1
+    let cmd = cclist.items()[0]
+    let cid = backup_test_at(cmd, "id").as_text() ?? ""
+    assert backup_test_is_uuid_string(cid)
+    assert backup_test_at(cmd, "name").as_text() == .Some("Say")
+    assert backup_test_at(cmd, "command").as_text() == .Some("cmd.exe /d /c echo {query}")
+    assert backup_test_at(cmd, "arguments").is_list() && backup_test_at(cmd, "arguments").items().is_empty()
+    for key in ["isEnabled", "loadsShellEnvironment", "requiresConfirmation", "showsConfirmation",
+                "showsInRootSearch", "showsOutput"] {
+        assert backup_test_at(cmd, key).as_bool().is_some()
+    }
+    assert backup_test_at(cmd, "showsOutput").as_bool() == .Some(true)
+    let c_hotkeys = backup_test_at(backup_test_at(cc, "hotkeys"), "customCommands")
+    assert c_hotkeys.is_object() && c_hotkeys.fields().len() == 1
+    backup_test_check_combo(backup_test_at(c_hotkeys, cid))
+
+    let wm = backup_test_json_file(b, "window-management.json")
+    assert wm.is_object() && wm.fields().len() == 4
+    for key in ["customWindowSizes", "windowLayouts", "windowRooms"] {
+        assert backup_test_at(wm, key).is_list() && backup_test_at(wm, key).items().is_empty()
+    }
+    assert backup_test_at(wm, "hotkeys").is_object() && backup_test_at(wm, "hotkeys").fields().is_empty()
+
+    let clip_lines = backup_test_file_text(b, "clipboard/items.jsonl")
+    assert std.text.count(clip_lines, "\n") == 3
+    let at: u64 = 0
+    let lines_seen: i64 = 0
+    while at < clip_lines.len() {
+        let end = clip_lines.find_from("\n", at) ?? clip_lines.len()
+        let line = clip_lines[at..end].clone()
+        at = end + 1
+        let line_json = nanocast.json.parse(line)
+        assert line_json is .Some(_)
+        let lj = line_json ?? nanocast.json.Json.Null
+        assert lj.is_object()
+        let kind = backup_test_at(lj, "kind").as_text() ?? ""
+        assert kind == "text" || kind == "image" || kind == "file"
+        let line_created = backup_test_at(lj, "createdAt").as_text() ?? ""
+        assert nanocast.backuparchive.parse_iso_time(line_created).is_some()
+        for field in lj.fields() {
+            assert field.name == "kind" || field.name == "createdAt" || field.name == "pinnedAt"
+                || field.name == "text" || field.name == "imageName"
+        }
+        if kind == "image" {
+            let image_name = backup_test_at(lj, "imageName").as_text() ?? ""
+            assert !image_name.is_empty() && backup_test_has_file(b, "clipboard/images/$image_name")
+            let pinned = backup_test_at(lj, "pinnedAt").as_text() ?? ""
+            assert nanocast.backuparchive.parse_iso_time(pinned).is_some()
+        } else {
+            assert backup_test_at(lj, "text").as_text().is_some()
+            assert lj.get("imageName").is_none()
+        }
+        lines_seen += 1
+    }
+    assert lines_seen == 3
+
+    let rk = backup_test_json_file(b, "learning/ranking.json")
+    assert rk.is_object()
+    let visit = backup_test_at(rk, "server:index")
+    assert visit.is_object() && visit.fields().len() == 3
+    let vanchor = backup_test_at(visit, "anchor").as_text() ?? ""
+    let vopened = backup_test_at(visit, "openedAt").as_text() ?? ""
+    assert nanocast.backuparchive.parse_iso_time(vanchor).is_some()
+    assert nanocast.backuparchive.parse_iso_time(vopened).is_some()
+    let sterms = backup_test_at(visit, "searchTerms")
+    assert sterms.is_list() && sterms.items().len() == 1 && sterms.items()[0].as_text() == .Some("term")
+    assert backup_test_json_file(b, "learning/emoji.json").is_list()
+    assert backup_test_json_file(b, "learning/calculator.json").is_list()
+
+    assert backup_test_has_file(b, "snippets/meeting-notes.md")
+    assert backup_test_file_text(b, "snippets/meeting-notes.md")
+        == "---\nname: \"Meeting Notes\"\nkeyword: \"!sig\"\nenabled: true\nshow_confirmation: false\n---\nLine 1\nLine 2"
+    assert backup_test_has_file(b, "notes/Upper.md") && !backup_test_has_file(b, "notes/Upper.MD")
+    assert backup_test_has_file(b, "notes/Hello.md") && backup_test_file_mtime(b, "notes/Hello.md") == 1700000001
+    }
+}
+
+test "hand-built upstream fixture parses applies and isolates slices" {
+    let files: Vec<nanocast.backuparchive.BundleFile> = []
+    files.push(backup_test_bundle_file("manifest.json",
+        "{\n  \"appVersion\": \"1.2.3\",\n  \"counts\": {\n    \"clipboard\": 2,\n    \"configuration\": 1,\n    \"customCommands\": 1,\n    \"learning\": 1,\n    \"notes\": 1,\n    \"quicklinks\": 1,\n    \"snippets\": 1,\n    \"windowManagement\": 0\n  },\n  \"createdAt\": \"2023-11-14T22:13:20Z\",\n  \"format\": 2,\n  \"futureField\": true\n}\n"))
+    files.push(backup_test_bundle_file("settings.json",
+        "{\n  \"favoriteApps\": [\"com.apple.Safari\", \"Calculator\"],\n  \"hiddenLauncherItems\": [],\n  \"hiddenLauncherKinds\": [],\n  \"hotkeys\": {\n    \"apps\": {\"com.apple.Safari\": {\"combo\": {\"_0\": {\"carbonKeyCode\": 1, \"carbonModifiers\": 4096}}}},\n    \"commands\": {\"command:search-files\": {\"combo\": {\"_0\": {\"carbonKeyCode\": 34, \"carbonModifiers\": 2048}}}},\n    \"systemActions\": {\"lock-screen\": {\"combo\": {\"_0\": {\"carbonKeyCode\": 40, \"carbonModifiers\": 4096}}}},\n    \"togglePalette\": {\"combo\": {\"_0\": {\"carbonKeyCode\": 49, \"carbonModifiers\": 6144}}}\n  },\n  \"launcherAliases\": {\"vs\": \"com.apple.Safari\"},\n  \"pinnedEmoji\": [],\n  \"settings\": {\"clipboardEnabled\": true, \"launchAtLogin\": false, \"appearance\": \"dark\"}\n}\n"))
+    let quick_id = "11111111-2222-3333-8444-555555555555"
+    let quicklinks_json = "{\n  \"hotkeys\": {\"quicklinks\": {\""
+    quicklinks_json.push(quick_id)
+    quicklinks_json.push("\": {\"combo\": {\"_0\": {\"carbonKeyCode\": 3, \"carbonModifiers\": 4096}}}}},\n  \"quicklinks\": [{\"createdAt\": 694321445, \"id\": \"")
+    quicklinks_json.push(quick_id)
+    quicklinks_json.push("\", \"isEnabled\": true, \"link\": \"https://example.com/?q={query}\", \"name\": \"Example\", \"pinnedAt\": 694321445, \"showsInRootSearch\": true, \"futureField\": {\"x\": 1}}]\n}\n")
+    files.push(backup_test_bundle_file("quicklinks.json", quicklinks_json))
+    let cmd_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+    let custom_commands_json = "{\n  \"customCommands\": [{\"arguments\": [], \"command\": \"echo hi\", \"id\": \""
+    custom_commands_json.push(cmd_id)
+    custom_commands_json.push("\", \"isEnabled\": true, \"loadsShellEnvironment\": false, \"name\": \"Hi\", \"requiresConfirmation\": false, \"showsConfirmation\": false, \"showsInRootSearch\": true, \"showsOutput\": true, \"futureField\": 7}],\n  \"hotkeys\": {\"customCommands\": {\"")
+    custom_commands_json.push(cmd_id)
+    custom_commands_json.push("\": {\"combo\": {\"_0\": {\"carbonKeyCode\": 17, \"carbonModifiers\": 4096}}}}}\n}\n")
+    files.push(backup_test_bundle_file("custom-commands.json", custom_commands_json))
+    files.push(backup_test_bundle_file("window-management.json",
+        "{\"customWindowSizes\":[],\"hotkeys\":{},\"windowLayouts\":[],\"windowRooms\":[]}"))
+    let png = backup_test_png(5, 7, "mac-image")
+    files.push(nanocast.backuparchive.BundleFile { path: "clipboard/images/abc.png", data: png.clone(), mtime: 0 })
+    files.push(backup_test_bundle_file("clipboard/items.jsonl",
+        "{\"createdAt\":\"2023-11-14T22:13:20Z\",\"kind\":\"text\",\"sourceBundleID\":\"com.apple.Safari\",\"text\":\"one\\ntwo\"}\n{\"createdAt\":\"2023-11-14T22:13:30Z\",\"imageName\":\"abc.png\",\"kind\":\"image\",\"pinnedAt\":\"2023-11-14T22:14:00Z\"}\n"))
+    files.push(backup_test_bundle_file("snippets/signature.md",
+        "---\nname: \"Signature\"\nkeyword: \"!sig\"\nenabled: true\nshow_confirmation: false\n---\nBest,\nMe"))
+    files.push(backup_test_bundle_file("notes/Hello.md", "# Hello\nbody", 1700000000))
+    files.push(backup_test_bundle_file("learning/ranking.json",
+        "{\n  \"server:index\": {\n    \"anchor\": \"2023-11-15T00:00:00Z\",\n    \"openedAt\": \"2023-11-14T22:13:20Z\",\n    \"searchTerms\": [\"term\"],\n    \"futureField\": true\n  }\n}\n"))
+    files.push(backup_test_bundle_file("learning/emoji.json", "[]"))
+    files.push(backup_test_bundle_file("learning/calculator.json", "[]"))
+    let packed = nanocast.backuparchive.pack(files) ?? []
+    let unpacked = nanocast.backuparchive.unpack(packed) ?? []
+    let parsed = match parse_bundle(unpacked) {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            ParsedBundle {}
+        }
+    }
+    let summary = parsed.summary
+    let m = Model {}
+    provide { std.sys.MemFs } { apply_patch(mut m, parsed.patch, mut summary, 1700000000.0) }
+    assert m.clipboard_history == true
+    assert m.aliases.len() == 1 && m.aliases[0].name == "vs" && m.aliases[0].target == "com.apple.Safari"
+    let expected_favorites: Vec<str> = ["com.apple.Safari", "Calculator"]
+    assert m.favorites == expected_favorites
+    assert m.quicklinks.len() == 1 && m.quicklinks[0].first == "Example"
+    assert m.quicklinks[0].second == "https://example.com/?q={query}"
+    assert m.commands.len() == 1 && m.commands[0].name == "Hi" && m.commands[0].line == "!echo hi"
+    assert m.hotkey == "Ctrl+Alt+Space"
+    assert m.clipboard_hotkey.is_empty()
+    assert m.hotkeys.len() == 5
+    let hotkey_found = for pair in m.hotkeys {
+        if pair.first == "Ctrl+S" && pair.second == "com.apple.Safari" { break true }
+    } else { false }
+    assert hotkey_found
+    let h_files = for pair in m.hotkeys {
+        if pair.first == "Alt+I" && pair.second == "nanocast:files" { break true }
+    } else { false }
+    assert h_files
+    let h_lock = for pair in m.hotkeys {
+        if pair.first == "Ctrl+K" && pair.second == "nanocast:lock-screen" { break true }
+    } else { false }
+    assert h_lock
+    let h_quick = for pair in m.hotkeys {
+        if pair.first == "Ctrl+F" && pair.second == "quicklink:Example" { break true }
+    } else { false }
+    assert h_quick
+    let h_cmd = for pair in m.hotkeys {
+        if pair.first == "Ctrl+T" && pair.second == "command:Hi" { break true }
+    } else { false }
+    assert h_cmd
+    assert m.snippets.len() == 1 && m.snippets[0].name == "Signature" && m.snippets[0].keyword == "!sig"
+    assert m.snippets[0].text == "Best,\nMe"
+    assert m.notes.len() == 1 && m.notes[0].name == "Hello.md"
+    assert m.notes[0].data == std.bytes.of_str("# Hello\nbody")
+    assert m.clips.entries.len() == 2
+    assert m.clips.entries[0].kind == .Image && m.clips.entries[0].width == 5 && m.clips.entries[0].height == 7
+    assert m.clips.entries[0].pinned_at == 1700000040.0
+    assert m.clips.entries[1].kind == .Text && m.clips.entries[1].text == "one\ntwo"
+    assert m.clips.entries[1].copied_at == 1700000000.0
+    let visit = m.ranking.lookup("server:index") ?? nanocast.ranking.Visit {}
+    let want_terms: Vec<str> = ["term"]
+    assert m.ranking.len() == 1 && visit.terms == want_terms
+    assert summary.ignored_settings == 2
+
+    // Slice isolation: crafted fields filed under the wrong category are not imported.
+    let crafted_settings = "{\"customCommands\":[{\"id\":\"x\",\"name\":\"Crafted\",\"command\":\"calc\"}],\"hotkeys\":{\"customCommands\":{\"x\":{\"combo\":{\"_0\":{\"carbonKeyCode\":0,\"carbonModifiers\":0}}}}},\"quicklinks\":[{\"name\":\"Wrong\",\"link\":\"x\"}]}"
+    let crafted: Vec<nanocast.backuparchive.BundleFile> = []
+    for f in unpacked {
+        if f.path == "custom-commands.json" || f.path == "quicklinks.json" { continue }
+        if f.path == "settings.json" {
+            crafted.push(backup_test_bundle_file("settings.json", crafted_settings))
+        } else {
+            crafted.push(f.clone())
+        }
+    }
+    let wrong = match parse_bundle(crafted) {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            ParsedBundle {}
+        }
+    }
+    assert wrong.patch.commands.is_none() && wrong.patch.quicklinks.is_none()
+    assert wrong.patch.hotkey_lines.is_none()
+    let wrong_summary = wrong.summary
+    let wrong_model = Model {}
+    provide { std.sys.MemFs } { apply_patch(mut wrong_model, wrong.patch, mut wrong_summary, 1700000000.0) }
+    assert wrong_model.commands.is_empty() && wrong_model.quicklinks.is_empty() && wrong_model.hotkeys.is_empty()
+}
+
+test "old Windows quicklink dates and unknown archive files are accepted and ignored" {
+    let files: Vec<nanocast.backuparchive.BundleFile> = []
+    files.push(backup_test_bundle_file("manifest.json",
+        "{\"format\":2,\"appVersion\":\"0.1.0\",\"createdAt\":\"2023-11-14T22:13:20Z\",\"counts\":{\"configuration\":0,\"quicklinks\":1,\"customCommands\":0}}"))
+    files.push(backup_test_bundle_file("quicklinks.json",
+        "{\"hotkeys\":{\"quicklinks\":{}},\"quicklinks\":[{\"createdAt\":\"2023-11-14T22:13:20Z\",\"id\":\"11111111-2222-3333-8444-555555555555\",\"isEnabled\":true,\"link\":\"https://example.com\",\"name\":\"Old\",\"showsInRootSearch\":true}]}"))
+    files.push(backup_test_bundle_file("future.json", "{\"unknown\":true}"))
+    files.push(backup_test_bundle_file("clipboard/images/ignored.txt", "x"))
+    let parsed = match parse_bundle(files) {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            ParsedBundle {}
+        }
+    }
+    let quicklinks = parsed.patch.quicklinks ?? []
+    assert quicklinks.len() == 1 && quicklinks[0].first == "Old"
+    assert quicklinks[0].second == "https://example.com"
+}
+
+test "Mac-shaped minimal files fall back to upstream defaults" {
+    let files: Vec<nanocast.backuparchive.BundleFile> = []
+    files.push(backup_test_bundle_file("manifest.json",
+        "{\"appVersion\":\"1\",\"counts\":{\"configuration\":1,\"quicklinks\":1,\"customCommands\":1},\"createdAt\":\"2023-11-14T22:13:20Z\",\"format\":2,\"futureField\":1}"))
+    files.push(backup_test_bundle_file("settings.json",
+        "{\"futureTopLevel\":{\"nested\":[1,2,3]},\"settings\":{\"clipboardEnabled\":true,\"futureSetting\":\"x\"}}"))
+    files.push(backup_test_bundle_file("quicklinks.json",
+        "{\"quicklinks\":[{\"name\":\"Min\",\"link\":\"https://example.com\",\"futureField\":null}]}"))
+    files.push(backup_test_bundle_file("custom-commands.json",
+        "{\"customCommands\":[{\"id\":\"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee\",\"name\":\"Hi\",\"command\":\"echo hi\",\"futureField\":true}]}"))
+    let parsed = match parse_bundle(files) {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            ParsedBundle {}
+        }
+    }
+    assert parsed.patch.clipboard_history == .Some(true)
+    let quicklinks = parsed.patch.quicklinks ?? []
+    assert quicklinks.len() == 1 && quicklinks[0].first == "Min"
+    assert quicklinks[0].second == "https://example.com"
+    let commands = parsed.patch.commands ?? []
+    assert commands.len() == 1 && commands[0].line == "echo hi"
+}
+
+test "manifest version must match and unreadable manifests are rejected" {
+    let files: Vec<nanocast.backuparchive.BundleFile> = []
+    files.push(backup_test_bundle_file("manifest.json",
+        "{\"format\":1,\"appVersion\":\"1\",\"createdAt\":\"2023-01-01T00:00:00Z\",\"counts\":{}}"))
+    let e1 = match parse_bundle(files) {
+        .Err(message) => message,
+        .Ok(_) => ""
+    }
+    assert e1.contains("format 1") && e1.contains("expected 2")
+    let files3: Vec<nanocast.backuparchive.BundleFile> = []
+    files3.push(backup_test_bundle_file("manifest.json",
+        "{\"format\":3,\"appVersion\":\"1\",\"createdAt\":\"2023-01-01T00:00:00Z\",\"counts\":{}}"))
+    let e2 = match parse_bundle(files3) {
+        .Err(message) => message,
+        .Ok(_) => ""
+    }
+    assert e2.contains("format 3")
+    let empty: Vec<nanocast.backuparchive.BundleFile> = []
+    let e3 = match parse_bundle(empty) {
+        .Err(message) => message,
+        .Ok(_) => ""
+    }
+    assert !e3.is_empty()
+}
+
+test "unsupported upstream features are reported when restoring" {
+    let files: Vec<nanocast.backuparchive.BundleFile> = []
+    files.push(backup_test_bundle_file("manifest.json",
+        "{\"format\":2,\"appVersion\":\"1\",\"createdAt\":\"2023-01-01T00:00:00Z\",\"counts\":{\"configuration\":1,\"windowManagement\":1,\"learning\":1,\"snippets\":1}}"))
+    files.push(backup_test_bundle_file("settings.json",
+        "{\"hotkeys\":{\"apps\":{\"com.apple.Safari\":{\"doubleTap\":{\"_0\":\"command\"}}},\"panes\":{\"x\":{\"combo\":{\"_0\":{\"carbonKeyCode\":1,\"carbonModifiers\":4096}}}}},\"hiddenLauncherItems\":[\"a\"],\"pinnedEmoji\":[\"x\"]}"))
+    files.push(backup_test_bundle_file("window-management.json",
+        "{\"windowLayouts\":[{\"id\":\"x\"}],\"windowRooms\":[{}],\"customWindowSizes\":[],\"hotkeys\":{\"windowLayouts\":{\"x\":{\"combo\":{\"_0\":{\"carbonKeyCode\":1,\"carbonModifiers\":4096}}}}}}"))
+    files.push(backup_test_bundle_file("learning/ranking.json", "{}"))
+    files.push(backup_test_bundle_file("learning/emoji.json", "[{\"glyph\":\"x\"}]"))
+    files.push(backup_test_bundle_file("learning/calculator.json", "[]"))
+    files.push(backup_test_bundle_file("snippets/old.md",
+        "---\nname: \"Old\"\nenabled: false\nshow_confirmation: false\npinned: true\n---\nbody"))
+    let parsed = match parse_bundle(files) {
+        .Ok(value) => value,
+        .Err(_) => {
+            assert false
+            ParsedBundle {}
+        }
+    }
+    let summary = parsed.summary
+    assert summary.ignored_hotkeys == 3
+    assert summary.ignored_settings == 2
+    assert summary.ignored_window_items == 2
+    assert summary.ignored_learning == 1
+    assert summary.ignored_snippets == 1
+    let m = Model {}
+    provide { std.sys.MemFs } { apply_patch(mut m, parsed.patch, mut summary, 1700000000.0) }
+    assert m.snippets.len() == 1 && m.snippets[0].name == "Old" && m.snippets[0].text == "body"
+}
+
+test "settings INI editing preserves comments and unrelated keys" {
+    let original = "; top comment\r\n[General]\r\n; keep this comment\r\nhotkey=Alt+Space\r\nclipboardHistory=off\r\nother=keep\r\n\r\n[Aliases]\r\n; alias comment\r\naa=old\r\n\r\n[Favorites]\r\n1=Old\r\n\r\n[Quicklinks]\r\nOld=https://old\r\n\r\n[Commands]\r\nOld=old.exe\r\n\r\n[Hotkeys]\r\nCtrl+Alt+T=Windows Terminal\r\n\r\n[Other]\r\nx=y\r\n"
+    let patch = ModelPatch {}
+    patch.clipboard_history = .Some(true)
+    patch.hotkey = .Some("Ctrl+Shift+Space")
+    patch.clipboard_hotkey = .Some("Alt+Shift+V")
+    let aliases: Vec<nanocast.userlists.Alias> = [
+        nanocast.userlists.Alias { name: "vs", target: "Visual Studio Code" },
+    ]
+    patch.aliases = .Some(aliases)
+    let favorites: Vec<str> = ["Calculator", "Notepad"]
+    patch.favorites = .Some(favorites)
+    let quicklinks: Vec<nanocast.userlists.Pair> = [
+        nanocast.userlists.Pair { first: "Google", second: "https://google.com" },
+    ]
+    patch.quicklinks = .Some(quicklinks)
+    let commands: Vec<nanocast.customcommands.Entry> = [
+        nanocast.customcommands.Entry { name: "Say", line: "!cmd.exe /c echo hi", id: "command:Say" },
+    ]
+    patch.commands = .Some(commands)
+    let hotkey_lines: Vec<nanocast.userlists.Pair> = [
+        nanocast.userlists.Pair { first: "Ctrl+Alt+T", second: "Windows Terminal" },
+        nanocast.userlists.Pair { first: "Ctrl+Alt+C", second: "nanocast:clipboard" },
+    ]
+    patch.hotkey_lines = .Some(hotkey_lines)
+    let updated = apply_settings_ini_text(original, patch)
+    assert updated.starts_with("; top comment\r\n")
+    assert updated.contains("; keep this comment\r\n")
+    assert updated.contains("hotkey=Ctrl+Shift+Space\r\n")
+    assert updated.contains("clipboardHistory=on\r\n")
+    assert updated.contains("clipboardHotkey=Alt+Shift+V\r\n")
+    assert updated.contains("other=keep\r\n")
+    assert !updated.contains("aa=old") && updated.contains("vs=Visual Studio Code\r\n")
+    assert updated.contains("; alias comment\r\n")
+    assert updated.contains("1=Calculator\r\n2=Notepad\r\n")
+    assert !updated.contains("Old=https://old") && updated.contains("Google=https://google.com\r\n")
+    assert !updated.contains("Old=old.exe") && updated.contains("Say=!cmd.exe /c echo hi\r\n")
+    assert updated.contains("[Hotkeys]\r\nCtrl+Alt+T=Windows Terminal\r\nCtrl+Alt+C=nanocast:clipboard\r\n")
+    assert updated.contains("[Other]\r\nx=y\r\n")
+    assert nanocast.ini.value(updated, "General", "hotkey") == "Ctrl+Shift+Space"
+    let parsed_aliases = nanocast.userlists.parse_aliases(nanocast.ini.section_text(updated, "Aliases"))
+    assert parsed_aliases.len() == 1 && parsed_aliases[0].name == "vs"
+    assert parsed_aliases[0].target == "Visual Studio Code"
+    provide { std.sys.MemFs } {
+        let path = "/nanocast_backup_ini_test.ini"
+        assert write_file_text_atomic(path, updated, .Utf16Le)
+        let bytes = read_file_all(path, 16 << 20) ?? []
+        assert bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE
+        let decoded = nanocast.ini.decode(bytes)
+        assert nanocast.ini.value(decoded, "General", "hotkey") == "Ctrl+Shift+Space"
+    }
+}
+
+test "disk round trip: gather export restore into a modified folder with an automatic backup" {
+    provide { std.sys.MemFs, BackupTestCipher } {
+        let dir = "/nanocast_backup_dir_test"
+        std.sys.Fs.make_dir_all(dir) ?? ()
+        let settings_path = std.path.join(dir, "settings.ini")
+        let snippets_path = std.path.join(dir, "snippets.ini")
+        let ranking_path = std.path.join(dir, "launcher-ranking.tsv")
+        let clips_path = std.path.join(dir, "clipboard.bin")
+        let clips_dir = std.path.join(dir, "clips")
+        let notes_dir = std.path.join(dir, "notes")
+        std.sys.Fs.make_dir_all(notes_dir) ?? ()
+        let settings_text = "; keep this comment\r\n[General]\r\nhotkey=Ctrl+Shift+Space\r\nclipboardHotkey=Alt+Shift+V\r\n"
+        settings_text.push("clipboardHistory=off\r\n\r\n[Aliases]\r\nvs=Visual Studio Code\r\n\r\n[Favorites]\r\n1=Calculator\r\n\r\n")
+        settings_text.push("[Quicklinks]\r\nSearch=https://example.com/?q={query}\r\n\r\n[Commands]\r\nSay=!cmd.exe /d /c echo {query}\r\n\r\n")
+        settings_text.push("[Hotkeys]\r\nCtrl+Alt+T=Windows Terminal\r\nCtrl+Alt+G=quicklink:Search\r\n")
+        assert write_file_text_atomic(settings_path, settings_text, .Utf8)
+        let snippets_ini = "[Signature]\r\nkeyword=!sig\r\n---\r\nBest,\r\nMe\r\n===\r\n\r\n[Hi]\r\n---\r\nHello\r\n===\r\n"
+        assert write_file_text_atomic(snippets_path, snippets_ini, .Utf8)
+        let now: f64 = 1700000000.0
+        let visits: Map<str, nanocast.ranking.Visit> = Map.new()
+        let visit_terms: Vec<str> = ["term"]
+        visits.insert("server:index", nanocast.ranking.Visit {
+            anchor: now + 1000.0
+            opened_at: now
+            terms: visit_terms
+        })
+        nanocast.ranking.save(visits, ranking_path)?
+        let png = backup_test_png(4, 5, "disk-image")
+        let hash = nanocast.clipboard.hash_bytes(png)
+        let clips = nanocast.clipboard.History {}
+        clips.dir = clips_dir.clone()
+        clips.entries.push(nanocast.clipboard.Entry {
+            kind: .Text
+            text: "clip text"
+            copied_at: now + 2.0
+            pinned_at: now + 3.0
+        })
+        clips.entries.push(nanocast.clipboard.Entry {
+            kind: .Image
+            hash: hash.clone()
+            width: 4
+            height: 5
+            bytes: png.len().to_u32()
+            copied_at: now + 1.0
+        })
+        assert nanocast.clipboard.write_image(clips_dir, hash, png)
+        assert nanocast.clipboard.save(clips, clips_path)
+        assert write_file_text_atomic(std.path.join(notes_dir, "Hello.md"), "# Hello\r\nbody", .Utf8)
+
+        let gathered = match gather_from_disk(dir, now, .Include) {
+            .Ok(value) => value,
+            .Err(_) => {
+                assert false
+                Model {}
+            }
+        }
+        assert gathered.hotkey == "Ctrl+Shift+Space" && !gathered.clipboard_history
+        assert gathered.aliases.len() == 1 && gathered.quicklinks.len() == 1 && gathered.commands.len() == 1
+        assert gathered.hotkeys.len() == 2 && gathered.snippets.len() == 2 && gathered.notes.len() == 1
+        assert gathered.clips.entries.len() == 2 && gathered.images.lookup(hash) == .Some(png.clone())
+        assert gathered.ranking.len() == 1
+
+        let backup_file = std.path.join(dir, "out.tinycast")
+        let exported = match export_to_file(dir, backup_file, now, "0.4.0") {
+            .Ok(value) => value,
+            .Err(_) => {
+                assert false
+                ExportSummary {}
+            }
+        }
+        assert exported.manifest.count("clipboard") == 2 && exported.manifest.count("snippets") == 2
+        assert exported.manifest.count("notes") == 1 && exported.manifest.count("learning") == 1
+        assert exported.manifest.count("quicklinks") == 1 && exported.manifest.count("customCommands") == 1
+        assert std.sys.Fs.exists(backup_file) ?? false
+
+        // Modify the live data before restore: settings/ranking should be replaced, snippets/notes/clips merged.
+        let modified_settings = std.text.replace(settings_text, "Ctrl+Shift+Space", "Ctrl+Alt+Space")
+        assert write_file_text_atomic(settings_path, modified_settings, .Utf8)
+        let other_visits: Map<str, nanocast.ranking.Visit> = Map.new()
+        other_visits.insert("wrong", nanocast.ranking.Visit { anchor: now + 5000.0, opened_at: now })
+        nanocast.ranking.save(other_visits, ranking_path)?
+        assert write_file_text_atomic(snippets_path, "[Existing]\r\n---\r\nOld\r\n===\r\n", .Utf8)
+        std.sys.Fs.remove(std.path.join(notes_dir, "Hello.md")) ?? ()
+        assert write_file_text_atomic(std.path.join(notes_dir, "Existing.md"), "existing note", .Utf8)
+        let existing_clips = nanocast.clipboard.History {}
+        existing_clips.dir = clips_dir.clone()
+        existing_clips.entries.push(nanocast.clipboard.Entry {
+            kind: .Text
+            text: "existing clip"
+            copied_at: now + 100.0
+        })
+        assert nanocast.clipboard.save(existing_clips, clips_path)
+
+        let prepared = match prepare_restore_file(backup_file) {
+            .Ok(value) => value,
+            .Err(_) => {
+                assert false
+                PreparedRestore {}
+            }
+        }
+        assert prepared.manifest.count("clipboard") == 2 && prepared.patch.notes.len() == 1
+        let outcome = match apply_restore_disk(dir, prepared, now, "20231114-231320") {
+            .Ok(value) => value,
+            .Err(_) => {
+                assert false
+                RestoreOutcome {}
+            }
+        }
+        let backup_dir = outcome.backup_dir
+        assert backup_dir.ends_with("20231114-231320") && (std.sys.Fs.exists(backup_dir) ?? false)
+        assert std.sys.Fs.exists(std.path.join(backup_dir, "settings.ini")) ?? false
+        assert std.sys.Fs.exists(std.path.join(backup_dir, "snippets.ini")) ?? false
+        assert std.sys.Fs.exists(std.path.join(std.path.join(backup_dir, "notes"), "Existing.md")) ?? false
+        assert std.sys.Fs.exists(std.path.join(std.path.join(backup_dir, "clips"), "$hash.bin")) ?? false
+
+        let restored = match gather_from_disk(dir, now, .Include) {
+            .Ok(value) => value,
+            .Err(_) => {
+                assert false
+                Model {}
+            }
+        }
+        assert restored.hotkey == "Ctrl+Shift+Space" && restored.clipboard_hotkey == "Alt+Shift+V"
+        assert !restored.clipboard_history
+        assert restored.aliases.len() == 1 && restored.favorites.len() == 1
+        assert restored.quicklinks.len() == 1 && restored.commands.len() == 1 && restored.hotkeys.len() == 2
+        assert restored.snippets.len() == 3 && restored.notes.len() == 2
+        assert restored.clips.entries.len() == 3
+        assert restored.images.len() == 1 && restored.images.lookup(hash) == .Some(png.clone())
+        assert restored.ranking.len() == 1 && restored.ranking.contains("server:index")
+        let settings_bytes = read_file_all(settings_path, 16 << 20) ?? []
+        let decoded_settings = nanocast.ini.decode(settings_bytes)
+        assert decoded_settings.contains("; keep this comment")
+        assert nanocast.ini.value(decoded_settings, "General", "hotkey") == "Ctrl+Shift+Space"
+        let summary = outcome.summary
+        assert summary.hotkeys == 4 && summary.clipboard == 2 && summary.snippets == 2 && summary.notes == 1
+        assert summary.learning == 1
+        assert restore_summary_text(summary).contains("Applied")
+        std.sys.Fs.remove_tree(dir) ?? ()
+    }
+}
+
+test "a snippet without front matter keeps its whole file name" {
+    let files: Vec<nanocast.backuparchive.BundleFile> = [backup_test_bundle_file("snippets/meeting.md", "Agenda")]
+    let patch = ModelPatch {}
+    let summary = ImportSummary {}
+    parse_snippets(files, mut patch, mut summary)
+    assert patch.snippets.len() == 1 && patch.snippets[0].name == default_snippet_name("meeting.md")
+    assert std.text.eq_fold(patch.snippets[0].name, "meeting")
+}

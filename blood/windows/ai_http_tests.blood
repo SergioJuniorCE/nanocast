@@ -1,0 +1,14 @@
+namespace nanocast.windows
+
+test "plain HTTP is allowed only to a loopback host" {
+    assert ai_plain_http_allowed(AI_HTTP_SCHEME_HTTPS, "example.com")
+    assert ai_plain_http_allowed(AI_HTTP_SCHEME_HTTPS, "localhost")
+    assert ai_plain_http_allowed(AI_HTTP_SCHEME_HTTP, "localhost")
+    assert ai_plain_http_allowed(AI_HTTP_SCHEME_HTTP, "LOCALHOST")
+    assert ai_plain_http_allowed(AI_HTTP_SCHEME_HTTP, "127.0.0.1")
+    assert ai_plain_http_allowed(AI_HTTP_SCHEME_HTTP, "::1")
+    assert !ai_plain_http_allowed(AI_HTTP_SCHEME_HTTP, "example.com")
+    assert !ai_plain_http_allowed(AI_HTTP_SCHEME_HTTP, "127.0.0.2")
+    assert !ai_plain_http_allowed(0, "localhost")
+    assert !ai_plain_http_allowed(3, "localhost")
+}

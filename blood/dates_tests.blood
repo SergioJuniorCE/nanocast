@@ -1,0 +1,358 @@
+// tests/dates_test.cpp, case for case.
+namespace nanocast.dates
+
+priv fn dates_test_utc(y: i32, mo: i32, d: i32, h: i32 = 0, mi: i32 = 0, s: i32 = 0) -> f64 {
+    d_epoch_from_civil(Civil { year: y, month: mo, day: d, hour: h, minute: mi, second: s })
+}
+
+priv fn dates_test_winter_offsets() -> Map<str, i32> {
+    let m: Map<str, i32> = Map.new()
+    m.insert("Tokyo Standard Time", 9 * 3600)
+    m.insert("Eastern Standard Time", -5 * 3600)
+    m.insert("GMT Standard Time", 0)
+    m.insert("Romance Standard Time", 3600)
+    m.insert("Pacific Standard Time", -8 * 3600)
+    m.insert("India Standard Time", 5 * 3600 + 30 * 60)
+    m.insert("AUS Eastern Standard Time", 11 * 3600)
+    m.insert("Central Standard Time (Mexico)", -6 * 3600)
+    m.insert("Pacific Standard Time (Mexico)", -8 * 3600)
+    m.insert("US Mountain Standard Time", -7 * 3600)
+    m.insert("Mountain Standard Time (Mexico)", -7 * 3600)
+    m.insert("Eastern Standard Time (Mexico)", -5 * 3600)
+    m
+}
+
+priv fn dates_test_summer_offsets() -> Map<str, i32> {
+    let m: Map<str, i32> = Map.new()
+    m.insert("Tokyo Standard Time", 9 * 3600)
+    m.insert("Eastern Standard Time", -4 * 3600)
+    m.insert("GMT Standard Time", 3600)
+    m.insert("Romance Standard Time", 2 * 3600)
+    m.insert("Pacific Standard Time", -7 * 3600)
+    m.insert("India Standard Time", 5 * 3600 + 30 * 60)
+    m
+}
+
+priv fn dates_test_dst_offsets() -> Map<str, i32> {
+    let m: Map<str, i32> = Map.new()
+    m.insert("GMT Standard Time", 3600)
+    m.insert("Romance Standard Time", 3600 * 2)
+    m
+}
+
+priv layer DatesWinterZones: ZoneRules {
+    let offsets: Map<str, i32> = dates_test_winter_offsets()
+    fn offset(key: str, utc_seconds: f64) -> Option<i32> {
+        let _ = utc_seconds
+        offsets.lookup_str(key)
+    }
+}
+
+priv layer DatesSummerZones: ZoneRules {
+    let offsets: Map<str, i32> = dates_test_summer_offsets()
+    fn offset(key: str, utc_seconds: f64) -> Option<i32> {
+        let _ = utc_seconds
+        offsets.lookup_str(key)
+    }
+}
+
+priv layer DatesDstZones: ZoneRules {
+    let offsets: Map<str, i32> = dates_test_dst_offsets()
+    fn offset(key: str, utc_seconds: f64) -> Option<i32> {
+        let _ = utc_seconds
+        offsets.lookup_str(key)
+    }
+}
+
+priv fn dates_summer_context() -> Context {
+    Context {
+        now: dates_test_utc(2026, 7, 24, 0, 18)
+        home: ZoneRef { key: "UTC", label: "UTC" }
+        locale: "en-US"
+    }
+}
+
+priv fn dates_winter_context() -> Context {
+    Context {
+        now: dates_test_utc(2026, 1, 15, 12, 0)
+        home: ZoneRef { key: "UTC", label: "UTC" }
+        locale: "en-US"
+    }
+}
+
+priv fn dates_arizona_context() -> Context {
+    Context {
+        now: dates_test_utc(2026, 1, 15, 12, 0)
+        home: ZoneRef { key: "US Mountain Standard Time", label: "Phoenix" }
+        locale: "en-US"
+    }
+}
+
+priv fn dates_dst_context() -> Context {
+    Context {
+        now: dates_test_utc(2026, 7, 24, 12, 0)
+        home: ZoneRef { key: "UTC", label: "UTC" }
+        locale: "en-US"
+    }
+}
+
+priv fn dates_copy_of(q: str, ctx: Context) -> str needs { ZoneRules } {
+    match evaluate(q, ctx) {
+        .Some(answer) => answer.copy.clone()
+        .None => "<none>"
+    }
+}
+
+priv fn dates_display_of(q: str, ctx: Context) -> str needs { ZoneRules } {
+    match evaluate(q, ctx) {
+        .Some(answer) => answer.display.clone()
+        .None => "<none>"
+    }
+}
+
+priv fn dates_contains(q: str, part: str, ctx: Context) -> bool needs { ZoneRules } {
+    dates_display_of(q, ctx).contains(part)
+}
+
+priv fn dates_lacks(q: str, part: str, ctx: Context) -> bool needs { ZoneRules } {
+    !dates_display_of(q, ctx).contains(part)
+}
+
+priv fn dates_is_none(q: str, ctx: Context) -> bool needs { ZoneRules } {
+    match evaluate(q, ctx) {
+        .None => true
+        .Some(_) => false
+    }
+}
+
+priv fn dates_expect_copy(q: str, want: str, ctx: Context) needs { ZoneRules } {
+    assert dates_copy_of(q, ctx) == want
+}
+
+priv const DATES_SUMMER_COPY: [(str, str); 81] = [
+    ("today", "2026-07-24"),
+    ("tomorrow", "2026-07-25"),
+    ("yesterday", "2026-07-23"),
+    ("now", "2026-07-24 00:18"),
+    ("today + 3 days", "2026-07-27"),
+    ("in 2 weeks", "2026-08-07"),
+    ("in 3 days", "2026-07-27"),
+    ("in 90 min", "2026-07-24 01:48"),
+    ("3 days ago", "2026-07-21"),
+    ("2 weeks ago", "2026-07-10"),
+    ("3 days from today", "2026-07-27"),
+    ("next week", "2026-07-31"),
+    ("last month", "2026-06-24"),
+    ("next year", "2027-07-24"),
+    ("end of month", "2026-07-31"),
+    ("start of the month", "2026-07-01"),
+    ("end of next month", "2026-08-31"),
+    ("beginning of year", "2026-01-01"),
+    ("end of year", "2026-12-31"),
+    ("next monday", "2026-07-27"),
+    ("last friday", "2026-07-17"),
+    ("tomorrow at 9am", "2026-07-25 09:00"),
+    ("monday in 3 weeks", "2026-08-10"),
+    ("oct 28th at 1pm", "2026-10-28 13:00"),
+    ("25. aug", "2026-08-25"),
+    ("august 26 2027 + 1 day", "2027-08-27"),
+    ("28. aug + 3", "2026-08-31"),
+    ("today + 5 business days", "2026-07-31"),
+    ("today + 1 business day", "2026-07-27"),
+    ("tomorrow - 1 business day", "2026-07-24"),
+    ("19.2.27 + 3", "2027-02-22"),
+    ("31.1.26 at 7:30 + 1 month", "2026-02-28 07:30"),
+    ("29.2.24 + 1 year", "2025-02-28"),
+    ("now + 90 min", "2026-07-24 01:48"),
+    ("days until christmas", "154 days"),
+    ("days until 2027-01-01", "161 days"),
+    ("days since 2026-07-09", "15 days"),
+    ("days since yesterday", "1 day"),
+    ("days until tomorrow", "1 day"),
+    ("2026-12-25 - today", "154 days"),
+    ("today - 2026-12-25", "-154 days"),
+    ("2026-08-01 - 2026-07-24", "8 days"),
+    ("days until new years eve", "160 days"),
+    ("days until valentine's day", "205 days"),
+    ("days since halloween", "266 days"),
+    ("christmas + 3 days", "2026-12-28"),
+    ("new year's eve + 3 days", "2027-01-03"),
+    ("days until 29.10", "97 days"),
+    ("days until 29th of october", "97 days"),
+    ("weeks till 2027-04-09", "37 weeks"),
+    ("from 2026-07-24 to 2026-08-01", "8 days"),
+    ("week 44 2026", "2026-10-25 - 2026-10-31"),
+    ("today at 9:30 - today at 7:00 to minutes", "150 min"),
+    ("today at 9:30 - today at 7:00 to hours", "2.5 hr"),
+    ("next monday at 9:30 - next monday at 7:00", "2 hr 30 min"),
+    ("9am to 11am", "2 hr"),
+    ("today to tomorrow in hours", "24 hours"),
+    ("week number", "30"),
+    ("what week is it", "30"),
+    ("week number of christmas", "52"),
+    ("day of year", "205"),
+    ("day of the year for dec 31", "365"),
+    ("age 1990-05-03", "36 years"),
+    ("born 3 may 1990", "36 years"),
+    ("age 1990-08-03", "35 years"),
+    ("day of the week", "Friday"),
+    ("hours in today", "24 hours"),
+    ("hours left in today", "23.7 hours"),
+    ("1700000000 to date", "2023-11-14 22:13:20"),
+    ("unix 0 to date", "1970-01-01 00:00"),
+    ("1000 unix ms", "1970-01-01 00:00:01"),
+    ("unix -1", "1969-12-31 23:59:59"),
+    ("1970-01-01T00:00:00Z to unix", "0"),
+    ("1970-01-01T01:00:00+01:00 to unix", "0"),
+    ("1970-01-01T00:00:00.125Z to unix ms", "125"),
+    ("1969-12-31T23:59:59.999Z to unix ms", "-1"),
+    ("unix 1234567890.125 to unix ms", "1234567890125"),
+    ("1970-01-01T00:00:00Z + 1h to unix", "3600"),
+    ("2026-07-24T07:30:00+02:00 + 30min", "2026-07-24 06:00"),
+    ("now to iso", "2026-07-24T00:18:00+00:00"),
+    ("time in sf", "17:18"),
+]
+
+priv const DATES_SUMMER_CONTAINS: [(str, str); 5] = [
+    ("1970-01-01T00:00:00Z + 1h to unix", "3,600"),
+    ("today", "July"),
+    ("now", "2026"),
+    ("time", "12:18"),
+    ("time in sf", "(yesterday)"),
+]
+
+priv const DATES_SUMMER_NONE: [str; 16] = [
+    "monday",
+    "july",
+    "noon",
+    "christmas",
+    "tomorrow at 7:99",
+    "today + 3 weeks - kg",
+    "in 5 cm",
+    "5/2 - 1/2",
+    "10 - 3",
+    "1.5 + 3",
+    "99.99 + 0.01",
+    "1.2.3 + 1",
+    "30.2.27 + 1",
+    "unix 1e30",
+    "2026-02-30T00:00:00Z",
+    "2026-07-24T00:00:00Z junk",
+]
+
+priv const DATES_WINTER_COPY: [(str, str); 44] = [
+    ("time in Tokyo", "21:00"),
+    ("what time is it in london", "12:00"),
+    ("time in kolkata", "17:30"),
+    ("time in utc", "12:00"),
+    ("time in sf", "04:00"),
+    ("5pm London in New York", "12:00"),
+    ("3pm PST to CET", "00:00"),
+    ("9:30am in nyc", "04:30"),
+    ("5pm in tokyo", "02:00"),
+    ("5 pm in Tokyo", "02:00"),
+    ("5:30 pm SF to London", "01:30"),
+    ("17:30 SF to London", "01:30"),
+    ("5pm london in sf + 2h", "11:00"),
+    ("5pm london in sf - 1 hour", "08:00"),
+    ("10am utc+5", "05:00"),
+    ("10am utc+5:30 in london", "04:30"),
+    ("SF time", "04:00"),
+    ("Tokyo time", "21:00"),
+    ("hora CDMX", "06:00"),
+    ("hora en CDMX", "06:00"),
+    ("hora de CDMX", "06:00"),
+    ("hora Montreal", "07:00"),
+    ("hora Ensenada", "04:00"),
+    ("hora Hermosillo", "05:00"),
+    ("hora Tepic", "05:00"),
+    ("hora Queretaro", "06:00"),
+    ("hora Cancun", "07:00"),
+    ("hora Bahia Banderas", "06:00"),
+    ("hora Ciudad de Mexico", "06:00"),
+    ("current time to Tokyo", "21:00"),
+    ("time in 4 hours", "16:00"),
+    ("time in 90 min", "13:30"),
+    ("time in tokyo + 2", "23:00"),
+    ("diff paris", "+1h"),
+    ("time diff kolkata", "+5h 30m"),
+    ("time diff tokyo", "+9h"),
+    ("time in 4 hours in sf", "08:00"),
+    ("date in Tokyo", "2026-01-15"),
+    ("9am-5pm et in cet", "15:00 - 23:00"),
+    ("9am to 5pm et in tokyo", "23:00 - 07:00"),
+    ("oct 28 at 1pm et", "2026-10-28 18:00"),
+    ("tomorrow at 1:30 pm et in tokyo", "2026-01-17 03:30"),
+    ("1pm et in london, tokyo, sydney", "London 18:00, Tokyo 03:00, Sydney 05:00"),
+    ("time in london, tokyo and sydney", "London 12:00, Tokyo 21:00, Sydney 23:00"),
+]
+
+priv const DATES_WINTER_CONTAINS: [(str, str); 4] = [
+    ("time in Tokyo", "9:00"),
+    ("5pm London in New York", "12:00"),
+    ("3pm PST to CET", "(tomorrow)"),
+    ("9am-5pm et in cet", "3:00"),
+]
+
+priv const DATES_WINTER_NONE: [str; 7] = [
+    "time in xyzzy",
+    "hora xyzzy",
+    "in tokyo",
+    "5pm london in sf + 2 kg",
+    "oct 28 at 1pm junk",
+    "9am-5pm",
+    "9am-5pm et in new york",
+]
+
+priv const DATES_ARIZONA_COPY: [(str, str); 3] = [
+    ("time", "05:00"),
+    ("hora hermosillo", "05:00"),
+    ("hora ensenada", "04:00"),
+]
+
+priv const DATES_ARIZONA_LACKS: [(str, str); 2] = [
+    ("hora hermosillo", "(yesterday)"),
+    ("hora ensenada", "(yesterday)"),
+]
+
+priv const DATES_DST_COPY: [(str, str); 2] = [
+    ("5pm London in Paris", "18:00"),
+    ("2026-07-24T12:00:00Z to date", "2026-07-24 12:00"),
+]
+
+test "summer answers" {
+    let ctx = dates_summer_context()
+    provide { DatesSummerZones } {
+        for row in DATES_SUMMER_COPY { dates_expect_copy(row.0, row.1, ctx) }
+        let unix_now = "${dates_test_utc(2026, 7, 24, 0, 18).to_i64()}"
+        dates_expect_copy("now to unix", unix_now, ctx)
+        for row in DATES_SUMMER_CONTAINS { assert dates_contains(row.0, row.1, ctx) }
+        for q in DATES_SUMMER_NONE { assert dates_is_none(q, ctx) }
+    }
+}
+
+test "winter answers" {
+    let ctx = dates_winter_context()
+    provide { DatesWinterZones } {
+        for row in DATES_WINTER_COPY { dates_expect_copy(row.0, row.1, ctx) }
+        for row in DATES_WINTER_CONTAINS { assert dates_contains(row.0, row.1, ctx) }
+        for q in DATES_WINTER_NONE { assert dates_is_none(q, ctx) }
+    }
+}
+
+test "a home zone without DST and same-zone cities need no day note" {
+    assert home_zone_from(false, "US Mountain Standard Time").key == "US Mountain Standard Time"
+    assert home_zone_from(true, "US Mountain Standard Time").key == "UTC"
+    let ctx = dates_arizona_context()
+    provide { DatesWinterZones } {
+        for row in DATES_ARIZONA_COPY { dates_expect_copy(row.0, row.1, ctx) }
+        for row in DATES_ARIZONA_LACKS { assert dates_lacks(row.0, row.1, ctx) }
+    }
+}
+
+test "daylight saving and invalid clocks against injected offsets" {
+    let ctx = dates_dst_context()
+    provide { DatesDstZones } {
+        for row in DATES_DST_COPY { dates_expect_copy(row.0, row.1, ctx) }
+    }
+}

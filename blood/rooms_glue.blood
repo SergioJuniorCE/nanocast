@@ -1,0 +1,123 @@
+// Pure decisions used by the Win32 room glue: display choice, process identity, restore state,
+// landing tolerance and ledger entries.
+namespace nanocast.rooms
+
+pub fn display_for_rect(frame: nanocast.windowlayout.Rect, displays: [Display]) -> i32 {
+    if displays.is_empty() { return -1 }
+    let best: i32 = -1
+    let best_area: i64 = 0
+    for i in 0..displays.len() {
+        let area = overlap_area(displays[i].frame, frame)
+        if area > best_area {
+            best = i.to_i32()
+            best_area = area
+        }
+    }
+    if best >= 0 { return best }
+    let cx = frame.left.to_i64() + frame.right.to_i64()
+    let cy = frame.top.to_i64() + frame.bottom.to_i64()
+    let nearest = std.i64.MAX
+    for i in 0..displays.len() {
+        let dx = cx - (displays[i].frame.left.to_i64() + displays[i].frame.right.to_i64())
+        let dy = cy - (displays[i].frame.top.to_i64() + displays[i].frame.bottom.to_i64())
+        let d = std.i64.abs(dx) + std.i64.abs(dy)
+        if d < nearest {
+            nearest = d
+            best = i.to_i32()
+        }
+    }
+    if best < 0 { 0 } else { best }
+}
+
+pub fn display_name_from_path(path: str) -> str {
+    let slash: i64 = -1
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '\\' || c == '/' { slash = i.to_i64() }
+    }
+    let start = if slash < 0 { 0 } else { slash.to_u64() + 1 }
+    let dot: i64 = -1
+    for i in 0..path.len() {
+        if path.byte(i) == '.' { dot = i.to_i64() }
+    }
+    let end = if dot < 0 || dot.to_u64() < start { path.len() } else { dot.to_u64() }
+    path[start..end].clone()
+}
+
+pub fn covers_screen(frame: nanocast.windowlayout.Rect, screen: nanocast.windowlayout.Rect) -> bool {
+    frame.left <= screen.left && frame.top <= screen.top && frame.right >= screen.right &&
+        frame.bottom >= screen.bottom
+}
+
+pub fn process_matches(entry: LedgerEntry, app: str, app_id: str) -> bool {
+    if entry.app.is_empty() && entry.app_id.is_empty() { return true }
+    same_app(
+        nanocast.layouts.Identity { app: entry.app, app_id: entry.app_id },
+        nanocast.layouts.Identity { app, app_id })
+}
+
+pub fn restore_state(entry: LedgerEntry) -> nanocast.layouts.WindowState {
+    if entry.state == 2 { .Minimized } else if entry.state == 1 { .Maximized } else { .Normal }
+}
+
+pub fn lands_on(actual: nanocast.windowlayout.Rect, wanted: nanocast.windowlayout.Rect, minimum: Size) -> bool {
+    let width = std.i32.abs(actual.right - actual.left - (wanted.right - wanted.left))
+    let height = std.i32.abs(actual.bottom - actual.top - (wanted.bottom - wanted.top))
+    let allowed_w = std.num.max(wanted.right - wanted.left, minimum.width)
+    let allowed_h = std.num.max(wanted.bottom - wanted.top, minimum.height)
+    let ok_w = width <= 16 || (actual.right - actual.left) <= allowed_w + 4
+    let ok_h = height <= 16 || (actual.bottom - actual.top) <= allowed_h + 4
+    ok_w && ok_h && std.i32.abs(actual.left - wanted.left) <= 4 &&
+        std.i32.abs(actual.top - wanted.top) <= 4
+}
+
+// The display a room enters: the wanted device if still connected, else the first display; -1 when
+// nothing is connected.
+pub fn target_display_index(displays: [Display], device: str) -> i64 {
+    if displays.is_empty() { return -1 }
+    for i in 0..displays.len() {
+        if std.text.eq_fold(displays[i].device, device) { return i.to_i64() }
+    }
+    0
+}
+
+pub fn missing_app_names(room: Room, missing: [i32]) -> Vec<str> {
+    let out: Vec<str> = []
+    for index in missing {
+        if index < 0 || index >= room.windows.len().to_i32() { continue }
+        let w = room.windows[index.to_u64()]
+        let name = if w.app_name.is_empty() {
+            if w.app.is_empty() { w.app_id.clone() } else { w.app.clone() }
+        } else {
+            w.app_name.clone()
+        }
+        if !name.is_empty() { out.push(name) }
+    }
+    out
+}
+
+pub fn parked_ledger_entry(window: LiveWindow) -> LedgerEntry {
+    LedgerEntry {
+        hwnd: window.hwnd
+        hidden: false
+        state: if window.maximized { 1 } else { 0 }
+        app: window.app.clone()
+        app_id: window.app_id.clone()
+        app_name: window.app_name.clone()
+        title: window.title.clone()
+        frame: window.frame
+    }
+}
+
+pub fn hidden_ledger_entry(window: LiveWindow) -> LedgerEntry {
+    LedgerEntry {
+        hwnd: window.hwnd
+        hidden: true
+        state: if window.minimized { 2 } else if window.maximized { 1 } else { 0 }
+        app: window.app.clone()
+        app_id: window.app_id.clone()
+        app_name: window.app_name.clone()
+        title: window.title.clone()
+        frame: window.frame
+    }
+}

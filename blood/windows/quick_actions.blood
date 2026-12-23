@@ -1,0 +1,339 @@
+// Quick actions on the text selected in the previous app: borrow the clipboard, Ctrl+C the
+// selection, restore the clipboard, transform locally (or through AI when a client is wired) and
+// show the result panel with Replace, Copy and Close. Port of the quick-action section of main.cpp.
+namespace nanocast.windows
+
+pub const QUICK_TIMER: u64 = 8
+const QUICK_POLL_MS: u32 = 25
+const QUICK_KEY_UP: u32 = 0x2
+const QUICK_VK_CONTROL: u16 = 0x11
+const QUICK_VK_C: u16 = 0x43
+
+/// The C++ quickactions::Clipboard table over the Win32 clipboard.
+pub layer QuickClipboard(window: u64): nanocast.quickactions.Clipboard needs { Win } {
+    fn snapshot() -> Option<Option<str>> { clipboard_snapshot(window) }
+    fn read_text() -> Option<str> { read_clipboard_text(window) }
+    fn write_text(text: str) { copy_text(window, text, .Internal) }
+    fn clear() { clear_clipboard(window) }
+    fn sequence() -> u32 { clipboard_sequence() }
+}
+
+pub struct QuickState {
+    pub lease: nanocast.quickactions.Lease = nanocast.quickactions.Lease {}
+    pub wait: nanocast.quickactions.SequenceWait = nanocast.quickactions.SequenceWait {}
+    /// The index into ACTIONS of the action being captured, run or previewed.
+    pub action: Option<u64> = .None
+    pub result: str = ""
+    pub busy: bool = false
+    pub capturing: bool = false
+    pub generation: u64 = 0
+    /// The cancellable request cell of the prompt that is running, or 0.
+    pub stream: u64 = 0
+    pub panel: QuickPanel = QuickPanel {}
+}
+
+/// Port of quickNeedsAi: whether an action works only with AI, whose row says so while AI is off.
+pub fn quick_action_needs_ai(id: nanocast.quickactions.Id) -> bool {
+    let index = nanocast.quickactions.find(id) ?? return false
+    nanocast.quickactions.ACTIONS[index].kind == .Ai
+}
+
+priv fn send_quick_copy() -> bool needs { Win } {
+    send_keys_checked([
+        KeyInput { key: QUICK_VK_CONTROL },
+        KeyInput { key: QUICK_VK_C },
+        KeyInput { key: QUICK_VK_C, flags: QUICK_KEY_UP },
+        KeyInput { key: QUICK_VK_CONTROL, flags: QUICK_KEY_UP },
+    ])
+}
+
+/// Port of quickAnchor: the caret of the app the selection came from, else the pointer.
+priv fn quick_anchor(previous: u64) -> Point needs { Win } {
+    if Win.is_window(previous) != 0 {
+        let pid: u32 = 0
+        let thread = Win.window_process(previous, mut pid)
+        if thread != 0 {
+            let info = GuiThreadInfo {}
+            if Win.gui_thread_info(thread, mut info) != 0 && info.caret != 0
+                && (info.caret_rect.right > info.caret_rect.left || info.caret_rect.bottom > info.caret_rect.top) {
+                let point = Point { x: info.caret_rect.left, y: info.caret_rect.bottom }
+                if Win.client_to_screen(info.caret, mut point) != 0 { return point }
+            }
+        }
+    }
+    let cursor = Point {}
+    let _ = Win.cursor_position(mut cursor)
+    cursor
+}
+
+/// Runs a quick action from the launcher: give the previous app the foreground back, borrow the
+/// clipboard, ask it for the selection with Ctrl+C and wait for the sequence number to move.
+pub fn Launcher.run_quick_action(mut launcher: Launcher, id: nanocast.quickactions.Id) needs { Win } {
+    if !launcher.quick_actions_on || launcher.quick.busy { return }
+    let index = nanocast.quickactions.find(id) ?? return
+    let action = nanocast.quickactions.ACTIONS[index].clone()
+    if action.kind == .Ai && !launcher.ai_config.enabled { return }
+    let previous = launcher.previous
+    if Win.is_window(previous) == 0 || (Win.foreground() != previous && Win.set_foreground(previous) == 0) {
+        let _ = Win.message_box(0, wide("Select text in another app first."), wide("NanoCast"), MB_ICONINFORMATION)
+        return
+    }
+    let window = launcher.palette.window
+    provide { QuickClipboard(window) } {
+        if !nanocast.quickactions.begin_borrow(mut launcher.quick.lease) {
+            let _ = Win.message_box(0, wide("NanoCast couldn't read the clipboard."), wide("NanoCast"), MB_ICONINFORMATION)
+            return
+        }
+        launcher.quick.action = .Some(index)
+        launcher.quick.capturing = true
+        launcher.quick.busy = true
+        if !send_quick_copy() {
+            nanocast.quickactions.end_borrow(mut launcher.quick.lease)
+            launcher.quick.capturing = false
+            launcher.quick.busy = false
+            launcher.quick.action = .None
+            let _ = Win.message_box(0, wide("NanoCast couldn't copy the selection."), wide("NanoCast"), MB_ICONINFORMATION)
+            return
+        }
+        launcher.quick.wait.begin(launcher.quick.lease.original_sequence, Win.ticks())
+        let _ = Win.set_timer(window, QUICK_TIMER, QUICK_POLL_MS, 0)
+    }
+}
+
+/// The kQuickTimer branch: polls the clipboard sequence number every 25 ms for up to 1 s.
+pub fn Launcher.tick_quick_action(mut launcher: Launcher) needs { Win } {
+    let window = launcher.palette.window
+    if launcher.quick.action is .None {
+        let _ = Win.kill_timer(window, QUICK_TIMER)
+        return
+    }
+    let sequence = clipboard_sequence()
+    let state = launcher.quick.wait.poll(sequence, Win.ticks())
+    if state == .Waiting { return }
+    let _ = Win.kill_timer(window, QUICK_TIMER)
+    let selection: str = ""
+    let copied = false
+    provide { QuickClipboard(window) } {
+        if state == .Changed {
+            launcher.quick.lease.copied = true
+            launcher.quick.lease.copied_sequence = launcher.quick.wait.sequence
+            let read = nanocast.quickactions.Clipboard.read_text()
+            if read is .Some(text) {
+                selection = text
+                copied = true
+            }
+        }
+        nanocast.quickactions.end_borrow(mut launcher.quick.lease)
+    }
+    launcher.quick.capturing = false
+    let action_index = launcher.quick.action ?? 0
+    launcher.quick.action = .None
+    if !copied || selection.is_empty() {
+        launcher.quick.busy = false
+        let _ = Win.message_box(0, wide("Select some text first."), wide("NanoCast"), MB_ICONINFORMATION)
+        return
+    }
+    if !nanocast.quickactions.accepted_selection(selection) {
+        launcher.quick.busy = false
+        let text = if nanocast.quickactions.has_content(selection) {
+            "That selection is too long to work on."
+        } else {
+            "Select some text first."
+        }
+        let _ = Win.message_box(0, wide(text), wide("NanoCast"), MB_ICONINFORMATION)
+        return
+    }
+    let action = nanocast.quickactions.ACTIONS[action_index].clone()
+    if action.kind == .Local {
+        launcher.deliver_quick(action_index, nanocast.quickactions.apply_case(action.id, selection))
+        return
+    }
+    // The row has already said that it needs AI.
+    if !launcher.ai_config.enabled {
+        launcher.quick.busy = false
+        return
+    }
+    launcher.quick.action = .Some(action_index)
+    launcher.quick.result = ""
+    let anchor = quick_anchor(launcher.previous)
+    launcher.quick.panel.show(anchor, action.title, "", true)
+    launcher.quick.generation += 1
+    launcher.quick.stream = ai_stream_new()
+    launcher.jobs.push(.QuickAi(launcher.quick.generation, AiQuickJob {
+        cancel: launcher.quick.stream
+        config: launcher.ai_config.clone()
+        instructions: nanocast.quickactions.instructions(action.id)
+        text: nanocast.quickactions.message(action.id, selection)
+    }))
+}
+
+/// Stops the prompt that is running, whose reply nobody waits for any more.
+priv fn Launcher.stop_quick_ai(mut launcher: Launcher) needs { Win } {
+    let cell = launcher.quick.stream
+    launcher.quick.stream = 0
+    ai_stream_cancel(cell)
+    ai_stream_release(cell)
+}
+
+/// The WM_QUICK_DONE branch: the AI's whole reply, or why there is none.
+pub fn Launcher.quick_ai_done(mut launcher: Launcher, generation: u64, reply: AiTransformResult) needs { Win } {
+    if generation != launcher.quick.generation { return }
+    let cell = launcher.quick.stream
+    launcher.quick.stream = 0
+    ai_stream_release(cell)
+    let asked = launcher.quick.action
+    launcher.quick.action = .None
+    if reply.ok && launcher.quick_actions_on {
+        if asked is .Some(index) {
+            launcher.deliver_quick(index, reply.text)
+            return
+        }
+    }
+    launcher.quick.busy = false
+    launcher.quick.panel.close()
+    launcher.quick.result = ""
+    if asked is .Some(_) && !reply.ok {
+        let text = if reply.error.is_empty() { "The quick action failed." } else { reply.error.clone() }
+        let _ = Win.message_box(0, wide(text), wide("NanoCast"), MB_ICONWARNING)
+    }
+}
+
+/// Port of deliverQuick: shows the result panel, or closes it when the result is empty.
+pub fn Launcher.deliver_quick(mut launcher: Launcher, action_index: u64, result: str) needs { Win } {
+    launcher.quick.busy = false
+    let empty = result.is_empty()
+    launcher.quick.result = result.clone()
+    if empty {
+        launcher.quick.panel.close()
+        launcher.quick.result = ""
+        return
+    }
+    if launcher.quick.panel.visible() {
+        let shown = launcher.quick.result.clone()
+        launcher.quick.panel.set_result(shown)
+    } else {
+        let anchor = quick_anchor(launcher.previous)
+        let title = nanocast.quickactions.ACTIONS[action_index].title.clone()
+        let shown = launcher.quick.result.clone()
+        launcher.quick.panel.show(anchor, title, shown, false)
+    }
+}
+
+pub fn Launcher.quick_panel_copy(mut launcher: Launcher) needs { Win } {
+    if !launcher.quick.result.is_empty() {
+        copy_text(launcher.palette.window, launcher.quick.result, .Plain)
+    }
+}
+
+/// Port of quickPanelReplace: paste the reply over the selection, or copy it (with a message) when
+/// the previous window cannot take the paste.
+pub fn Launcher.quick_panel_replace(mut launcher: Launcher) needs { Win } {
+    let result = launcher.quick.result.clone()
+    launcher.quick.panel.close()
+    launcher.quick.result = ""
+    if result.is_empty() { return }
+    let window = launcher.palette.window
+    let previous = launcher.previous
+    if Win.is_window(previous) == 0 {
+        copy_text(window, result, .Plain)
+        return
+    }
+    copy_for_paste(mut launcher.clip_restore, window, result)
+    if launcher.paste_into(previous, 0, 0) { return }
+    // The paste never landed, so keep the reply instead of restoring the old clipboard.
+    finish_restore(mut launcher.clip_restore, window)
+    copy_text(window, result, .Plain)
+    let _ = Win.message_box(0, wide("The result couldn't replace the selection - copied instead."),
+        wide("NanoCast"), MB_ICONINFORMATION)
+}
+
+/// Port of quickPanelClose: drops a late AI reply when closed while working.
+pub fn Launcher.quick_panel_close(mut launcher: Launcher) needs { Win } {
+    launcher.quick.panel.close()
+    launcher.quick.result = ""
+    if launcher.quick.action is .Some(_) {
+        launcher.quick.action = .None
+        launcher.quick.busy = false
+        launcher.quick.generation += 1
+        launcher.stop_quick_ai()
+    }
+}
+
+pub fn Launcher.cancel_quick_action(mut launcher: Launcher) needs { Win } {
+    let window = launcher.palette.window
+    if window != 0 { let _ = Win.kill_timer(window, QUICK_TIMER) }
+    if launcher.quick.lease.active {
+        provide { QuickClipboard(window) } {
+            nanocast.quickactions.end_borrow(mut launcher.quick.lease)
+        }
+    }
+    launcher.quick.capturing = false
+    launcher.quick.busy = false
+    launcher.quick.action = .None
+    launcher.quick.generation += 1
+    launcher.stop_quick_ai()
+    launcher.quick.panel.close()
+    launcher.quick.result = ""
+}
+
+/// Takes the input the result panel left for the message loop.
+pub fn Launcher.pump_quick_panel(mut launcher: Launcher) needs { Win } {
+    let handle = launcher.quick.panel.inbox
+    if handle == 0 { return }
+    for event in panel_take_events(handle) {
+        match event {
+            .Close => launcher.quick_panel_close()
+            .Replace => if !launcher.quick.panel.working { launcher.quick_panel_replace() }
+            .Copy => if !launcher.quick.panel.working { launcher.quick_panel_copy() }
+            .Wheel(steps) => if !launcher.quick.panel.working {
+                if steps != 0 { launcher.quick.panel.scroll_by(-steps * panel_scale(launcher.quick.panel.dpi, 48)) }
+            }
+            .Click(x, y) => match launcher.quick.panel.hit(x, y) {
+                .Some(.Close) => launcher.quick_panel_close()
+                .Some(.Replace) => launcher.quick_panel_replace()
+                .Some(.Copy) => launcher.quick_panel_copy()
+                .None => ()
+            }
+            .Key(vk) => launcher.quick_panel_key(vk)
+        }
+    }
+}
+
+priv fn panel_scale(dpi: u32, value: i32) -> i32 { scaled(value, dpi.to_i32()) }
+
+priv fn Launcher.quick_panel_key(mut launcher: Launcher, vk: u32) needs { Win } {
+    if launcher.quick.panel.working { return }
+    let dpi = launcher.quick.panel.dpi
+    let delta = match vk {
+        PANEL_VK_DOWN => panel_scale(dpi, 32)
+        PANEL_VK_UP => -panel_scale(dpi, 32)
+        PANEL_VK_NEXT => panel_scale(dpi, 180)
+        PANEL_VK_PRIOR => -panel_scale(dpi, 180)
+        PANEL_VK_HOME => -(1 << 24)
+        PANEL_VK_END => 1 << 24
+        _ => 0
+    }
+    if delta != 0 { launcher.quick.panel.scroll_by(delta) }
+}
+
+/// The kClipRestoreTimer branch.
+pub fn Launcher.finish_clipboard_restore(mut launcher: Launcher) needs { Win } {
+    finish_restore(mut launcher.clip_restore, launcher.palette.window)
+}
+
+/// Lets go of hooks, timers, the borrow and the panel when the app quits.
+pub fn Launcher.shutdown(mut launcher: Launcher) needs { Win, std.sys.Fs } {
+    launcher.close_chat()
+    launcher.close_key_prompt()
+    launcher.flush_notes()
+    launcher.cancel_quick_action()
+    launcher.shutdown_dictation()
+    launcher.close_camera()
+    launcher.speech.close()
+    launcher.finish_clipboard_restore()
+    launcher.stop_snippet_hooks()
+    launcher.snippets_screen.forget()
+    launcher.sync.watcher.stop()
+    launcher.extension.close()
+    launcher.extension.clear_icons()
+}

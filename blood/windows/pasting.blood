@@ -1,0 +1,50 @@
+// Typing into the user's own window. Port of pasteInto in main.cpp.
+namespace nanocast.windows
+
+const KEY_UP: u32 = 0x2
+const KEY_EXTENDED: u32 = 0x1
+const KEY_BACK: u16 = 0x08
+const KEY_LEFT: u16 = 0x25
+const KEY_CONTROL: u16 = 0x11
+const KEY_V: u16 = 0x56
+pub const KEY_INPUT_BYTES: i32 = 40
+/// The owner of a window's owners.
+pub const ROOT_OWNER: u32 = 3
+
+/// Hides the palette and types Ctrl+V in the window the user came from. Windows only hands the foreground back while
+/// NanoCast still has it, so that comes first; if it goes elsewhere, the text stays copied and nothing is typed.
+pub fn Launcher.paste(mut launcher: Launcher) needs { Win } {
+    let _ = launcher.paste_into(launcher.previous, 0, 0)
+}
+
+/// pasteInto: backspaces (a keyword), Ctrl+V, then `left_arrows` left arrows for {cursor}.
+pub fn Launcher.paste_into(mut launcher: Launcher, target: u64, left_arrows: u64, backspaces: u64) -> bool needs { Win } {
+    let back = Win.is_window(target) != 0 && (Win.foreground() == target || Win.set_foreground(target) != 0)
+    launcher.hide()
+    if !back || Win.ancestor(Win.foreground(), ROOT_OWNER) != Win.ancestor(target, ROOT_OWNER) { return false }
+    let keys: Vec<KeyInput> = []
+    for _ in 0..backspaces {
+        keys.push(KeyInput { key: KEY_BACK })
+        keys.push(KeyInput { key: KEY_BACK, flags: KEY_UP })
+    }
+    keys.push(KeyInput { key: KEY_CONTROL })
+    keys.push(KeyInput { key: KEY_V })
+    keys.push(KeyInput { key: KEY_V, flags: KEY_UP })
+    keys.push(KeyInput { key: KEY_CONTROL, flags: KEY_UP })
+    for _ in 0..left_arrows {
+        keys.push(KeyInput { key: KEY_LEFT, flags: KEY_EXTENDED })
+        keys.push(KeyInput { key: KEY_LEFT, flags: KEY_EXTENDED | KEY_UP })
+    }
+    send_keys(keys)
+    true
+}
+
+/// Sends keys to whatever has the focus.
+pub fn send_keys(keys: [KeyInput]) needs { Win } {
+    let _ = Win.send_input(keys.len().to_u32(), keys, KEY_INPUT_BYTES)
+}
+
+/// Sends keys and says whether Windows accepted every one.
+pub fn send_keys_checked(keys: [KeyInput]) -> bool needs { Win } {
+    Win.send_input(keys.len().to_u32(), keys, KEY_INPUT_BYTES) == keys.len().to_u32()
+}

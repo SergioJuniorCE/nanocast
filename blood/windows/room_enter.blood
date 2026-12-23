@@ -1,0 +1,336 @@
+// Entering a room: placing its windows on one display, parking the rest, and the parking ledger.
+namespace nanocast.windows
+
+pub struct Outcome {
+    pub placed: i32 = 0
+    pub parked: i32 = 0
+    pub missing: Vec<str> = []
+}
+
+struct RoomRefusal {
+    placement: nanocast.rooms.Placement = nanocast.rooms.Placement {}
+    key: str = ""
+    wanted: nanocast.rooms.Size = nanocast.rooms.Size {}
+}
+
+priv fn room_size_map(sizes: Map<str, nanocast.rooms.Size>) -> Map<str, nanocast.rooms.Size> {
+    let out = Map.new<str, nanocast.rooms.Size>()
+    sizes.for_each { key, size => out.insert(key.clone(), size) }
+    out
+}
+
+priv fn launch_room_window(w: nanocast.rooms.Window) -> bool needs { Win } {
+    launch_layout_entry(nanocast.layouts.Entry { app: w.app.clone(), app_id: w.app_id.clone() })
+}
+
+pub fn set_visible_frame(hwnd: u64, visible_target: nanocast.windowlayout.Rect) -> bool needs { Win } {
+    if hwnd == 0 || Win.is_window(hwnd) == 0 { return false }
+    let window_rect = Rect {}
+    if Win.window_rect(hwnd, mut window_rect) == 0 { return false }
+    let extended = extended_bounds(hwnd, window_rect)
+    let target = nanocast.windowlayout.window_rect_for(visible_target, from_win_rect(window_rect),
+                                                       from_win_rect(extended))
+    Win.position(hwnd, 0, target.left, target.top, nanocast.windowlayout.width(target),
+                 nanocast.windowlayout.height(target), WL_NO_ZORDER | WL_NO_ACTIVATE) != 0
+}
+
+pub fn place_window_in_room(hwnd: u64, target: nanocast.windowlayout.Rect) needs { Win } {
+    if hwnd == 0 || Win.is_window(hwnd) == 0 { return }
+    if Win.is_minimized(hwnd) != 0 || Win.is_zoomed(hwnd) != 0 { let _ = Win.show_window(hwnd, SW_RESTORE) }
+    let _ = set_visible_frame(hwnd, target)
+}
+
+pub fn show_state_code(entry: nanocast.rooms.LedgerEntry) -> i32 {
+    if entry.state == 2 { SW_SHOWMINIMIZED } else if entry.state == 1 { SW_SHOWMAXIMIZED } else { SW_SHOW }
+}
+
+priv fn unpark_entry(mut ledger: nanocast.rooms.Ledger, entry: nanocast.rooms.LedgerEntry,
+                     ledger_path: str, screens: [nanocast.windowlayout.Rect]) -> bool needs { Win, Com, std.sys.Fs } {
+    let hwnd = entry.hwnd
+    if Win.is_window(hwnd) == 0 {
+        ledger.forget([entry.hwnd], ledger_path)
+        return true
+    }
+    let app = program_of(hwnd)
+    let app_id = app_user_model_id(hwnd)
+    if !nanocast.rooms.process_matches(entry, app, app_id) {
+        ledger.forget([entry.hwnd], ledger_path)
+        return true
+    }
+    let home = nanocast.rooms.return_frame(entry.frame, screens)
+    if Win.is_minimized(hwnd) != 0 { let _ = Win.show_window(hwnd, SW_RESTORE) }
+    let was_zoomed = entry.state == 1
+    if Win.is_zoomed(hwnd) != 0 { let _ = Win.show_window(hwnd, SW_RESTORE) }
+    let _ = set_visible_frame(hwnd, home)
+    let now = visible_bounds(hwnd)
+    let landed = std.i32.abs(now.left - home.left) <= 16 && std.i32.abs(now.top - home.top) <= 16
+    if landed && was_zoomed { let _ = Win.show_window(hwnd, SW_MAXIMIZE) }
+    if landed { ledger.forget([entry.hwnd], ledger_path) }
+    landed
+}
+
+/// Puts back windows a previous run parked or hid. Returns how many parked windows came home.
+pub fn restore_ledger(mut ledger: nanocast.rooms.Ledger, ledger_path: str) -> i32 needs { Win, Com, std.sys.Fs } {
+    if ledger.entries.is_empty() { return 0 }
+    let entries = ledger.entries.clone()
+    let done: Vec<u64> = []
+    for e in entries {
+        if !e.hidden { continue }
+        let hwnd = e.hwnd
+        if Win.is_window(hwnd) != 0 {
+            let app = program_of(hwnd)
+            let app_id = app_user_model_id(hwnd)
+            if nanocast.rooms.process_matches(e, app, app_id) && Win.is_visible(hwnd) == 0 {
+                let _ = Win.show_window(hwnd, show_state_code(e))
+            }
+        }
+        done.push(e.hwnd)
+    }
+    ledger.forget(done, ledger_path)
+    let screens: Vec<nanocast.windowlayout.Rect> = []
+    for d in room_displays() { screens.push(d.frame) }
+    let returned: i32 = 0
+    for e in entries {
+        if e.hidden { continue }
+        if unpark_entry(mut ledger, e, ledger_path, screens) { returned += 1 }
+    }
+    returned
+}
+
+/// Puts back every window a room hid or parked.
+pub fn Launcher.return_room_windows(mut launcher: Launcher) needs { Win, Com, std.sys.Fs } {
+    let _ = restore_ledger(mut launcher.room_ledger, launcher.paths.ledger)
+}
+
+pub fn enter_room(room: nanocast.rooms.Room, mut ledger: nanocast.rooms.Ledger,
+                  mut minimums_store: nanocast.rooms.MinimumStore, gap: f64,
+                  target_in: nanocast.rooms.Display, ledger_path: str, minimums_path: str,
+                  claimed: Set<u64>) -> Outcome needs { Win, Com, std.sys.Fs } {
+    let outcome = Outcome {}
+    let displays = room_displays()
+    if displays.is_empty() { return outcome }
+    let target_index = nanocast.rooms.target_display_index(displays, target_in.device)
+    if target_index < 0 { return outcome }
+    let target = displays[target_index.to_u64()].clone()
+    let minimums = room_size_map(minimums_store.sizes)
+
+    let room_app_keys: Set<str> = Set.new()
+    for w in room.windows {
+        room_app_keys.insert(nanocast.rooms.app_key(w.app, w.app_id, w.app_name))
+    }
+
+    // 1. Unhide the room's apps that were hidden, then launch apps that are not running.
+    let unhidden_hwnd: Vec<u64> = []
+    let unhidden_app_keys: Set<str> = Set.new()
+    let ledger_entries = ledger.entries.clone()
+    for e in ledger_entries {
+        if !e.hidden { continue }
+        if !room_app_keys.contains(nanocast.rooms.app_key(e.app, e.app_id, e.app_name)) { continue }
+        let hwnd = e.hwnd
+        if Win.is_window(hwnd) != 0 {
+            let app = program_of(hwnd)
+            let app_id = app_user_model_id(hwnd)
+            if nanocast.rooms.process_matches(e, app, app_id) {
+                if Win.is_visible(hwnd) == 0 { let _ = Win.show_window(hwnd, show_state_code(e)) }
+                unhidden_app_keys.insert(nanocast.rooms.app_key(e.app, e.app_id, e.app_name))
+            }
+        }
+        unhidden_hwnd.push(e.hwnd)
+    }
+    if !unhidden_hwnd.is_empty() { ledger.forget(unhidden_hwnd, ledger_path) }
+
+    let live_before = snapshot_room_windows()
+    let launched: Set<str> = Set.new()
+    for w in room.windows {
+        let key = nanocast.rooms.app_key(w.app, w.app_id, w.app_name)
+        if launched.contains(key) { continue }
+        let running = false
+        for l in live_before {
+            if nanocast.rooms.same_saved_app(w, l) { running = true }
+        }
+        if running { continue }
+        if launch_room_window(w) { launched.insert(key) }
+    }
+    if !launched.is_empty() || !unhidden_app_keys.is_empty() {
+        let deadline = Win.ticks() + (if launched.is_empty() { 600 } else { 10_000 })
+        let interval: u32 = if launched.is_empty() { 20 } else { 200 }
+        loop {
+            let snapshot = snapshot_room_windows()
+            let plan = nanocast.rooms.make_plan(room, snapshot, target, gap, minimums, claimed)
+            let waiting = false
+            for index in plan.missing {
+                if index < 0 || index >= room.windows.len().to_i32() { continue }
+                let w = room.windows[index.to_u64()]
+                let key = nanocast.rooms.app_key(w.app, w.app_id, w.app_name)
+                if launched.contains(key) || unhidden_app_keys.contains(key) { waiting = true }
+            }
+            if !waiting { break }
+            if Win.ticks() >= deadline { break }
+            Win.sleep(interval)
+        }
+    }
+
+    // 2. Plan and place every window in one step.
+    let live = snapshot_room_windows()
+    let plan = nanocast.rooms.make_plan(room, live, target, gap, minimums, claimed)
+    outcome.missing = nanocast.rooms.missing_app_names(room, plan.missing)
+    if plan.placements.is_empty() { return outcome }
+
+    for p in plan.placements { place_window_in_room(p.hwnd, p.frame) }
+
+    // Minimum sizes: ask a refusing window once more, learn what it keeps, re-plan at most twice.
+    for _pass in 0..2 {
+        Win.sleep(150)
+        let refusing: Vec<RoomRefusal> = []
+        for p in plan.placements {
+            let hwnd = p.hwnd
+            if Win.is_window(hwnd) == 0 { continue }
+            let actual = visible_bounds(hwnd)
+            let wanted = nanocast.rooms.Size {
+                width: p.frame.right - p.frame.left
+                height: p.frame.bottom - p.frame.top
+            }
+            let aw = actual.right - actual.left
+            let ah = actual.bottom - actual.top
+            if aw > wanted.width + 4 || ah > wanted.height + 4 {
+                let w = room.windows[p.index.to_u64()]
+                refusing.push(RoomRefusal {
+                    placement: p
+                    key: nanocast.rooms.app_key(w.app, w.app_id, w.app_name)
+                    wanted
+                })
+            }
+        }
+        if refusing.is_empty() { break }
+        for r in refusing { place_window_in_room(r.placement.hwnd, r.placement.frame) }
+        Win.sleep(150)
+        let learned = false
+        for r in refusing {
+            let hwnd = r.placement.hwnd
+            if Win.is_window(hwnd) == 0 { continue }
+            let actual = visible_bounds(hwnd)
+            let aw = actual.right - actual.left
+            let ah = actual.bottom - actual.top
+            let refused = nanocast.rooms.Size {
+                width: if aw > r.wanted.width + 4 { aw } else { 0 }
+                height: if ah > r.wanted.height + 4 { ah } else { 0 }
+            }
+            if minimums_store.learn(refused, r.key) { learned = true }
+        }
+        if !learned { break }
+        if !minimums_path.is_empty() { let _ = minimums_store.save(minimums_path) }
+        minimums = room_size_map(minimums_store.sizes)
+        let replanned = nanocast.rooms.make_plan(room, snapshot_room_windows(), target, gap,
+                                                 minimums, claimed)
+        if replanned.placements.is_empty() { break }
+        plan = replanned
+        for p in plan.placements { place_window_in_room(p.hwnd, p.frame) }
+    }
+
+    // 3. Park the other windows of the room's apps, writing each way back before it moves.
+    live = snapshot_room_windows()
+    plan = nanocast.rooms.make_plan(room, live, target, gap, minimums, claimed)
+    for hwnd_value in plan.parks {
+        let window: Option<nanocast.rooms.LiveWindow> = .None
+        for l in live {
+            if l.hwnd == hwnd_value { window = .Some(l.clone()) }
+        }
+        let .Some(w) = window else { continue }
+        let hwnd = hwnd_value
+        if Win.is_window(hwnd) == 0 { continue }
+        let host = nanocast.rooms.display_for_rect(w.frame, displays)
+        let host_index = if host < 0 { 0u64 } else { host.to_u64() }
+        let host_display = displays[host_index].clone()
+        let avoiding: Vec<nanocast.windowlayout.Rect> = []
+        for d in displays {
+            if d.device != host_display.device { avoiding.push(d.frame) }
+        }
+        let entry = nanocast.rooms.parked_ledger_entry(w)
+        if !entry.app.is_empty() || !entry.app_id.is_empty() {
+            if !ledger.record(entry, ledger_path) { continue }
+            if Win.is_zoomed(hwnd) != 0 { let _ = Win.show_window(hwnd, SW_RESTORE) }
+            let size = nanocast.rooms.Size {
+                width: w.frame.right - w.frame.left
+                height: w.frame.bottom - w.frame.top
+            }
+            let origin = nanocast.rooms.parking_origin(size, host_display.work, avoiding)
+            let parked = nanocast.windowlayout.Rect {
+                left: origin.x
+                top: origin.y
+                right: origin.x + size.width
+                bottom: origin.y + size.height
+            }
+            if set_visible_frame(hwnd, parked) {
+                outcome.parked += 1
+            } else {
+                ledger.forget([hwnd_value], ledger_path)
+            }
+        }
+    }
+
+    // 4. Return any parked window whose app this room is about to hide.
+    let frames: Vec<nanocast.windowlayout.Rect> = []
+    for d in displays { frames.push(d.frame) }
+    let staying: Set<u64> = Set.new()
+    for p in plan.placements { staying.insert(p.hwnd) }
+    for hwnd_value in plan.parks { staying.insert(hwnd_value) }
+    let parked_entries = ledger.entries.clone()
+    for e in parked_entries {
+        if !e.hidden && !staying.contains(e.hwnd) { let _ = unpark_entry(mut ledger, e, ledger_path, frames) }
+    }
+
+    // 5. Raise back to front, so the main window ends frontmost and focused.
+    let raise = WL_NO_MOVE | WL_NO_SIZE | WL_NO_ACTIVATE
+    let count = plan.placements.len()
+    let i = count
+    while i > 1 {
+        i -= 1
+        let hwnd = plan.placements[i].hwnd
+        if Win.is_window(hwnd) != 0 { let _ = Win.position(hwnd, 0, 0, 0, 0, 0, raise) }
+    }
+    if !plan.placements.is_empty() {
+        let main_window = plan.placements[0].hwnd
+        if Win.is_window(main_window) != 0 {
+            let _ = Win.position(main_window, 0, 0, 0, 0, 0, raise)
+            let _ = Win.set_foreground(main_window)
+        }
+    }
+
+    // 6. Hide windows of every other app, writing them to the ledger first so a crash cannot strand them.
+    let after_place = snapshot_room_windows()
+    for w in after_place {
+        if plan.keeps.contains(nanocast.rooms.app_key(w.app, w.app_id, w.app_name)) { continue }
+        let hwnd = w.hwnd
+        if Win.is_window(hwnd) == 0 || Win.is_visible(hwnd) == 0 { continue }
+        let entry = nanocast.rooms.hidden_ledger_entry(w)
+        if entry.app.is_empty() && entry.app_id.is_empty() { continue }
+        if !ledger.record(entry, ledger_path) { continue }
+        let _ = Win.show_window(hwnd, SW_HIDE)
+        if Win.is_visible(hwnd) != 0 { ledger.forget([w.hwnd], ledger_path) }
+    }
+
+    // 7. One correction for a window that applied its frame late or bounced, then settle the ledger.
+    Win.sleep(250)
+    for p in plan.placements {
+        let hwnd = p.hwnd
+        if Win.is_window(hwnd) == 0 { continue }
+        let placed_window = room.windows[p.index.to_u64()]
+        let minimum = minimums_store.size_for(nanocast.rooms.app_key(placed_window.app, placed_window.app_id,
+                                                                      placed_window.app_name))
+        if !nanocast.rooms.lands_on(visible_bounds(hwnd), p.frame, minimum) {
+            place_window_in_room(hwnd, p.frame)
+        }
+    }
+    for p in plan.placements {
+        if ledger.find(p.hwnd, false) is .None { continue }
+        let hwnd = p.hwnd
+        if Win.is_window(hwnd) == 0 { continue }
+        let actual = visible_bounds(hwnd)
+        let shared = nanocast.windowlayout.intersect(actual, p.frame)
+        let area = (p.frame.right - p.frame.left).to_i64() * (p.frame.bottom - p.frame.top).to_i64()
+        let shared_area = (shared.right - shared.left).to_i64() * (shared.bottom - shared.top).to_i64()
+        if area > 0 && shared_area >= area / 2 { ledger.forget([p.hwnd], ledger_path) }
+    }
+    outcome.placed = plan.placements.len().to_i32()
+    outcome
+}

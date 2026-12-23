@@ -1,0 +1,223 @@
+// Switch Windows: every window Alt+Tab would offer, the last used first. Port of the window screen in main.cpp.
+namespace nanocast.windows
+
+const NEXT_DOWN: u32 = 2
+const EXTENDED_STYLE: i32 = -20
+const STYLE_APP: u64 = 0x40000
+const CLOAKED: u32 = 14
+const QUERY_LIMITED: u32 = 0x1000
+const PATH_ROOM: u32 = 2048
+const TITLE_ROOM: i32 = 1024
+const RESTORE: i32 = 9
+/// More than Windows has: the walk ends even if windows come and go under it.
+const MOST_WINDOWS: u64 = 65_536
+
+const WM_GETICON: u32 = 0x7F
+const ICON_SMALL: u64 = 0
+const ICON_SMALL_SCALED: u64 = 2
+const CLASS_SMALL_ICON: i32 = -34
+const ABORT_IF_HUNG_BLOCK: u32 = 0x3
+const ICON_WAIT_MS: u32 = 50
+
+/// The open windows as they were when the screen opened.
+@derive(Default)
+pub struct WindowsScreen {
+    pub items: Vec<nanocast.windowlist.Item> = []
+    /// The handle and icon of each of `items`.
+    pub handles: Vec<u64> = []
+    pub images: Vec<u64> = []
+    pub loaded: bool = false
+}
+
+pub fn WindowsScreen.list(mut screen: WindowsScreen, query: str, side: i32) -> Vec<Row> needs { Win } {
+    if !screen.loaded { screen.load(side) }
+    place_rows(nanocast.windowlist.search(screen.items, nanocast.matching.text(query)), "Windows")
+}
+
+pub fn WindowsScreen.describe(screen: WindowsScreen, place: u64) -> View {
+    View {
+        title: screen.items[place].title.clone()
+        detail: screen.items[place].app.clone()
+        glyph: Glyph { code: "\u{E737}", tint: TINT_GREY }
+        image: screen.images[place]
+        enter: "Switch to Window"
+    }
+}
+
+pub fn WindowsScreen.open(screen: WindowsScreen, place: u64) -> Next needs { Win } {
+    let target = screen.handles[place]
+    if Win.is_window(target) == 0 { return .Stay }
+    if Win.is_minimized(target) != 0 { let _ = Win.show_window(target, RESTORE) }
+    // While the palette still owns the foreground, since Windows refuses it once hidden.
+    let _ = Win.set_foreground(target)
+    .Hide
+}
+
+pub fn WindowsScreen.forget(mut screen: WindowsScreen) needs { Win } {
+    for image in screen.images { if image != 0 { let _ = Win.delete_object(image) } }
+    screen = WindowsScreen {}
+}
+
+/// Walks the windows from the top down, which is the order they were last used in.
+priv fn WindowsScreen.load(mut screen: WindowsScreen, side: i32) needs { Win } {
+    screen.loaded = true
+    let hwnd = Win.top_window(0)
+    for _ in 0..MOST_WINDOWS {
+        if hwnd == 0 { return }
+        if is_offered(hwnd) {
+            let title = title_of(hwnd)
+            if !nanocast.userlists.trim(title).is_empty() {
+                screen.items.push(nanocast.windowlist.make_item(title, app_of(hwnd)))
+                screen.handles.push(hwnd)
+                screen.images.push(image_of(hwnd, side))
+            }
+        }
+        hwnd = Win.related(hwnd, NEXT_DOWN)
+    }
+}
+
+priv fn is_offered(hwnd: u64) -> bool needs { Win } {
+    if Win.is_visible(hwnd) == 0 { return false }
+    let cloaked: u32 = 0
+    let _ = Win.read_attribute(hwnd, CLOAKED, mut cloaked, 4)
+    let style = Win.window_long(hwnd, EXTENDED_STYLE)
+    let process: u32 = 0
+    let _ = Win.window_process(hwnd, mut process)
+    nanocast.windowlist.eligible(nanocast.windowlist.Facts {
+        visible: true
+        cloaked: cloaked != 0
+        tool_window: style & TOOL_WINDOW.to_u64() != 0
+        app_window: style & STYLE_APP != 0
+        owned: is_owned(hwnd)
+        // An empty one is dropped once its title is read.
+        has_title: true
+        is_self: process == Win.this_process()
+    })
+}
+
+/// Alt+Tab lists one window per root owner: the owner, or its visible last active popup.
+priv fn is_owned(hwnd: u64) -> bool needs { Win } {
+    let walk = Win.ancestor(hwnd, ROOT_OWNER)
+    if walk == 0 { return true }
+    loop {
+        let popup = Win.last_popup(walk)
+        if popup == walk || Win.is_visible(popup) != 0 { break }
+        walk = popup
+    }
+    walk != hwnd
+}
+
+pub fn title_of(hwnd: u64) -> str needs { Win } {
+    let units: Vec<u16> = Vec.filled(TITLE_ROOM.to_u64(), 0)
+    let length = Win.window_text(hwnd, mut units, TITLE_ROOM)
+    std.utf16.utf16_to_utf8_lossy(units[0..length.to_u64()])
+}
+
+/// The path of the program a window belongs to, or "" when Windows will not say.
+pub fn program_of(hwnd: u64) -> str needs { Win } {
+    let id: u32 = 0
+    let _ = Win.window_process(hwnd, mut id)
+    let process = Win.open_process(QUERY_LIMITED, 0, id)
+    if process == 0 { return "" }
+    let units: Vec<u16> = Vec.filled(PATH_ROOM.to_u64(), 0)
+    let length = PATH_ROOM
+    let found = Win.process_path(process, 0, mut units, mut length) != 0
+    let _ = Win.close_handle(process)
+    if found { std.utf16.utf16_to_utf8_lossy(units[0..length.to_u64()]) } else { "" }
+}
+
+/// What the program calls itself, or its file's name.
+priv fn app_of(hwnd: u64) -> str needs { Win } {
+    let path = program_of(hwnd)
+    if path.is_empty() { return "" }
+    let described = file_description(path)
+    if described.is_empty() { file_stem(path) } else { described }
+}
+
+/// A path's last part without its extension.
+pub fn file_stem(path: str) -> str {
+    let from: u64 = 0
+    let to = path.len()
+    for i in 0..path.len() {
+        if path.byte(i) == '\\' || path.byte(i) == '/' {
+            from = i + 1
+            to = path.len()
+        }
+        if path.byte(i) == '.' && i > from { to = i }
+    }
+    path[from..to].clone()
+}
+
+/// The FileDescription in the program's version resource, in its own first language.
+pub fn file_description(path: str) -> str needs { Win } {
+    let name = wide(path)
+    let bytes = Win.version_size(name, 0)
+    if bytes == 0 { return "" }
+    let block: Vec<u8> = Vec.filled(bytes.to_u64(), 0)
+    if Win.version_block(name, 0, bytes, mut block) == 0 { return "" }
+    let at: u64 = 0
+    let length: u32 = 0
+    if Win.version_value(block, wide("\\VarFileInfo\\Translation"), mut at, mut length) == 0 || length < 4 { return "" }
+    let language = "${hex4(half_at(at))}${hex4(half_at(at + 2))}"
+    if Win.version_value(block, wide("\\StringFileInfo\\$language\\FileDescription"), mut at, mut length) == 0 || length == 0 { return "" }
+    text_at(at)
+}
+
+priv fn hex4(value: u16) -> str {
+    let text = ""
+    for shift in [12u32, 8, 4, 0] {
+        let digit = (value.to_u32() >> shift & 0xF).to_u64()
+        text.push("0123456789abcdef"[digit..digit + 1])
+    }
+    text
+}
+
+/// The window's own small icon, as a bitmap to paint, or 0.
+priv fn image_of(hwnd: u64, side: i32) -> u64 needs { Win } {
+    let icon: u64 = 0
+    for size in [ICON_SMALL_SCALED, ICON_SMALL] {
+        if icon == 0 && Win.ask(hwnd, WM_GETICON, size, 0, ABORT_IF_HUNG_BLOCK, ICON_WAIT_MS, mut icon) == 0 { icon = 0 }
+    }
+    if icon == 0 { icon = Win.class_long(hwnd, CLASS_SMALL_ICON) }
+    if icon == 0 { 0 } else { image_from_icon(icon, side) }
+}
+
+pub fn image_from_icon(icon: u64, side: i32) -> u64 needs { Win } {
+    let screen = Win.window_dc(0)
+    let bits: u64 = 0
+    let image = Win.create_pixels(screen, BitmapInfo { width: side, height: -side }, 0, mut bits, 0, 0)
+    if image != 0 {
+        let dc = Win.memory_dc(screen)
+        let old = Win.select(dc, image)
+        let _ = Win.draw_icon(dc, 0, 0, icon, side, side, 0, 0, NORMAL_ICON)
+        let _ = Win.select(dc, old)
+        let _ = Win.delete_dc(dc)
+    }
+    let _ = Win.release_dc(0, screen)
+    image
+}
+
+/// The actions target of the window at `place`: Close and Minimize act on the handle kept with the row.
+pub fn Launcher.windows_action_target(launcher: Launcher, place: u64) -> Option<ActionTarget> {
+    if place >= launcher.windows.items.len() { return .None }
+    .Some(ActionTarget { kind: nanocast.actions.Kind.Window, title: launcher.windows.items[place].title.clone() })
+}
+
+/// Runs Close window or Minimize on the window at `place`; other actions are not this screen's.
+pub fn Launcher.windows_action(launcher: Launcher, place: u64, id: nanocast.actions.Id) -> Option<Next> needs { Win } {
+    if place >= launcher.windows.handles.len() { return .None }
+    let target = launcher.windows.handles[place]
+    match id {
+        nanocast.actions.Id.CloseWindow => {
+            if Win.is_window(target) == 0 { return .Some(.Stay) }
+            let _ = Win.post(target, WM_CLOSE, 0, 0)
+            .Some(.Hide)
+        }
+        nanocast.actions.Id.MinimizeWindow => {
+            if Win.is_window(target) == 0 { return .Some(.Stay) }
+            let _ = Win.show_window(target, SW_MINIMIZE)
+            .Some(.Hide)
+        }
+        _ => .None
+    }
+}

@@ -1,0 +1,34 @@
+namespace nanocast.windows
+
+priv fn rsl_room(name: str, entered: i64) -> nanocast.rooms.Room {
+    nanocast.rooms.Room {
+        name: name.clone()
+        last_entered: entered
+        windows: [nanocast.rooms.Window { app: "C:\\apps\\a.exe", app_name: "A", title: "A" }]
+    }
+}
+
+priv fn rsl_place_of(row: Row) -> u64 {
+    match row.act {
+        Act.Place(place) => place
+        _ => 999
+    }
+}
+
+test "rooms screen adds create and edit rows after matches" {
+    let rooms: [nanocast.rooms.Room] = [rsl_room("Alpha", 10), rsl_room("Beta", 20)]
+    let screen = RoomsScreen {}
+    let home = screen.list(rooms, "")
+    assert home.len() == 2
+    assert rsl_place_of(home[0]) == 1 && rsl_place_of(home[1]) == 0
+    assert home[0].section == "Rooms"
+
+    let matched = screen.list(rooms, "alpha")
+    assert matched.len() == 2 && screen.existing == 0 && screen.typed == "alpha"
+    assert rsl_place_of(matched[0]) == 0
+    assert rsl_place_of(matched[1]) == rooms.len() + 1
+
+    let fresh = screen.list(rooms, "Gamma")
+    assert fresh.len() == 1 && screen.existing == -1 && screen.typed == "Gamma"
+    assert rsl_place_of(fresh[0]) == rooms.len()
+}

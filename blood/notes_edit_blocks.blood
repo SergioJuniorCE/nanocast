@@ -1,0 +1,490 @@
+// Port of src/notes.h (Tinycast), AGPL-3.0 as Tinycast.
+// Edit plans for Markdown blocks: newlines, lists, headings, quotes, tasks and code fences.
+namespace nanocast.notes
+
+priv fn newline_at(md: Markdown, selection: Range) -> Option<PlanUnits> {
+    if selection.length != 0 { return .None }
+    let .Some(line_index) = md.line_index(selection.location) else { return .None }
+    let line = md.lines[line_index.to_u64()]
+    let caret = selection.location
+    let .Some(marker_range) = line.marker_range else { return .None }
+    if caret < line.content_range.location { return .None }
+    let is_empty_item = true
+    let ci = line.content_range.location
+    while ci < line.content_range.end() {
+        if !is_whitespace(unit_at(md.units, ci)) {
+            is_empty_item = false
+            break
+        }
+        ci += 1
+    }
+    match line.kind {
+        .Bullet | .Ordered(_) | .Task(_) => {
+            if is_empty_item {
+                if line.level == 0 {
+                    return renumbered_removing(md, marker_range, line.range.location)
+                }
+                return outdent(md, Range { location: caret, length: 0 })
+            }
+            let line_start = line.range.location
+            let indent_from = line_start + bom_offset(md.units, line_start)
+            let continuation: Vec<u16> = []
+            continuation.push('\n')
+            push_units_range(mut continuation, md.units, indent_from, edit_indent_end(md, line))
+            match line.kind {
+                .Ordered(number) => {
+                    let start = edit_indent_end(md, line)
+                    let delimiter = unit_at(md.units, edit_digits_end(md.units, start))
+                    for c in str_units("${number + 1}") { continuation.push(c) }
+                    continuation.push(delimiter)
+                    continuation.push(' ')
+                }
+                .Task(_) => {
+                    let marker = edit_indent_end(md, line)
+                    push_units_range(mut continuation, md.units, marker, marker + 1)
+                    for c in str_units(" [ ] ") { continuation.push(c) }
+                }
+                _ => {
+                    let marker = edit_indent_end(md, line)
+                    push_units_range(mut continuation, md.units, marker, marker + 1)
+                    continuation.push(' ')
+                }
+            }
+            renumbered_inserting(md, continuation, caret)
+        }
+        .Quote => {
+            if is_empty_item {
+                return .Some(make_plan_units(marker_range, Vec.new<u16>(),
+                                              Range { location: line.range.location, length: 0 }))
+            }
+            let continuation: Vec<u16> = []
+            continuation.push('\n')
+            push_units_range(mut continuation, md.units, marker_range.location, marker_range.end())
+            .Some(inserting_units(continuation, caret))
+        }
+        _ => .None,
+    }
+}
+
+priv fn delete_backward_at(md: Markdown, selection: Range) -> Option<PlanUnits> {
+    if selection.length != 0 { return .None }
+    let .Some(line_index) = md.line_index(selection.location) else { return .None }
+    let line = md.lines[line_index.to_u64()]
+    let .Some(marker_range) = line.marker_range else { return .None }
+    if selection.location != line.content_range.location || selection.location <= line.range.location {
+        return .None
+    }
+    match line.kind {
+        .Bullet | .Ordered(_) | .Task(_) => {
+            if line.level == 0 {
+                return renumbered_removing(md, marker_range, line.range.location)
+            }
+            outdent(md, selection)
+        }
+        .Quote => .Some(make_plan_units(marker_range, Vec.new<u16>(),
+                                        Range { location: line.range.location, length: 0 })),
+        _ => .None,
+    }
+}
+
+priv fn indent_block(md: Markdown, selection: Range) -> Option<PlanUnits> {
+    let (first, last) = md.line_indexes(selection)
+    if first >= last { return .None }
+    let i = first
+    while i < last {
+        let iu = i.to_u64()
+        if !md.lines[iu].kind.is_list() || md.lines[iu].level >= 6 { return .None }
+        i += 1
+    }
+    let parent: Option<i64> = .None
+    let j = first - 1
+    while j >= 0 {
+        let ju = j.to_u64()
+        if md.lines[ju].kind.is_blank() {
+            j -= 1
+            continue
+        }
+        parent = .Some(if md.lines[ju].kind.is_list() { j } else { -1 })
+        break
+    }
+    let .Some(parent_index) = parent else { return .None }
+    if parent_index < 0 || md.lines[first.to_u64()].level > md.lines[parent_index.to_u64()].level {
+        return .None
+    }
+    let edits: Vec<Edit> = []
+    let k = first
+    while k < last {
+        edits.push(Edit {
+            range: Range { location: md.lines[k.to_u64()].range.location, length: 0 }
+            replacement: str_units("    ")
+        })
+        k += 1
+    }
+    renumbered(md, plan_edits(md, edits, selection))
+}
+
+priv fn outdent(md: Markdown, selection: Range) -> Option<PlanUnits> {
+    let (first, last) = md.line_indexes(selection)
+    if first >= last { return .None }
+    let i = first
+    while i < last {
+        if !md.lines[i.to_u64()].kind.is_list() { return .None }
+        i += 1
+    }
+    let edits: Vec<Edit> = []
+    let k = first
+    while k < last {
+        let line = md.lines[k.to_u64()]
+        let start_p = line.range.location
+        let end_p = edit_indent_end(md, line)
+        if end_p > start_p {
+            let text_start = start_p + bom_offset(md.units, start_p)
+            let is_tab = text_start < end_p && unit_at(md.units, text_start) == '\t'
+            let spaces: i64 = 0
+            while text_start + spaces < end_p && unit_at(md.units, text_start + spaces) == ' ' {
+                spaces += 1
+            }
+            let length = if is_tab { 1 } else { std.num.min(spaces, 4) }
+            if length > 0 {
+                edits.push(Edit {
+                    range: range_of(text_start, text_start + length)
+                    replacement: []
+                })
+            }
+        }
+        k += 1
+    }
+    renumbered(md, plan_edits(md, edits, selection))
+}
+
+priv fn style_of(kind: LineKind) -> Option<ListStyle> {
+    match kind {
+        .Bullet => .Some(.Bullet)
+        .Ordered(_) => .Some(.Ordered)
+        .Task(_) => .Some(.Task)
+        _ => .None,
+    }
+}
+
+priv fn list_marker(style: ListStyle, bullet: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    match style {
+        .Bullet => {
+            for c in bullet { out.push(c) }
+            out.push(' ')
+        }
+        .Ordered => {
+            for c in str_units("1. ") { out.push(c) }
+        }
+        .Task => {
+            for c in bullet { out.push(c) }
+            for c in str_units(" [ ] ") { out.push(c) }
+        }
+    }
+    out
+}
+
+priv fn toggle_list(md: Markdown, style: ListStyle, selection: Range) -> Option<PlanUnits> {
+    let (first, last) = md.line_indexes(selection)
+    let count = last - first
+    let edits: Vec<Edit> = []
+    let handled = false
+    let i = first
+    while i < last {
+        let iu = i.to_u64()
+        let start_p = edit_indent_end(md, md.lines[iu])
+        let current = style_of(md.lines[iu].kind)
+        let is_list = md.lines[iu].kind.is_list()
+        let is_blank = md.lines[iu].kind.is_blank()
+        let is_paragraph = md.lines[iu].kind.is_paragraph()
+        if is_blank {
+            if count <= 1 {
+                handled = true
+                edits.push(Edit {
+                    range: Range { location: start_p, length: 0 }
+                    replacement: list_marker(style, str_units("-"))
+                })
+            }
+        } else if is_paragraph {
+            handled = true
+            edits.push(Edit {
+                range: Range { location: start_p, length: 0 }
+                replacement: list_marker(style, str_units("-"))
+            })
+        } else if is_list {
+            handled = true
+            let marker_range = range_of(start_p, md.lines[iu].content_range.location)
+            let bullet: Vec<u16> = if current is .Some(ListStyle.Ordered) {
+                str_units("-")
+            } else {
+                units_slice(md.units, start_p, start_p + 1)
+            }
+            let unchanged = match current {
+                .Some(s) => s == style
+                .None => false,
+            }
+            let replacement: Vec<u16> = if unchanged { [] } else { list_marker(style, bullet) }
+            edits.push(Edit { range: marker_range, replacement })
+        }
+        i += 1
+    }
+    if !handled { return .None }
+    renumbered(md, plan_edits(md, edits, selection))
+}
+
+priv fn toggle_task(md: Markdown, line_index: i64, keeping: Range) -> Option<PlanUnits> {
+    if line_index < 0 || line_index >= md.lines.len().to_i64() { return .None }
+    let line = md.lines[line_index.to_u64()]
+    let checked = match line.kind {
+        .Task(c) => c
+        _ => return .None,
+    }
+    let .Some(checkbox) = line.checkbox_range else { return .None }
+    let at = checkbox.location + 1
+    let replacement = if checked { str_units(" ") } else { str_units("x") }
+    .Some(make_plan_units(Range { location: at, length: 1 }, move replacement, keeping))
+}
+
+priv fn typed_space_at(md: Markdown, selection: Range) -> Option<PlanUnits> {
+    if selection.length != 0 { return .None }
+    let .Some(line_index) = md.line_index(selection.location) else { return .None }
+    let line = md.lines[line_index.to_u64()]
+    if !line.kind.is_paragraph() { return .None }
+    let start_p = edit_indent_end(md, line)
+    let typed = selection.location - start_p
+    if typed != 2 && typed != 3 { return .None }
+    let prefix = units_text(units_slice(md.units, start_p, selection.location))
+    if prefix != "[]" && prefix != "[ ]" { return .None }
+    let task = str_units("- [ ] ")
+    let len = task.len().to_i64()
+    .Some(make_plan_units(range_of(start_p, selection.location), move task,
+                          Range { location: start_p + len, length: 0 }))
+}
+
+priv fn set_heading(md: Markdown, level: i64, selection: Range) -> Option<PlanUnits> {
+    let (first, last) = md.line_indexes(selection)
+    let edits: Vec<Edit> = []
+    let handled = false
+    let i = first
+    while i < last {
+        let iu = i.to_u64()
+        match md.lines[iu].kind {
+            .Heading(current) => {
+                handled = true
+                if md.lines[iu].marker_range is .Some(marker) {
+                    let replacement = heading_marker_units(if current == level { 0 } else { level })
+                    edits.push(Edit { range: marker, replacement })
+                }
+            }
+            .Paragraph => {
+                handled = true
+                if level > 0 {
+                    let indentation_end = edit_indent_end(md, md.lines[iu])
+                    let line_start = md.lines[iu].range.location
+                    let replace_start = line_start + bom_offset(md.units, line_start)
+                    edits.push(Edit {
+                        range: range_of(replace_start, indentation_end)
+                        replacement: heading_marker_units(level)
+                    })
+                }
+            }
+            _ => {}
+        }
+        i += 1
+    }
+    if !handled { return .None }
+    plan_edits(md, edits, selection)
+}
+
+priv fn toggle_quote(md: Markdown, selection: Range) -> Option<PlanUnits> {
+    let (first, last) = md.line_indexes(selection)
+    let count = last - first
+    let candidates: Vec<i64> = []
+    let i = first
+    while i < last {
+        let iu = i.to_u64()
+        if md.lines[iu].kind.is_blank() {
+            if count == 1 { candidates.push(i) }
+        } else if !md.lines[iu].kind.is_fenced() && !md.lines[iu].kind.is_rule()
+            && !md.lines[iu].kind.is_table() {
+            candidates.push(i)
+        }
+        i += 1
+    }
+    if candidates.is_empty() { return .None }
+    let removing = for idx in candidates {
+        if !md.lines[idx.to_u64()].kind.is_quote() { break false }
+    } else {
+        true
+    }
+    let edits: Vec<Edit> = []
+    for idx in candidates {
+        let iu = idx.to_u64()
+        let line = md.lines[iu]
+        let start_p = edit_indent_end(md, line)
+        if !removing {
+            if line.kind.is_quote() { continue }
+            edits.push(Edit {
+                range: Range { location: start_p, length: 0 }
+                replacement: str_units("> ")
+            })
+        } else {
+            let spaced = start_p + 1 < md.units.len().to_i64()
+                && unit_at(md.units, start_p + 1) == ' '
+            edits.push(Edit {
+                range: range_of(start_p, start_p + if spaced { 2 } else { 1 })
+                replacement: []
+            })
+        }
+    }
+    plan_edits(md, edits, selection)
+}
+
+priv fn unfence(md: Markdown, block: (i64, i64), selection: Range) -> Option<PlanUnits> {
+    let open_range = md.lines[block.0.to_u64()].range
+    let close_line = block.1.to_u64()
+    let close_range_full = md.lines[close_line].range
+    if block.1 <= block.0 || !(md.lines[close_line].kind is .FenceClose) {
+        let edits: Vec<Edit> = []
+        edits.push(Edit { range: open_range, replacement: [] })
+        return plan_edits(md, edits, selection)
+    }
+    let terminated = md.lines[close_line].content_range.end() < md.lines[close_line].range.end()
+    let close_range = if terminated {
+        close_range_full
+    } else {
+        range_of(close_range_full.location - 1, close_range_full.end())
+    }
+    if close_range.location < open_range.end() {
+        let edits: Vec<Edit> = []
+        edits.push(Edit {
+            range: range_of(open_range.location, close_range_full.end())
+            replacement: []
+        })
+        return plan_edits(md, edits, selection)
+    }
+    let edits: Vec<Edit> = []
+    edits.push(Edit { range: open_range, replacement: [] })
+    edits.push(Edit { range: close_range, replacement: [] })
+    plan_edits(md, edits, selection)
+}
+
+priv fn toggle_code_block(md: Markdown, selection: Range) -> Option<PlanUnits> {
+    let (first, last_ex) = md.line_indexes(selection)
+    if first >= last_ex { return .None }
+    let last = last_ex - 1
+    for block in md.fence_blocks {
+        if block.0 <= first && last <= block.1 { return unfence(md, block, selection) }
+    }
+    let i = first
+    while i < last_ex {
+        if md.lines[i.to_u64()].kind.is_fenced() { return .None }
+        i += 1
+    }
+    let opening_start = md.lines[first.to_u64()].range.location
+    let fence = str_units("```")
+    if last_ex - first == 1 && md.lines[first.to_u64()].kind.is_blank() {
+        let at = opening_start
+        let replacement: Vec<u16> = []
+        for c in fence { replacement.push(c) }
+        replacement.push('\n')
+        replacement.push('\n')
+        for c in fence { replacement.push(c) }
+        return .Some(make_plan_units(Range { location: at, length: 0 }, move replacement,
+                                      Range { location: at + fence.len().to_i64() + 1, length: 0 }))
+    }
+    let body = range_of(opening_start, md.lines[last.to_u64()].content_range.end())
+    let shift = fence.len().to_i64() + 1
+    let after = if selection.length == 0 {
+        Range { location: selection.location + shift, length: 0 }
+    } else {
+        Range { location: body.location + shift, length: body.length }
+    }
+    let replacement: Vec<u16> = []
+    for c in fence { replacement.push(c) }
+    replacement.push('\n')
+    push_units_range(mut replacement, md.units, body.location, body.end())
+    replacement.push('\n')
+    for c in fence { replacement.push(c) }
+    .Some(make_plan_units(body, move replacement, after))
+}
+
+pub fn plan_newline(source: str, caret: i64) -> EditPlan {
+    let md = parse(source)
+    match newline_at(md, range_of(caret, caret)) {
+        .Some(p) => to_edit_plan(p),
+        .None => EditPlan {},
+    }
+}
+
+pub fn plan_delete_backward(source: str, caret: i64) -> EditPlan {
+    let md = parse(source)
+    match delete_backward_at(md, range_of(caret, caret)) {
+        .Some(p) => to_edit_plan(p),
+        .None => EditPlan {},
+    }
+}
+
+pub fn plan_indent(source: str, selection: Range) -> EditPlan {
+    let md = parse(source)
+    match indent_block(md, selection) {
+        .Some(p) => to_edit_plan(p),
+        .None => EditPlan {},
+    }
+}
+
+pub fn plan_outdent(source: str, selection: Range) -> EditPlan {
+    let md = parse(source)
+    match outdent(md, selection) {
+        .Some(p) => to_edit_plan(p),
+        .None => EditPlan {},
+    }
+}
+
+pub fn plan_toggle_task(source: str, line_index: i64, selection: Range) -> EditPlan {
+    let md = parse(source)
+    match toggle_task(md, line_index, selection) {
+        .Some(p) => to_edit_plan(p),
+        .None => EditPlan {},
+    }
+}
+
+pub fn plan_typed_space(source: str, caret: i64) -> EditPlan {
+    let md = parse(source)
+    match typed_space_at(md, range_of(caret, caret)) {
+        .Some(p) => to_edit_plan(p),
+        .None => EditPlan {},
+    }
+}
+
+pub fn plan_set_heading(source: str, selection: Range, level: i64) -> EditPlan {
+    let md = parse(source)
+    match set_heading(md, level, selection) {
+        .Some(p) => to_edit_plan(p),
+        .None => EditPlan {},
+    }
+}
+
+pub fn plan_toggle_list(source: str, selection: Range, style: ListStyle) -> EditPlan {
+    let md = parse(source)
+    match toggle_list(md, style, selection) {
+        .Some(p) => to_edit_plan(p),
+        .None => EditPlan {},
+    }
+}
+
+pub fn plan_toggle_quote(source: str, selection: Range) -> EditPlan {
+    let md = parse(source)
+    match toggle_quote(md, selection) {
+        .Some(p) => to_edit_plan(p),
+        .None => EditPlan {},
+    }
+}
+
+pub fn plan_toggle_code_block(source: str, selection: Range) -> EditPlan {
+    let md = parse(source)
+    match toggle_code_block(md, selection) {
+        .Some(p) => to_edit_plan(p),
+        .None => EditPlan {},
+    }
+}

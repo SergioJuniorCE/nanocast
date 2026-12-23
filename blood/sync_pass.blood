@@ -1,0 +1,277 @@
+// One push and one pull pass against the shared sync folder. AGPL-3.0, as Tinycast.
+namespace nanocast.sync
+
+/// The data folder's synced items. A file that is there but cannot be read ends the pass: taking its items for deleted
+/// would delete them on every other PC.
+priv fn sync_gather(data_dir: str, now: f64) -> Result<nanocast.backup.Model, str>
+    needs { std.sys.Fs, nanocast.clipboard.Protector } {
+    let model = match nanocast.backup.gather_from_disk(data_dir, now, .Skip) {
+        .Ok(value) => value
+        .Err(message) => return .Err(message)
+    }
+    let snippets = std.path.join(data_dir, "snippets.ini")
+    if model.snippets.is_empty() && file_size(snippets) > 0 && nanocast.backup.read_file_all(snippets, 4 << 20).is_none() {
+        return .Err("Couldn't read snippets.ini.")
+    }
+    let clips = std.path.join(data_dir, "clipboard.bin")
+    if model.clips.entries.is_empty() && file_size(clips) > 0 {
+        let sealed = nanocast.backup.read_file_all(clips, 64 << 20) ?? return .Err("Couldn't read clipboard.bin.")
+        let opened = try {
+            let plain = nanocast.clipboard.Protector.unprotect(sealed)?
+            std.Vec.zeroize(mut plain)
+            true
+        } catch { nanocast.clipboard.CipherError { .. } => false }
+        if !opened { return .Err("Couldn't read clipboard.bin.") }
+    }
+    for name in nanocast.backup.list_directory_files(std.path.join(data_dir, "notes"), "*.md") {
+        if !nanocast.backup.safe_windows_file_name(name) { continue }
+        for note in model.notes {
+            if note.name == name { break }
+        } else {
+            return .Err("Couldn't read the note $name.")
+        }
+    }
+    .Ok(model)
+}
+
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return 0 }
+    st.len
+}
+
+pub struct PushResult {
+    pub ok: bool = false
+    pub written: bool = false
+    pub hash: str = ""
+    pub error: str = ""
+}
+
+pub fn push(data_dir: str, folder: str, version: str, now: f64, identity: Identity, mut state: State)
+    -> PushResult needs { std.sys.Fs, nanocast.clipboard.Protector } {
+    let out = PushResult {}
+    if folder.is_empty() || !valid_machine_id(identity.id) {
+        out.error = "Sync folder isn't set."
+        return out
+    }
+    let model = match sync_gather(data_dir, now) {
+        .Ok(value) => value
+        .Err(message) => {
+            out.error = message
+            return out
+        }
+    }
+    // Excluded: custom commands (they run code), ranking, and clipboard history; only pinned clips travel.
+    let pinned: Vec<nanocast.clipboard.Entry> = []
+    for entry in model.clips.entries {
+        if entry.is_pinned() { pinned.push(entry.clone()) }
+    }
+    model.clips.entries = move pinned
+    model.images.clear()
+    let clips_dir = std.path.join(data_dir, "clips")
+    for entry in model.clips.entries {
+        if entry.kind == .Image {
+            if nanocast.clipboard.read_image(clips_dir, entry.hash) is .Some(png) {
+                model.images.insert(entry.hash.clone(), png.clone())
+            }
+        }
+    }
+    model.commands.clear()
+    model.ranking.clear()
+    model.clipboard_history = true
+    detect_local_deletions(model, data_dir, now, identity, mut state)
+    let build = nanocast.backup.build_bundle(model, version, now)
+    let files = build.files
+    for i in 0..files.len() {
+        if files[i].path == "manifest.json" {
+            let json = sync_parse_json_bytes(files[i].data) ?? continue
+            if json.is_object() {
+                json.set("device", nanocast.backup.json_text(identity.name))
+                files[i].data = std.bytes.of_str("${nanocast.json.dump_pretty(json)}\n")
+            }
+        }
+    }
+    // Older NanoCast versions ignore this extra bundle entry, so bundles without it still merge as before.
+    if !state.tombstones.is_empty() {
+        let j = nanocast.json.object()
+        j.set("version", nanocast.json.Json.Int(1))
+        let tombs = nanocast.json.object()
+        for key in state.tombstones.keys() {
+            let t = state.tombstones.lookup(key) ?? continue
+            let o = nanocast.json.object()
+            o.set("at", nanocast.json.Json.Int(t.at.to_i64()))
+            o.set("by", nanocast.backup.json_text(t.by))
+            tombs.set(key, o)
+        }
+        j.set("tombstones", tombs)
+        let tombstone_data = std.bytes.of_str("${nanocast.json.dump_pretty(j)}\n")
+        let replaced = for i in 0..files.len() {
+            if files[i].path == TOMBSTONES_ENTRY {
+                files[i].data = tombstone_data.clone()
+                files[i].mtime = 0
+                break true
+            }
+        } else {
+            false
+        }
+        if !replaced {
+            files.push(nanocast.backuparchive.BundleFile {
+                path: TOMBSTONES_ENTRY.clone()
+                data: tombstone_data
+                mtime: 0
+            })
+            files.sort_by { a, b => a.path.cmp(b.path) }
+        }
+    }
+    let bytes = nanocast.backuparchive.pack(files) ?? {
+        out.error = "Couldn't write the sync file."
+        return out
+    }
+    let hash = nanocast.clipboard.hash_bytes(bytes)
+    out.hash = hash.clone()
+    let dir = std.path.join(folder, SUBFOLDER)
+    if !nanocast.backup.ensure_directory(dir) {
+        out.error = "Couldn't create the sync folder."
+        return out
+    }
+    let path = own_file_path(folder, identity.id)
+    let path_exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if state.last_push_hash == hash && path_exists {
+        state.last_push_at = now
+    } else if !nanocast.backup.write_file_bytes_atomic(path, bytes) {
+        out.error = "Couldn't write the sync file."
+        return out
+    } else {
+        out.written = true
+        state.last_push_hash = hash
+        state.last_push_at = now
+    }
+    out.ok = true
+    state.last_error = ""
+    let _ = save_state(data_dir, state)
+    out
+}
+
+pub struct PullResult {
+    pub changed: bool = false
+    /// What each applied file changed in the clipboard history, in order.
+    pub clips: Vec<ClipChange> = []
+    pub peers_applied: i64 = 0
+    pub peers_skipped: i64 = 0
+    pub merged_items: i64 = 0
+    pub backup_dir: str = ""
+    pub error: str = ""
+}
+
+/// `stamp` is the local time as `yyyymmdd-hhmmss`, for the copy of the files a merge is about to change.
+pub fn pull(data_dir: str, folder: str, now: f64, stamp: str, identity: Identity, mut state: State)
+    -> PullResult needs { std.sys.Fs, nanocast.clipboard.Protector } {
+    let out = PullResult {}
+    if folder.is_empty() || !valid_machine_id(identity.id) {
+        out.error = "Sync folder isn't set."
+        return out
+    }
+    let start_local = match sync_gather(data_dir, now) {
+        .Ok(value) => value
+        .Err(message) => {
+            out.error = message
+            return out
+        }
+    }
+    detect_local_deletions(start_local, data_dir, now, identity, mut state)
+    let dir = std.path.join(folder, SUBFOLDER)
+    let dir_exists = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
+    if !dir_exists {
+        state.last_pull_at = now
+        state.last_error = ""
+        let _ = save_state(data_dir, state)
+        return out
+    }
+    let names = nanocast.backup.list_directory_files(dir, "*.tinycast")
+    for name in names {
+        if name.len() <= 9 || !std.text.eq_fold(name[name.len() - 9..name.len()], ".tinycast") { continue }
+        let peer_id = name[0..name.len() - 9].clone()
+        if !valid_machine_id(peer_id) || std.text.eq_fold(peer_id, identity.id) { continue }
+        let path = std.path.join(dir, name)
+        let stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => {
+            out.peers_skipped += 1
+            continue
+        } }
+        let mtime = nanocast.backup.file_time_to_unix(stat.modified)
+        let data = match nanocast.backup.read_file_all(path, 256 << 20) {
+            .Some(bytes) if !bytes.is_empty() => bytes
+            _ => {
+                out.peers_skipped += 1
+                continue
+            }
+        }
+        let hash = nanocast.clipboard.hash_bytes(data)
+        let seen = state.peers.lookup(peer_id.clone())
+        if seen is .Some(prev) && prev.hash == hash {
+            if prev.mtime != mtime || prev.last_seen != now {
+                prev.mtime = mtime
+                prev.last_seen = now
+                state.peers.insert(peer_id.clone(), prev)
+            }
+            continue
+        }
+        let prepared = match nanocast.backup.prepare_restore_file(path) {
+            .Ok(value) => value
+            .Err(_) => {
+                out.peers_skipped += 1
+                continue
+            }
+        }
+        for file in prepared.bundle {
+            if file.path == TOMBSTONES_ENTRY {
+                parse_tombstones(file.data, peer_id, mut state.tombstones)
+                break
+            }
+        }
+        prune_tombstones(mut state.tombstones, now)
+        let peer_time = if prepared.manifest.created_at > 0.0 {
+            prepared.manifest.created_at
+        } else {
+            mtime.to_f64()
+        }
+        let local = match sync_gather(data_dir, now) {
+            .Ok(value) => value
+            .Err(message) => {
+                out.error = message
+                return out
+            }
+        }
+        let plan = MergePlan {}
+        plan_merge(local, prepared, data_dir, peer_time, identity.id, peer_id, mut state.tombstones, mut plan)
+        if plan.changes > 0 {
+            let changes = plan.changes
+            match apply_plan(data_dir, plan, now, stamp) {
+                .Ok(outcome) => {
+                    out.changed = true
+                    if !plan.clips.is_empty() { out.clips.push(plan.clips.clone()) }
+                    out.merged_items += changes
+                    if !outcome.backup_dir.is_empty() { out.backup_dir = outcome.backup_dir.clone() }
+                    if sync_gather(data_dir, now) is .Ok(after) {
+                        set_known(mut state, item_times(after, data_dir))
+                    }
+                }
+                .Err(message) => {
+                    out.error = message
+                    return out
+                }
+            }
+        }
+        let entry = PeerState {
+            hash: hash.clone()
+            mtime: mtime
+            name: manifest_device(prepared.bundle)
+            last_seen: now
+        }
+        if entry.name.is_empty() { entry.name = peer_id.clone() }
+        state.peers.insert(peer_id.clone(), entry)
+        out.peers_applied += 1
+    }
+    state.last_pull_at = now
+    state.last_error = out.error.clone()
+    let _ = save_state(data_dir, state)
+    out
+}

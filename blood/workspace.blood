@@ -1,0 +1,2 @@
+/// NanoCast in Blood: the shared logic, and one app per platform on top of it.
+Workspace { members: [".", "linux", "windows", "extension"] }

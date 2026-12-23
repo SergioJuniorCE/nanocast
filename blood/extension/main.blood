@@ -1,0 +1,543 @@
+// nanocast-ext.exe: the QuickJS extension host. One process per extension command, line-delimited
+// JSON on stdin/stdout. Port of extmain.cpp. AGPL-3.0, as Tinycast; QuickJS is MIT (quickjs/).
+namespace nanocast.extension
+
+const RUNTIME_MEMORY_LIMIT: u64 = 128 << 20
+const RUNTIME_STACK_LIMIT: u64 = 1 << 20
+const MAX_STATE_BYTES: u64 = 8 << 20
+const MAX_PREFERENCES_BYTES: u64 = 1 << 20
+const MAX_SOURCE_BYTES: u64 = 16 << 20
+// shortcut: incoming request lines over 1 MiB are ignored; Host::send already refuses to send them.
+const MAX_LINE_BYTES: u64 = 1 << 20
+const MAX_RANDOM_BYTES: i32 = 65536
+const DEFAULT_FETCH_TIMEOUT_MS: i32 = 30000
+
+pub struct NativeState {
+    pub extension_dir: str = ""
+    pub support_dir: str = ""
+    pub storage_path: str = ""
+    pub cache_path: str = ""
+    pub stdout: u64 = 0
+}
+
+pub fn main() -> u8 needs { std.sys.Fs } {
+    provide { Win, Http, Input, Qjs } { run() }
+}
+
+priv fn run() -> u8 needs { Win, Http, Input, Qjs, std.sys.Fs } {
+    let stdout = Win.get_std_handle(STD_OUTPUT_HANDLE)
+    let stdin = Win.get_std_handle(STD_INPUT_HANDLE)
+    let args = command_line_args()
+    if args.len() < 4 {
+        emit_error_handle(stdout, "Usage: nanocast-ext.exe <extensionDir> <commandName> <supportDir>")
+        return 2
+    }
+    let extension_dir = args[1].clone()
+    let command_name = args[2].clone()
+    let support_dir = args[3].clone()
+    let manifest = match nanocast.extensions.load_manifest(extension_dir) {
+        .Some(found) => found,
+        .None => {
+            emit_error_handle(stdout, "Couldn't read the extension's package.json.")
+            return 1
+        }
+    }
+    let command = match find_command(manifest, command_name) {
+        .Some(found) => found,
+        .None => {
+            emit_error_handle(stdout, "Unknown command: $command_name")
+            return 1
+        }
+    }
+    let code = match nanocast.extensions.read_text_file(command.entry_file, MAX_SOURCE_BYTES) {
+        .Some(found) => found,
+        .None => {
+            emit_error_handle(stdout, "Couldn't read ${command.entry_file}")
+            return 1
+        }
+    }
+    let overrides = load_overrides(support_dir)
+    let config = config_json(manifest, command, extension_dir, support_dir, overrides)
+
+    Qjs.set_native_callback(Qjs.callback())
+    let rt = Qjs.new_runtime()
+    if rt == 0 {
+        emit_error_handle(stdout, "Could not create the JavaScript runtime.")
+        return 1
+    }
+    Qjs.set_memory_limit(rt, RUNTIME_MEMORY_LIMIT)
+    Qjs.set_max_stack(rt, RUNTIME_STACK_LIMIT)
+    let ctx = Qjs.new_context(rt)
+    if ctx == 0 {
+        Qjs.free_runtime(rt)
+        emit_error_handle(stdout, "Could not create the JavaScript context.")
+        return 1
+    }
+    let storage_path = support_dir.clone()
+    storage_path.push("\\storage.json")
+    let cache_path = support_dir.clone()
+    cache_path.push("\\cache.json")
+    let state = NativeState {
+        extension_dir: extension_dir.clone()
+        support_dir: support_dir.clone()
+        storage_path
+        cache_path
+        stdout
+    }
+    let boxed = std.hot.box_new(state)
+    Qjs.set_opaque(ctx, boxed)
+    Qjs.setup_native(ctx)
+
+    let runtime_bytes = std.bytes.of_str(RUNTIME_JS)
+    let runtime_name = std.bytes.of_str("<nanocast-runtime>")
+    if Qjs.eval(ctx, runtime_bytes, runtime_bytes.len(), runtime_name, runtime_name.len()) == 0 {
+        let message = take_exception(ctx)
+        emit_error_handle(stdout, "Extension runtime failed: $message")
+        Qjs.free_context(ctx)
+        Qjs.free_runtime(rt)
+        let _ = boxed
+        return 1
+    }
+    let code_bytes = std.bytes.of_str(code)
+    let config_bytes = std.bytes.of_str(config)
+    let filename_bytes = std.bytes.of_str(command.entry_file)
+    let dirname_bytes = std.bytes.of_str(extension_dir)
+    if Qjs.call_start(ctx, config_bytes, config_bytes.len(), code_bytes, code_bytes.len(), filename_bytes,
+        filename_bytes.len(), dirname_bytes, dirname_bytes.len()) == 0 {
+        let message = take_exception(ctx)
+        emit_error_handle(stdout, message)
+    }
+    pump(ctx, rt, stdout)
+
+    let input = Input.start(stdin)
+    if input == 0 {
+        emit_error_handle(stdout, "Could not create the input event.")
+        Qjs.free_context(ctx)
+        Qjs.free_runtime(rt)
+        let _ = boxed
+        return 1
+    }
+    let timeout: u32 = 0
+    loop {
+        let batch = Input.wait(input, timeout)
+        if batch == 0 { break }
+        let count = Input.batch_count(batch)
+        let stop_requested = false
+        let i: u64 = 0
+        while i < count {
+            let line_ptr = Input.batch_line(batch, i)
+            let line_len = Input.batch_line_len(batch, i)
+            i += 1
+            if line_len > MAX_LINE_BYTES { continue }
+            let line_bytes = bytes_from_ptr(line_ptr, line_len)
+            let line = match (try std.text.from_utf8(line_bytes)).ok() {
+                .Some(text) => text,
+                .None => continue,
+            }
+            let message = nanocast.json.parse_limited(line, nanocast.extensions.JSON_DEPTH) ?? continue
+            if !message.is_object() { continue }
+            let kind = nanocast.extensions.string_field(message, "type")
+            if kind == "stop" {
+                stop_requested = true
+                break
+            }
+            if kind == "search" {
+                let text = nanocast.extensions.string_field(message, "text")
+                let text_bytes = std.bytes.of_str(text)
+                if Qjs.call_search(ctx, text_bytes, text_bytes.len()) == 0 {
+                    let problem = take_exception(ctx)
+                    emit_error_handle(stdout, problem)
+                }
+                pump(ctx, rt, stdout)
+            } else if kind == "back" {
+                if Qjs.call_back(ctx) == 0 {
+                    let problem = take_exception(ctx)
+                    emit_error_handle(stdout, problem)
+                }
+                pump(ctx, rt, stdout)
+            } else if kind == "action" {
+                let handler = nanocast.extensions.string_field(message, "handler")
+                let args_json = match message.get("args") {
+                    .Some(value) => nanocast.extensions.json_stringify(value)
+                    .None => "[]"
+                }
+                let handler_bytes = std.bytes.of_str(handler)
+                let args_bytes = std.bytes.of_str(args_json)
+                if Qjs.call_action(ctx, handler_bytes, handler_bytes.len(), args_bytes, args_bytes.len()) == 0 {
+                    let problem = take_exception(ctx)
+                    emit_error_handle(stdout, problem)
+                }
+                pump(ctx, rt, stdout)
+            }
+        }
+        let eof = Input.batch_eof(batch) != 0
+        Input.batch_free(batch)
+        if stop_requested {
+            Input.abandon(input)
+            Qjs.free_context(ctx)
+            Qjs.free_runtime(rt)
+            let _ = boxed
+            return 0
+        }
+        if eof && count == 0 { break }
+        if Qjs.call_run_timers(ctx) == 0 {
+            let problem = take_exception(ctx)
+            emit_error_handle(stdout, problem)
+        }
+        pump(ctx, rt, stdout)
+        let delay: f64 = -1.0
+        if Qjs.call_next_timer_delay(ctx, mut delay) == 0 {
+            let problem = take_exception(ctx)
+            emit_error_handle(stdout, problem)
+        }
+        timeout = if delay < 0.0 { INFINITE } else { delay.to_u32() }
+    }
+    Input.free(input)
+    Qjs.free_context(ctx)
+    Qjs.free_runtime(rt)
+    let _ = boxed
+    0
+}
+
+priv fn find_command(manifest: nanocast.extensions.Manifest,
+                     command_name: str) -> Option<nanocast.extensions.Command> {
+    for command in manifest.commands {
+        if command.command_name == command_name { return .Some(command.clone()) }
+    }
+    .None
+}
+
+priv fn load_overrides(support_dir: str) -> Option<nanocast.json.Json> needs { Win } {
+    if support_dir.is_empty() { return .None }
+    let path = support_dir.clone()
+    path.push("\\preferences.json")
+    let bytes = read_file_bounded(path, MAX_PREFERENCES_BYTES) ?? return .None
+    let text = match (try std.text.from_utf8(bytes)).ok() {
+        .Some(value) => value,
+        .None => return .None
+    }
+    let overrides = nanocast.json.parse_limited(text, nanocast.extensions.JSON_DEPTH) ?? return .None
+    if overrides.is_object() { .Some(overrides) } else { .None }
+}
+
+priv fn take_exception(ctx: u64) -> str needs { Qjs } {
+    let at = Qjs.take_exception(ctx)
+    if at == 0 { return "JavaScript error" }
+    let len = Qjs.cstr_len(at)
+    let out: Vec<u8> = Vec.filled(len, 0)
+    if len > 0 { Qjs.copy_bytes(at, mut out, len) }
+    Qjs.free_ptr(at)
+    let text = std.text.from_utf8_lossy(out)
+    if text.is_empty() { "JavaScript error" } else { text }
+}
+
+priv fn take_arg(ctx: u64, argc: u64, argv: u64, index: u64) -> str needs { Qjs } {
+    let at = Qjs.arg_string(ctx, argc, argv, index)
+    if at == 0 { return "" }
+    let len = Qjs.cstr_len(at)
+    let out: Vec<u8> = Vec.filled(len, 0)
+    if len > 0 { Qjs.copy_bytes(at, mut out, len) }
+    Qjs.free_ptr(at)
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn emit_line_handle(handle: u64, text: str) needs { Win } {
+    if handle == 0 { return }
+    write_all(handle, std.bytes.of_str(text))
+    write_all(handle, std.bytes.of_str("\n"))
+}
+
+priv fn emit_error_handle(handle: u64, message: str) needs { Win } {
+    let line = "{\"type\":\"error\",\"message\":"
+    line.push(nanocast.extensions.json_quote(message))
+    line.push("}")
+    emit_line_handle(handle, line)
+}
+
+priv fn write_all(handle: u64, bytes: [u8]) needs { Win } {
+    let offset: u64 = 0
+    while offset < bytes.len() {
+        let part = bytes[offset..bytes.len()]
+        let written: u32 = 0
+        if Win.write_file(handle, part, part.len().to_u32(), mut written, 0) == 0 || written == 0 { return }
+        offset += written.to_u64()
+    }
+}
+
+priv fn return_string(out: u64, ctx: u64, text: str) needs { Qjs } {
+    let bytes = std.bytes.of_str(text)
+    Qjs.ret_string(out, ctx, bytes, bytes.len())
+}
+
+priv fn return_bytes(out: u64, ctx: u64, bytes: [u8]) needs { Qjs } {
+    Qjs.ret_string(out, ctx, bytes, bytes.len())
+}
+
+priv fn return_bool(out: u64, ctx: u64, flag: bool) needs { Qjs } {
+    Qjs.ret_bool(out, ctx, if flag { 1 } else { 0 })
+}
+
+priv fn pump(ctx: u64, rt: u64, stdout: u64) needs { Qjs, Win } {
+    let round: u64 = 0
+    while round < 100 {
+        let did = false
+        let rendered: i32 = 0
+        if Qjs.call_flush_render(ctx, mut rendered) == 0 {
+            let problem = take_exception(ctx)
+            emit_error_handle(stdout, problem)
+        } else if rendered != 0 {
+            did = true
+        }
+        loop {
+            let job_ctx: u64 = 0
+            let job = Qjs.execute_pending_job(rt, mut job_ctx)
+            if job > 0 {
+                did = true
+                continue
+            }
+            if job < 0 {
+                let target = if job_ctx != 0 { job_ctx } else { ctx }
+                let problem = take_exception(target)
+                emit_error_handle(stdout, problem)
+            }
+            break
+        }
+        if !did { break }
+        round += 1
+    }
+}
+
+@c_fn("blood_native_callback")
+pub fn native_callback(id: u64, ctx: u64, argc: u64, argv: u64, out: u64) -> i32 needs { Qjs, Win, Http } {
+    let boxed = Qjs.opaque(ctx)
+    let state = std.hot.box_take<NativeState>(boxed)
+    // Reading an argument may run the extension's own toString, which may call back in here.
+    let mine = state.clone()
+    std.hot.box_put(boxed, move state)
+    native_body(id, ctx, argc, argv, out, mine)
+}
+
+priv fn native_body(id: u64, ctx: u64, argc: u64, argv: u64, out: u64, state: NativeState) -> i32
+    needs { Qjs, Win, Http } {
+    if id == 0 {
+        if argc > 0 { emit_line_handle(state.stdout, take_arg(ctx, argc, argv, 0)) }
+        Qjs.ret_undefined(out)
+        return 0
+    }
+    if id == 1 {
+        let level = if argc > 0 { take_arg(ctx, argc, argv, 0) } else { "log" }
+        let message = if argc > 1 { take_arg(ctx, argc, argv, 1) } else { "" }
+        let line = "{\"type\":\"log\",\"level\":"
+        line.push(nanocast.extensions.json_quote(level))
+        line.push(",\"message\":")
+        line.push(nanocast.extensions.json_quote(message))
+        line.push("}")
+        emit_line_handle(state.stdout, line)
+        Qjs.ret_undefined(out)
+        return 0
+    }
+    if id == 2 || id == 4 {
+        let path = if id == 2 { state.storage_path } else { state.cache_path }
+        let bytes = read_state_file(path)
+        Qjs.ret_string(out, ctx, bytes, bytes.len())
+        return 0
+    }
+    if id == 3 || id == 5 {
+        let path = if id == 3 { state.storage_path } else { state.cache_path }
+        let saved = false
+        if argc > 0 {
+            let text = take_arg(ctx, argc, argv, 0)
+            saved = write_state_file(path, std.bytes.of_str(text))
+        }
+        return_bool(out, ctx, saved)
+        return 0
+    }
+    if id == 6 {
+        let count: i32 = 0
+        let valid = argc >= 1 && Qjs.arg_to_i32(ctx, argc, argv, 0, mut count) == 0 && count >= 0
+            && count <= MAX_RANDOM_BYTES
+        if !valid {
+            return_string(out, ctx, "")
+            return 0
+        }
+        let bytes: Vec<u8> = Vec.filled(count.to_u64(), 0)
+        if count > 0
+            && Win.bcrypt_gen_random(0, mut bytes, count.to_u32(), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0 {
+            return_string(out, ctx, "")
+            return 0
+        }
+        let hex = ""
+        for byte in bytes {
+            let hi = (byte >> 4).to_u64()
+            let lo = (byte & 15).to_u64()
+            hex.push_scalar("0123456789abcdef".byte(hi).to_u32())
+            hex.push_scalar("0123456789abcdef".byte(lo).to_u32())
+        }
+        return_string(out, ctx, hex)
+        return 0
+    }
+    if id == 7 {
+        if argc < 1 {
+            Qjs.ret_null(out)
+            return 0
+        }
+        let path = take_arg(ctx, argc, argv, 0)
+        if !allowed_file_path(path, state.extension_dir, state.support_dir) {
+            Qjs.ret_null(out)
+            return 0
+        }
+        let bytes = match read_file_bounded(path, MAX_SOURCE_BYTES) {
+            .Some(found) => found,
+            .None => {
+                Qjs.ret_null(out)
+                return 0
+            }
+        }
+        Qjs.ret_string(out, ctx, bytes, bytes.len())
+        return 0
+    }
+    if id == 8 {
+        let exists = false
+        if argc >= 1 {
+            let path = take_arg(ctx, argc, argv, 0)
+            if allowed_file_path(path, state.extension_dir, state.support_dir) {
+                let attrs = Win.get_file_attributes(wide(path))
+                exists = attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0
+            }
+        }
+        return_bool(out, ctx, exists)
+        return 0
+    }
+    if id == 9 {
+        let method = if argc > 0 { take_arg(ctx, argc, argv, 0) } else { "GET" }
+        let url = if argc > 1 { take_arg(ctx, argc, argv, 1) } else { "" }
+        let headers_json = if argc > 2 { take_arg(ctx, argc, argv, 2) } else { "[]" }
+        let body = if argc > 3 { take_arg(ctx, argc, argv, 3) } else { "" }
+        let has_body = if argc > 4 && Qjs.arg_bool(ctx, argc, argv, 4) != 0 { 1 } else { 0 }
+        let timeout_ms = DEFAULT_FETCH_TIMEOUT_MS
+        if argc > 5 {
+            let value: i32 = 0
+            if Qjs.arg_to_i32(ctx, argc, argv, 5, mut value) == 0 && value > 0 { timeout_ms = value }
+        }
+        let headers = headers_block(headers_json)
+        let method_bytes = std.bytes.of_str(method)
+        let url_bytes = std.bytes.of_str(url)
+        let headers_bytes = std.bytes.of_str(headers)
+        let body_bytes = std.bytes.of_str(body)
+        let handle = Http.fetch(method_bytes, method_bytes.len(), url_bytes, url_bytes.len(), headers_bytes,
+            headers_bytes.len(), body_bytes, body_bytes.len(), has_body, timeout_ms.to_u32())
+        let result = http_result_json(handle)
+        Http.result_free(handle)
+        return_bytes(out, ctx, result)
+        return 0
+    }
+    Qjs.ret_undefined(out)
+    0
+}
+
+priv fn push_ascii(mut out: Vec<u8>, text: str) {
+    out.push_bytes(std.bytes.of_str(text))
+}
+
+/// extensions::jsonQuote over raw bytes, matching extmain's response body escaping.
+priv fn push_quoted_bytes(mut out: Vec<u8>, bytes: [u8]) {
+    out.push_byte('"')
+    for i in 0..bytes.len() {
+        let c = bytes[i]
+        let unit: u32 = c.to_u32()
+        match unit {
+            0x22 => push_ascii(mut out, "\\\"")
+            0x5C => push_ascii(mut out, "\\\\")
+            0x08 => push_ascii(mut out, "\\b")
+            0x0C => push_ascii(mut out, "\\f")
+            0x0A => push_ascii(mut out, "\\n")
+            0x0D => push_ascii(mut out, "\\r")
+            0x09 => push_ascii(mut out, "\\t")
+            _ if unit < 0x20 => {
+                push_ascii(mut out, "\\u00")
+                out.push_byte("0123456789abcdef".byte((unit >> 4).to_u64()))
+                out.push_byte("0123456789abcdef".byte((unit & 15).to_u64()))
+            }
+            _ => out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn http_result_json(handle: u64) -> Vec<u8> needs { Win, Http } {
+    let out: Vec<u8> = []
+    if Http.result_kind(handle) == 0 {
+        let error = bytes_from_ptr(Http.result_error(handle), Http.result_error_len(handle))
+        push_ascii(mut out, "{\"ok\":false,\"error\":")
+        push_quoted_bytes(mut out, error)
+        push_ascii(mut out, "}")
+        return out
+    }
+    let status = Http.result_status(handle)
+    let status_text = bytes_from_ptr(Http.result_status_text(handle), Http.result_status_text_len(handle))
+    let body = bytes_from_ptr(Http.result_body(handle), Http.result_body_len(handle))
+    let headers = bytes_from_ptr(Http.result_headers(handle), Http.result_headers_len(handle))
+    push_ascii(mut out, "{\"ok\":true,\"status\":")
+    push_ascii(mut out, "$status")
+    push_ascii(mut out, ",\"statusText\":")
+    push_quoted_bytes(mut out, status_text)
+    push_ascii(mut out, ",\"body\":")
+    push_quoted_bytes(mut out, body)
+    push_ascii(mut out, ",\"headers\":")
+    push_header_pairs(mut out, headers)
+    push_ascii(mut out, "}")
+    out
+}
+
+priv fn push_header_pairs(mut out: Vec<u8>, headers: [u8]) {
+    out.push_byte('[')
+    let first_header = true
+    let line_start: u64 = 0
+    let first_line = true
+    while line_start < headers.len() {
+        let end = find_bytes_from(headers, [0x0D, 0x0A], line_start) ?? headers.len()
+        let line = headers[line_start..end]
+        line_start = end + 2
+        if first_line {
+            first_line = false
+            continue
+        }
+        let colon = find_byte_from(line, 0x3A, 0) ?? continue
+        let name = line[0..colon]
+        let value_start: u64 = colon + 1
+        while value_start < line.len() && (line[value_start] == 0x20 || line[value_start] == 0x09) {
+            value_start += 1
+        }
+        let value = line[value_start..line.len()]
+        if !first_header { out.push_byte(',') }
+        first_header = false
+        out.push_byte('[')
+        push_quoted_bytes(mut out, name)
+        out.push_byte(',')
+        push_quoted_bytes(mut out, value)
+        out.push_byte(']')
+    }
+    out.push_byte(']')
+}
+
+pub fn find_bytes_from(haystack: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.is_empty() { return .Some(from) }
+    if from > haystack.len() || needle.len() > haystack.len() { return .None }
+    let i = from
+    while i + needle.len() <= haystack.len() {
+        let same = for j in 0..needle.len() {
+            if haystack[i + j] != needle[j] { break false }
+        } else { true }
+        if same { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn find_byte_from(haystack: [u8], wanted: u8, from: u64) -> Option<u64> {
+    if from > haystack.len() { return .None }
+    for i in from..haystack.len() {
+        if haystack[i] == wanted { return .Some(i) }
+    }
+    .None
+}

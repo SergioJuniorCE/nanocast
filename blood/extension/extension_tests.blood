@@ -1,0 +1,101 @@
+// Pure decisions of the extension helper: preference defaults and overrides, config JSON, request
+// headers, the path prefix rule, byte search and the embedded runtime.
+namespace nanocast.extension
+
+priv const TEST_MANIFEST: str = r#"{
+  "name": "demo",
+  "title": "Demo",
+  "commands": [
+    { "name": "pick", "title": "Pick", "mode": "view" }
+  ],
+  "preferences": [
+    { "name": "saved", "type": "textfield", "default": "fallback" },
+    { "name": "enabled", "type": "checkbox", "default": false },
+    { "name": "mode", "type": "dropdown", "default": { "windows": "win", "macOS": "mac" } }
+  ]
+}"#
+
+test "preference overrides pick Windows then macOS and parse checkbox text" {
+    let text = nanocast.extensions.Preference { name: "saved", kind: "textfield" }
+    assert preference_override_json(text, .Text("line\nnext")) == "\"line\\nnext\""
+    assert preference_override_json(text, .Int(42)) == "\"42\""
+    assert preference_override_json(text, .Bool(true)) == "\"true\""
+    assert preference_override_json(text, .List([])) == "\"\""
+    let windowed = nanocast.json.parse("{\"windows\":\"win\",\"macOS\":\"mac\"}") ?? .Null
+    assert preference_override_json(text, windowed) == "\"win\""
+    let mac = nanocast.json.parse("{\"macOS\":\"mac\"}") ?? .Null
+    assert preference_override_json(text, mac) == "\"mac\""
+    let bare = nanocast.json.parse("{\"other\":\"x\"}") ?? .Null
+    assert preference_override_json(text, bare) == "\"\""
+    let check = nanocast.extensions.Preference { name: "on", kind: "checkbox" }
+    assert preference_override_json(check, .Bool(true)) == "true"
+    assert preference_override_json(check, .Bool(false)) == "false"
+    assert preference_override_json(check, .Int(0)) == "false"
+    assert preference_override_json(check, .Int(2)) == "true"
+    assert preference_override_json(check, .Text("YES")) == "true"
+    assert preference_override_json(check, .Text("off")) == "false"
+    assert preference_override_json(check, .Text("1")) == "true"
+}
+
+test "preferred_json keeps declaration order, lets command preferences win and applies overrides" {
+    let manifest = nanocast.extensions.parse_manifest(TEST_MANIFEST, "C:\\ext\\demo") ?? {
+        assert false
+        return
+    }
+    let command = manifest.commands[0].clone()
+    let overrides = nanocast.json.parse("{\"saved\":\"stored\",\"enabled\":\"on\"}") ?? .Null
+    let json = preferred_json(manifest, command, .Some(overrides))
+    assert json == "{\"saved\":\"stored\",\"enabled\":true,\"mode\":\"win\"}"
+    let plain = preferred_json(manifest, command, .None)
+    assert plain == "{\"saved\":\"fallback\",\"enabled\":false,\"mode\":\"win\"}"
+}
+
+test "config_json carries the environment, preferences, launch props and mode" {
+    let manifest = nanocast.extensions.parse_manifest(TEST_MANIFEST, "C:\\ext\\demo") ?? {
+        assert false
+        return
+    }
+    let command = manifest.commands[0].clone()
+    let config = config_json(manifest, command, "C:\\ext\\demo", "C:\\data\\demo", .None)
+    assert config == "{\"environment\":{\"extensionName\":\"demo\",\"extensionTitle\":\"Demo\",\"ownerOrAuthorName\":\"Demo\",\"commandName\":\"pick\",\"commandMode\":\"view\",\"assetsPath\":\"C:\\\\ext\\\\demo\\\\assets\",\"supportPath\":\"C:\\\\data\\\\demo\",\"isDevelopment\":false,\"raycastVersion\":\"2.0.3\",\"textSize\":\"medium\",\"appearance\":\"dark\",\"launchType\":\"userInitiated\",\"canAccess\":false},\"preferences\":{\"saved\":\"fallback\",\"enabled\":false,\"mode\":\"win\"},\"launchProps\":{\"launchType\":\"userInitiated\",\"arguments\":{}},\"mode\":\"view\"}"
+    assert environment_json(manifest, command, "C:\\ext\\demo", "") == "{\"extensionName\":\"demo\",\"extensionTitle\":\"Demo\",\"ownerOrAuthorName\":\"Demo\",\"commandName\":\"pick\",\"commandMode\":\"view\",\"assetsPath\":\"C:\\\\ext\\\\demo\\\\assets\",\"supportPath\":\"\",\"isDevelopment\":false,\"raycastVersion\":\"2.0.3\",\"textSize\":\"medium\",\"appearance\":\"dark\",\"launchType\":\"userInitiated\",\"canAccess\":false}"
+}
+
+test "headers_block sanitizes names and values and skips malformed entries" {
+    let block = headers_block("[[\"X-Test\",\"yes\"],[\"A:B\\r\\nC\",\"v\\r\\nw\"],[\"\",\"skip\"],[\"Bad\"],[\"Num\",1]]")
+    assert block == "X-Test: yes\r\nA_B__C: v  w\r\n"
+    assert headers_block("not json").is_empty()
+    assert headers_block("{\"a\":1}").is_empty()
+    assert headers_block("[]").is_empty()
+}
+
+test "path_prefix_match requires the same folder or a separator boundary" {
+    assert path_prefix_match("C:\\ext\\file.js", "C:\\ext")
+    assert path_prefix_match("c:\\EXT\\file.js", "C:\\ext")
+    assert path_prefix_match("C:\\ext", "C:\\ext")
+    assert !path_prefix_match("C:\\ext2\\file.js", "C:\\ext")
+    assert !path_prefix_match("C:\\ext\\..\\secret.txt", "C:\\ext2")
+    assert !path_prefix_match("D:\\ext\\file.js", "C:\\ext")
+    assert !path_prefix_match("\\\\server\\share\\ext", "C:\\ext")
+    assert !path_prefix_match("C:\\ext\\file.js", "")
+}
+
+test "byte search finds separators and misses cleanly" {
+    let data: Vec<u8> = [0x61, 0x0D, 0x0A, 0x62]
+    assert find_bytes_from(data, [0x0D, 0x0A], 0) == .Some(1)
+    assert find_bytes_from(data, [0x0D, 0x0A], 1) == .Some(1)
+    assert find_bytes_from(data, [0x0D, 0x0A], 2) == .None
+    assert find_byte_from(data, 0x3A, 0) == .None
+    assert find_byte_from(data, 0x0A, 0) == .Some(2)
+    assert find_byte_from(data, 0x61, 1) == .None
+}
+
+test "the embedded runtime equals the C++ string" {
+    let hash: u64 = 14695981039346656037
+    for i in 0..RUNTIME_JS.len() {
+        hash ^= RUNTIME_JS.byte(i).to_u64()
+        hash = hash.wrapping_mul(1099511628211)
+    }
+    assert RUNTIME_JS.len() == 112813
+    assert hash == 17908565244074350926
+}

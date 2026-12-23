@@ -1,0 +1,90 @@
+// Port of slate/listview.h: pure scroll arithmetic for a list that shows at most `page` rows at a time.
+// `group_by_section` lives in fallbacks.blood. AGPL-3.0, as NanoCast.
+namespace nanocast.listview
+
+pub fn visible_count(count: i32, page: i32) -> i32 { std.num.max(0, std.num.min(count, page)) }
+
+pub fn clamp_scroll(scroll: i32, count: i32, page: i32) -> i32 {
+    std.num.max(0, std.num.min(scroll, std.num.max(0, count - page)))
+}
+
+/// Scrolls as little as needed to keep `row` inside the window.
+pub fn reveal(scroll: i32, row: i32, count: i32, page: i32) -> i32 {
+    if page <= 0 || count <= 0 { return 0 }
+    let at = std.num.max(0, std.num.min(row, count - 1))
+    let top = std.num.min(scroll, at)
+    if at >= top + page { top = at - page + 1 }
+    clamp_scroll(top, count, page)
+}
+
+/// Up/Down wrap past the ends. A selection outside the list enters at the first row going down and the last going up.
+pub fn wrap(selected: i32, delta: i32, count: i32) -> i32 {
+    if count <= 0 { return 0 }
+    if selected < 0 || selected >= count { return if delta < 0 { count - 1 } else { 0 } }
+    let next = (selected + delta) % count
+    if next < 0 { next + count } else { next }
+}
+
+pub fn page_move(selected: i32, delta: i32, count: i32) -> i32 {
+    if count <= 0 { return 0 }
+    std.num.max(0, std.num.min(selected + delta, count - 1))
+}
+
+/// Maps a click's y offset inside a list of equal rows to its row.
+pub fn hit_row(y: i32, row_height: i32, scroll: i32, count: i32, page: i32) -> Option<i32> {
+    if y < 0 || row_height <= 0 { return .None }
+    let row = y / row_height
+    if row >= visible_count(count, page) || scroll + row >= count { return .None }
+    .Some(scroll + row)
+}
+
+/// One painted list line: a section header or a selectable row.
+@derive(Copy, Eq)
+pub struct Slot {
+    pub row: i32
+    pub top: i32
+    pub height: i32
+    pub header: bool
+}
+
+/// The slice of the list on screen.
+@derive(Copy)
+pub struct Window {
+    pub scroll: i32
+    pub count: i32
+    pub page: i32
+    pub header_height: i32
+    pub top: i32
+}
+
+/// The visible slice, with a section header before the first row and before any row whose group differs from the row
+/// above it. Rows may differ in height: the calculator's answer card is taller.
+pub fn layout(list: Window, row_height: i32 -> i32, same_group: (i32, i32) -> bool) -> Vec<Slot> {
+    let slots: Vec<Slot> = []
+    let y = list.top
+    for i in 0..visible_count(list.count, list.page) {
+        let row = list.scroll + i
+        if row >= list.count { break }
+        let height = row_height(row)
+        if height <= 0 { return [] }
+        if i == 0 || !same_group(row - 1, row) {
+            slots.push(Slot { row, top: y, height: list.header_height, header: true })
+            y += list.header_height
+        }
+        slots.push(Slot { row, top: y, height, header: false })
+        y += height
+    }
+    slots
+}
+
+pub fn height_of(slots: [Slot]) -> i32 {
+    let total: i32 = 0
+    for slot in slots { total += slot.height }
+    total
+}
+
+/// Maps a y offset to its row; headers and gaps give none.
+pub fn hit_slot(slots: [Slot], y: i32) -> Option<i32> {
+    for slot in slots { if !slot.header && y >= slot.top && y < slot.top + slot.height { return .Some(slot.row) } }
+    .None
+}

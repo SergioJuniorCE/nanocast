@@ -1,0 +1,1352 @@
+// Port of the archive half of src/backup.h: the pbze (LZFSE-framed) Apple Archive (AA01/YAA1)
+// backup container, with safe archive paths and civil date helpers. AGPL-3.0, as Tinycast.
+//
+// The LZFSE/LZVN decoder below follows the bitstream format of Apple's reference lzfse:
+// Copyright (c) 2015-2016, Apple Inc. All rights reserved.
+// Redistribution and use in source and binary forms, with or without modification, are permitted
+// provided that the following conditions are met: source redistributions retain this notice, binary
+// redistributions reproduce it, and neither the copyright holder's name nor contributors' names are
+// used to endorse derived products. THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND
+// CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES ARE DISCLAIMED.
+namespace nanocast.backuparchive
+
+pub struct BundleFile {
+    pub path: str
+    pub data: Vec<u8>
+    pub mtime: i64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum ArchiveResult { Ok, NotArchive, Damaged, Symlink }
+
+pub struct ArchiveReport {
+    pub result: ArchiveResult
+    pub files: Vec<BundleFile>
+    pub error: str
+}
+
+/// Civil date from days relative to 1970-01-01, without the CRT's global time state.
+pub fn civil_from_days(z_in: i64) -> (i32, u32, u32) {
+    let z = z_in + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let month_adj: i64 = if mp < 10 { 3 } else { -9 }
+    let m = mp + month_adj
+    if m <= 2 { y += 1 }
+    (y.to_i32(), m.to_u32(), d.to_u32())
+}
+
+/// Days relative to 1970-01-01 for a proleptic Gregorian civil date.
+pub fn days_from_civil(y_in: i32, m_in: u32, d_in: u32) -> i64 {
+    let y = y_in.to_i64()
+    let m = m_in.to_i64()
+    let d = d_in.to_i64()
+    let adjusted_y = if m <= 2 { y - 1 } else { y }
+    let era = if adjusted_y >= 0 { adjusted_y / 400 } else { (adjusted_y - 399) / 400 }
+    let yoe = adjusted_y - era * 400
+    let adjusted_m = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * adjusted_m + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+// SettingsBackup slices use Dates as seconds since 2001-01-01T00:00:00Z.
+priv const APPLE_REFERENCE_EPOCH: f64 = 978307200.0
+
+pub fn apple_reference_time(unix_seconds: f64) -> f64 { unix_seconds - APPLE_REFERENCE_EPOCH }
+
+priv fn ba_push_two(mut out: str, v: u64) {
+    if v < 10 { out.push("0") }
+    out.push_u64(v)
+}
+
+/// Upstream's BackupBundle JSONEncoder uses ISO-8601 without fractional seconds.
+pub fn iso_time(unix_seconds: f64) -> str {
+    let secs = std.f64.floor(unix_seconds).to_i64()
+    let days = if secs >= 0 { secs / 86400 } else { -((-secs + 86399) / 86400) }
+    let rem = secs - days * 86400
+    let (y, m, d) = civil_from_days(days)
+    let out: str = ""
+    let ys: str = ""
+    ys.push_i64(y.to_i64())
+    if ys.len() < 4 {
+        let pad = 4 - ys.len()
+        if y < 0 && ys.byte(0) == '-' {
+            out.push("-")
+            for _ in 0..pad { out.push("0") }
+            out.push(ys[1..ys.len()].clone())
+        } else {
+            for _ in 0..pad { out.push("0") }
+            out.push(ys)
+        }
+    } else {
+        out.push(ys)
+    }
+    out.push("-")
+    ba_push_two(mut out, m.to_u64())
+    out.push("-")
+    ba_push_two(mut out, d.to_u64())
+    out.push("T")
+    ba_push_two(mut out, (rem / 3600).to_u64())
+    out.push(":")
+    ba_push_two(mut out, ((rem / 60) % 60).to_u64())
+    out.push(":")
+    ba_push_two(mut out, (rem % 60).to_u64())
+    out.push("Z")
+    out
+}
+
+priv fn ba_scan_int(s: str, mut at: u64, width: u64) -> Option<i32> {
+    let n = s.len()
+    while at < n {
+        let c = s.byte(at)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\u{b}' || c == '\u{c}' {
+            at += 1
+        } else {
+            break
+        }
+    }
+    let used: u64 = 0
+    let negative = false
+    if at < n && used < width {
+        let c = s.byte(at)
+        if c == '-' || c == '+' {
+            negative = c == '-'
+            at += 1
+            used += 1
+        }
+    }
+    let digits: u64 = 0
+    let value: i64 = 0
+    while at < n && used < width {
+        let c = s.byte(at)
+        if c < '0' || c > '9' { break }
+        value = value * 10 + (c - '0').to_i64()
+        at += 1
+        used += 1
+        digits += 1
+    }
+    if digits == 0 { return .None }
+    .Some((if negative { -value } else { value }).to_i32())
+}
+
+priv fn ba_take_digit(s: str, mut at: u64) -> Option<i32> {
+    if at >= s.len() { return .None }
+    let c = s.byte(at)
+    if c < '0' || c > '9' { return .None }
+    at += 1
+    .Some((c - '0').to_i32())
+}
+
+pub fn parse_iso_time(text: str) -> Option<f64> {
+    let at: u64 = 0
+    let y = ba_scan_int(text, mut at, 4)?
+    if at >= text.len() || text.byte(at) != '-' { return .None }
+    at += 1
+    let mo = ba_scan_int(text, mut at, 2)?
+    if at >= text.len() || text.byte(at) != '-' { return .None }
+    at += 1
+    let d = ba_scan_int(text, mut at, 2)?
+    if at >= text.len() || text.byte(at) != 'T' { return .None }
+    at += 1
+    let h = ba_scan_int(text, mut at, 2)?
+    if at >= text.len() || text.byte(at) != ':' { return .None }
+    at += 1
+    let mi = ba_scan_int(text, mut at, 2)?
+    if at >= text.len() || text.byte(at) != ':' { return .None }
+    at += 1
+    let s = ba_scan_int(text, mut at, 2)?
+    if y < 1 || mo < 1 || mo > 12 || d < 1 || d > 31 || h < 0 || h > 23 || mi < 0 || mi > 59 || s < 0 || s > 60 {
+        return .None
+    }
+    let n = text.len()
+    let cursor: u64 = 19
+    let frac: f64 = 0.0
+    if cursor < n && (text.byte(cursor) == '.' || text.byte(cursor) == ',') {
+        cursor += 1
+        let scale: f64 = 0.1
+        while cursor < n && text.byte(cursor) >= '0' && text.byte(cursor) <= '9' {
+            frac += (text.byte(cursor) - '0').to_f64() * scale
+            scale *= 0.1
+            cursor += 1
+        }
+    }
+    let offset: f64 = 0.0
+    if cursor < n {
+        let c = text.byte(cursor)
+        if c == 'Z' || c == 'z' {
+            cursor += 1
+        } else if c == '+' || c == '-' {
+            let sign: f64 = if c == '-' { -1.0 } else { 1.0 }
+            cursor += 1
+            let h1 = ba_take_digit(text, mut cursor)?
+            let h2 = ba_take_digit(text, mut cursor)?
+            let oh = h1 * 10 + h2
+            if cursor < n && text.byte(cursor) == ':' { cursor += 1 }
+            let om: i32 = 0
+            if cursor < n {
+                let m1 = ba_take_digit(text, mut cursor)?
+                let m2 = ba_take_digit(text, mut cursor)?
+                om = m1 * 10 + m2
+            }
+            offset = sign * (oh * 3600 + om * 60).to_f64()
+        }
+    }
+    let days = days_from_civil(y, mo.to_u32(), d.to_u32())
+    .Some(days.to_f64() * 86400.0 + h.to_f64() * 3600.0 + mi.to_f64() * 60.0 + s.to_f64() + frac - offset)
+}
+
+priv fn ba_path_core(path: str) -> bool {
+    if path.byte(0) == '/' || path.byte(0) == '\\' { return false }
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '\\' || c == 0 { return false }
+    }
+    let start: u64 = 0
+    while start <= path.len() {
+        let end = path.len()
+        let i = start
+        while i < path.len() {
+            if path.byte(i) == '/' { end = i; break }
+            i += 1
+        }
+        let part = path[start..end]
+        if part.is_empty() && end != path.len() { return false }
+        if part == ".." { return false }
+        for j in 0..part.len() {
+            if part.byte(j) == ':' { return false }
+        }
+        if end == path.len() { break }
+        start = end + 1
+    }
+    true
+}
+
+pub fn is_safe_path(path: str) -> bool {
+    if path.is_empty() { false } else { ba_path_core(path) }
+}
+
+priv fn ba_safe_dir_path(path: str) -> bool {
+    if path.is_empty() { true } else { ba_path_core(path) }
+}
+
+// ---- Byte order and bit helpers ----
+
+priv fn ba_le16(b: [u8], at: u64) -> u16 {
+    b[at].to_u16() | (b[at + 1].to_u16() << 8)
+}
+
+priv fn ba_le32(b: [u8], at: u64) -> u32 {
+    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16)
+        | (b[at + 3].to_u32() << 24)
+}
+
+priv fn ba_le64(b: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        v |= b[at + i].to_u64() << (i * 8)
+        i += 1
+    }
+    v
+}
+
+priv fn ba_le64_7(b: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < 7 {
+        v |= b[at + i].to_u64() << (i * 8)
+        i += 1
+    }
+    v
+}
+
+priv fn ba_read_be64(b: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        v = (v << 8) | b[at + i].to_u64()
+        i += 1
+    }
+    v
+}
+
+priv fn ba_push_be64(mut out: Vec<u8>, v: u64) {
+    let i: u64 = 0
+    while i < 8 {
+        let shift = (7 - i) * 8
+        out.push(((v >> shift) & 0xFF).to_u8())
+        i += 1
+    }
+}
+
+priv fn ba_bit_width(v: u32) -> u64 {
+    if v == 0 {
+        0
+    } else {
+        let w: u32 = 32 - std.u32.leading_zeros(v)
+        w.to_u64()
+    }
+}
+
+// ---- LZFSE / LZVN decoder ----
+
+priv const LZFSE_END_OF_STREAM: u32 = 0x24787662
+priv const LZFSE_UNCOMPRESSED: u32 = 0x2d787662
+priv const LZFSE_V1: u32 = 0x31787662
+priv const LZFSE_V2: u32 = 0x32787662
+priv const LZFSE_LZVN: u32 = 0x6e787662
+priv const LZFSE_L_STATES: u64 = 64
+priv const LZFSE_M_STATES: u64 = 64
+priv const LZFSE_D_STATES: u64 = 256
+priv const LZFSE_LITERAL_STATES: u64 = 1024
+priv const LZFSE_L_SYMBOLS: u64 = 20
+priv const LZFSE_M_SYMBOLS: u64 = 20
+priv const LZFSE_D_SYMBOLS: u64 = 64
+priv const LZFSE_LITERAL_SYMBOLS: u64 = 256
+
+priv const LZFSE_L_EXTRA: [u8; 20] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 5, 8]
+priv const LZFSE_L_BASE: [i32; 20] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 28, 60,
+]
+priv const LZFSE_M_EXTRA: [u8; 20] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 5, 8, 11]
+priv const LZFSE_M_BASE: [i32; 20] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 24, 56, 312,
+]
+priv const LZFSE_D_EXTRA: [u8; 64] = [
+    0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7,
+    8, 8, 8, 8, 9, 9, 9, 9, 10, 10, 10, 10, 11, 11, 11, 11, 12, 12, 12, 12, 13, 13, 13, 13,
+    14, 14, 14, 14, 15, 15, 15, 15,
+]
+priv const LZFSE_D_BASE: [i32; 64] = [
+    0, 1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24, 28, 36, 44, 52, 60, 76, 92, 108, 124, 156, 188, 220,
+    252, 316, 380, 444, 508, 636, 764, 892, 1020, 1276, 1532, 1788, 2044, 2556, 3068, 3580, 4092,
+    5116, 6140, 7164, 8188, 10236, 12284, 14332, 16380, 20476, 24572, 28668, 32764, 40956, 49148,
+    57340, 65532, 81916, 98300, 114684, 131068, 163836, 196604, 229372,
+]
+
+priv const LZFSE_NTABLE: [i8; 32] = [
+    2, 3, 2, 5, 2, 3, 2, 8, 2, 3, 2, 5, 2, 3, 2, 14,
+    2, 3, 2, 5, 2, 3, 2, 8, 2, 3, 2, 5, 2, 3, 2, 14,
+]
+priv const LZFSE_VTABLE: [i8; 32] = [
+    0, 2, 1, 4, 0, 3, 1, -1, 0, 2, 1, 5, 0, 3, 1, -1,
+    0, 2, 1, 6, 0, 3, 1, -1, 0, 2, 1, 7, 0, 3, 1, -1,
+]
+
+@derive(Copy)
+priv struct DecEntry {
+    k: i8 = 0
+    symbol: u8 = 0
+    delta: i16 = 0
+}
+
+@derive(Copy)
+priv struct ValEntry {
+    total_bits: u8 = 0
+    value_bits: u8 = 0
+    delta: i16 = 0
+    vbase: i32 = 0
+}
+
+@derive(Copy)
+priv struct InStream {
+    accum: u64 = 0
+    nbits: i64 = 0
+    ok: bool = true
+}
+
+priv struct FreqHeader {
+    n_raw: u32 = 0
+    n_literals: u32 = 0
+    n_matches: u32 = 0
+    n_lit_payload: u32 = 0
+    n_lmd_payload: u32 = 0
+    lit_bits: i64 = 0
+    lmd_bits: i64 = 0
+    lit_state: [u16; 4] = [0, 0, 0, 0]
+    l_state: u16 = 0
+    m_state: u16 = 0
+    d_state: u16 = 0
+    l_freq: Vec<u16> = []
+    m_freq: Vec<u16> = []
+    d_freq: Vec<u16> = []
+    literal_freq: Vec<u16> = []
+}
+
+priv fn ba_u16_zeros(n: u64) -> Vec<u16> {
+    let v: Vec<u16> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(0u16) }
+    v
+}
+
+priv fn ba_init_decoder(states: u64, nsymbols: u64, freq: [u16], mut t: Vec<DecEntry>) -> bool {
+    if t.len() < states { return false }
+    if !ba_check_freq(freq, nsymbols, states) { return false }
+    let states_u = states
+    let nclz = 32u64 - ba_bit_width(states.to_u32())
+    let off: u64 = 0
+    for i in 0..nsymbols {
+        let f = freq[i].to_u64()
+        if f == 0 { continue }
+        let k = (32u64 - ba_bit_width(f.to_u32())) - nclz
+        let j0 = ((2u64 * states_u) >> k) - f
+        let j: u64 = 0
+        while j < f {
+            if off >= states { return false }
+            let e = DecEntry {}
+            e.symbol = i.to_u8()
+            if j < j0 {
+                e.k = k.to_i8()
+                e.delta = (((f + j) << k) - states_u).to_i16()
+            } else {
+                e.k = (k - 1).to_i8()
+                e.delta = ((j - j0) << (k - 1)).to_i16()
+            }
+            t[off] = e
+            off += 1
+            j += 1
+        }
+    }
+    off == states
+}
+
+priv fn ba_init_value_decoder(
+    states: u64, nsymbols: u64, freq: [u16], vbits: [u8], vbase: [i32], mut t: Vec<ValEntry>,
+) -> bool {
+    if t.len() < states { return false }
+    if !ba_check_freq(freq, nsymbols, states) { return false }
+    let states_u = states
+    let nclz = 32u64 - ba_bit_width(states.to_u32())
+    let off: u64 = 0
+    for i in 0..nsymbols {
+        let f = freq[i].to_u64()
+        if f == 0 { continue }
+        let k = (32u64 - ba_bit_width(f.to_u32())) - nclz
+        let j0 = ((2u64 * states_u) >> k) - f
+        let value_bits = vbits[i]
+        let vb = value_bits.to_u64()
+        let j: u64 = 0
+        while j < f {
+            if off >= states { return false }
+            let e = ValEntry {}
+            e.value_bits = value_bits
+            e.vbase = vbase[i]
+            if j < j0 {
+                e.total_bits = (k + vb).to_u8()
+                e.delta = (((f + j) << k) - states_u).to_i16()
+            } else {
+                e.total_bits = (k - 1 + vb).to_u8()
+                e.delta = ((j - j0) << (k - 1)).to_i16()
+            }
+            t[off] = e
+            off += 1
+            j += 1
+        }
+    }
+    off == states
+}
+
+priv fn ba_check_freq(freq: [u16], n: u64, states: u64) -> bool {
+    if freq.len() < n { return false }
+    let sum: u64 = 0
+    for i in 0..n { sum += freq[i].to_u64() }
+    sum == states
+}
+
+priv fn ba_mask_bits(n: i64) -> u64 {
+    if n >= 64 {
+        std.u64.MAX
+    } else if n <= 0 {
+        0
+    } else {
+        (1u64 << n.to_u64()) - 1
+    }
+}
+
+priv fn ba_in_init(data: [u8], mut s: InStream, n: i64, mut buf: u64, start: u64, end: u64) -> bool {
+    if n != 0 {
+        if buf < start || buf - start < 8 { return false }
+        buf -= 8
+        if buf > end || end - buf < 8 { return false }
+        s.accum = ba_le64(data, buf)
+        s.nbits = n + 64
+    } else {
+        if buf < start || buf - start < 7 { return false }
+        buf -= 7
+        if buf > end || end - buf < 7 { return false }
+        s.accum = ba_le64_7(data, buf)
+        s.nbits = 56
+    }
+    if s.nbits < 56 || s.nbits >= 64 { return false }
+    if (s.accum >> s.nbits.to_u64()) != 0 { return false }
+    true
+}
+
+priv fn ba_in_flush(data: [u8], mut s: InStream, mut buf: u64, start: u64, end: u64) -> bool {
+    let refill = (63 - s.nbits) & -8
+    if refill <= 0 { return s.ok }
+    let bytes = (refill >> 3).to_u64()
+    if buf < start || buf - start < bytes { return false }
+    buf -= bytes
+    if buf > end || end - buf < 8 { return false }
+    let incoming = ba_le64(data, buf)
+    s.accum = (s.accum << refill.to_u64()) | (incoming & ba_mask_bits(refill))
+    s.nbits += refill
+    true
+}
+
+priv fn ba_in_pull(mut s: InStream, n: i64) -> u32 {
+    if n < 0 || n > s.nbits {
+        s.ok = false
+        return 0
+    }
+    s.nbits -= n
+    let r = s.accum >> s.nbits.to_u64()
+    s.accum &= ba_mask_bits(s.nbits)
+    r.to_u32()
+}
+
+priv fn ba_fse_decode(mut state: u16, table: [DecEntry], mut inp: InStream) -> u8 {
+    if !inp.ok { return 0 }
+    if state.to_u64() >= table.len() {
+        inp.ok = false
+        return 0
+    }
+    let e = table[state.to_u64()]
+    let pulled = ba_in_pull(mut inp, e.k.to_i64()).to_i64()
+    let next = e.delta.to_i64() + pulled
+    if next < 0 || next >= table.len().to_i64() {
+        inp.ok = false
+        return e.symbol
+    }
+    state = next.to_u16()
+    e.symbol
+}
+
+priv fn ba_value_decode(mut state: u16, table: [ValEntry], mut inp: InStream) -> i32 {
+    if !inp.ok { return 0 }
+    if state.to_u64() >= table.len() {
+        inp.ok = false
+        return 0
+    }
+    let e = table[state.to_u64()]
+    let bits = ba_in_pull(mut inp, e.total_bits.to_i64())
+    let high = (bits >> e.value_bits).to_i64()
+    let next = e.delta.to_i64() + high
+    if next < 0 || next >= table.len().to_i64() {
+        inp.ok = false
+        return 0
+    }
+    state = next.to_u16()
+    let low = (bits.to_u64() & ba_mask_bits(e.value_bits.to_i64())).to_i32()
+    e.vbase + low
+}
+
+priv fn ba_freq_value(bits: u32) -> (i32, i64) {
+    let b = (bits & 31u32).to_u64()
+    let n = LZFSE_NTABLE[b].to_i64()
+    if n == 8 {
+        let v = 8 + ((bits >> 4) & 0xf).to_i32()
+        return (v, n)
+    }
+    if n == 14 {
+        let v = 24 + ((bits >> 4) & 0x3ff).to_i32()
+        return (v, n)
+    }
+    (LZFSE_VTABLE[b].to_i32(), n)
+}
+
+priv fn ba_parse_v2(data: [u8], p: u64, avail: u64, mut h: FreqHeader) -> Option<u64> {
+    if avail < 32 { return .None }
+    let v0 = ba_le64(data, p + 8)
+    let v1 = ba_le64(data, p + 16)
+    let v2 = ba_le64(data, p + 24)
+    let hsize = v2 & 0xffffffffu64
+    if hsize < 32 || hsize > avail { return .None }
+    h.n_raw = ba_le32(data, p + 4)
+    h.n_literals = (v0 & 0xFFFFF).to_u32()
+    h.n_lit_payload = ((v0 >> 20) & 0xFFFFF).to_u32()
+    h.n_matches = ((v0 >> 40) & 0xFFFFF).to_u32()
+    h.lit_bits = ((v0 >> 60) & 7).to_i64() - 7
+    h.lit_state[0] = (v1 & 0x3FF).to_u16()
+    h.lit_state[1] = ((v1 >> 10) & 0x3FF).to_u16()
+    h.lit_state[2] = ((v1 >> 20) & 0x3FF).to_u16()
+    h.lit_state[3] = ((v1 >> 30) & 0x3FF).to_u16()
+    h.n_lmd_payload = ((v1 >> 40) & 0xFFFFF).to_u32()
+    h.lmd_bits = ((v1 >> 60) & 7).to_i64() - 7
+    h.l_state = ((v2 >> 32) & 0x3FF).to_u16()
+    h.m_state = ((v2 >> 42) & 0x3FF).to_u16()
+    h.d_state = ((v2 >> 52) & 0x3FF).to_u16()
+
+    h.l_freq = ba_u16_zeros(LZFSE_L_SYMBOLS)
+    h.m_freq = ba_u16_zeros(LZFSE_M_SYMBOLS)
+    h.d_freq = ba_u16_zeros(LZFSE_D_SYMBOLS)
+    h.literal_freq = ba_u16_zeros(LZFSE_LITERAL_SYMBOLS)
+    let total = LZFSE_L_SYMBOLS + LZFSE_M_SYMBOLS + LZFSE_D_SYMBOLS + LZFSE_LITERAL_SYMBOLS
+    let accum: u64 = 0
+    let nbits: i64 = 0
+    let pos: u64 = 32
+    let i: u64 = 0
+    while i < total {
+        while pos < hsize && nbits + 8 <= 32 {
+            accum |= data[p + pos].to_u64() << nbits.to_u64()
+            pos += 1
+            nbits += 8
+        }
+        let (val, used) = ba_freq_value((accum & 0xffffffffu64).to_u32())
+        if used > nbits || val < 0 || val > 65535 { return .None }
+        if i < LZFSE_L_SYMBOLS {
+            h.l_freq[i] = val.to_u16()
+        } else if i < LZFSE_L_SYMBOLS + LZFSE_M_SYMBOLS {
+            h.m_freq[i - LZFSE_L_SYMBOLS] = val.to_u16()
+        } else if i < LZFSE_L_SYMBOLS + LZFSE_M_SYMBOLS + LZFSE_D_SYMBOLS {
+            h.d_freq[i - LZFSE_L_SYMBOLS - LZFSE_M_SYMBOLS] = val.to_u16()
+        } else {
+            h.literal_freq[i - LZFSE_L_SYMBOLS - LZFSE_M_SYMBOLS - LZFSE_D_SYMBOLS] = val.to_u16()
+        }
+        accum >>= used.to_u64()
+        nbits -= used
+        i += 1
+    }
+    if nbits >= 8 || pos != hsize { return .None }
+    .Some(hsize)
+}
+
+priv fn ba_parse_v1(data: [u8], p: u64, avail: u64, mut h: FreqHeader) -> Option<u64> {
+    if avail < 770 { return .None }
+    h.n_raw = ba_le32(data, p + 4)
+    let payload = ba_le32(data, p + 8)
+    h.n_literals = ba_le32(data, p + 12)
+    h.n_matches = ba_le32(data, p + 16)
+    h.n_lit_payload = ba_le32(data, p + 20)
+    h.n_lmd_payload = ba_le32(data, p + 24)
+    if payload.to_u64() != h.n_lit_payload.to_u64() + h.n_lmd_payload.to_u64() { return .None }
+    h.lit_bits = ba_le32(data, p + 28).to_i32().to_i64()
+    for i in 0..4 { h.lit_state[i] = ba_le16(data, p + 32 + i * 2) }
+    h.lmd_bits = ba_le32(data, p + 40).to_i32().to_i64()
+    h.l_state = ba_le16(data, p + 44)
+    h.m_state = ba_le16(data, p + 46)
+    h.d_state = ba_le16(data, p + 48)
+    h.l_freq = ba_u16_zeros(LZFSE_L_SYMBOLS)
+    for i in 0..LZFSE_L_SYMBOLS { h.l_freq[i] = ba_le16(data, p + 50 + i * 2) }
+    h.m_freq = ba_u16_zeros(LZFSE_M_SYMBOLS)
+    for i in 0..LZFSE_M_SYMBOLS { h.m_freq[i] = ba_le16(data, p + 90 + i * 2) }
+    h.d_freq = ba_u16_zeros(LZFSE_D_SYMBOLS)
+    for i in 0..LZFSE_D_SYMBOLS { h.d_freq[i] = ba_le16(data, p + 130 + i * 2) }
+    h.literal_freq = ba_u16_zeros(LZFSE_LITERAL_SYMBOLS)
+    for i in 0..LZFSE_LITERAL_SYMBOLS { h.literal_freq[i] = ba_le16(data, p + 258 + i * 2) }
+    .Some(770)
+}
+
+priv fn ba_valid_header(h: FreqHeader) -> bool {
+    if h.n_literals > 40000 || h.n_matches > 10000 { return false }
+    for i in 0..4 { if h.lit_state[i] >= LZFSE_LITERAL_STATES.to_u16() { return false } }
+    if h.l_state >= LZFSE_L_STATES.to_u16() || h.m_state >= LZFSE_M_STATES.to_u16()
+        || h.d_state >= LZFSE_D_STATES.to_u16() {
+        return false
+    }
+    ba_check_freq(h.l_freq, LZFSE_L_SYMBOLS, LZFSE_L_STATES)
+        && ba_check_freq(h.m_freq, LZFSE_M_SYMBOLS, LZFSE_M_STATES)
+        && ba_check_freq(h.d_freq, LZFSE_D_SYMBOLS, LZFSE_D_STATES)
+        && ba_check_freq(h.literal_freq, LZFSE_LITERAL_SYMBOLS, LZFSE_LITERAL_STATES)
+}
+
+priv fn ba_decode_compressed(
+    data: [u8], block_start: u64, block_end: u64, payload_offset: u64, h: FreqHeader,
+    mut out: Vec<u8>, limit: u64,
+) -> bool {
+    if !ba_valid_header(h) { return false }
+    if block_end < block_start { return false }
+    let span = block_end - block_start
+    let total_payload = h.n_lit_payload.to_u64() + h.n_lmd_payload.to_u64()
+    if payload_offset > span || total_payload > span - payload_offset { return false }
+    let lit_start = block_start + payload_offset
+    let lit_end = lit_start + h.n_lit_payload.to_u64()
+    let lmd_start = lit_end
+    let payload_end = lmd_start + h.n_lmd_payload.to_u64()
+
+    let lit_table: Vec<DecEntry> = Vec.with_capacity(LZFSE_LITERAL_STATES)
+    for _ in 0..LZFSE_LITERAL_STATES { lit_table.push(DecEntry {}) }
+    let l_table: Vec<ValEntry> = Vec.with_capacity(LZFSE_L_STATES)
+    for _ in 0..LZFSE_L_STATES { l_table.push(ValEntry {}) }
+    let m_table: Vec<ValEntry> = Vec.with_capacity(LZFSE_M_STATES)
+    for _ in 0..LZFSE_M_STATES { m_table.push(ValEntry {}) }
+    let d_table: Vec<ValEntry> = Vec.with_capacity(LZFSE_D_STATES)
+    for _ in 0..LZFSE_D_STATES { d_table.push(ValEntry {}) }
+    if !ba_init_decoder(LZFSE_LITERAL_STATES, LZFSE_LITERAL_SYMBOLS, h.literal_freq, mut lit_table) {
+        return false
+    }
+    if !ba_init_value_decoder(LZFSE_L_STATES, LZFSE_L_SYMBOLS, h.l_freq, LZFSE_L_EXTRA, LZFSE_L_BASE,
+                              mut l_table) {
+        return false
+    }
+    if !ba_init_value_decoder(LZFSE_M_STATES, LZFSE_M_SYMBOLS, h.m_freq, LZFSE_M_EXTRA, LZFSE_M_BASE,
+                              mut m_table) {
+        return false
+    }
+    if !ba_init_value_decoder(LZFSE_D_STATES, LZFSE_D_SYMBOLS, h.d_freq, LZFSE_D_EXTRA, LZFSE_D_BASE,
+                              mut d_table) {
+        return false
+    }
+
+    if h.n_literals % 4 != 0 { return false }
+    let n_lit = h.n_literals.to_u64()
+    let literals: Vec<u8> = Vec.with_capacity(n_lit)
+    for _ in 0..n_lit { literals.push(0u8) }
+    let lin = InStream {}
+    let lbuf: u64 = lit_end
+    // The reference reader's literal stream bounds are the start of the LZFSE stream.
+    if !ba_in_init(data, mut lin, h.lit_bits, mut lbuf, block_start, payload_end) { return false }
+    let s0: u16 = h.lit_state[0]
+    let s1: u16 = h.lit_state[1]
+    let s2: u16 = h.lit_state[2]
+    let s3: u16 = h.lit_state[3]
+    let i: u64 = 0
+    while i < n_lit {
+        if !ba_in_flush(data, mut lin, mut lbuf, block_start, payload_end) { return false }
+        literals[i] = ba_fse_decode(mut s0, lit_table, mut lin)
+        literals[i + 1] = ba_fse_decode(mut s1, lit_table, mut lin)
+        literals[i + 2] = ba_fse_decode(mut s2, lit_table, mut lin)
+        literals[i + 3] = ba_fse_decode(mut s3, lit_table, mut lin)
+        if !lin.ok { return false }
+        i += 4
+    }
+
+    let lmd = InStream {}
+    let lmd_buf: u64 = lmd_start + h.n_lmd_payload.to_u64()
+    if !ba_in_init(data, mut lmd, h.lmd_bits, mut lmd_buf, lmd_start, payload_end) { return false }
+    let l_state: u16 = h.l_state
+    let m_state: u16 = h.m_state
+    let d_state: u16 = h.d_state
+    let dist: i64 = -1
+    let lit_pos: u64 = 0
+    let sym: u64 = 0
+    while sym < h.n_matches.to_u64() {
+        if !ba_in_flush(data, mut lmd, mut lmd_buf, lmd_start, payload_end) { return false }
+        let l_len = ba_value_decode(mut l_state, l_table, mut lmd)
+        let m_len = ba_value_decode(mut m_state, m_table, mut lmd)
+        let new_d = ba_value_decode(mut d_state, d_table, mut lmd)
+        if !lmd.ok { return false }
+        if new_d != 0 { dist = new_d.to_i64() }
+        if l_len < 0 || m_len < 0 { return false }
+        let l_u = l_len.to_u64()
+        let m_u = m_len.to_u64()
+        if lit_pos > n_lit || l_u > n_lit - lit_pos { return false }
+        if out.len() > limit || l_u > limit - out.len() { return false }
+        let after_lit = out.len() + l_u
+        if m_u > limit - after_lit { return false }
+        out.push_bytes(literals[lit_pos..lit_pos + l_u])
+        lit_pos += l_u
+        if dist <= 0 { return false }
+        let d_u = dist.to_u64()
+        if d_u > out.len() { return false }
+        let k: u64 = 0
+        while k < m_u {
+            let byte = out[out.len() - d_u]
+            out.push(byte)
+            k += 1
+        }
+        sym += 1
+    }
+    if !lmd.ok { return false }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum LzvnOp {
+    SmlD, MedD, LrgD, PreD, SmlM, LrgM, SmlL, LrgL, Nop, Eos, Undef
+}
+
+priv fn ba_lzvn_op(opc: u8) -> LzvnOp {
+    if opc >= 0xA0 && opc <= 0xBF { return .MedD }
+    if opc == 0xF0 { return .LrgM }
+    if opc >= 0xF1 { return .SmlM }
+    if opc == 0xE0 { return .LrgL }
+    if opc >= 0xE1 && opc <= 0xEF { return .SmlL }
+    if (opc >= 0x70 && opc <= 0x7F) || (opc >= 0xD0 && opc <= 0xDF) { return .Undef }
+    let low = opc & 7
+    if low <= 5 { return .SmlD }
+    if low == 7 { return .LrgD }
+    if opc == 0x06 { return .Eos }
+    if opc == 0x0E || opc == 0x16 { return .Nop }
+    if opc >= 0x40 { return .PreD }
+    .Undef
+}
+
+priv fn ba_lzvn_need_out(n: u64, n_raw: u64, produced: u64, start_size: u64, limit: u64) -> bool {
+    if produced > n_raw || start_size > limit { return false }
+    if n > n_raw - produced || produced > limit - start_size { return false }
+    n <= limit - start_size - produced
+}
+
+priv fn ba_lzvn_block(
+    src: [u8], src_len: u64, n_raw: u64, mut out: Vec<u8>, limit: u64,
+) -> bool {
+    if src_len > src.len() { return false }
+    let start_size = out.len()
+    let sp: u64 = 0
+    let produced: u64 = 0
+    let dist: u64 = 0
+    let eos = false
+    while !eos {
+        if sp >= src_len { return false }
+        let opc = src[sp]
+        let op = ba_lzvn_op(opc)
+        if op == .Undef { return false }
+        if op == .Nop {
+            if src_len - sp <= 1 { return false }
+            sp += 1
+            continue
+        }
+        if op == .Eos {
+            if src_len - sp < 8 { return false }
+            sp += 8
+            eos = true
+            continue
+        }
+        let opc_len: u64 = 0
+        let l_len: u64 = 0
+        let m_len: u64 = 0
+        let has_literal = false
+        let has_match = false
+        let o = opc.to_u64()
+        match op {
+            .SmlD => {
+                opc_len = 2
+                l_len = (o >> 6) & 3
+                m_len = ((o >> 3) & 7) + 3
+                if src_len - sp <= opc_len + l_len { return false }
+                dist = ((o & 7) << 8) | src[sp + 1].to_u64()
+                has_literal = true
+                has_match = true
+            }
+            .MedD => {
+                opc_len = 3
+                l_len = (o >> 3) & 3
+                if src_len - sp <= opc_len + l_len { return false }
+                let o23 = src[sp + 1].to_u64() | (src[sp + 2].to_u64() << 8)
+                m_len = (((o & 7) << 2) | (o23 & 3)) + 3
+                dist = (o23 >> 2) & 0x3FFF
+                has_literal = true
+                has_match = true
+            }
+            .LrgD => {
+                opc_len = 3
+                l_len = (o >> 6) & 3
+                m_len = ((o >> 3) & 7) + 3
+                if src_len - sp <= opc_len + l_len { return false }
+                dist = src[sp + 1].to_u64() | (src[sp + 2].to_u64() << 8)
+                has_literal = true
+                has_match = true
+            }
+            .PreD => {
+                opc_len = 1
+                l_len = (o >> 6) & 3
+                m_len = ((o >> 3) & 7) + 3
+                if src_len - sp <= opc_len + l_len { return false }
+                has_literal = true
+                has_match = true
+            }
+            .SmlM => {
+                opc_len = 1
+                if src_len - sp <= opc_len { return false }
+                m_len = o & 0xF
+                has_match = true
+            }
+            .LrgM => {
+                opc_len = 2
+                if src_len - sp <= opc_len { return false }
+                m_len = src[sp + 1].to_u64() + 16
+                has_match = true
+            }
+            .SmlL => {
+                opc_len = 1
+                l_len = o & 0xF
+                if src_len - sp <= opc_len + l_len { return false }
+                has_literal = true
+            }
+            .LrgL => {
+                opc_len = 2
+                if src_len - sp <= opc_len { return false }
+                l_len = src[sp + 1].to_u64() + 16
+                if src_len - sp <= opc_len + l_len { return false }
+                has_literal = true
+            }
+            _ => return false
+        }
+        if has_literal {
+            if !ba_lzvn_need_out(l_len, n_raw, produced, start_size, limit) { return false }
+            if src_len - sp < opc_len + l_len { return false }
+            out.push_bytes(src[sp + opc_len..sp + opc_len + l_len])
+            produced += l_len
+        }
+        sp += opc_len + (if has_literal { l_len } else { 0 })
+        if has_match {
+            if dist == 0 || dist > out.len() { return false }
+            let i: u64 = 0
+            while i < m_len {
+                if !ba_lzvn_need_out(1, n_raw, produced, start_size, limit) { return false }
+                let byte = out[out.len() - dist]
+                out.push(byte)
+                produced += 1
+                i += 1
+            }
+        }
+    }
+    produced == n_raw && sp == src_len
+}
+
+// Decodes one complete LZFSE stream (the payload of a pbze chunk).
+priv fn ba_decompress(data: [u8], mut out: Vec<u8>, expected: u64) -> bool {
+    let size = data.len()
+    let pos: u64 = 0
+    out.clear()
+    while pos < size {
+        if size - pos < 4 { return false }
+        let magic = ba_le32(data, pos)
+        if magic == LZFSE_END_OF_STREAM {
+            pos += 4
+            return expected == 0 || out.len() == expected
+        }
+        if magic == LZFSE_UNCOMPRESSED {
+            if size - pos < 8 { return false }
+            let nraw = ba_le32(data, pos + 4).to_u64()
+            pos += 8
+            if nraw > size - pos { return false }
+            if expected != 0 && (out.len() > expected || nraw > expected - out.len()) { return false }
+            out.push_bytes(data[pos..pos + nraw])
+            pos += nraw
+            continue
+        }
+        if magic == LZFSE_LZVN {
+            if size - pos < 12 { return false }
+            let nraw = ba_le32(data, pos + 4).to_u64()
+            let payload = ba_le32(data, pos + 8).to_u64()
+            pos += 12
+            if payload > size - pos { return false }
+            if expected != 0 && (out.len() > expected || nraw > expected - out.len()) { return false }
+            let limit = if expected != 0 { expected } else { std.u64.MAX }
+            if !ba_lzvn_block(data[pos..pos + payload], payload, nraw, mut out, limit) { return false }
+            pos += payload
+            continue
+        }
+        if magic == LZFSE_V1 || magic == LZFSE_V2 {
+            let h = FreqHeader {}
+            let avail = size - pos
+            let hsize: u64 = if magic == LZFSE_V2 {
+                match ba_parse_v2(data, pos, avail, mut h) {
+                    .Some(v) => v
+                    .None => return false
+                }
+            } else {
+                match ba_parse_v1(data, pos, avail, mut h) {
+                    .Some(v) => v
+                    .None => return false
+                }
+            }
+            let total_payload = h.n_lit_payload.to_u64() + h.n_lmd_payload.to_u64()
+            if hsize > avail || total_payload > avail - hsize { return false }
+            if expected != 0 && (out.len() > expected || h.n_raw.to_u64() > expected - out.len()) {
+                return false
+            }
+            let before = out.len()
+            let limit = if expected != 0 { expected } else { std.u64.MAX }
+            if !ba_decode_compressed(data, pos, size, hsize, h, mut out, limit) { return false }
+            if out.len() - before != h.n_raw.to_u64() { return false }
+            pos += hsize + total_payload
+            continue
+        }
+        return false
+    }
+    false // a complete LZFSE stream ends with bvx$
+}
+
+// ---- Apple Archive (AA01/YAA1) encoder and decoder ----
+
+priv fn ba_encode_header(kind: u8, path: str, file_len: Option<u64>, mtime: i64) -> Option<Vec<u8>> {
+    let h: Vec<u8> = []
+    h.push_bytes(b"AA01")
+    h.push_u16_le(0) // header size patched below
+    h.push_bytes(b"TYP")
+    h.push_byte('1')
+    h.push_byte(kind)
+    h.push_bytes(b"PAT")
+    h.push_byte('P')
+    let path_bytes: Vec<u8> = std.bytes.of_str(path)
+    if path_bytes.len() > 0xFFFF { return .None }
+    h.push_u16_le(path_bytes.len().to_u16())
+    h.push_bytes(path_bytes)
+    if file_len is .Some(n) {
+        h.push_bytes(b"DAT")
+        if n <= 0xFFFF {
+            h.push_byte('A')
+            h.push_u16_le(n.to_u16())
+        } else if n <= 0xFFFFFFFF {
+            h.push_byte('B')
+            h.push_u32_le(n.to_u32())
+        } else {
+            h.push_byte('C')
+            h.push_u64_le(n)
+        }
+    }
+    h.push_bytes(b"MOD")
+    h.push_byte('2')
+    let mode: u16 = if kind == 'D' { 493 } else { 420 } // 0755 / 0644
+    h.push_u16_le(mode)
+    h.push_bytes(b"MTM")
+    h.push_byte('T')
+    let mt: u64 = if mtime >= 0 { mtime.to_u64() } else { 0 }
+    h.push_u64_le(mt)
+    h.push_u32_le(0)
+    if h.len() > 0xFFFF { return .None }
+    h.put_u16_le(4, h.len().to_u16())
+    .Some(h)
+}
+
+priv fn ba_encode_archive(files: [BundleFile]) -> Option<Vec<u8>> {
+    let ordered: Vec<(str, u64)> = []
+    for i in 0..files.len() { ordered.push((files[i].path.clone(), i)) }
+    ordered.sort_by { a, b => std.text.cmp(a.0, b.0) }
+
+    let dirs: Vec<str> = [""]
+    for entry in ordered {
+        let path = entry.0.clone()
+        let i = path.len()
+        while i > 0 {
+            i -= 1
+            if path.byte(i) == '/' {
+                let prefix = path[0..i].clone()
+                if !dirs.contains(prefix.clone()) { dirs.push(prefix) }
+            }
+        }
+    }
+    dirs.sort_by { a, b => std.text.cmp(a, b) }
+    for d in dirs {
+        if !ba_safe_dir_path(d) { return .None }
+    }
+    for i in 0..files.len() {
+        if !is_safe_path(files[i].path) { return .None }
+    }
+
+    let out: Vec<u8> = []
+    let root = ba_encode_header('D', "", .None, 0) ?? return .None
+    out.push_bytes(root)
+    for d in dirs {
+        if d.is_empty() { continue }
+        let header = ba_encode_header('D', d, .None, 0) ?? return .None
+        out.push_bytes(header)
+    }
+    for entry in ordered {
+        let idx = entry.1
+        let header = ba_encode_header('F', files[idx].path, .Some(files[idx].data.len()),
+                                      files[idx].mtime) ?? return .None
+        out.push_bytes(header)
+        out.push_bytes(files[idx].data)
+    }
+    .Some(out)
+}
+
+priv const PBZE_CHUNK: u64 = 1 << 20
+
+// Wrap a plain archive in the pbze (LZFSE) container. Stored chunks have deflated == inflated, which
+// Apple's decompressor accepts, so writing needs no compressor.
+pub fn pack(files: [BundleFile]) -> Option<Vec<u8>> {
+    let plain = ba_encode_archive(files)?
+    let out: Vec<u8> = []
+    out.push_bytes(b"pbze")
+    ba_push_be64(mut out, PBZE_CHUNK)
+    let at: u64 = 0
+    while at < plain.len() {
+        let n = std.num.min(PBZE_CHUNK, plain.len() - at)
+        ba_push_be64(mut out, n)
+        ba_push_be64(mut out, n)
+        out.push_bytes(plain[at..at + n])
+        at += n
+    }
+    .Some(out)
+}
+
+priv fn ba_take_uint(data: [u8], mut p: u64, hend: u64, bytes: u64) -> Option<u64> {
+    if p > hend || bytes > hend - p { return .None }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < bytes {
+        v |= data[p + i].to_u64() << (i * 8)
+        i += 1
+    }
+    p += bytes
+    .Some(v)
+}
+
+priv fn ba_store_file(mut files: Vec<BundleFile>, path: str, move data: Vec<u8>, mtime: i64) {
+    let found: Option<u64> = .None
+    for i in 0..files.len() {
+        if files[i].path == path {
+            found = .Some(i)
+            break
+        }
+    }
+    if found is .Some(i) {
+        files[i].data = move data
+        files[i].mtime = mtime
+    } else {
+        files.push(BundleFile { path: path.clone(), data: move data, mtime })
+    }
+}
+
+priv fn ba_decode(data: [u8], mut files: Vec<BundleFile>, mut error: str) -> ArchiveResult {
+    let pos: u64 = 0
+    let size = data.len()
+    while pos < size {
+        if size - pos < 6 {
+            error = "truncated archive header"
+            return .Damaged
+        }
+        let is_aa = data[pos] == 'A' && data[pos + 1] == 'A' && data[pos + 2] == '0' && data[pos + 3] == '1'
+        let is_yaa = data[pos] == 'Y' && data[pos + 1] == 'A' && data[pos + 2] == 'A' && data[pos + 3] == '1'
+        if !is_aa && !is_yaa {
+            error = "not an Apple Archive"
+            return .NotArchive
+        }
+        let hsize = data[pos + 4].to_u64() | (data[pos + 5].to_u64() << 8)
+        if hsize < 6 || hsize > size - pos {
+            error = "bad archive header size"
+            return .Damaged
+        }
+        let hend = pos + hsize
+        let p: u64 = pos + 6
+        let typ: u8 = 0
+        let has_typ = false
+        let mtime: i64 = 0
+        let path: str = ""
+        let blobs: Vec<(str, u64)> = []
+        while p < hend {
+            if hend - p < 4 {
+                error = "truncated archive field"
+                return .Damaged
+            }
+            let key = std.text.from_utf8_lossy(data[p..p + 3])
+            let subtype = data[p + 3]
+            p += 4
+            match subtype {
+                '*' => {}
+                '1' => {
+                    let .Some(u) = ba_take_uint(data, mut p, hend, 1) else {
+                        error = "truncated field"
+                        return .Damaged
+                    }
+                    if key == "TYP" {
+                        typ = u.to_u8()
+                        has_typ = true
+                    }
+                }
+                '2' => {
+                    if ba_take_uint(data, mut p, hend, 2) is .None {
+                        error = "truncated field"
+                        return .Damaged
+                    }
+                }
+                '4' => {
+                    if ba_take_uint(data, mut p, hend, 4) is .None {
+                        error = "truncated field"
+                        return .Damaged
+                    }
+                }
+                '8' => {
+                    if ba_take_uint(data, mut p, hend, 8) is .None {
+                        error = "truncated field"
+                        return .Damaged
+                    }
+                }
+                'A' => {
+                    let .Some(u) = ba_take_uint(data, mut p, hend, 2) else {
+                        error = "truncated field"
+                        return .Damaged
+                    }
+                    blobs.push((key.clone(), u))
+                }
+                'B' => {
+                    let .Some(u) = ba_take_uint(data, mut p, hend, 4) else {
+                        error = "truncated field"
+                        return .Damaged
+                    }
+                    blobs.push((key.clone(), u))
+                }
+                'C' => {
+                    let .Some(u) = ba_take_uint(data, mut p, hend, 8) else {
+                        error = "truncated field"
+                        return .Damaged
+                    }
+                    blobs.push((key.clone(), u))
+                }
+                'F' => {
+                    if hend - p < 4 {
+                        error = "truncated field"
+                        return .Damaged
+                    }
+                    p += 4
+                }
+                'G' => {
+                    if hend - p < 20 {
+                        error = "truncated field"
+                        return .Damaged
+                    }
+                    p += 20
+                }
+                'H' => {
+                    if hend - p < 32 {
+                        error = "truncated field"
+                        return .Damaged
+                    }
+                    p += 32
+                }
+                'I' => {
+                    if hend - p < 48 {
+                        error = "truncated field"
+                        return .Damaged
+                    }
+                    p += 48
+                }
+                'J' => {
+                    if hend - p < 64 {
+                        error = "truncated field"
+                        return .Damaged
+                    }
+                    p += 64
+                }
+                'S' => {
+                    if hend - p < 8 {
+                        error = "truncated field"
+                        return .Damaged
+                    }
+                    if key == "MTM" { mtime = ba_le64(data, p).to_i64() }
+                    p += 8
+                }
+                'T' => {
+                    if hend - p < 12 {
+                        error = "truncated field"
+                        return .Damaged
+                    }
+                    if key == "MTM" { mtime = ba_le64(data, p).to_i64() }
+                    p += 12
+                }
+                'P' => {
+                    if hend - p < 2 {
+                        error = "truncated field"
+                        return .Damaged
+                    }
+                    let n = ba_le16(data, p).to_u64()
+                    p += 2
+                    if n > hend - p {
+                        error = "truncated field"
+                        return .Damaged
+                    }
+                    if key == "PAT" { path = std.text.from_utf8_lossy(data[p..p + n]) }
+                    p += n
+                }
+                _ => {
+                    error = "unknown archive field type"
+                    return .Damaged
+                }
+            }
+        }
+        p = hend
+        let total_blob: u64 = 0
+        for b in blobs {
+            if total_blob > size - p || b.1 > size - p - total_blob {
+                error = "truncated archive data"
+                return .Damaged
+            }
+            total_blob += b.1
+        }
+        let dat: Vec<u8> = []
+        let off: u64 = 0
+        for b in blobs {
+            if b.0 == "DAT" {
+                let start = p + off
+                let d: Vec<u8> = Vec.with_capacity(b.1)
+                d.push_bytes(data[start..start + b.1])
+                dat = move d
+            }
+            off += b.1
+        }
+        p += total_blob
+        pos = p
+        if !has_typ { continue }
+        if !ba_safe_dir_path(path) { continue } // hostile paths are skipped, as upstream's filter does
+        if typ == 'L' {
+            error = "backup contains a symbolic link"
+            return .Symlink
+        }
+        if typ == 'F' && !path.is_empty() {
+            ba_store_file(mut files, path, move dat, mtime)
+        }
+    }
+    files.sort_by { a, b => std.text.cmp(a.path, b.path) }
+    .Ok
+}
+
+pub fn decode_archive(data: [u8]) -> ArchiveReport {
+    let files: Vec<BundleFile> = []
+    let error = ""
+    let result = ba_decode(data, mut files, mut error)
+    ArchiveReport { result, files, error }
+}
+
+pub fn unpack_report(bytes: [u8]) -> ArchiveReport {
+    let size = bytes.len()
+    if size < 12 || bytes[0] != 'p' || bytes[1] != 'b' || bytes[2] != 'z' || bytes[3] != 'e' {
+        return ArchiveReport {
+            result: .NotArchive
+            files: []
+            error: "This file isn't a NanoCast backup, or it's damaged."
+        }
+    }
+    let plain: Vec<u8> = []
+    let pos: u64 = 12
+    while pos < size {
+        if size - pos < 16 {
+            return ArchiveReport { result: .Damaged, files: [], error: "This backup is truncated." }
+        }
+        let inflated = ba_read_be64(bytes, pos)
+        let deflated = ba_read_be64(bytes, pos + 8)
+        pos += 16
+        if deflated > size - pos || inflated > (256u64 << 20) {
+            return ArchiveReport { result: .Damaged, files: [], error: "This backup is damaged." }
+        }
+        if deflated == inflated {
+            plain.push_bytes(bytes[pos..pos + deflated])
+        } else {
+            let chunk: Vec<u8> = []
+            if !ba_decompress(bytes[pos..pos + deflated], mut chunk, inflated) || chunk.len() != inflated {
+                return ArchiveReport {
+                    result: .Damaged
+                    files: []
+                    error: "This backup uses a corrupt LZFSE stream."
+                }
+            }
+            plain.push_bytes(chunk)
+        }
+        pos += deflated
+    }
+    let files: Vec<BundleFile> = []
+    let error = ""
+    let result = ba_decode(plain, mut files, mut error)
+    if result != .Ok {
+        let msg = if error.is_empty() { "This file isn't a NanoCast backup, or it's damaged." } else { error }
+        return ArchiveReport { result, files, error: msg }
+    }
+    ArchiveReport { result, files, error }
+}
+
+pub fn unpack(bytes: [u8]) -> Option<Vec<BundleFile>> {
+    let report = unpack_report(bytes)
+    if report.result != .Ok { return .None }
+    .Some(report.files)
+}

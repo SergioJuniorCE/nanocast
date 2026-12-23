@@ -1,0 +1,450 @@
+// Sync through a shared folder: the launcher's timers, folder watcher, worker pass, folder picker,
+// manual sync and the sync commands. Port of the sync parts of applySettings, syncLocalTick,
+// setSyncFolder, startSyncPass, syncNow, WM_SYNC_DONE, WM_SYNC_WAKE and the sync timers in main.cpp.
+namespace nanocast.windows
+
+pub const SYNC_TIMER: u64 = 9
+pub const SYNC_WATCH_TIMER: u64 = 10
+pub const SYNC_PUSH_TIMER: u64 = 11
+/// Posted by the folder watcher: wParam 0 for a sync-folder change, 1 for a local-file change.
+pub const WM_SYNC_WAKE: u32 = 0x8012
+const SYNC_FOLDER_DEBOUNCE_MS: u32 = 1500
+const SYNC_WATCH_RETRY_MS: u32 = 2000
+const SYNC_PUSH_RETRY_MS: u32 = 5000
+const INFINITE: u32 = 0xFFFF_FFFF
+const FILE_NOTIFY_CHANGE_FILE_NAME: u32 = 0x0001
+const FILE_NOTIFY_CHANGE_DIR_NAME: u32 = 0x0002
+const FILE_NOTIFY_CHANGE_LAST_WRITE: u32 = 0x0010
+const FILE_NOTIFY_CHANGE_SIZE: u32 = 0x0008
+const FILE_NOTIFY_CHANGE_CREATION: u32 = 0x0040
+/// How long quitting waits for a pass that is writing the user's files.
+const SYNC_EXIT_WAIT_MS: u32 = 3000
+const SYNC_EXIT_STEP_MS: u32 = 20
+
+pub struct SyncRuntime {
+    pub on: bool = false
+    pub folder: str = ""
+    pub identity: nanocast.sync.Identity = nanocast.sync.Identity {}
+    pub state: nanocast.sync.State = nanocast.sync.State {}
+    pub debounce: nanocast.sync.Debouncer = nanocast.sync.Debouncer {}
+    pub local: nanocast.sync.LocalState = nanocast.sync.LocalState {}
+    pub local_primed: bool = false
+    pub busy: bool = false
+    pub watch_folder: str = ""
+    pub watcher: FolderWatcher = FolderWatcher {}
+}
+
+/// One sync pass, run on a worker thread.
+pub struct SyncJob {
+    pub folder: str = ""
+    pub data_dir: str = ""
+    pub identity: nanocast.sync.Identity = nanocast.sync.Identity {}
+    pub state: nanocast.sync.State = nanocast.sync.State {}
+    pub push: bool = false
+    pub manual: bool = false
+}
+
+pub struct SyncDone {
+    pub state: nanocast.sync.State = nanocast.sync.State {}
+    pub pull: nanocast.sync.PullResult = nanocast.sync.PullResult {}
+    pub push: nanocast.sync.PushResult = nanocast.sync.PushResult {}
+    pub push_requested: bool = false
+    pub manual: bool = false
+}
+
+pub fn run_sync_pass(move job: SyncJob) -> SyncDone needs { WorkerApp } {
+    let done = SyncDone { push_requested: job.push, manual: job.manual }
+    let time = now()
+    let state = job.state
+    done.pull = nanocast.sync.pull(job.data_dir, job.folder, time, current_stamp(), job.identity, mut state)
+    if job.push {
+        done.push = nanocast.sync.push(job.data_dir, job.folder, APP_VERSION, time, job.identity, mut state)
+        if !done.push.ok {
+            state.last_error = done.push.error.clone()
+            let _ = nanocast.sync.save_state(job.data_dir, state)
+        }
+    }
+    done.state = state
+    done
+}
+
+@derive(Copy)
+priv struct WatchSpec {
+    stop: u64 = 0
+    sync: u64 = 0
+    local: u64 = 0
+    notify: u64 = 0
+    message: u32 = 0
+}
+
+@derive(Copy)
+pub struct FolderWatcher {
+    pub stop_event: u64 = 0
+    pub sync: u64 = 0
+    pub local: u64 = 0
+    pub thread: u64 = 0
+    pub spec: u64 = 0
+}
+
+/// One lightweight wait thread for the sync folder and the local data folder; posts `message`
+/// to `notify` with wParam 0 for a sync-folder change and 1 for a local-file change.
+@c_fn("nanocast_sync_watch_proc")
+pub fn sync_watch_proc(param: u64) -> u32 needs { Win } {
+    let spec = std.hot.box_take<WatchSpec>(param)
+    let stop_event = spec.stop
+    let sync_handle = spec.sync
+    let local_handle = spec.local
+    let notify = spec.notify
+    let message = spec.message
+    std.hot.box_put<WatchSpec>(param, spec)
+    let handles: [u64; 3] = [0; 3]
+    let sources: [i32; 3] = [0; 3]
+    loop {
+        let n: u32 = 1
+        handles[0] = stop_event
+        sources[0] = -1
+        if sync_handle != 0 && sync_handle != INVALID_HANDLE {
+            handles[n.to_u64()] = sync_handle
+            sources[n.to_u64()] = 0
+            n += 1
+        }
+        if local_handle != 0 && local_handle != INVALID_HANDLE {
+            handles[n.to_u64()] = local_handle
+            sources[n.to_u64()] = 1
+            n += 1
+        }
+        let r = Win.wait_for_multiple_objects(n, handles, 0, INFINITE)
+        if r == 0 || r >= n { break }
+        let source = sources[r.to_u64()]
+        if source == 0 {
+            if sync_handle == 0 || Win.find_next_change(sync_handle) == 0 { break }
+        } else if source == 1 {
+            if local_handle == 0 || Win.find_next_change(local_handle) == 0 { break }
+        }
+        if Win.post(notify, message, source.to_u64(), 0) == 0 { break }
+    }
+    0
+}
+
+pub fn FolderWatcher.stop(mut watcher: FolderWatcher) needs { Win } {
+    if watcher.stop_event != 0 { let _ = Win.set_event(watcher.stop_event) }
+    if watcher.thread != 0 {
+        let _ = Win.wait_for_single(watcher.thread, INFINITE)
+        let _ = Win.close_handle(watcher.thread)
+    }
+    if watcher.sync != 0 && watcher.sync != INVALID_HANDLE { let _ = Win.find_close_change(watcher.sync) }
+    if watcher.local != 0 && watcher.local != INVALID_HANDLE { let _ = Win.find_close_change(watcher.local) }
+    if watcher.stop_event != 0 { let _ = Win.close_handle(watcher.stop_event) }
+    if watcher.spec != 0 { std.hot.box_drop<WatchSpec>(watcher.spec) }
+    watcher.stop_event = 0
+    watcher.sync = 0
+    watcher.local = 0
+    watcher.thread = 0
+    watcher.spec = 0
+}
+
+pub fn FolderWatcher.start(mut watcher: FolderWatcher, sync_dir: str, local_dir: str, notify: u64, message: u32)
+    -> bool needs { Win } {
+    watcher.stop()
+    if notify == 0 { return false }
+    let stop_event = Win.create_event(0, 1, 0, .None)
+    if stop_event == 0 { return false }
+    let flags = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE
+        | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_CREATION
+    let sync_handle = if !sync_dir.is_empty() { Win.find_first_change(wide(sync_dir), 0, flags) } else { INVALID_HANDLE }
+    let local_handle = if !local_dir.is_empty() { Win.find_first_change(wide(local_dir), 1, flags) } else { INVALID_HANDLE }
+    if sync_handle == INVALID_HANDLE && local_handle == INVALID_HANDLE {
+        let _ = Win.close_handle(stop_event)
+        return false
+    }
+    watcher.stop_event = stop_event
+    watcher.sync = if sync_handle == INVALID_HANDLE { 0 } else { sync_handle }
+    watcher.local = if local_handle == INVALID_HANDLE { 0 } else { local_handle }
+    let spec = WatchSpec {
+        stop: stop_event
+        sync: watcher.sync
+        local: watcher.local
+        notify: notify
+        message: message
+    }
+    let box_handle = std.hot.box_new_shared<WatchSpec>(spec)
+    watcher.spec = box_handle
+    let thread_id: u32 = 0
+    let thread = Win.create_thread(0, 0, Win.sync_watch_proc(), box_handle, 0, mut thread_id)
+    if thread == 0 {
+        watcher.stop()
+        return false
+    }
+    watcher.thread = thread
+    true
+}
+
+/// Asks for the synced folder, starting in OneDrive's. Mirrors settingsui::chooseFolder.
+pub fn choose_folder(owner: u64) -> Option<str> needs { Win, Com, std.sys.Env } {
+    let dialog = FileDialog.open(.Open) ?? {
+        show_error("NanoCast", "Couldn't open the folder dialog.")
+        return .None
+    }
+    if dialog.options() is .Some(options) { dialog.set_options(options | FOLDER_OPTIONS) }
+    dialog.set_title("Choose a synced folder (OneDrive or Dropbox)")
+    if std.sys.Env.var_non_empty("OneDrive") is .Some(folder) { dialog.set_default_folder(folder) }
+    let chosen = if dialog.show(owner) { dialog.result() } else { .None }
+    dialog.close()
+    chosen
+}
+
+priv fn Launcher.start_sync_pass(mut launcher: Launcher, push: bool, manual: bool) needs { App } {
+    if !launcher.sync.on || launcher.sync.folder.is_empty() || launcher.palette.window == 0 { return }
+    if launcher.sync.busy { return }
+    launcher.sync.busy = true
+    let job = SyncJob {
+        folder: launcher.sync.folder.clone()
+        data_dir: launcher.paths.folder.clone()
+        identity: launcher.sync.identity.clone()
+        state: launcher.sync.state.clone()
+        push: push
+        manual: manual
+    }
+    launcher.jobs.push(Job.SyncPass(job))
+}
+
+/// The syncLocalTick branch: scans the data folder, starts the debounce and arms the push timer.
+pub fn Launcher.sync_local_tick(mut launcher: Launcher) needs { App } {
+    if !launcher.sync.on || launcher.sync.folder.is_empty() { return }
+    let fresh = nanocast.sync.scan_local(launcher.paths.folder)
+    let changed = false
+    if !launcher.sync.local_primed {
+        launcher.sync.local = fresh
+        launcher.sync.local_primed = true
+        launcher.sync.debounce.note(now())
+        changed = true
+    } else if !fresh.same(launcher.sync.local) {
+        launcher.sync.local = fresh
+        launcher.sync.debounce.note(now())
+        changed = true
+    }
+    if changed && launcher.palette.window != 0 {
+        let _ = Win.set_timer(launcher.palette.window, SYNC_PUSH_TIMER,
+            (nanocast.sync.DEBOUNCE_SECONDS * 1000.0).to_u32(), 0)
+    }
+}
+
+/// The syncPushDue branch: true once local edits have settled, clearing the debounce and timer.
+pub fn Launcher.sync_push_due(mut launcher: Launcher) -> bool needs { App } {
+    if !launcher.sync.debounce.pending { return false }
+    if !launcher.sync.debounce.due(now()) { return false }
+    launcher.sync.debounce.clear()
+    if launcher.palette.window != 0 { let _ = Win.kill_timer(launcher.palette.window, SYNC_PUSH_TIMER) }
+    true
+}
+
+pub fn Launcher.sync_timer(mut launcher: Launcher, id: u64) -> bool needs { App } {
+    let window = launcher.palette.window
+    if id == SYNC_WATCH_TIMER {
+        let _ = Win.kill_timer(window, SYNC_WATCH_TIMER)
+        if !launcher.sync.on || launcher.sync.folder.is_empty() { return true }
+        if launcher.sync.busy {
+            let _ = Win.set_timer(window, SYNC_WATCH_TIMER, SYNC_WATCH_RETRY_MS, 0)
+            return true
+        }
+        launcher.sync_local_tick()
+        let push = launcher.sync_push_due()
+        launcher.start_sync_pass(push, false)
+        return true
+    }
+    if id == SYNC_PUSH_TIMER {
+        let _ = Win.kill_timer(window, SYNC_PUSH_TIMER)
+        if !launcher.sync.on || launcher.sync.folder.is_empty() { return true }
+        if launcher.sync.busy {
+            if launcher.sync.debounce.pending {
+                let _ = Win.set_timer(window, SYNC_PUSH_TIMER, SYNC_PUSH_RETRY_MS, 0)
+            }
+            return true
+        }
+        launcher.sync_local_tick()
+        if launcher.sync_push_due() { launcher.start_sync_pass(true, false) }
+        return true
+    }
+    if id == SYNC_TIMER {
+        if !launcher.sync.on || launcher.sync.folder.is_empty() { return true }
+        if launcher.sync.busy { return true }
+        launcher.sync_local_tick()
+        let push = launcher.sync_push_due()
+        launcher.start_sync_pass(push, false)
+        return true
+    }
+    false
+}
+
+/// The WM_SYNC_WAKE branch.
+pub fn Launcher.sync_wake(mut launcher: Launcher, source: u64) needs { App } {
+    if !launcher.sync.on || launcher.sync.folder.is_empty() { return }
+    if source == 0 {
+        let _ = Win.set_timer(launcher.palette.window, SYNC_WATCH_TIMER, SYNC_FOLDER_DEBOUNCE_MS, 0)
+    } else if !launcher.sync.busy {
+        launcher.sync_local_tick()
+    }
+}
+
+/// Applies syncEnabled and syncFolder, starting or stopping the watcher, timers and initial pull.
+pub fn Launcher.apply_sync_settings(mut launcher: Launcher) needs { App } {
+    let was_on = launcher.sync.on
+    let was_folder = launcher.sync.folder.clone()
+    let text = launcher.settings.clone()
+    let value = nanocast.ini.value(text, "General", "syncEnabled")
+    launcher.sync.on = std.text.eq_fold(value, "1") || std.text.eq_fold(value, "on")
+        || std.text.eq_fold(value, "true")
+    let folder = nanocast.ini.value(text, "General", "syncFolder")
+    while folder.len() > 3 && (folder.ends_with("\\") || folder.ends_with("/")) {
+        folder = folder[0..folder.len() - 1].clone()
+    }
+    launcher.sync.folder = folder
+    let window = launcher.palette.window
+    let data_dir = launcher.paths.folder
+    if launcher.sync.on && !launcher.sync.folder.is_empty() && !data_dir.is_empty() {
+        if launcher.sync.identity.id.is_empty() {
+            launcher.sync.identity = nanocast.sync.load_or_create_identity(data_dir)
+        }
+        if nanocast.sync.load_state(data_dir) is .Some(loaded) { launcher.sync.state = loaded }
+        if !was_on || was_folder != launcher.sync.folder {
+            let _ = Win.kill_timer(window, SYNC_TIMER)
+            let _ = Win.kill_timer(window, SYNC_WATCH_TIMER)
+            let _ = Win.kill_timer(window, SYNC_PUSH_TIMER)
+            launcher.sync.debounce.clear()
+            launcher.sync.watcher.stop()
+            launcher.sync.watch_folder = ""
+            let sub = std.path.join(launcher.sync.folder, nanocast.sync.SUBFOLDER)
+            let _ = nanocast.backup.ensure_directory(sub)
+            if launcher.sync.watcher.start(sub, data_dir, window, WM_SYNC_WAKE) {
+                launcher.sync.watch_folder = launcher.sync.folder.clone()
+            }
+            let _ = Win.set_timer(window, SYNC_TIMER, nanocast.sync.FALLBACK_POLL_MS, 0)
+            launcher.sync.local = nanocast.sync.scan_local(data_dir)
+            launcher.sync.local_primed = true
+            launcher.sync.debounce.note(now())
+            let _ = Win.set_timer(window, SYNC_PUSH_TIMER,
+                (nanocast.sync.DEBOUNCE_SECONDS * 1000.0).to_u32(), 0)
+            launcher.start_sync_pass(false, false)
+        } else if launcher.sync.watch_folder != launcher.sync.folder {
+            let sub = std.path.join(launcher.sync.folder, nanocast.sync.SUBFOLDER)
+            let _ = nanocast.backup.ensure_directory(sub)
+            if launcher.sync.watcher.start(sub, data_dir, window, WM_SYNC_WAKE) {
+                launcher.sync.watch_folder = launcher.sync.folder.clone()
+            }
+        }
+    } else {
+        launcher.sync.watcher.stop()
+        launcher.sync.watch_folder = ""
+        let _ = Win.kill_timer(window, SYNC_TIMER)
+        let _ = Win.kill_timer(window, SYNC_WATCH_TIMER)
+        let _ = Win.kill_timer(window, SYNC_PUSH_TIMER)
+        launcher.sync.local_primed = false
+        launcher.sync.debounce.clear()
+    }
+}
+
+/// The setSyncFolder command.
+pub fn Launcher.set_sync_folder(mut launcher: Launcher) needs { App } {
+    if launcher.paths.settings.is_empty() { return }
+    let chosen = choose_folder(launcher.palette.window) ?? return
+    let changes = [
+        nanocast.userlists.Pair { first: "syncFolder", second: chosen },
+        nanocast.userlists.Pair { first: "syncEnabled", second: "1" },
+    ]
+    if !write_settings(launcher.paths.settings, "General", changes) {
+        show_error("NanoCast", "Couldn't write settings.ini.")
+        return
+    }
+    launcher.read_settings()
+}
+
+/// The Sync Now command: scans first, then runs one push pass on a worker.
+pub fn Launcher.sync_now(mut launcher: Launcher) needs { App } {
+    if !launcher.sync.on || launcher.sync.folder.is_empty() {
+        show_info("Sync", "Sync is off. Choose Set Sync Folder from the launcher first.")
+        return
+    }
+    if launcher.sync.busy {
+        show_info("Sync", "Sync is already running.")
+        return
+    }
+    launcher.sync.local = nanocast.sync.scan_local(launcher.paths.folder)
+    launcher.sync.local_primed = true
+    launcher.sync.debounce.clear()
+    let _ = Win.kill_timer(launcher.palette.window, SYNC_PUSH_TIMER)
+    launcher.start_sync_pass(true, true)
+}
+
+/// The WM_SYNC_DONE branch: takes the worker's state, applies what a pull changed and reports a
+/// manual pass.
+pub fn Launcher.finish_sync(mut launcher: Launcher, move done: SyncDone) needs { App } {
+    let pull = done.pull.clone()
+    let push = done.push.clone()
+    let push_requested = done.push_requested
+    let manual = done.manual
+    launcher.sync.busy = false
+    launcher.sync.state = done.state
+    if pull.changed {
+        launcher.read_settings()
+        launcher.snippets_screen.dirty = true
+        launcher.take_synced_clips(pull.clips)
+        launcher.notes.cache.clear()
+    }
+    if launcher.is_shown() && launcher.screen() == Screen.Sync { launcher.find() }
+    launcher.sync_local_tick()
+    if launcher.sync.on && !launcher.sync.folder.is_empty() && !launcher.sync.busy
+        && launcher.sync_push_due() {
+        launcher.start_sync_pass(true, false)
+    }
+    if manual {
+        let report = nanocast.sync.status_text(
+            launcher.sync.state, launcher.sync.identity, launcher.sync.folder, launcher.sync.on)
+        if !pull.error.is_empty() {
+            report.push("\n\nPull: ")
+            report.push(pull.error)
+        } else {
+            report.push("\n\nApplied ${pull.merged_items} change(s) from ${pull.peers_applied} peer file(s).")
+        }
+        if push_requested {
+            if !push.ok && !push.error.is_empty() {
+                report.push("\nPush: ")
+                report.push(push.error)
+            } else {
+                report.push("\n")
+                let line = if push.written { "Pushed a new sync file." } else { "Sync file unchanged." }
+                report.push(line)
+            }
+        }
+        show_info("Sync", report)
+    }
+}
+
+/// Makes a pass's clipboard changes in the history the launcher holds and saves that, instead of reading the pass's file:
+/// a clip copied or deleted while the pass ran must not be undone.
+priv fn Launcher.take_synced_clips(mut launcher: Launcher, changes: Vec<nanocast.sync.ClipChange>) needs { App } {
+    if changes.is_empty() { return }
+    for change in changes { let _ = nanocast.sync.merge_clips(mut launcher.clipboard.history, change) }
+    launcher.clipboard.dirty = true
+    launcher.save_clips()
+    // The open list's rows count from the old history.
+    if launcher.is_shown() && launcher.screen() == Screen.Clipboard { launcher.find() }
+}
+
+/// Waits a little for a running pass before NanoCast quits. Saving the history it has not been told to change would drop
+/// the pins the pass has just merged, and the next pass would then delete them on every PC.
+pub fn Launcher.await_sync(mut launcher: Launcher, answers: std.sync.Channel<Done>) needs { App } {
+    let waited: u32 = 0
+    while launcher.sync.busy && waited < SYNC_EXIT_WAIT_MS {
+        match move answers.try_recv() {
+            .Ok(Done.Sync(done)) => {
+                launcher.sync.busy = false
+                launcher.take_synced_clips(done.pull.clips)
+            }
+            .Ok(_) => ()
+            .Err(_) => {
+                Win.sleep(SYNC_EXIT_STEP_MS)
+                waited += SYNC_EXIT_STEP_MS
+            }
+        }
+    }
+}

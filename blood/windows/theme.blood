@@ -1,0 +1,257 @@
+// Port of slate/theme.h: the dark palette, fonts and small drawing pieces the palette and its secondary windows share.
+// Drawing uses the stock DC brush and pen, so it creates no GDI objects. AGPL-3.0, as NanoCast.
+namespace nanocast.windows
+
+/// A COLORREF: red in the low byte.
+pub fn rgb(red: u32, green: u32, blue: u32) -> u32 { red | green << 8 | blue << 16 }
+
+pub const COLOR_BACK: u32 = 0x1B1818
+/// How opaque the black over the blurred desktop is, of 255.
+pub const BLUR_TINT: u8 = 0xE0
+pub const COLOR_SELECTED: u32 = 0x312C2C
+pub const COLOR_TEXT: u32 = 0xF3F0F0
+pub const COLOR_DIM: u32 = 0x978E8E
+pub const COLOR_DIVIDER: u32 = 0x2E2A2A
+pub const COLOR_BORDER: u32 = 0x353030
+pub const COLOR_KEY: u32 = 0x262222
+pub const COLOR_KEY_EDGE: u32 = 0x443E3E
+pub const COLOR_HOVER: u32 = 0x252121
+pub const COLOR_FAINT: u32 = 0x706868
+pub const COLOR_THUMB: u32 = 0x484242
+
+// Icon tints: commands get a hue by area, content rows stay neutral.
+pub const BITMAP_BYTES: i32 = 32
+/// BLENDFUNCTION: the source over the target, by the source's own alpha.
+const OVER_BY_ALPHA: u32 = 0x01FF_0000
+
+pub const TINT_BLUE: u32 = 0xFF9C5C
+pub const TINT_PURPLE: u32 = 0xFF80B0
+pub const TINT_ORANGE: u32 = 0x4898FF
+pub const TINT_GREEN: u32 = 0x80C848
+pub const TINT_RED: u32 = 0x6363FF
+pub const TINT_YELLOW: u32 = 0x40C4F6
+pub const TINT_TEAL: u32 = 0xD4C440
+pub const TINT_PINK: u32 = 0xA870FF
+pub const TINT_GREY: u32 = 0xA09696
+
+const WEIGHT_NORMAL: i32 = 400
+const WEIGHT_SEMIBOLD: i32 = 600
+const DEFAULT_CHARSET: u32 = 1
+const CLEARTYPE_QUALITY: u32 = 5
+const FACE_ROOM: i32 = 32
+
+const LINE: u32 = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX
+
+@derive(Copy)
+pub enum Align { Left, Center, Right }
+
+@derive(Copy)
+pub enum Cut { None, End }
+
+/// The palette's fonts at one DPI.
+@derive(Default)
+pub struct Fonts {
+    pub bar: u64 = 0
+    pub row: u64 = 0
+    pub small: u64 = 0
+    pub bold: u64 = 0
+    pub footer: u64 = 0
+    pub answer: u64 = 0
+    pub code: u64 = 0
+    pub icon: u64 = 0
+    pub key_icon: u64 = 0
+    pub empty_icon: u64 = 0
+}
+
+/// Somewhere to draw, and the scale to draw at.
+pub struct Canvas {
+    pub dc: u64
+    pub dpi: i32
+    pub fonts: Fonts
+}
+
+/// `value` of 96-DPI pixels at `dpi`, rounded as MulDiv rounds.
+pub fn scaled(value: i32, dpi: i32) -> i32 {
+    let product = value.to_i64() * dpi.to_i64()
+    let half: i64 = if product < 0 { -48 } else { 48 }
+    ((product + half) / 96).to_i32()
+}
+
+pub fn Canvas.scale(canvas: Canvas, value: i32) -> i32 { scaled(value, canvas.dpi) }
+
+pub fn make_font(height: i32, weight: i32, face: str, italic: bool = false) -> u64 needs { Win } {
+    Win.create_font(-height, 0, 0, 0, weight, if italic { 1 } else { 0 }, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, wide(face))
+}
+
+/// Whether Windows has `face`: GDI answers a missing one with another font's name.
+priv fn has_face(face: str) -> bool needs { Win } {
+    let font = make_font(16, WEIGHT_NORMAL, face)
+    let dc = Win.window_dc(0)
+    let old = Win.select(dc, font)
+    let name: Vec<u16> = Vec.filled(FACE_ROOM.to_u64(), 0)
+    let length = Win.font_face(dc, FACE_ROOM, mut name)
+    let _ = Win.select(dc, old)
+    let _ = Win.release_dc(0, dc)
+    let _ = Win.delete_object(font)
+    if length < 1 { return false }
+    std.text.eq_fold(std.utf16.utf16_to_utf8_lossy(name[0..length.to_u64() - 1]), face)
+}
+
+/// The faces this Windows has: Windows 11's variable family and icon font, else Windows 10's. The icon fonts use the
+/// same code points for the glyphs drawn here.
+pub struct Faces {
+    pub text: str
+    pub display: str
+    pub icons: str
+    /// The AI glyph, which Windows 10's icons lack.
+    pub sparkle: str
+}
+
+pub fn find_faces() -> Faces needs { Win } {
+    let variable = has_face("Segoe UI Variable Text")
+    let fluent = has_face("Segoe Fluent Icons")
+    Faces {
+        text: if variable { "Segoe UI Variable Text" } else { "Segoe UI" }
+        display: if variable { "Segoe UI Variable Display" } else { "Segoe UI" }
+        icons: if fluent { "Segoe Fluent Icons" } else { "Segoe MDL2 Assets" }
+        sparkle: if fluent { "\u{F4A5}" } else { "\u{E945}" }
+    }
+}
+
+pub fn make_fonts(faces: Faces, dpi: i32) -> Fonts needs { Win } {
+    Fonts {
+        bar: make_font(scaled(18, dpi), WEIGHT_NORMAL, faces.display)
+        row: make_font(scaled(14, dpi), WEIGHT_NORMAL, faces.text)
+        small: make_font(scaled(12, dpi), WEIGHT_NORMAL, faces.text)
+        bold: make_font(scaled(14, dpi), WEIGHT_SEMIBOLD, faces.text)
+        footer: make_font(scaled(12, dpi), WEIGHT_SEMIBOLD, faces.text)
+        answer: make_font(scaled(24, dpi), WEIGHT_SEMIBOLD, faces.display)
+        code: make_font(scaled(14, dpi), WEIGHT_NORMAL, "Consolas")
+        icon: make_font(scaled(13, dpi), WEIGHT_NORMAL, faces.icons)
+        key_icon: make_font(scaled(11, dpi), WEIGHT_NORMAL, faces.icons)
+        empty_icon: make_font(scaled(28, dpi), WEIGHT_NORMAL, faces.icons)
+    }
+}
+
+pub fn free_fonts(fonts: Fonts) needs { Win } {
+    for font in [fonts.bar, fonts.row, fonts.small, fonts.bold, fonts.footer, fonts.answer, fonts.code, fonts.icon,
+                 fonts.key_icon, fonts.empty_icon] {
+        if font != 0 { let _ = Win.delete_object(font) }
+    }
+}
+
+/// `a` weighted by `percent` over `b`.
+pub fn mix(a: u32, b: u32, percent: u32) -> u32 {
+    rgb(blend(a, b, percent, 0), blend(a, b, percent, 8), blend(a, b, percent, 16))
+}
+
+priv fn blend(a: u32, b: u32, percent: u32, shift: u32) -> u32 {
+    ((a >> shift & 0xFF) * percent + (b >> shift & 0xFF) * (100 - percent)) / 100
+}
+
+pub fn Canvas.fill(canvas: Canvas, area: Rect, color: u32) needs { Win } {
+    let _ = Win.brush_color(canvas.dc, color)
+    let _ = Win.fill(canvas.dc, area, Win.stock(STOCK_DC_BRUSH))
+}
+
+// shortcut: GDI RoundRect has no anti-aliasing, so corners step at small radii; move to Direct2D if they show.
+pub fn Canvas.round(canvas: Canvas, area: Rect, radius: i32, fill: u32, edge: u32) needs { Win } {
+    let dc = canvas.dc
+    let old_brush = Win.select(dc, Win.stock(STOCK_DC_BRUSH))
+    let old_pen = Win.select(dc, Win.stock(STOCK_DC_PEN))
+    let _ = Win.brush_color(dc, fill)
+    let _ = Win.pen_color(dc, edge)
+    let _ = Win.round_rect(dc, area.left, area.top, area.right, area.bottom, radius, radius)
+    let _ = Win.select(dc, old_brush)
+    let _ = Win.select(dc, old_pen)
+}
+
+/// How one line of text looks.
+@derive(Copy)
+pub struct Ink {
+    pub font: u64
+    pub color: u32
+    pub align: Align = .Left
+    pub cut: Cut = .None
+}
+
+/// One line of text, centred on `area`'s height.
+pub fn Canvas.line(canvas: Canvas, text: str, area: Rect, ink: Ink) needs { Win } {
+    let _ = Win.select(canvas.dc, ink.font)
+    let _ = Win.text_color(canvas.dc, ink.color)
+    let align = match ink.align {
+        Align.Left => 0
+        Align.Center => DT_CENTER
+        Align.Right => DT_RIGHT
+    }
+    let cut = match ink.cut {
+        Cut.None => 0
+        Cut.End => DT_END_ELLIPSIS
+    }
+    let units = wide(text)
+    let place = area
+    let _ = Win.draw_text(canvas.dc, units, units.len().to_i32() - 1, mut place, LINE | align | cut)
+}
+
+pub fn Canvas.width(canvas: Canvas, text: str, font: u64) -> i32 needs { Win } {
+    let _ = Win.select(canvas.dc, font)
+    let units = wide(text)
+    let size = Size {}
+    let _ = Win.text_size(canvas.dc, units, units.len().to_i32() - 1, mut size)
+    size.cx
+}
+
+/// `path` with folders left out after the first until it fits `room`: "~\\...\\github.com\\name".
+/// DrawTextW's DT_PATH_ELLIPSIS leaves some paths whole, and right-aligned text then loses its start.
+pub fn Canvas.shorter_path(canvas: Canvas, path: str, font: u64, room: i32) -> str needs { Win } {
+    let parts = path.split("\\")
+    let shown = path.clone()
+    let next: u64 = 2
+    while next < parts.len() && canvas.width(shown, font) > room {
+        shown = "${parts[0]}\\..."
+        for i in next..parts.len() { shown = "${shown}\\${parts[i]}" }
+        next += 1
+    }
+    shown
+}
+
+/// A rounded square tinted by `tint`, with the glyph from the icon font centred in it.
+pub fn Canvas.tile(canvas: Canvas, area: Rect, glyph: str, tint: u32) needs { Win } {
+    let fill = mix(tint, COLOR_BACK, 22)
+    canvas.round(area, canvas.scale(6), fill, fill)
+    canvas.line(glyph, area, Ink { font: canvas.fonts.icon, color: tint, align: .Center })
+}
+
+pub fn Canvas.key_width(canvas: Canvas, text: str, font: u64) -> i32 needs { Win } {
+    std.num.max(canvas.width(text, font) + canvas.scale(10), canvas.scale(20))
+}
+
+/// A keycap whose left edge is `x`, centred on `middle`; returns its right edge.
+pub fn Canvas.key(canvas: Canvas, x: i32, middle: i32, text: str, font: u64) -> i32 needs { Win } {
+    let width = canvas.key_width(text, font)
+    let height = canvas.scale(20)
+    let area = Rect { left: x, top: middle - height / 2, right: x + width, bottom: middle - height / 2 + height }
+    canvas.round(area, canvas.scale(8), COLOR_KEY, COLOR_KEY_EDGE)
+    canvas.line(text, area, Ink { font, color: COLOR_TEXT, align: .Center })
+    x + width
+}
+
+/// A keycap whose right edge is `x`; returns its left edge.
+pub fn Canvas.key_before(canvas: Canvas, x: i32, middle: i32, text: str, font: u64) -> i32 needs { Win } {
+    let left = x - canvas.key_width(text, font)
+    let _ = canvas.key(left, middle, text, font)
+    left
+}
+
+/// Draws a bitmap of premultiplied pixels over `area`.
+pub fn Canvas.image(canvas: Canvas, area: Rect, bitmap: u64) needs { Win } {
+    let facts = BitmapFacts {}
+    if Win.bitmap_facts(bitmap, BITMAP_BYTES, mut facts) == 0 { return }
+    let dc = Win.memory_dc(canvas.dc)
+    if dc == 0 { return }
+    let old = Win.select(dc, bitmap)
+    let _ = Win.blend(canvas.dc, area.left, area.top, area.right - area.left, area.bottom - area.top,
+        dc, 0, 0, facts.width, facts.height, OVER_BY_ALPHA)
+    let _ = Win.select(dc, old)
+    let _ = Win.delete_dc(dc)
+}

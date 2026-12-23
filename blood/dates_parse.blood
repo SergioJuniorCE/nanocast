@@ -1,0 +1,646 @@
+// Port of src/dates.h moment parsing and the calculator date grammar from Tinycast.
+// AGPL-3.0, as Tinycast. Pure except the injected ZoneRules service and the Context's now/locale.
+namespace nanocast.dates
+
+@derive(Copy)
+priv struct Moment {
+    /// Seconds since the Unix epoch, UTC.
+    pub utc: f64 = 0.0
+    /// The phrase named a clock ("9am", "now").
+    pub has_time: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum Bias { Future, Past, Nearest }
+
+priv fn d_find(s: str, needle: str) -> Option<u64> {
+    return try { .Some(s.find(needle)?) } catch { std.NotFound {} => .None }
+}
+
+priv fn d_find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    return try { .Some(s.find_from(needle, from)?) } catch { std.NotFound {} => .None }
+}
+
+priv fn d_rfind(s: str, needle: str) -> Option<u64> {
+    return try { .Some(s.rfind(needle)?) } catch { std.NotFound {} => .None }
+}
+
+priv fn d_local_of(utc: f64, zone: ZoneRef) -> Option<Civil> needs { ZoneRules } {
+    d_to_local(utc, zone)
+}
+
+priv fn d_moment_at(d: Date, has_time: bool, zone: ZoneRef, hour: i32 = 0, minute: i32 = 0, second: i32 = 0)
+    -> Option<Moment> needs { ZoneRules } {
+    let utc = d_from_local(civil_at(d, hour, minute, second), zone)?
+    .Some(Moment { utc, has_time })
+}
+
+priv fn d_moment_at_civil(c: Civil, has_time: bool, zone: ZoneRef) -> Option<Moment> needs { ZoneRules } {
+    let utc = d_from_local(c, zone)?
+    .Some(Moment { utc, has_time })
+}
+
+priv fn d_moment_in_range(utc: f64, zone: ZoneRef) -> bool needs { ZoneRules } {
+    let c = d_to_local(utc, zone)
+    if c is .Some(local) { local.year >= 1 && local.year <= 9999 } else { false }
+}
+
+// --- Clocks and small parsers -------------------------------------------------------------------------------
+
+// CalcDateTime.parseClock: "HH:MM", or a bare integer hour.
+priv fn d_parse_clock_atom(atom: str) -> Option<(i32, i32)> {
+    let colon = d_find(atom, ":")
+    if colon is .Some(at) {
+        let parts: Vec<str> = []
+        let start: u64 = 0
+        for i in 0..=atom.len() {
+            if i == atom.len() || atom.byte(i) == ':' {
+                parts.push(atom[start..i].clone())
+                start = i + 1
+            }
+        }
+        let _ = at
+        if parts.len() != 2 { return .None }
+        let hour = d_parse_int_full(parts[0])?
+        let minute = d_parse_int_full(parts[1])?
+        if minute < 0 || minute > 59 { return .None }
+        return .Some((hour, minute))
+    }
+    let hour = d_parse_int_full(atom)?
+    .Some((hour, 0))
+}
+
+// CalcDateTime.parseMeridiemClock: "9am", "5:30pm", "noon", "midnight".
+priv fn d_parse_meridiem_clock(text: str) -> Option<(i32, i32)> {
+    if text == "noon" { return .Some((12, 0)) }
+    if text == "midnight" { return .Some((0, 0)) }
+    let body = text.clone()
+    let meridiem: str = ""
+    for suffix in ["am", "pm"] {
+        if body.ends_with(suffix) {
+            meridiem = suffix.clone()
+            body = body[..body.len() - 2].clone()
+        }
+    }
+    let trimmed = d_trim(body)
+    let clock = d_parse_clock_atom(trimmed)?
+    let hour = clock.0
+    let minute = clock.1
+    if meridiem.is_empty() {
+        if hour < 0 || hour > 23 { return .None }
+        return .Some((hour, minute))
+    }
+    if hour < 1 || hour > 12 { return .None }
+    let adjusted = if meridiem == "pm" { (hour % 12) + 12 } else { hour % 12 }
+    .Some((adjusted, minute))
+}
+
+@derive(Copy, Eq)
+priv enum DurUnitKind { SubSecond, Day, Week }
+
+@derive(Copy, Eq)
+priv enum DurUnitName { Seconds, Minutes, Hours, Days, Weeks }
+
+@derive(Copy)
+priv struct DurUnit {
+    pub seconds: f64 = 0.0
+    pub name: DurUnitName = .Days
+    pub kind: DurUnitKind = .Day
+}
+
+priv fn d_dur_unit_sub_day(u: DurUnit) -> bool { u.kind == .SubSecond }
+
+priv fn d_dur_unit_singular(u: DurUnit) -> str {
+    match u.name {
+        .Seconds => "second"
+        .Minutes => "minute"
+        .Hours => "hour"
+        .Days => "day"
+        .Weeks => "week"
+    }
+}
+
+priv fn d_dur_unit_plural(u: DurUnit) -> str {
+    match u.name {
+        .Seconds => "seconds"
+        .Minutes => "minutes"
+        .Hours => "hours"
+        .Days => "days"
+        .Weeks => "weeks"
+    }
+}
+
+priv fn d_duration_unit(phrase: str) -> Option<DurUnit> {
+    let words = d_words_of(phrase)
+    if words.is_empty() { return .None }
+    let last = words[words.len() - 1]
+    if last == "s" || last == "sec" || last == "secs" || last == "second" || last == "seconds" {
+        return .Some(DurUnit { seconds: 1.0, name: .Seconds, kind: .SubSecond })
+    }
+    if last == "min" || last == "mins" || last == "minute" || last == "minutes" {
+        return .Some(DurUnit { seconds: 60.0, name: .Minutes, kind: .SubSecond })
+    }
+    if last == "h" || last == "hr" || last == "hrs" || last == "hour" || last == "hours" {
+        return .Some(DurUnit { seconds: 3600.0, name: .Hours, kind: .SubSecond })
+    }
+    if last == "d" || last == "day" || last == "days" {
+        return .Some(DurUnit { seconds: 86400.0, name: .Days, kind: .Day })
+    }
+    if last == "wk" || last == "week" || last == "weeks" {
+        return .Some(DurUnit { seconds: 604800.0, name: .Weeks, kind: .Week })
+    }
+    .None
+}
+
+// --- Timestamps (CalcTimestamp) -----------------------------------------------------------------------------
+
+priv fn d_looks_like_iso(text: str) -> bool {
+    text.len() >= 20 && (text.byte(10) == 'T' || text.byte(10) == 't')
+}
+
+priv fn d_iso_digits(text: str, at: u64, count: u64) -> Option<i32> {
+    if at + count > text.len() { return .None }
+    let v: i32 = 0
+    for i in 0..count {
+        let c = text.byte(at + i)
+        if c < '0' || c > '9' { return .None }
+        v = v * 10 + (c - '0').to_i32()
+    }
+    .Some(v)
+}
+
+priv fn d_parse_iso_instant(text: str) -> Option<f64> {
+    if !d_looks_like_iso(text) { return .None }
+    let n = text.len()
+    if text.byte(4) != '-' || text.byte(7) != '-' || text.byte(13) != ':' || text.byte(16) != ':' {
+        return .None
+    }
+    let year = d_iso_digits(text, 0, 4)?
+    let month = d_iso_digits(text, 5, 2)?
+    let day = d_iso_digits(text, 8, 2)?
+    let hour = d_iso_digits(text, 11, 2)?
+    let minute = d_iso_digits(text, 14, 2)?
+    let second = d_iso_digits(text, 17, 2)?
+    if year < 1 || year > 9999 || hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0
+        || second > 59 {
+        return .None
+    }
+    let date = d_make_date(year, month, day)?
+    let pos: u64 = 19
+    let fraction: f64 = 0.0
+    if pos < n && text.byte(pos) == '.' {
+        let mut_pos = pos + 1
+        let start = mut_pos
+        let scale: f64 = 0.1
+        while mut_pos < n && text.byte(mut_pos) >= '0' && text.byte(mut_pos) <= '9' {
+            fraction += (text.byte(mut_pos) - '0').to_f64() * scale
+            scale *= 0.1
+            mut_pos += 1
+        }
+        if mut_pos == start || mut_pos - start > 9 { return .None }
+        pos = mut_pos
+    }
+    if pos >= n { return .None }
+    let mut_offset: i32 = 0
+    if text.byte(pos) == 'Z' || text.byte(pos) == 'z' {
+        pos += 1
+    } else if text.byte(pos) == '+' || text.byte(pos) == '-' {
+        let sign = text.byte(pos)
+        pos += 1
+        if pos + 5 > n || text.byte(pos + 2) != ':' { return .None }
+        let oh = d_iso_digits(text, pos, 2)?
+        let om = d_iso_digits(text, pos + 3, 2)?
+        if oh > 23 || om > 59 { return .None }
+        mut_offset = (oh * 3600 + om * 60) * (if sign == '-' { -1 } else { 1 })
+        pos += 5
+    } else {
+        return .None
+    }
+    if pos != n { return .None }
+    let c = Civil { year: date.y, month: date.m, day: date.d, hour, minute, second }
+    .Some(d_epoch_from_civil(c) - mut_offset.to_f64() + fraction)
+}
+
+priv fn d_epoch_date(text: str) -> Option<f64> {
+    if d_find(text, "unix") is .None && d_find(text, "timestamp") is .None { return .None }
+    let words = d_words_of(text)
+    if words.len() < 2 || words.len() > 3 { return .None }
+    let number: str = ""
+    if words[0] == "unix" || words[0] == "timestamp" {
+        number = words[1].clone()
+    } else if words[1] == "unix" || words[1] == "timestamp" {
+        number = words[0].clone()
+    } else {
+        return .None
+    }
+    let milliseconds = words.len() == 3 && (words[2] == "ms" || words[2] == "milliseconds")
+    if words.len() == 3 && !milliseconds && words[2] != "s" && words[2] != "seconds" { return .None }
+    let value = d_parse_double_full(number)?
+    let seconds = value / if milliseconds { 1000.0 } else { 1.0 }
+    if !(seconds >= -62135596800.0 && seconds < 253402300800.0) { return .None }
+    .Some(seconds)
+}
+
+priv fn d_timestamp_scale(target: str) -> Option<f64> {
+    if target == "unix" || target == "timestamp" || target == "unix timestamp" || target == "unix s"
+        || target == "unix seconds" {
+        return .Some(1.0)
+    }
+    if target == "unix ms" || target == "unix milliseconds" || target == "timestamp ms"
+        || target == "timestamp milliseconds" {
+        return .Some(1000.0)
+    }
+    .None
+}
+
+// --- Moment parsing (CalcDateTime) --------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct Boundary {
+    pub at_end: bool = false
+    pub offset: i32 = 0
+    pub month: bool = true
+}
+
+priv fn d_parse_boundary(query: str) -> Option<Boundary> {
+    let raw = d_words_of(query)
+    let words: Vec<str> = []
+    for w in raw { if w != "the" { words.push(w.clone()) } }
+    if words.len() < 3 || words[1] != "of" { return .None }
+    let at_end: bool = false
+    if words[0] == "end" {
+        at_end = true
+    } else if words[0] == "start" || words[0] == "beginning" {
+        at_end = false
+    } else {
+        return .None
+    }
+    let at: u64 = 2
+    let offset: i32 = 0
+    if words[at] == "next" {
+        offset = 1
+        at += 1
+    } else if words[at] == "last" {
+        offset = -1
+        at += 1
+    } else if words[at] == "this" {
+        at += 1
+    }
+    if at >= words.len() { return .None }
+    let month: bool = false
+    if words[at] == "month" {
+        month = true
+    } else if words[at] == "year" {
+        month = false
+    } else {
+        return .None
+    }
+    at += 1
+    if at != words.len() { return .None }
+    .Some(Boundary { at_end, offset, month })
+}
+
+priv fn d_boundary_date(edge: Boundary, now: f64, zone: ZoneRef) -> Option<Date> needs { ZoneRules } {
+    let local = d_to_local(now, zone)?
+    let today = date_of(local)
+    if edge.month {
+        let anchor = Date { y: today.y, m: today.m, d: 1 }
+        let first = d_add_months(anchor, edge.offset.to_i64())?
+        if !edge.at_end { return .Some(first) }
+        let next = d_add_months(first, 1)?
+        return d_add_days(next, -1)
+    }
+    let y = today.y + edge.offset
+    if y < 1 || y > 9999 { return .None }
+    if edge.at_end { .Some(Date { y, m: 12, d: 31 }) } else { .Some(Date { y, m: 1, d: 1 }) }
+}
+
+priv fn d_make_date_checked(year: i32, month: i32, day: i32) -> Option<Date> {
+    d_make_date(year, month, day)
+}
+
+priv fn d_full_year(year: i32) -> i32 {
+    if year >= 100 { return year }
+    if year <= 68 { 2000 + year } else { 1900 + year }
+}
+
+priv fn d_clock_moment(hour: i32, minute: i32, now: f64, zone: ZoneRef, bias: Bias) -> Option<Moment> needs { ZoneRules } {
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 { return .None }
+    let local = d_to_local(now, zone)?
+    let date = date_of(local)
+    let candidate = d_moment_at(date, true, zone, hour, minute, 0)?
+    if bias == .Future && candidate.utc <= now {
+        let next = d_add_days(date, 1)?
+        return d_moment_at(next, true, zone, hour, minute, 0)
+    }
+    if bias == .Past && candidate.utc > now {
+        let prev = d_add_days(date, -1)?
+        return d_moment_at(prev, true, zone, hour, minute, 0)
+    }
+    .Some(candidate)
+}
+
+priv fn d_month_day_moment(month: i32, day: i32, now: f64, zone: ZoneRef, bias: Bias)
+    -> Option<Moment> needs { ZoneRules } {
+    let local = d_to_local(now, zone)?
+    let year = local.year
+    let today = date_of(local)
+    let this_year = d_make_date_checked(year, month, day)?
+    let chosen: Option<Date> = if bias == .Future {
+        if this_year >= today { .Some(this_year) } else { d_make_date_checked(year + 1, month, day) }
+    } else if bias == .Past {
+        if this_year <= today { .Some(this_year) } else { d_make_date_checked(year - 1, month, day) }
+    } else {
+        .Some(this_year)
+    }
+    let chosen_date = chosen?
+    d_moment_at(chosen_date, false, zone)
+}
+
+priv fn d_next_weekday_moment(wanted_day: i32, offset_to_future: bool, past: bool, now: f64, zone: ZoneRef)
+    -> Option<Moment> needs { ZoneRules } {
+    let local = d_to_local(now, zone)?
+    let today = date_of(local)
+    let mut_ahead: i32 = 0
+    if past {
+        mut_ahead = (d_weekday(today) - wanted_day + 7) % 7
+        if mut_ahead == 0 { mut_ahead = 7 }
+        mut_ahead = -mut_ahead
+    } else {
+        mut_ahead = (wanted_day - d_weekday(today) + 7) % 7
+        if mut_ahead == 0 && offset_to_future { mut_ahead = 7 }
+    }
+    let d = d_add_days(today, mut_ahead.to_i64())?
+    d_moment_at(d, false, zone)
+}
+
+priv fn d_parse_date_atom(atom: str, now: f64, zone: ZoneRef, bias: Bias) -> Option<Moment> needs { ZoneRules } {
+    if d_find(atom, ":") is .Some(_) {
+        let clock = d_parse_clock_atom(atom)?
+        return d_clock_moment(clock.0, clock.1, now, zone, bias)
+    }
+    let sep: u8 = if d_find(atom, "-") is .Some(_) { '-'
+        } else if d_find(atom, "/") is .Some(_) { '/' } else { '.' }
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..=atom.len() {
+        if i == atom.len() || atom.byte(i) == sep {
+            if i > start { parts.push(atom[start..i].clone()) }
+            start = i + 1
+        }
+    }
+    if parts.len() < 2 || parts.len() > 3 { return .None }
+    let first = d_parse_int_full(parts[0])?
+    let second = d_parse_int_full(parts[1])?
+    if sep == '/' && parts.len() == 2 {
+        return d_month_day_moment(first, second, now, zone, bias)
+    }
+    if parts.len() != 3 { return .None }
+    let third = d_parse_int_full(parts[2])?
+    let year: i32 = 0
+    let month: i32 = 0
+    let day: i32 = 0
+    if sep == '-' {
+        if first <= 31 { return .None }
+        year = first
+        month = second
+        day = third
+    } else if sep == '/' {
+        year = d_full_year(third)
+        month = first
+        day = second
+    } else {
+        if parts[2].len() != 2 && parts[2].len() != 4 { return .None }
+        year = d_full_year(third)
+        month = second
+        day = first
+    }
+    let date = d_make_date_checked(year, month, day)?
+    d_moment_at(date, false, zone)
+}
+
+priv fn d_parse_single(atom: str, now: f64, zone: ZoneRef, bias: Bias) -> Option<Moment> needs { ZoneRules } {
+    let local = d_to_local(now, zone)?
+    let today = date_of(local)
+    if atom == "now" { return .Some(Moment { utc: now, has_time: true }) }
+    if atom == "today" { return d_moment_at(today, false, zone) }
+    if atom == "tomorrow" {
+        let d = d_add_days(today, 1)?
+        return d_moment_at(d, false, zone)
+    }
+    if atom == "yesterday" {
+        let d = d_add_days(today, -1)?
+        return d_moment_at(d, false, zone)
+    }
+    if atom == "noon" { return d_clock_moment(12, 0, now, zone, bias) }
+    if atom == "midnight" { return d_clock_moment(0, 0, now, zone, bias) }
+    let w = d_weekday_by_name(atom)
+    if w != 0 { return d_next_weekday_moment(w, false, bias == .Past, now, zone) }
+    let m = d_month_by_name(atom)
+    if m != 0 { return d_month_day_moment(m, 1, now, zone, bias) }
+    d_parse_date_atom(atom, now, zone, bias)
+}
+
+priv fn d_parse_pair(a: str, b: str, now: f64, zone: ZoneRef, bias: Bias) -> Option<Moment> needs { ZoneRules } {
+    let m_b = d_month_by_name(b)
+    if m_b != 0 && d_ordinal_day(a) > 0 {
+        return d_month_day_moment(m_b, d_ordinal_day(a), now, zone, bias)
+    }
+    let m_a = d_month_by_name(a)
+    if m_a != 0 && d_ordinal_day(b) > 0 {
+        return d_month_day_moment(m_a, d_ordinal_day(b), now, zone, bias)
+    }
+    if b == "am" || b == "pm" {
+        let clock = d_parse_clock_atom(a)
+        if clock is .Some(c) {
+            let hour = c.0
+            let minute = c.1
+            if hour < 1 || hour > 12 { return .None }
+            let adjusted = if b == "pm" { (hour % 12) + 12 } else { hour % 12 }
+            return d_clock_moment(adjusted, minute, now, zone, bias)
+        }
+    }
+    if a == "this" {
+        let w = d_weekday_by_name(b)
+        if w != 0 { return d_next_weekday_moment(w, false, false, now, zone) }
+        let m = d_month_by_name(b)
+        if m != 0 { return d_month_day_moment(m, 1, now, zone, .Nearest) }
+    }
+    if a == "next" || a == "last" {
+        let local = d_to_local(now, zone)?
+        let today = date_of(local)
+        let direction: i64 = if a == "next" { 1 } else { -1 }
+        if b == "week" || b == "month" || b == "year" {
+            let shifted: Option<Date> = if b == "week" {
+                d_add_days(today, 7 * direction)
+            } else if b == "month" {
+                d_add_months(today, direction)
+            } else {
+                d_add_years(today, direction)
+            }
+            let d = shifted?
+            return d_moment_at(d, false, zone)
+        }
+        let w = d_weekday_by_name(b)
+        if w != 0 { return d_next_weekday_moment(w, a == "next", a == "last", now, zone) }
+        let m = d_month_by_name(b)
+        if m != 0 { return d_month_day_moment(m, 1, now, zone, if a == "last" { .Past } else { .Future }) }
+    }
+    .None
+}
+
+priv fn d_parse_triple(a: str, b: str, c: str, zone: ZoneRef) -> Option<Moment> needs { ZoneRules } {
+    let year = d_parse_int_full(c)?
+    let month: i32 = 0
+    let day: i32 = 0
+    let m_a = d_month_by_name(a)
+    if m_a != 0 && d_ordinal_day(b) > 0 {
+        month = m_a
+        day = d_ordinal_day(b)
+    } else {
+        let m_b = d_month_by_name(b)
+        if m_b == 0 || d_ordinal_day(a) <= 0 { return .None }
+        month = m_b
+        day = d_ordinal_day(a)
+    }
+    let date = d_make_date_checked(d_full_year(year), month, day)?
+    d_moment_at(date, false, zone)
+}
+
+priv fn d_without_apostrophes(phrase: str) -> str {
+    let out: str = ""
+    for c in phrase.chars() {
+        let u: u32 = c
+        if u != '\'' && u != 0x2019 { out.push_scalar(u) }
+    }
+    out
+}
+
+priv fn d_holiday_moment(name: str, now: f64, zone: ZoneRef, bias: Bias) -> Option<Moment> needs { ZoneRules } {
+    let local = d_to_local(now, zone)?
+    let year = local.year
+    let this_year = d_holiday_date(name, year)?
+    let today = date_of(local)
+    let chosen: Option<Date> = if bias == .Future {
+        if this_year >= today { .Some(this_year) } else { d_holiday_date(name, year + 1) }
+    } else if bias == .Past {
+        if this_year <= today { .Some(this_year) } else { d_holiday_date(name, year - 1) }
+    } else {
+        .Some(this_year)
+    }
+    let chosen_date = chosen?
+    d_moment_at(chosen_date, false, zone)
+}
+
+priv fn d_holiday_year(phrase: str) -> Option<(str, i32)> {
+    let space = d_rfind(phrase, " ")?
+    let name = phrase[..space].clone()
+    let year = d_parse_int_full(phrase[space + 1..].clone())?
+    if year < 1000 || year > 9999 { return .None }
+    if d_find_holiday(name) is .None { return .None }
+    .Some((name, year))
+}
+
+priv fn d_names_a_day(query: str) -> bool {
+    let atoms = d_atomize(query)
+    if atoms.len() == 1 { return d_is_dotted_date(atoms) }
+    if atoms.len() != 2 && atoms.len() != 3 { return false }
+    let months: i32 = 0
+    let days: i32 = 0
+    for atom in atoms {
+        if d_month_by_name(atom) != 0 { months += 1 }
+        if d_ordinal_day(atom) >= 0 { days += 1 }
+    }
+    months == 1 && days == atoms.len().to_i32() - 1
+}
+
+priv fn d_parse_moment(phrase: str, now: f64, zone: ZoneRef, bias: Bias) -> Option<Moment> needs { ZoneRules } {
+    let iso = d_parse_iso_instant(phrase)
+    if iso is .Some(instant) { return .Some(Moment { utc: instant, has_time: true }) }
+    let epoch = d_epoch_date(phrase)
+    if epoch is .Some(instant) { return .Some(Moment { utc: instant, has_time: true }) }
+    let edge = d_parse_boundary(phrase)
+    if edge is .Some(edge_value) {
+        let d = d_boundary_date(edge_value, now, zone)?
+        return d_moment_at(d, false, zone)
+    }
+    let cleaned = d_without_apostrophes(phrase)
+    if d_find_holiday(cleaned) is .Some(_) {
+        return d_holiday_moment(cleaned, now, zone, bias)
+    }
+    let holiday_yr = d_holiday_year(cleaned)
+    if holiday_yr is .Some(pair) {
+        let d = d_holiday_date(pair.0, pair.1)?
+        return d_moment_at(d, false, zone)
+    }
+    if d_find(phrase, " at ") is .Some(at) {
+        let day_phrase = phrase[..at].clone()
+        let clock_text = phrase[at + 4..].clone()
+        let clock = d_parse_meridiem_clock(clock_text)?
+        let atoms = d_atomize(day_phrase)
+        let mut_recurring = d_weekday_by_name(day_phrase) != 0 || d_month_by_name(day_phrase) != 0
+            || d_find_holiday(d_without_apostrophes(day_phrase)) is .Some(_)
+            || (atoms.len() == 2 && d_names_a_day(day_phrase))
+        if atoms.len() == 1 {
+            let slash = d_find(day_phrase, "/")
+            if slash is .Some(pos) && d_find_from(day_phrase, "/", pos + 1) is .None { mut_recurring = true }
+        }
+        let day_bias: Bias = if mut_recurring && bias != .Nearest { .Future } else { bias }
+        let day = d_parse_moment(day_phrase, now, zone, day_bias)?
+        let day_local = d_to_local(day.utc, zone)?
+        let mut_anchor = date_of(day_local)
+        if mut_recurring && bias != .Nearest {
+            let candidate_utc = d_from_local(civil_at(mut_anchor, clock.0, clock.1, 0), zone)?
+            if (if bias == .Future { candidate_utc <= now } else { candidate_utc > now }) {
+                let one_day: [Dur; 1] = [Dur { count: 1, kind: .Days }]
+                let reference = d_shift_moment(Moment { utc: now, has_time: false }, one_day,
+                    if bias == .Future { 1 } else { -1 }, zone)?
+                let shifted = d_parse_moment(day_phrase, reference.utc, zone, bias)?
+                let shifted_local = d_to_local(shifted.utc, zone)?
+                mut_anchor = date_of(shifted_local)
+            }
+        }
+        let civil = civil_at(mut_anchor, clock.0, clock.1, 0)
+        let utc = d_from_local(civil, zone)?
+        let back = d_to_local(utc, zone)?
+        if back != civil { return .None }
+        return .Some(Moment { utc, has_time: true })
+    }
+    let atoms = d_atomize(phrase)
+    if atoms.len() == 1 { return d_parse_single(atoms[0], now, zone, bias) }
+    if atoms.len() == 2 { return d_parse_pair(atoms[0], atoms[1], now, zone, bias) }
+    if atoms.len() == 3 { return d_parse_triple(atoms[0], atoms[1], atoms[2], zone) }
+    .None
+}
+
+// --- Durations shifting -------------------------------------------------------------------------------------
+
+priv fn d_shift_moment(base: Moment, durations: [Dur], sign: i32, zone: ZoneRef) -> Option<Moment> needs { ZoneRules } {
+    let result = Moment { utc: base.utc, has_time: base.has_time }
+    for duration in durations {
+        let signed_count = if sign < 0 { -duration.count } else { duration.count }
+        if duration.kind == .Seconds {
+            result.utc += signed_count.to_f64()
+            result.has_time = true
+        } else {
+            let local = d_to_local(result.utc, zone)?
+            let date = date_of(local)
+            let shifted: Option<Date> = if duration.kind == .BusinessDays {
+                d_add_business_days(signed_count, date)
+            } else if duration.kind == .Days {
+                d_add_days(date, signed_count.to_i64())
+            } else if duration.kind == .Months {
+                d_add_months(date, signed_count.to_i64())
+            } else {
+                d_add_years(date, signed_count.to_i64())
+            }
+            let shifted_date = shifted?
+            let c = civil_at(shifted_date, local.hour, local.minute, local.second)
+            let utc = d_from_local(c, zone)?
+            result.utc = utc
+            result.has_time = result.has_time || d_dur_sub_day(duration)
+        }
+        if !d_moment_in_range(result.utc, zone) { return .None }
+    }
+    .Some(result)
+}

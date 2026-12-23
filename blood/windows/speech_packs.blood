@@ -1,0 +1,125 @@
+// Windows speech packs: the WinRT query for installed speech recognizer languages and the elevated DISM
+// installer process. Port of the Windows parts of src/speechpacks.h for the settings window.
+namespace nanocast.windows
+
+const SPEECH_SEE_MASK_NOCLOSEPROCESS: u32 = 0x40
+const SPEECH_SEE_MASK_FLAG_NO_UI: u32 = 0x400
+const SPEECH_SEE_MASK_NOASYNC: u32 = 0x100
+const SPEECH_ERROR_SUCCESS: u32 = 0
+const SPEECH_ERROR_INVALID_PARAMETER: u32 = 87
+const SPEECH_ERROR_PATH_NOT_FOUND: u32 = 3
+const SPEECH_ERROR_INVALID_HANDLE: u32 = 6
+const SPEECH_MAX_PATH: u32 = 260
+const SPEECH_WAIT_TIMEOUT: u32 = 258
+
+/// The speech recognizer's supported topic languages, or none when Windows cannot query them.
+pub fn speech_available() -> Option<Vec<str>> needs { Win, Com } {
+    let factory: u64 = 0
+    if activate_factory(CLASS_SPEECH_RECOGNIZER, IID_SPEECH_RECOGNIZER_STATICS, mut factory) < 0 || factory == 0 {
+        if factory != 0 { release(factory) }
+        return .None
+    }
+    let languages: u64 = 0
+    let got = Com.call_out(method(factory, 7), factory, mut languages)
+    release(factory)
+    if got < 0 || languages == 0 {
+        if languages != 0 { release(languages) }
+        return .None
+    }
+    let count: i32 = 0
+    if Com.call_out_i32(method(languages, 7), languages, mut count) < 0 {
+        release(languages)
+        return .None
+    }
+    let tags: Vec<str> = []
+    for i in 0..count.to_u64() {
+        let language: u64 = 0
+        if Com.call_get(method(languages, 6), languages, i.to_u32(), mut language) < 0 || language == 0 {
+            if language != 0 { release(language) }
+            release(languages)
+            return .None
+        }
+        let tag: u64 = 0
+        let has_tag = Com.call_out(method(language, 6), language, mut tag) >= 0
+        release(language)
+        if !has_tag {
+            if tag != 0 { let _ = Win.delete_string(tag) }
+            release(languages)
+            return .None
+        }
+        tags.push(take_hstring(tag))
+    }
+    release(languages)
+    .Some(tags)
+}
+
+/// The shared status record plus the DISM process handle that outlives a settings window.
+pub struct SpeechPacks {
+    pub state: nanocast.speechpacks.Installation = nanocast.speechpacks.Installation {}
+    pub process: u64 = 0
+}
+
+pub fn SpeechPacks.installing(packs: SpeechPacks) -> bool { packs.process != 0 }
+
+pub fn SpeechPacks.status(packs: SpeechPacks, locale: str, recognized: Option<Vec<str>>) -> nanocast.speechpacks.Status {
+    let state = packs.state.clone()
+    state.running = packs.process != 0
+    state.status_for(locale, recognized)
+}
+
+/// Runs `request` with these texts, which outlive the call as they are the caller's. Returns a Windows error or 0.
+priv fn shell_execute_request(mut request: ShellExecuteInfo, verb: [u16], file: [u16], parameters: [u16], folder: [u16]) -> u32 needs { Win } {
+    request.verb = Win.address(verb, 0, 0)
+    request.file = Win.address(file, 0, 0)
+    request.parameters = Win.address(parameters, 0, 0)
+    request.folder = Win.address(folder, 0, 0)
+    if Win.shell_execute_ex(mut request) == 0 { return Win.last_error() }
+    0
+}
+
+/// Starts the elevated DISM speech capability install. Returns a Win32 error code, or 0 when started.
+pub fn SpeechPacks.start(mut packs: SpeechPacks, owner: u64, locale: str) -> u32 needs { Win } {
+    let capability = nanocast.dictation.speech_capability(locale)
+    if capability.is_empty() || packs.process != 0 { return SPEECH_ERROR_INVALID_PARAMETER }
+    let system: Vec<u16> = Vec.filled(SPEECH_MAX_PATH.to_u64(), 0)
+    let length = Win.system_directory(mut system, SPEECH_MAX_PATH)
+    if length == 0 || length >= SPEECH_MAX_PATH { return SPEECH_ERROR_PATH_NOT_FOUND }
+    let system_path = std.utf16.utf16_to_utf8_lossy(system[0..length.to_u64()])
+    let exe = "${system_path}\\dism.exe"
+    let arguments = "/Online /Quiet /NoRestart /Add-Capability /CapabilityName:${capability}"
+    let request = ShellExecuteInfo {
+        mask: SPEECH_SEE_MASK_NOCLOSEPROCESS | SPEECH_SEE_MASK_FLAG_NO_UI | SPEECH_SEE_MASK_NOASYNC
+        owner
+    }
+    let error = shell_execute_request(mut request, wide("runas"), wide(exe), wide(arguments), wide(system_path))
+    if error != 0 { return error }
+    if request.process == 0 { return SPEECH_ERROR_INVALID_HANDLE }
+    packs.process = request.process
+    packs.state.running = true
+    packs.state.tag = locale.clone()
+    packs.state.result = SPEECH_ERROR_SUCCESS
+    SPEECH_ERROR_SUCCESS
+}
+
+/// Returns true when the DISM process finished; keeps the confirmed tag in memory only.
+pub fn SpeechPacks.poll(mut packs: SpeechPacks) -> bool needs { Win } {
+    if packs.process == 0 { return false }
+    if Win.wait_for_single(packs.process, 0) == SPEECH_WAIT_TIMEOUT { return false }
+    let code: u32 = 0
+    if Win.exit_code(packs.process, mut code) == 0 { code = Win.last_error() }
+    packs.state.result = code
+    if code == SPEECH_ERROR_SUCCESS { packs.state.installed.push(packs.state.tag.clone()) }
+    let _ = Win.close_handle(packs.process)
+    packs.process = 0
+    packs.state.running = false
+    true
+}
+
+/// Closes the handle without stopping DISM, as the C++ destructor does.
+pub fn SpeechPacks.close(mut packs: SpeechPacks) needs { Win } {
+    if packs.process != 0 {
+        let _ = Win.close_handle(packs.process)
+        packs.process = 0
+        packs.state.running = false
+    }
+}

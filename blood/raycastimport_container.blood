@@ -1,0 +1,95 @@
+// RAYCFG3 container parsing and decryption, including header validation and size limits.
+// Port of Tinycast's Features/Backup RaycastDecoder. AGPL-3.0, as Tinycast.
+namespace nanocast.raycastimport
+
+@derive(Copy, Eq)
+pub enum Error { None, NotRaycastFile, IncorrectPassphrase, Corrupt, TooLarge }
+
+pub fn error_text(e: Error) -> str {
+    match e {
+        .NotRaycastFile => "This doesn't look like a Raycast export (.rayconfig)."
+        .IncorrectPassphrase => "Incorrect passphrase, or the file is corrupted."
+        .Corrupt => "The Raycast export could not be read."
+        .TooLarge => "This export is too large to import. Clear some Raycast clipboard history and export again."
+        .None => ""
+    }
+}
+
+const RI_FIXED_HEADER: u64 = 12
+const RI_MAX_HEADER: u64 = 1024 * 1024
+const RI_MAX_PAYLOAD: u64 = 512 << 20
+
+pub fn is_export(data: [u8]) -> bool {
+    let magic: [u8; 8] = b"RAYCFG3\x0a"
+    if data.len() < 8 { return false }
+    for i in 0..8 { if data[i] != magic[i] { return false } }
+    true
+}
+
+priv fn ri_nibble(c: u8) -> i32 {
+    if c >= '0' && c <= '9' { (c - '0').to_i32() }
+    else if c >= 'a' && c <= 'f' { (c - 'a').to_i32() + 10 }
+    else if c >= 'A' && c <= 'F' { (c - 'A').to_i32() + 10 }
+    else { -1 }
+}
+
+pub fn parse_hex16(text: str) -> Option<[u8; 16]> {
+    if text.len() != 32 { return .None }
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..16 {
+        let hi = ri_nibble(text.byte(i * 2))
+        let lo = ri_nibble(text.byte(i * 2 + 1))
+        if hi < 0 || lo < 0 { return .None }
+        out[i] = ((hi << 4) | lo).to_u8()
+    }
+    .Some(out)
+}
+
+pub fn decrypt(raw: [u8], passphrase: str) -> (Error, Vec<u8>) needs { AesBlock } {
+    if !is_export(raw) { return (.NotRaycastFile, []) }
+    if raw.len() < RI_FIXED_HEADER { return (.Corrupt, []) }
+    let header_len = std.bytes.load_u32_le(raw, 8).to_u64()
+    if header_len == 0 || header_len > RI_MAX_HEADER || RI_FIXED_HEADER + header_len >= raw.len() {
+        return (.Corrupt, [])
+    }
+    let payload_start = RI_FIXED_HEADER + header_len
+    if raw.len() < 16 { return (.Corrupt, []) }
+    let payload_end = raw.len() - 16
+    if payload_end <= payload_start { return (.Corrupt, []) }
+
+    let (header_status, header_bytes) = gunzip(raw[RI_FIXED_HEADER..payload_start], RI_MAX_HEADER)
+    if header_status != .Ok { return (.Corrupt, []) }
+    let header_text: str = try {
+        std.text.from_utf8_slice(header_bytes)?
+    } catch {
+        std.Malformed { .. } => return (.Corrupt, [])
+    }
+    let .Some(header) = nanocast.json.parse(header_text) else { return (.Corrupt, []) }
+    if !header.is_object() { return (.Corrupt, []) }
+    let schema = ri_json_int_field(header, "schemaVersion") ?? 0
+    if schema != 3 { return (.Corrupt, []) }
+    let .Some(encryption) = header.get("encryption") else { return (.Corrupt, []) }
+    if !encryption.is_object() { return (.Corrupt, []) }
+    let .Some(iv_text) = string_field(encryption, "iv") else { return (.Corrupt, []) }
+    let .Some(salt_text) = string_field(encryption, "salt") else { return (.Corrupt, []) }
+    let .Some(iv) = parse_hex16(iv_text) else { return (.Corrupt, []) }
+    let .Some(salt) = parse_hex16(salt_text) else { return (.Corrupt, []) }
+
+    let cipher_len = payload_end - payload_start
+    if cipher_len > RI_MAX_PAYLOAD + 64 { return (.TooLarge, []) }
+    let pass_bytes = std.bytes.of_str(passphrase)
+    let key = scrypt(pass_bytes, salt, 16384, 8, 1, 32)
+    std.Vec.zeroize(mut pass_bytes)
+    if key.len() != 32 {
+        std.Vec.zeroize(mut key)
+        return (.Corrupt, [])
+    }
+    let opened = aes_gcm_open(key, iv, raw[payload_start..payload_end], raw[payload_end..payload_end + 16])
+    std.Vec.zeroize(mut key)
+    let .Some(gzipped) = opened else { return (.IncorrectPassphrase, []) }
+    let (status, payload) = gunzip(gzipped, RI_MAX_PAYLOAD)
+    std.Vec.zeroize(mut gzipped)
+    if status == .TooLarge { return (.TooLarge, []) }
+    if status != .Ok { return (.Corrupt, []) }
+    (.None, payload)
+}

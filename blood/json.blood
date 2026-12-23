@@ -1,0 +1,348 @@
+// Port of the free-form JSON value in src/backup.h, which the AI, MCP, extension, sync and import code also use.
+// std.json covers types known in advance; this is for documents whose shape the program walks. AGPL-3.0, as NanoCast.
+namespace nanocast.json
+
+pub enum Json {
+    Null
+    Bool(bool)
+    /// A whole number, written without a point or exponent.
+    Int(i64)
+    Number(f64)
+    Text(str)
+    List(Vec<Json>)
+    /// In the order read or added; a name appears once.
+    Object(Vec<Field>)
+}
+
+pub struct Field {
+    pub name: str
+    pub value: Json
+}
+
+/// Deeper documents are refused rather than allowed to exhaust the stack.
+const MAX_DEPTH: u64 = 256
+
+pub fn text(value: str) -> Json { Json.Text(value.clone()) }
+
+pub fn object() -> Json { Json.Object([]) }
+
+pub fn list() -> Json { Json.List([]) }
+
+/// Sets field `name` of an object, replacing the one it has. Does nothing to any other value.
+pub fn Json.set(mut json: Json, name: str, move value: Json) {
+    if !json.is_object() { return }
+    let fields = match move std.mem.replace(mut json, Json.Null) {
+        Json.Object(kept) => kept
+        _ => []
+    }
+    put(mut fields, name, move value)
+    json = Json.Object(fields)
+}
+
+/// Adds to the end of a list. Does nothing to any other value.
+pub fn Json.push(mut json: Json, move value: Json) {
+    if !json.is_list() { return }
+    let items = match move std.mem.replace(mut json, Json.Null) {
+        Json.List(kept) => kept
+        _ => []
+    }
+    items.push(move value)
+    json = Json.List(items)
+}
+
+priv fn put(mut fields: Vec<Field>, name: str, move value: Json) {
+    for i in 0..fields.len() {
+        if fields[i].name == name {
+            fields[i].value = move value
+            return
+        }
+    }
+    fields.push(Field { name: name.clone(), value })
+}
+
+pub fn Json.get(json: Json, name: str) -> Option<Json> {
+    if json is .Object(fields) { for field in fields { if field.name == name { return .Some(field.value.clone()) } } }
+    .None
+}
+
+pub fn Json.is_object(json: Json) -> bool { json is .Object(_) }
+pub fn Json.is_list(json: Json) -> bool { json is .List(_) }
+pub fn Json.is_null(json: Json) -> bool { json is .Null }
+
+pub fn Json.as_text(json: Json) -> Option<str> { if json is .Text(value) { .Some(value.clone()) } else { .None } }
+pub fn Json.as_bool(json: Json) -> Option<bool> { if json is .Bool(value) { .Some(value) } else { .None } }
+
+/// A number as a whole one, cut toward zero.
+pub fn Json.as_int(json: Json) -> Option<i64> {
+    match json {
+        Json.Int(value) => .Some(value)
+        Json.Number(value) => .Some(value.to_i64())
+        _ => .None
+    }
+}
+
+pub fn Json.as_number(json: Json) -> Option<f64> {
+    match json {
+        Json.Int(value) => .Some(value.to_f64())
+        Json.Number(value) => .Some(value)
+        _ => .None
+    }
+}
+
+/// A list's items, or none for any other value.
+pub fn Json.items(json: Json) -> Vec<Json> { if json is .List(items) { items.clone() } else { [] } }
+/// An object's fields, or none for any other value.
+pub fn Json.fields(json: Json) -> Vec<Field> { if json is .Object(fields) { fields.clone() } else { [] } }
+
+/// None for anything but one whole, strict JSON document.
+pub fn parse(source: str) -> Option<Json> { parse_limited(source, MAX_DEPTH) }
+
+/// Like `parse`, but refuses nesting deeper than `max_depth`.
+pub fn parse_limited(source: str, max_depth: u64) -> Option<Json> {
+    let reader = Reader { source: source.clone(), limit: max_depth }
+    let value = (try reader.value(0)).ok() ?? return .None
+    reader.blanks()
+    if reader.at == source.len() { .Some(value) } else { .None }
+}
+
+priv struct Reader {
+    source: str
+    at: u64 = 0
+    limit: u64 = MAX_DEPTH
+}
+
+@derive(Copy)
+priv struct Broken {}
+
+priv fn Reader.peek(reader: Reader) -> u8 { if reader.at < reader.source.len() { reader.source.byte(reader.at) } else { 0 } }
+
+priv fn Reader.blanks(mut reader: Reader) {
+    while reader.peek() == ' ' || reader.peek() == '\t' || reader.peek() == '\r' || reader.peek() == '\n' { reader.at += 1 }
+}
+
+priv fn Reader.takes(mut reader: Reader, wanted: u8) -> bool {
+    reader.blanks()
+    if reader.peek() != wanted { return false }
+    reader.at += 1
+    true
+}
+
+priv fn Reader.word(mut reader: Reader, word: str) -> bool {
+    let end = reader.at + word.len()
+    if end > reader.source.len() || reader.source[reader.at..end] != word { return false }
+    reader.at = end
+    true
+}
+
+priv fn Reader.value(mut reader: Reader, depth: u64) -> Json fails { Broken } {
+    if depth > reader.limit { fail Broken {} }
+    reader.blanks()
+    match reader.peek() {
+        '"' => Json.Text(reader.string()?)
+        '{' => reader.object(depth)?
+        '[' => reader.list(depth)?
+        't' => if reader.word("true") { Json.Bool(true) } else { fail Broken {} }
+        'f' => if reader.word("false") { Json.Bool(false) } else { fail Broken {} }
+        'n' => if reader.word("null") { Json.Null } else { fail Broken {} }
+        _ => reader.number()?
+    }
+}
+
+priv fn Reader.object(mut reader: Reader, depth: u64) -> Json fails { Broken } {
+    reader.at += 1
+    let fields: Vec<Field> = []
+    if reader.takes('}') { return Json.Object(fields) }
+    loop {
+        reader.blanks()
+        let name = reader.string()?
+        if !reader.takes(':') { fail Broken {} }
+        put(mut fields, name, reader.value(depth + 1)?)
+        if reader.takes('}') { return Json.Object(fields) }
+        if !reader.takes(',') { fail Broken {} }
+    }
+}
+
+priv fn Reader.list(mut reader: Reader, depth: u64) -> Json fails { Broken } {
+    reader.at += 1
+    let items: Vec<Json> = []
+    if reader.takes(']') { return Json.List(items) }
+    loop {
+        items.push(reader.value(depth + 1)?)
+        if reader.takes(']') { return Json.List(items) }
+        if !reader.takes(',') { fail Broken {} }
+    }
+}
+
+priv fn Reader.string(mut reader: Reader) -> str fails { Broken } {
+    if reader.peek() != '"' { fail Broken {} }
+    reader.at += 1
+    let out = ""
+    let from = reader.at
+    loop {
+        if reader.at >= reader.source.len() { fail Broken {} }
+        let c = reader.source.byte(reader.at)
+        if c < 0x20 { fail Broken {} }
+        if c == '"' || c == '\\' {
+            out.push(reader.source[from..reader.at])
+            reader.at += 1
+            if c == '"' { return out }
+            out.push_scalar(reader.escape()?)
+            from = reader.at
+        } else {
+            reader.at += 1
+        }
+    }
+}
+
+/// The character after a backslash.
+priv fn Reader.escape(mut reader: Reader) -> u32 fails { Broken } {
+    let c = reader.peek()
+    reader.at += 1
+    match c {
+        '"' | '\\' | '/' => c.to_u32()
+        'b' => 0x08
+        'f' => 0x0C
+        'n' => 0x0A
+        'r' => 0x0D
+        't' => 0x09
+        'u' => {
+            let unit = reader.hex()?
+            if unit < 0xD800 || unit > 0xDFFF { return unit }
+            if unit > 0xDBFF || !reader.word("\\u") { fail Broken {} }
+            let low = reader.hex()?
+            if low < 0xDC00 || low > 0xDFFF { fail Broken {} }
+            0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00)
+        }
+        _ => fail Broken {}
+    }
+}
+
+priv fn Reader.hex(mut reader: Reader) -> u32 fails { Broken } {
+    let unit: u32 = 0
+    for _ in 0..4 {
+        let c = reader.peek().to_u32()
+        let digit = match c {
+            _ if c >= '0' && c <= '9' => c - '0'
+            _ if c >= 'a' && c <= 'f' => c - 'a' + 10
+            _ if c >= 'A' && c <= 'F' => c - 'A' + 10
+            _ => fail Broken {}
+        }
+        unit = unit << 4 | digit
+        reader.at += 1
+    }
+    unit
+}
+
+priv fn Reader.digits(mut reader: Reader) { while std.text.is_ascii_digit(reader.peek()) { reader.at += 1 } }
+
+priv fn Reader.number(mut reader: Reader) -> Json fails { Broken } {
+    let from = reader.at
+    if reader.peek() == '-' { reader.at += 1 }
+    let first = reader.at
+    reader.digits()
+    if reader.at == first { fail Broken {} }
+    let whole = true
+    if reader.peek() == '.' {
+        whole = false
+        reader.at += 1
+        reader.digits()
+    }
+    if reader.peek() == 'e' || reader.peek() == 'E' {
+        whole = false
+        reader.at += 1
+        if reader.peek() == '+' || reader.peek() == '-' { reader.at += 1 }
+        reader.digits()
+    }
+    let spelled = reader.source[from..reader.at]
+    if whole && (try std.text.parse_i64(spelled)).ok() is .Some(value) { return Json.Int(value) }
+    if (try std.num.parse_f64(spelled)).ok() is .Some(value) { Json.Number(value) } else { fail Broken {} }
+}
+
+/// Fields come out sorted by name, so equal documents are equal text.
+pub fn dump(json: Json) -> str {
+    let out = ""
+    write(json, mut out, .None)
+    out
+}
+
+/// As `dump`, over several lines indented by two spaces.
+pub fn dump_pretty(json: Json) -> str {
+    let out = ""
+    write(json, mut out, .Some(0))
+    out
+}
+
+/// `indent` is the depth when each item gets its own line.
+priv fn write(json: Json, mut out: str, indent: Option<u64>) {
+    match json {
+        Json.Null => out.push("null")
+        Json.Bool(value) => out.push(if value { "true" } else { "false" })
+        Json.Int(value) => out.push("$value")
+        Json.Number(value) => out.push("$value")
+        Json.Text(value) => write_string(value, mut out)
+        Json.List(items) => {
+            if items.is_empty() {
+                out.push("[]")
+                return
+            }
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                write_break(mut out, indent, 1)
+                write(items[i], mut out, deeper(indent))
+            }
+            write_break(mut out, indent, 0)
+            out.push("]")
+        }
+        Json.Object(fields) => {
+            if fields.is_empty() {
+                out.push("{}")
+                return
+            }
+            let sorted = fields.clone()
+            sorted.sort_by { a, b => a.name.cmp(b.name) }
+            out.push("{")
+            for i in 0..sorted.len() {
+                if i > 0 { out.push(",") }
+                write_break(mut out, indent, 1)
+                write_string(sorted[i].name, mut out)
+                out.push(if indent is .None { ":" } else { ": " })
+                write(sorted[i].value, mut out, deeper(indent))
+            }
+            write_break(mut out, indent, 0)
+            out.push("}")
+        }
+    }
+}
+
+priv fn deeper(indent: Option<u64>) -> Option<u64> { if indent is .Some(depth) { .Some(depth + 1) } else { .None } }
+
+priv fn write_break(mut out: str, indent: Option<u64>, inside: u64) {
+    if indent is .Some(depth) {
+        out.push("\n")
+        for _ in 0..depth + inside { out.push("  ") }
+    }
+}
+
+priv fn write_string(value: str, mut out: str) {
+    out.push("\"")
+    for c in value.chars() {
+        let unit: u32 = c
+        match unit {
+            0x22 => out.push("\\\"")
+            0x5C => out.push("\\\\")
+            0x08 => out.push("\\b")
+            0x0C => out.push("\\f")
+            0x0A => out.push("\\n")
+            0x0D => out.push("\\r")
+            0x09 => out.push("\\t")
+            _ if unit < 0x20 => {
+                out.push("\\u00")
+                out.push(if unit < 0x10 { "0" } else { "1" })
+                out.push_scalar("0123456789abcdef".byte((unit & 0xF).to_u64()).to_u32())
+            }
+            _ => out.push_scalar(unit)
+        }
+    }
+    out.push("\"")
+}

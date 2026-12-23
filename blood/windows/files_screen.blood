@@ -1,0 +1,88 @@
+// Search Files: debounced Windows Search queries on a worker and the file icon cache. Port of filesCompute,
+// filesDescribe, filesActivate and cancelFiles in main.cpp. AGPL-3.0, as Tinycast.
+namespace nanocast.windows
+
+pub const FILES_TIMER: u64 = 3
+const OPEN_FILE_SHOW: i32 = 1
+const FILE_ICON_CACHE: u64 = 64
+
+/// The file search screen's results and its debounce state.
+pub struct FilesScreen {
+    pub hits: Vec<nanocast.filesearch.Hit> = []
+    pub query: str = ""
+    pub pending: bool = false
+    pub generation: u64 = 0
+    pub icons: Images = Images { limit: FILE_ICON_CACHE }
+}
+
+/// The rows the screen lists for `query`; starts the fetch after the pause.
+pub fn Launcher.files_list(mut launcher: Launcher, query: str) -> Vec<Row> needs { Win } {
+    let _ = Win.kill_timer(launcher.palette.window, FILES_TIMER)
+    launcher.files.generation += 1
+    launcher.files.query = query.clone()
+    if !nanocast.filesearch.wants_search(query) {
+        launcher.files.hits = []
+        launcher.files.pending = false
+        return []
+    }
+    let places: Vec<u64> = [i for i in 0..launcher.files.hits.len()]
+    let rows = place_rows(places, "Files")
+    launcher.files.pending = Win.set_timer(launcher.palette.window, FILES_TIMER, nanocast.filesearch.DEBOUNCE_MS, 0) != 0
+    rows
+}
+
+pub fn Launcher.files_describe(mut launcher: Launcher, place: u64) -> View needs { Win } {
+    if place >= launcher.files.hits.len() { return View { enter: "Open File", glyph: Glyph { code: "\u{E8A5}", tint: TINT_GREY } } }
+    let name = launcher.files.hits[place].name.clone()
+    let parent = launcher.files.hits[place].parent.clone()
+    let path = launcher.files.hits[place].path.clone()
+    let image = launcher.files.icons.get(path)
+    View {
+        title: name
+        detail: parent
+        image
+        glyph: Glyph { code: "\u{E8A5}", tint: TINT_GREY }
+        enter: "Open File"
+    }
+}
+
+pub fn Launcher.files_open(mut launcher: Launcher, place: u64) -> Next needs { Win } {
+    if place >= launcher.files.hits.len() { return .Stay }
+    let path = launcher.files.hits[place].path.clone()
+    let _ = Win.shell_execute(0, .Some(wide("open")), wide(path), 0, 0, OPEN_FILE_SHOW)
+    .Hide
+}
+
+/// The timer ran out: query the index on a worker when the screen still asks for this text.
+pub fn Launcher.start_file_query(mut launcher: Launcher) needs { Win, std.sys.Env } {
+    let _ = Win.kill_timer(launcher.palette.window, FILES_TIMER)
+    if launcher.screen() != Screen.Files || !nanocast.filesearch.wants_search(launcher.files.query) { return }
+    let generation = launcher.files.generation
+    let query = launcher.files.query.clone()
+    let profile = std.sys.Env.var_non_empty("USERPROFILE") ?? ""
+    launcher.jobs.push(.Files(generation, query, profile))
+}
+
+/// A finished query is taken only when it answers the text still on screen.
+pub fn Launcher.files_done(mut launcher: Launcher, generation: u64, move hits: Vec<nanocast.filesearch.Hit>) needs { Win } {
+    if generation != launcher.files.generation || launcher.screen() != Screen.Files { return }
+    launcher.files.icons.forget()
+    launcher.files.hits = move hits
+    launcher.files.pending = false
+    let places: Vec<u64> = [i for i in 0..launcher.files.hits.len()]
+    launcher.palette.rows = place_rows(places, "Files")
+    launcher.palette.selected = 0
+    launcher.palette.hovered = -1
+    launcher.palette.scroll = 0
+    launcher.palette.fit()
+}
+
+/// Drops the results, the pending query and the file icons when the screen closes.
+pub fn Launcher.cancel_files(mut launcher: Launcher) needs { Win } {
+    let _ = Win.kill_timer(launcher.palette.window, FILES_TIMER)
+    launcher.files.generation += 1
+    launcher.files.query = ""
+    launcher.files.pending = false
+    launcher.files.hits = []
+    launcher.files.icons.forget()
+}

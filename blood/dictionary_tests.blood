@@ -1,0 +1,414 @@
+// tests/dictionary_test.cpp, case for case. The Win32 MappedFile cases are left out.
+namespace nanocast.dictionary
+
+priv struct DictTestEntrySpec {
+    key: str
+    sense_ids: Vec<u32>
+}
+
+priv struct DictTestSenseSpec {
+    pos: u8 = 0
+    definition: str = ""
+    examples: str = ""
+    synonyms: str = ""
+}
+
+priv struct DictTestExceptionSpec {
+    form: str
+    lemmas: Vec<str>
+}
+
+priv struct DictTestBuilder {
+    entries: Vec<DictTestEntrySpec> = []
+    senses: Vec<DictTestSenseSpec> = []
+    exceptions: Vec<DictTestExceptionSpec> = []
+}
+
+priv fn DictTestBuilder.build(b: DictTestBuilder) -> Vec<u8> {
+    let entry_count = b.entries.len().to_u32()
+    let sense_count = b.senses.len().to_u32()
+    let index_off = HEADER_SIZE
+    let sense_off = index_off + b.entries.len() * INDEX_SIZE
+    let data_start = sense_off + b.senses.len() * SENSE_SIZE
+    let bytes: Vec<u8> = []
+    bytes.resize_u8(data_start, 0u8)
+
+    for i in 0..b.entries.len() {
+        let e = b.entries[i]
+        let key_off = bytes.len().to_u32()
+        bytes.push_str(e.key)
+        for id in e.sense_ids {
+            bytes.push_u32_le(id)
+        }
+        let ie = index_off + i * INDEX_SIZE
+        bytes.put_u32_le(ie, key_off)
+        bytes.put_u16_le(ie + 4, e.key.len().to_u16())
+        bytes.put_u16_le(ie + 6, e.sense_ids.len().to_u16())
+    }
+    for i in 0..b.senses.len() {
+        let s = b.senses[i]
+        assert s.definition.len() <= MAX_FIELD_LENGTH.to_u64()
+        assert s.examples.len() <= MAX_FIELD_LENGTH.to_u64()
+        assert s.synonyms.len() <= MAX_FIELD_LENGTH.to_u64()
+        let def_off = bytes.len().to_u32()
+        bytes.push_str(s.definition)
+        bytes.push_str(s.examples)
+        bytes.push_str(s.synonyms)
+        let r = sense_off + i * SENSE_SIZE
+        let packed: u32 = s.definition.len().to_u32() | (s.examples.len().to_u32() << 10)
+            | (s.synonyms.len().to_u32() << 20) | (s.pos.to_u32() << 30)
+        bytes.put_u32_le(r, def_off)
+        bytes.put_u32_le(r + 4, packed)
+    }
+
+    let exc_off: u32 = 0
+    if b.exceptions.len() > 0 {
+        let exc_off_u64 = bytes.len()
+        exc_off = exc_off_u64.to_u32()
+        let str_start = exc_off_u64 + 4 + b.exceptions.len() * 8
+        let strings: Vec<u8> = []
+        let records: Vec<(u32, u32)> = []
+        let cursor = str_start
+        for i in 0..b.exceptions.len() {
+            let ex = b.exceptions[i]
+            let form_off = cursor.to_u32()
+            strings.push_str(ex.form)
+            strings.push_byte(0)
+            cursor += ex.form.len() + 1
+            let joined: str = ""
+            for k in 0..ex.lemmas.len() {
+                if k > 0 { joined.push("\n") }
+                joined.push(ex.lemmas[k])
+            }
+            let lemma_off = cursor.to_u32()
+            strings.push_str(joined)
+            strings.push_byte(0)
+            cursor += joined.len() + 1
+            records.push((form_off, lemma_off))
+        }
+        bytes.resize_u8(str_start, 0u8)
+        bytes.put_u32_le(exc_off_u64, b.exceptions.len().to_u32())
+        for i in 0..records.len() {
+            bytes.put_u32_le(exc_off_u64 + 4 + i * 8, records[i].0)
+            bytes.put_u32_le(exc_off_u64 + 4 + i * 8 + 4, records[i].1)
+        }
+        bytes.push_bytes(strings.view_of())
+    }
+
+    for i in 0u64..4u64 { bytes[i] = MAGIC[i] }
+    bytes.put_u32_le(4, VERSION)
+    bytes.put_u32_le(8, entry_count)
+    bytes.put_u32_le(12, sense_count)
+    bytes.put_u32_le(16, index_off.to_u32())
+    bytes.put_u32_le(20, sense_off.to_u32())
+    let total = bytes.len().to_u32()
+    bytes.put_u32_le(24, total)
+    bytes.put_u32_le(28, exc_off)
+    bytes
+}
+
+priv fn dict_test_tiny_dictionary() -> Vec<u8> {
+    let b = DictTestBuilder {}
+    b.senses = [
+        DictTestSenseSpec {
+            pos: 0
+            definition: "a small domesticated carnivorous mammal"
+            examples: "the dog barked all night\nmy dog is old"
+            synonyms: "dog\ndomestic dog\nCanis familiaris"
+        },
+        DictTestSenseSpec {
+            pos: 1
+            definition: "go after with the intent to catch"
+            synonyms: "chase\ntrail\ntail"
+        },
+        DictTestSenseSpec { pos: 0, definition: "a domestic animal kept for companionship", synonyms: "pet" },
+        DictTestSenseSpec { pos: 0, definition: "a nocturnal burrowing rodent", synonyms: "dormouse" },
+        DictTestSenseSpec { pos: 1, definition: "give up in the face of defeat", synonyms: "surrender" },
+        DictTestSenseSpec { pos: 2, definition: "having or showing great knowledge", synonyms: "wise" },
+    ]
+    b.entries = [
+        DictTestEntrySpec { key: "cat", sense_ids: [2] },
+        DictTestEntrySpec { key: "dog", sense_ids: [0, 1] },
+        DictTestEntrySpec { key: "dormouse", sense_ids: [3] },
+        DictTestEntrySpec { key: "give up", sense_ids: [4] },
+        DictTestEntrySpec { key: "wise", sense_ids: [5] },
+    ]
+    b.build()
+}
+
+priv fn dict_test_lemma_dictionary() -> Vec<u8> {
+    let b = DictTestBuilder {}
+    b.senses = [
+        DictTestSenseSpec { pos: 0, definition: "a small rodent", synonyms: "mouse" },
+        DictTestSenseSpec { pos: 1, definition: "move fast on foot", synonyms: "run" },
+        DictTestSenseSpec { pos: 0, definition: "a small feline", synonyms: "cat" },
+        DictTestSenseSpec { pos: 0, definition: "a container", synonyms: "box" },
+        DictTestSenseSpec { pos: 0, definition: "a large town", synonyms: "city" },
+        DictTestSenseSpec { pos: 1, definition: "move by walking", synonyms: "walk" },
+        DictTestSenseSpec { pos: 1, definition: "create something", synonyms: "make" },
+        DictTestSenseSpec { pos: 2, definition: "having little weight", synonyms: "light" },
+    ]
+    b.entries = [
+        DictTestEntrySpec { key: "box", sense_ids: [3] },
+        DictTestEntrySpec { key: "cat", sense_ids: [2] },
+        DictTestEntrySpec { key: "city", sense_ids: [4] },
+        DictTestEntrySpec { key: "light", sense_ids: [7] },
+        DictTestEntrySpec { key: "make", sense_ids: [6] },
+        DictTestEntrySpec { key: "mouse", sense_ids: [0] },
+        DictTestEntrySpec { key: "run", sense_ids: [1] },
+        DictTestEntrySpec { key: "running", sense_ids: [1] },
+        DictTestEntrySpec { key: "walk", sense_ids: [5] },
+    ]
+    b.exceptions = [
+        DictTestExceptionSpec { form: "mice", lemmas: ["mouse"] },
+        DictTestExceptionSpec { form: "ran", lemmas: ["run"] },
+        DictTestExceptionSpec { form: "running", lemmas: ["run"] },
+    ]
+    b.build()
+}
+
+priv fn dict_test_has_candidate(candidates: [str], word: str) -> bool {
+    for candidate in candidates { if candidate == word { return true } }
+    false
+}
+
+priv fn dict_test_key(d: Dictionary, entry: u32) -> str {
+    match d.key(entry) {
+        .Some(k) => k
+        .None => { assert false; "" }
+    }
+}
+
+priv fn dict_test_entry(found: Option<u32>) -> u32 {
+    match found {
+        .Some(entry) => entry
+        .None => { assert false; 0u32 }
+    }
+}
+
+priv fn dict_test_sense(d: Dictionary, entry: u32, index: u32) -> Sense {
+    match d.sense_at(entry, index) {
+        .Some(s) => s
+        .None => { assert false; Sense {} }
+    }
+}
+
+test "exact lookups are case-insensitive and return the stored spelling" {
+    let bytes = dict_test_tiny_dictionary()
+    let d = Dictionary.new()
+    assert d.open_view(bytes)
+    assert d.valid()
+    assert d.count() == 5
+
+    let entry = dict_test_entry(d.find("dog"))
+    assert entry == 1
+    assert dict_test_key(d, entry) == "dog"
+    assert dict_test_entry(d.find("DoG")) == 1
+    let give_up = dict_test_entry(d.find("give up"))
+    assert give_up == 3
+    assert dict_test_key(d, give_up) == "give up"
+    assert d.find("doge").is_none()
+    assert d.find("").is_none()
+    assert d.find("zzz").is_none()
+}
+
+test "senses decode with part of speech, definition, examples and synonyms" {
+    let bytes = dict_test_tiny_dictionary()
+    let d = Dictionary.new()
+    assert d.open_view(bytes)
+    assert d.sense_count(1) == 2
+    let s = dict_test_sense(d, 1, 0)
+    assert s.pos == 0
+    assert s.definition == "a small domesticated carnivorous mammal"
+    assert s.examples == "the dog barked all night\nmy dog is old"
+    assert s.synonyms == "dog\ndomestic dog\nCanis familiaris"
+    let second = dict_test_sense(d, 1, 1)
+    assert second.pos == 1
+    assert second.definition == "go after with the intent to catch"
+    assert second.examples.is_empty()
+    assert d.sense_at(1, 2).is_none()
+    assert d.sense_at(99, 0).is_none()
+}
+
+test "formatting helpers" {
+    let bytes = dict_test_tiny_dictionary()
+    let d = Dictionary.new()
+    assert d.open_view(bytes)
+
+    assert pos_name(0) == "noun"
+    assert pos_name(1) == "verb"
+    assert pos_name(2) == "adjective"
+    assert pos_name(3) == "adverb"
+    let s = dict_test_sense(d, 1, 0)
+    assert format_extras(s)
+        == "\"the dog barked all night\"; \"my dog is old\"  syn: dog, domestic dog, Canis familiaris"
+    assert format_extras_with(s, 1, 2)
+        == "\"the dog barked all night\"  syn: dog, domestic dog"
+    assert decode_text(b"caf\xC3\xA9") == "café"
+    let encoded = std.bytes.of_str("café")
+    assert encoded.len() == 5 && encoded[0] == 'c' && encoded[1] == 'a' && encoded[2] == 'f'
+        && encoded[3] == 0xC3 && encoded[4] == 0xA9
+    assert format_extras(Sense {}) == ""
+}
+
+test "prefix suggestions are sorted, case-insensitive and limited" {
+    let bytes = dict_test_tiny_dictionary()
+    let d = Dictionary.new()
+    assert d.open_view(bytes)
+
+    let do_prefix = d.suggest("do", 10)
+    assert do_prefix.len() == 2
+    assert dict_test_key(d, do_prefix[0]) == "dog"
+    assert dict_test_key(d, do_prefix[1]) == "dormouse"
+    assert d.suggest("DO", 1).len() == 1
+    assert d.suggest("gi", 10).len() == 1
+    assert dict_test_key(d, d.suggest("gi", 10)[0]) == "give up"
+    assert d.suggest("zz", 10).is_empty()
+    assert d.suggest("", 10).is_empty()
+    assert d.suggest("do", 0).is_empty()
+}
+
+test "corrupt or truncated inputs are rejected or handled without reading out of bounds" {
+    let bytes = dict_test_tiny_dictionary()
+    let empty: [u8] = []
+    let bad = Dictionary.new()
+    assert !bad.open_view(empty)
+    assert !bad.open_view(bytes.view_of()[0..4])
+
+    let corrupt_magic = bytes.clone()
+    corrupt_magic[0] = 'X'
+    assert !bad.open_view(corrupt_magic)
+
+    let corrupt_version = bytes.clone()
+    corrupt_version[4] = (VERSION + 1).to_u8() // version
+    assert !bad.open_view(corrupt_version)
+
+    let corrupt_size = bytes.clone()
+    corrupt_size.truncate(corrupt_size.len() - 1) // fileSize mismatch
+    assert !bad.open_view(corrupt_size)
+
+    let corrupt_truncated = bytes.clone()
+    corrupt_truncated.truncate(HEADER_SIZE + 3) // truncated index
+    assert !bad.open_view(corrupt_truncated)
+
+    let corrupt_offset = bytes.clone()
+    corrupt_offset[16] = 0xFF // index offset out of range
+    corrupt_offset[17] = 0xFF
+    corrupt_offset[18] = 0xFF
+    corrupt_offset[19] = 0xFF
+    assert !bad.open_view(corrupt_offset)
+}
+
+test "a corrupt key or sense offset is bounds-checked on access" {
+    let bytes = dict_test_tiny_dictionary()
+
+    // Index entry 0 starts at kHeaderSize; point its key at the end of the file and give it a huge length.
+    let corrupt_key = bytes.clone()
+    let e0 = HEADER_SIZE
+    corrupt_key[e0] = 0xFE
+    corrupt_key[e0 + 1] = 0xFF
+    corrupt_key[e0 + 2] = 0xFF
+    corrupt_key[e0 + 3] = 0xFF
+    corrupt_key[e0 + 4] = 0xFF
+    corrupt_key[e0 + 5] = 0xFF
+    let bad_key = Dictionary.new()
+    assert bad_key.open_view(corrupt_key)
+    assert bad_key.key(0).is_none()
+    assert bad_key.find("cat").is_none()
+    assert bad_key.suggest("c", 10).is_empty()
+
+    // Corrupt the definition offset of sense record 0.
+    let corrupt_def = bytes.clone()
+    let sense_off_field = read_u32(corrupt_def, 20).to_u64()
+    let r0 = sense_off_field
+    corrupt_def[r0] = 0xFF
+    corrupt_def[r0 + 1] = 0xFF
+    corrupt_def[r0 + 2] = 0xFF
+    corrupt_def[r0 + 3] = 0x7F
+    let bad_def = Dictionary.new()
+    assert bad_def.open_view(corrupt_def)
+    assert bad_def.sense_at(1, 0).is_none()
+
+    // Point sense 0 of "dog" at a non-existent sense record id.
+    let corrupt_id = bytes.clone()
+    let entry1 = HEADER_SIZE + INDEX_SIZE
+    let key_off = read_u32(corrupt_id, entry1).to_u64()
+    let key_len = read_u16(corrupt_id, entry1 + 4).to_u64()
+    let senses_off = key_off + key_len
+    corrupt_id[senses_off] = 0xEE
+    corrupt_id[senses_off + 1] = 0xEE
+    corrupt_id[senses_off + 2] = 0xEE
+    corrupt_id[senses_off + 3] = 0xEE
+    let bad_id = Dictionary.new()
+    assert bad_id.open_view(corrupt_id)
+    assert bad_id.sense_at(1, 0).is_none()
+
+    // Max out the packed 10-bit lengths in the first sense record; they run past the end of the file.
+    let corrupt_packed = bytes.clone()
+    let off = read_u32(corrupt_packed, 20).to_u64()
+    for i in 0u64..4u64 { corrupt_packed[off + 4 + i] = 0xFF }
+    let bad_packed = Dictionary.new()
+    assert bad_packed.open_view(corrupt_packed)
+    assert bad_packed.sense_at(1, 0).is_none()
+}
+
+test "lemmatizer" {
+    assert dict_test_has_candidate(suffix_lemmas("cats"), "cat")
+    assert dict_test_has_candidate(suffix_lemmas("boxes"), "box")
+    assert dict_test_has_candidate(suffix_lemmas("cities"), "city")
+    assert dict_test_has_candidate(suffix_lemmas("tried"), "try")
+    assert dict_test_has_candidate(suffix_lemmas("running"), "run")
+    assert dict_test_has_candidate(suffix_lemmas("making"), "make")
+    assert dict_test_has_candidate(suffix_lemmas("walked"), "walk")
+    assert dict_test_has_candidate(suffix_lemmas("stopped"), "stop")
+    assert dict_test_has_candidate(suffix_lemmas("wolves"), "wolf")
+    assert dict_test_has_candidate(suffix_lemmas("knives"), "knife")
+    assert dict_test_has_candidate(suffix_lemmas("nicer"), "nice")
+    assert dict_test_has_candidate(suffix_lemmas("bigger"), "big")
+    assert suffix_lemmas("cat").is_empty()
+    assert suffix_lemmas("is").is_empty()
+
+    let bytes = dict_test_lemma_dictionary()
+    let d = Dictionary.new()
+    assert d.open_view(bytes)
+    assert dict_test_entry(d.find("mouse")) == 5
+    assert dict_test_entry(d.find("running")) == 7
+    assert d.find("mice").is_none()
+    let exc = d.exception_lemmas("MiCe")
+    assert exc is .Some(lemmas) && lemmas.len() == 1 && lemmas[0] == "mouse"
+    let mice = dict_test_entry(d.resolve("mice"))
+    assert dict_test_key(d, mice) == "mouse"
+    let mixed = dict_test_entry(d.resolve("MiCe"))
+    assert dict_test_key(d, mixed) == "mouse"
+    let running = dict_test_entry(d.resolve("running"))
+    assert running == 6
+    assert dict_test_key(d, running) == "run"
+    let ran = dict_test_entry(d.resolve("ran"))
+    assert dict_test_key(d, ran) == "run"
+    assert dict_test_entry(d.resolve("cats")) == 1
+    assert dict_test_entry(d.resolve("Cats")) == 1
+    assert dict_test_entry(d.resolve("boxes")) == 0
+    assert dict_test_entry(d.resolve("cities")) == 2
+    assert dict_test_entry(d.resolve("walked")) == 8
+    assert dict_test_entry(d.resolve("making")) == 4
+    assert d.resolve("zzz").is_none()
+    assert d.resolve("").is_none()
+}
+
+test "verb forms win over an exact noun entry; words like news keep their exact entry" {
+    let b = DictTestBuilder {}
+    b.senses = [DictTestSenseSpec { pos: 0, definition: "a thing" }]
+    b.entries = [
+        DictTestEntrySpec { key: "make", sense_ids: [0] },
+        DictTestEntrySpec { key: "making", sense_ids: [0] },
+        DictTestEntrySpec { key: "news", sense_ids: [0] },
+        DictTestEntrySpec { key: "run", sense_ids: [0] },
+        DictTestEntrySpec { key: "running", sense_ids: [0] },
+    ]
+    let bytes = b.build()
+    let verbs = Dictionary.new()
+    assert verbs.open_view(bytes)
+    assert dict_test_entry(verbs.resolve("running")) == 3
+    assert dict_test_entry(verbs.resolve("making")) == 0
+    assert dict_test_entry(verbs.resolve("news")) == 2
+}

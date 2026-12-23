@@ -1,0 +1,273 @@
+// Menu search: paths, labels, snapshot policy and ranking of an app's menu items.
+// AGPL-3.0, as Tinycast. Ported from Features/MenuSearch/Model.
+namespace nanocast.menusearch
+
+priv fn menu_trim_byte(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' }
+
+pub fn trim(s: str) -> str {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && menu_trim_byte(s.byte(a)) { a += 1 }
+    while b > a && menu_trim_byte(s.byte(b - 1)) { b -= 1 }
+    s[a..b].clone()
+}
+
+pub struct Label {
+    pub title: str
+    pub shortcut: str
+}
+
+// Win32 menu text is "&Save\tCtrl+S": & marks the access key, && is a literal &, and the shortcut follows a tab.
+pub fn parse_label(raw: str) -> Label {
+    let tab = raw.find("\t") ?? raw.len()
+    let head = raw[0..tab]
+    let tail: str = if tab < raw.len() { raw[tab + 1..].clone() } else { "" }
+    let title: str = ""
+    let pending_amp = false
+    for c in head.chars() {
+        let unit: u32 = c
+        if unit == '&' {
+            if pending_amp {
+                title.push_scalar('&')
+                pending_amp = false
+            } else {
+                pending_amp = true
+            }
+        } else {
+            pending_amp = false
+            title.push_scalar(unit)
+        }
+    }
+    Label { title: trim(title), shortcut: trim(tail) }
+}
+
+pub struct Item {
+    pub title: str = ""
+    pub shortcut: str = ""
+    pub path: str = ""
+    pub parents: Vec<str> = []
+    pub command_id: u32 = 0
+    pub system_menu: bool = false
+    pub uia: bool = false
+    pub title_text: nanocast.matching.SearchText = nanocast.matching.SearchText { units: [], humps: [] }
+    pub path_text: nanocast.matching.SearchText = nanocast.matching.SearchText { units: [], humps: [] }
+}
+
+priv fn menu_joined(item: Item, separator: u32) -> str {
+    let out: str = ""
+    for p in item.parents {
+        out.push(p)
+        out.push_scalar(separator)
+    }
+    out.push(item.title)
+    out
+}
+
+pub fn Item.id(item: Item) -> str { menu_joined(item, 0x1f) }
+
+pub fn Item.menu(item: Item) -> str {
+    if item.parents.is_empty() { "" } else { item.parents[0].clone() }
+}
+
+pub fn Item.menu_path(item: Item) -> str {
+    let out: str = ""
+    for p in item.parents {
+        if !out.is_empty() { out.push(" > ") }
+        out.push(p)
+    }
+    out
+}
+
+pub fn Item.submenu_path(item: Item) -> str {
+    let out: str = ""
+    for i in 1..item.parents.len() {
+        if !out.is_empty() { out.push(" > ") }
+        out.push(item.parents[i])
+    }
+    out
+}
+
+pub fn Item.build(mut item: Item) {
+    let path = ""
+    for p in item.parents {
+        path.push(p)
+        path.push(" > ")
+    }
+    path.push(item.title)
+    let title_text = nanocast.matching.text(item.title)
+    let path_text = nanocast.matching.text(path)
+    item.path = path
+    item.title_text = title_text
+    item.path_text = path_text
+}
+
+pub fn make_item(title: str, parents: Vec<str> = [], shortcut: str = "") -> Item {
+    let item = Item { title: title.clone(), parents: parents.clone(), shortcut: shortcut.clone() }
+    item.build()
+    item
+}
+
+// Upstream MenuSearchItem.isEligible.
+priv fn is_eligible(title: str, is_enabled: bool, is_hidden: bool, is_separator: bool, can_press: bool) -> bool {
+    is_enabled && !is_hidden && !is_separator && can_press && !trim(title).is_empty()
+}
+
+pub struct Node {
+    pub title: str = ""
+    pub shortcut: str = ""
+    pub enabled: bool = true
+    pub hidden: bool = false
+    pub separator: bool = false
+    pub can_press: bool = true
+    pub has_submenu: bool = false
+    pub command_id: u32 = 0
+    pub system_menu: bool = false
+    pub uia: bool = false
+    pub children: Vec<Node> = []
+}
+
+// Upstream MenuSnapshotPolicy. The task's budget caps the snapshot at ~2000 items instead of upstream's 4000.
+pub const MAX_DEPTH: u64 = 20
+// shortcut: upstream keeps 4000 leaves; raise if huge menus must be whole
+pub const ITEM_LIMIT: u64 = 2000
+pub const PER_SUBMENU_LIMIT: u64 = 200
+// upstream MenuSearchQuery.resultLimit
+pub const RESULT_LIMIT: u64 = 200
+
+priv fn menu_collect_nodes(nodes: [Node], mut trail: Vec<str>, depth: u64, cancelled: () -> bool, mut items: Vec<Item>,
+        mut seen: Set<str>) {
+    if depth >= MAX_DEPTH { return }
+    let direct_leaves: u64 = 0
+    for node in nodes {
+        if cancelled() || items.len() >= ITEM_LIMIT { return }
+        if node.children.is_empty() {
+            if depth > 0 && direct_leaves >= PER_SUBMENU_LIMIT { continue }
+            if !node.has_submenu && is_eligible(node.title, node.enabled, node.hidden, node.separator, node.can_press) {
+                let item = make_item(node.title, trail, node.shortcut)
+                item.command_id = node.command_id
+                item.system_menu = node.system_menu
+                item.uia = node.uia
+                let id = item.id()
+                if seen.insert(move id) {
+                    items.push(move item)
+                    direct_leaves += 1
+                }
+            }
+            continue
+        }
+        let named = !trim(node.title).is_empty()
+        if named { trail.push(node.title.clone()) }
+        menu_collect_nodes(node.children, mut trail, depth + 1, cancelled, mut items, mut seen)
+        if named {
+            let _ = trail.pop() ?? ""
+        }
+    }
+}
+
+pub fn collect(roots: [Node], cancelled: () -> bool) -> Vec<Item> {
+    let items: Vec<Item> = []
+    let trail: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    menu_collect_nodes(roots, mut trail, 0, cancelled, mut items, mut seen)
+    items
+}
+
+pub fn collect_all(roots: [Node]) -> Vec<Item> { collect(roots, { => false }) }
+
+priv fn menu_query_terms(units: [u32]) -> Vec<Vec<u32>> {
+    let terms: Vec<Vec<u32>> = []
+    let current: Vec<u32> = []
+    for c in units {
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            if !current.is_empty() { terms.push(std.mem.take(mut current)) }
+        } else {
+            current.push(c)
+        }
+    }
+    if !current.is_empty() { terms.push(current) }
+    terms
+}
+
+@derive(Copy)
+priv struct MenuHit {
+    has_quality: bool = false
+    quality: i64 = std.i64.MIN
+    term_score: i64 = 0
+    index: u64 = 0
+}
+
+priv fn menu_fold_cmp(a: str, b: str) -> Ordering {
+    let la = std.text.lower(a)
+    let lb = std.text.lower(b)
+    let n = if la.len() < lb.len() { la.len() } else { lb.len() }
+    for i in 0..n {
+        let x = la.byte(i)
+        let y = lb.byte(i)
+        if x != y { return if x < y { .Less } else { .Greater } }
+    }
+    la.len().cmp(lb.len())
+}
+
+priv fn menu_compare_hits(a: MenuHit, b: MenuHit, items: [Item]) -> Ordering {
+    if a.has_quality != b.has_quality {
+        return if a.has_quality { .Less } else { .Greater }
+    }
+    if a.has_quality {
+        if a.quality != b.quality { return if a.quality > b.quality { .Less } else { .Greater } }
+    } else if a.term_score != b.term_score {
+        return if a.term_score > b.term_score { .Less } else { .Greater }
+    }
+    let path_order = menu_fold_cmp(items[a.index].path, items[b.index].path)
+    if path_order != .Equal { return path_order }
+    let title_order = menu_fold_cmp(items[a.index].title, items[b.index].title)
+    if title_order != .Equal { return title_order }
+    a.index.cmp(b.index)
+}
+
+// Port of MenuSearchQuery.rank over matching: whole-query hits on title or path lead; otherwise every
+// whitespace term must match the title. Ties order by path then title, case-insensitively.
+pub fn rank(items: [Item], query: nanocast.matching.SearchText) -> Vec<u64> {
+    if query.units.is_empty() { return [] }
+    let length = query.units.len()
+    let terms = menu_query_terms(query.units)
+    let hits: Vec<MenuHit> = []
+    for i in 0..items.len() {
+        let hit = MenuHit { index: i }
+        let title = nanocast.matching.find(query, items[i].title_text)
+        if title is .Some(outcome) && nanocast.matching.accepts(outcome, length) {
+            hit.has_quality = true
+            hit.quality = std.num.max(hit.quality, outcome.value())
+        }
+        let path = nanocast.matching.find(query, items[i].path_text)
+        if path is .Some(outcome) && nanocast.matching.accepts(outcome, length) {
+            hit.has_quality = true
+            hit.quality = std.num.max(hit.quality, outcome.value())
+        }
+        if !hit.has_quality {
+            if terms.len() < 2 { continue }
+            let all = true
+            let sum: i64 = 0
+            for t in 0..terms.len() {
+                let term: [u32] = terms[t].view_of()
+                let found = nanocast.matching.find_units(term, nanocast.matching.count_letters(term),
+                    items[i].title_text.units, items[i].title_text.humps)
+                if found is .Some(outcome) && nanocast.matching.accepts(outcome, term.len()) {
+                    sum += std.num.min(outcome.value(), std.i32.MAX.to_i64())
+                } else {
+                    all = false
+                    break
+                }
+            }
+            if !all { continue }
+            hit.term_score = std.num.min(sum, std.i32.MAX.to_i64())
+        }
+        hits.push(hit)
+    }
+    hits.sort_by { a, b => menu_compare_hits(a, b, items) }
+    let found: Vec<u64> = []
+    for i in 0..hits.len() {
+        if found.len() >= RESULT_LIMIT { break }
+        found.push(hits[i].index)
+    }
+    found
+}

@@ -1,0 +1,104 @@
+// Moving the foreground window: the C++ windowlayout glue and custom [WindowSizes] presets.
+namespace nanocast.windows
+
+/// [General] windowGap, clamped to 0..=64 as the C++ app does.
+pub fn parse_window_gap(raw: str) -> i32 {
+    let parsed = nanocast.layouts.parse_int(raw) ?? 0
+    std.num.max(0, std.num.min(64, parsed))
+}
+
+/// Runs one of the window commands on the window that was in front before the palette opened.
+pub fn Launcher.perform_window(mut launcher: Launcher, command: nanocast.windowlayout.Command) needs { Win } {
+    let taken = move launcher.window_memory
+    launcher.window_memory = .None
+    let memory = match taken {
+        .Some(found) => found
+        .None => nanocast.windowlayout.Memory.new<u64>(64)
+    }
+    perform_window_inner(mut memory, command, .None)
+    launcher.window_memory = .Some(move memory)
+}
+
+priv fn Launcher.perform_window_rect(mut launcher: Launcher, target: nanocast.windowlayout.Rect) needs { Win } {
+    let taken = move launcher.window_memory
+    launcher.window_memory = .None
+    let memory = match taken {
+        .Some(found) => found
+        .None => nanocast.windowlayout.Memory.new<u64>(64)
+    }
+    perform_window_inner(mut memory, .Center, .Some(target))
+    launcher.window_memory = .Some(move memory)
+}
+
+/// Moves the foreground window into the work area of its monitor, resolved from `window_sizes[index]`.
+pub fn Launcher.perform_window_size(mut launcher: Launcher, index: u64) needs { Win } {
+    if index >= launcher.window_sizes.len() { return }
+    let foreground = Win.foreground()
+    if foreground == 0 { return }
+    let monitor = Win.monitor_from_window(foreground, WL_NEAREST_MONITOR)
+    let info = MonitorInfo {}
+    if monitor == 0 || Win.monitor_info(monitor, mut info) == 0 { return }
+    let work = from_win_rect(info.work)
+    let preset = launcher.window_sizes[index].clone()
+    let target = nanocast.windowsizes.resolve(preset, work)
+    launcher.perform_window_rect(target)
+}
+
+priv fn perform_window_inner(mut memory: nanocast.windowlayout.Memory<u64>, command: nanocast.windowlayout.Command,
+                             explicit: Option<nanocast.windowlayout.Rect>) needs { Win } {
+    let foreground = Win.foreground()
+    if foreground == 0 { return }
+    let root = Win.ancestor(foreground, WL_ROOT)
+    let hwnd = if root != 0 { root } else { foreground }
+    if Win.is_visible(hwnd) == 0 || Win.is_minimized(hwnd) != 0 || is_desktop_or_shell(hwnd) { return }
+    if window_pid(hwnd) == Win.this_process() { return }
+    if (Win.window_long(hwnd, WL_STYLE) & WL_THICKFRAME) == 0 { return }
+    // A maximized window's rect is the monitor; un-maximize first so layouts start from its normal frame.
+    if Win.is_zoomed(hwnd) != 0 { let _ = Win.show_window(hwnd, SW_RESTORE) }
+
+    let host_monitor = Win.monitor_from_window(hwnd, WL_NEAREST_MONITOR)
+    let host_info = MonitorInfo {}
+    if host_monitor == 0 || Win.monitor_info(host_monitor, mut host_info) == 0 { return }
+    let screens = connected_screens()
+    if screens.is_empty() {
+        screens.push(nanocast.windowlayout.Screen {
+            id: host_monitor
+            frame: from_win_rect(host_info.monitor)
+            work: from_win_rect(host_info.work)
+        })
+    }
+
+    let current = visible_bounds(hwnd)
+    let record = memory.find(hwnd)
+    let drifted = record is .Some(r) && !nanocast.windowlayout.approximately_equal(current, r.applied)
+    let restore = if record is .Some(r) && !drifted { r.restore } else { current }
+    if command == .Restore && record is .None { return }
+    let last_tile: Option<nanocast.windowlayout.Command> = if record is .Some(r) && !drifted { r.tile } else { .None }
+    let target_visible = nanocast.windowlayout.Rect {}
+    let tile: Option<nanocast.windowlayout.Command> = .None
+    if explicit is .Some(target) {
+        target_visible = target
+        tile = .None
+    } else {
+        let .Some(result) = nanocast.windowlayout.placement(nanocast.windowlayout.Input {
+            command
+            frame: current
+            screens: screens
+            restore: .Some(restore)
+            last_tile
+        }) else { return }
+        target_visible = result.rect
+        tile = result.tile
+    }
+
+    let window_rect = Rect {}
+    let _ = Win.window_rect(hwnd, mut window_rect)
+    let extended = extended_bounds(hwnd, window_rect)
+    let target = nanocast.windowlayout.window_rect_for(target_visible, from_win_rect(window_rect),
+                                                       from_win_rect(extended))
+    if Win.position(hwnd, 0, target.left, target.top, nanocast.windowlayout.width(target),
+                    nanocast.windowlayout.height(target), WL_NO_ZORDER | WL_NO_ACTIVATE) == 0 {
+        return
+    }
+    memory.commit(hwnd, restore, visible_bounds(hwnd), tile)
+}

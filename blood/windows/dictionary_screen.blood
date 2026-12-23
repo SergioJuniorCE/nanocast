@@ -1,0 +1,218 @@
+// Dictionary screen: word lookups and suggestions from dictionary.bin next to the executable.
+// Port of unloadDictionary/loadDictionary and dictionaryCompute/Describe/Activate in main.cpp.
+namespace nanocast.windows
+
+const DICT_FILE_FLAGS: u32 = 0x1000_0080
+const DICT_MAX_PATH: u32 = 260
+const DICT_MAX_BYTES: u64 = 0xFFFF_FFFF
+const DICT_SUGGESTION_BASE: u64 = 0x1_0000_0000
+/// The place of the one row that carries a hint instead of a word or sense.
+pub const DICT_HINT: u64 = std.u64.MAX
+
+pub struct DictionaryScreen {
+    /// The file's bytes; cleared when the screen is left so nothing stays resident.
+    pub data: Vec<u8> = []
+    /// The stored spelling of the entry being shown.
+    pub word: str = ""
+    pub entry: u32 = 0
+    pub suggestions: Vec<str> = []
+    pub hint: str = ""
+    /// Trying once per visit, as enterScreen's loadDictionary does.
+    pub attempted: bool = false
+}
+
+/// Opens dictionary.bin on first use, once per visit to the screen.
+pub fn DictionaryScreen.ensure_loaded(mut screen: DictionaryScreen) needs { Win } {
+    if screen.attempted || !screen.data.is_empty() { return }
+    screen.attempted = true
+    let _ = screen.load()
+}
+
+pub fn DictionaryScreen.list(mut screen: DictionaryScreen, query: str) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    if screen.data.is_empty() {
+        screen.word = ""
+        screen.suggestions = []
+        screen.hint = "Dictionary data missing: dictionary.bin is not next to nanocast.exe"
+        rows.push(Row { act: .Place(DICT_HINT), section: "Dictionary" })
+        return rows
+    }
+    if query.is_empty() {
+        screen.word = ""
+        screen.suggestions = []
+        screen.hint = "Type a word to define"
+        rows.push(Row { act: .Place(DICT_HINT), section: "Dictionary" })
+        return rows
+    }
+    let resolved: Option<u32> = .None
+    let word: Option<str> = .None
+    let sense_count: u32 = 0
+    let suggestions: Vec<str> = []
+    let suggested = 0
+    let readable = {
+        let dict = nanocast.dictionary.Dictionary.new()
+        if dict.open_view(screen.data) {
+            if dict.resolve(query) is .Some(entry) {
+                resolved = .Some(entry)
+                if dict.key(entry) is .Some(key) { word = .Some(key.clone()) }
+                sense_count = dict.sense_count(entry)
+            } else {
+                let found = dict.suggest(query, 50)
+                suggested = found.len()
+                for entry in found {
+                    if dict.key(entry) is .Some(key) { suggestions.push(key.clone()) }
+                }
+            }
+            true
+        } else {
+            false
+        }
+    }
+    if !readable {
+        screen.word = ""
+        screen.suggestions = []
+        screen.hint = "Dictionary data missing: dictionary.bin is not next to nanocast.exe"
+        rows.push(Row { act: .Place(DICT_HINT), section: "Dictionary" })
+        return rows
+    }
+    if resolved is .Some(entry) {
+        if word is .Some(key) { screen.word = key.clone() }
+        screen.entry = entry
+        screen.suggestions = []
+        for i in 0..sense_count.to_u64() { rows.push(Row { act: .Place(i), section: "Dictionary" }) }
+        return rows
+    }
+    screen.word = ""
+    screen.suggestions = suggestions
+    if suggested > 0 {
+        for i in 0..screen.suggestions.len() {
+            rows.push(Row { act: .Place(DICT_SUGGESTION_BASE + i), section: "Dictionary" })
+        }
+        return rows
+    }
+    screen.hint = "No definition found for \"$query\""
+    rows.push(Row { act: .Place(DICT_HINT), section: "Dictionary" })
+    rows
+}
+
+pub fn DictionaryScreen.describe(screen: DictionaryScreen, place: u64) -> View {
+    if place == DICT_HINT {
+        return View {
+            title: screen.hint.clone()
+            glyph: Glyph { code: "\u{E946}", tint: TINT_GREY }
+            enter: "Copy"
+        }
+    }
+    if place >= DICT_SUGGESTION_BASE {
+        let index = place - DICT_SUGGESTION_BASE
+        let title = if index < screen.suggestions.len() { screen.suggestions[index].clone() } else { "" }
+        return View {
+            title
+            detail: "Word"
+            glyph: Glyph { code: "\u{E721}", tint: TINT_GREY }
+            enter: "Copy"
+        }
+    }
+    let row = View {
+        glyph: Glyph { code: "\u{E82D}", tint: TINT_GREY }
+        enter: "Copy"
+    }
+    if screen.word.is_empty() || screen.data.is_empty() || place > std.u32.MAX.to_u64() { return row }
+    let dict = nanocast.dictionary.Dictionary.new()
+    if !dict.open_view(screen.data) { return row }
+    let .Some(sense) = dict.sense_at(screen.entry, place.to_u32()) else { return row }
+    row.title = sense.definition.clone()
+    row.detail = nanocast.dictionary.pos_name(sense.pos)
+    row.sub = nanocast.dictionary.format_extras(sense)
+    row
+}
+
+pub fn DictionaryScreen.open(screen: DictionaryScreen, place: u64) -> Next {
+    if place == DICT_HINT { return .Stay }
+    if place >= DICT_SUGGESTION_BASE {
+        let index = place - DICT_SUGGESTION_BASE
+        if index < screen.suggestions.len() { return .Type(screen.suggestions[index].clone()) }
+        return .Stay
+    }
+    if screen.word.is_empty() || screen.data.is_empty() || place > std.u32.MAX.to_u64() { return .Stay }
+    let dict = nanocast.dictionary.Dictionary.new()
+    if !dict.open_view(screen.data) { return .Stay }
+    let .Some(sense) = dict.sense_at(screen.entry, place.to_u32()) else { return .Stay }
+    .Copy(sense.definition.clone())
+}
+
+/// Drops the dictionary bytes; called when the screen is left or the palette hides.
+pub fn DictionaryScreen.forget(mut screen: DictionaryScreen) {
+    screen.data = []
+    screen.word = ""
+    screen.entry = 0
+    screen.suggestions = []
+    screen.hint = ""
+    screen.attempted = false
+}
+
+/// Opens dictionary.bin next to this executable, as loadDictionary does.
+pub fn DictionaryScreen.load(mut screen: DictionaryScreen) -> bool needs { Win } {
+    if !screen.data.is_empty() { return true }
+    let units: Vec<u16> = Vec.filled(DICT_MAX_PATH.to_u64(), 0)
+    let n = Win.module_path(0, mut units, DICT_MAX_PATH)
+    if n == 0 || n >= DICT_MAX_PATH { return false }
+    let exe = std.utf16.utf16_to_utf8_lossy(units[0..n.to_u64()])
+    let cut: u64 = 0
+    for i in 0..exe.len() {
+        let c = exe.byte(i)
+        if c == '\\' || c == '/' { cut = i + 1 }
+    }
+    let path = exe[0..cut].clone()
+    path.push("dictionary.bin")
+    screen.word = ""
+    screen.entry = 0
+    screen.open_file(path)
+}
+
+priv fn DictionaryScreen.open_file(mut screen: DictionaryScreen, path: str) -> bool needs { Win } {
+    let file = Win.create_file(wide(path), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, 0,
+        OPEN_EXISTING, DICT_FILE_FLAGS, 0)
+    if file == INVALID_HANDLE { return false }
+    let size: u64 = 0
+    if Win.file_size(file, mut size) == 0 || size == 0 || size > DICT_MAX_BYTES {
+        let _ = Win.close_handle(file)
+        return false
+    }
+    let data: Vec<u8> = Vec.with_capacity(size)
+    let read_ok = true
+    while data.len() < size {
+        let chunk: [u8; 65536] = [0; 65536]
+        let want = std.num.min(size - data.len(), 65536).to_u32()
+        let got: u32 = 0
+        if Win.read_file(file, mut chunk, want, mut got, 0) == 0 || got == 0 {
+            read_ok = false
+            break
+        }
+        for i in 0..got.to_u64() { data.push(chunk[i]) }
+    }
+    let _ = Win.close_handle(file)
+    if !read_ok { return false }
+    let valid = {
+        let check = nanocast.dictionary.Dictionary.new()
+        check.open_view(data)
+    }
+    if !valid { return false }
+    screen.data = data
+    true
+}
+
+/// Only a sense has actions, not a suggestion or a hint.
+pub fn Launcher.dictionary_action_target(launcher: Launcher, place: u64) -> Option<ActionTarget> {
+    let screen = launcher.dictionary
+    if place >= DICT_SUGGESTION_BASE || screen.word.is_empty() || screen.data.is_empty() { return .None }
+    let dict = nanocast.dictionary.Dictionary.new()
+    if !dict.open_view(screen.data) { return .None }
+    let .Some(sense) = dict.sense_at(screen.entry, place.to_u32()) else { return .None }
+    .Some(ActionTarget {
+        kind: nanocast.actions.Kind.Dictionary
+        title: sense.definition.clone()
+        word: .Some(screen.word.clone())
+        definition: .Some(sense.definition.clone())
+    })
+}

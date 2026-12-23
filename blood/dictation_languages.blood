@@ -1,0 +1,88 @@
+// Port of src/dictationlanguages.h: fixed speech locale list and capability names.
+// AGPL-3.0, as Tinycast.
+namespace nanocast.dictation
+
+pub const SPEECH_LOCALES: [str; 16] = [
+    "de-DE", "en-AU", "en-CA", "en-GB", "en-IN", "en-US", "es-ES", "es-MX",
+    "fr-CA", "fr-FR", "it-IT", "ja-JP", "pt-BR", "zh-Hans-CN", "zh-Hant-HK", "zh-Hant-TW",
+]
+
+/// Only fixed capability names can reach the elevated installer, never arbitrary settings text.
+pub fn speech_capability(tag: str) -> str {
+    for locale in SPEECH_LOCALES {
+        if !std.text.eq_fold(locale, tag) { continue }
+        let out = "Language.Speech~~~"
+        if locale.starts_with("zh-") {
+            out.push("zh-")
+            out.push(locale[locale.len() - 2..locale.len()])
+        } else {
+            out.push(locale)
+        }
+        out.push("~0.0.1.0")
+        return out
+    }
+    ""
+}
+
+pub struct Language {
+    pub tag: str = ""
+    pub label: str = ""
+    pub english: str = ""
+}
+
+// shortcut: Windows reports display names through GetLocaleInfoEx and matches through FindNLSStringEx;
+// this port keeps the fixed speech locale names here, falls back to the tag for other saved tags, and
+// folds accents and case like the rest of the launcher for matching.
+// Windows display names for the fixed speech locales; choices() uses GetLocaleInfoEx on Windows.
+priv const SPEECH_LANGUAGE_NAMES: [Language; 16] = [
+    Language { tag: "de-DE", label: "Deutsch (Deutschland)", english: "German (Germany)" },
+    Language { tag: "en-AU", label: "English (Australia)", english: "English (Australia)" },
+    Language { tag: "en-CA", label: "English (Canada)", english: "English (Canada)" },
+    Language { tag: "en-GB", label: "English (United Kingdom)", english: "English (United Kingdom)" },
+    Language { tag: "en-IN", label: "English (India)", english: "English (India)" },
+    Language { tag: "en-US", label: "English (United States)", english: "English (United States)" },
+    Language { tag: "es-ES", label: "espa\u{00F1}ol (Espa\u{00F1}a)", english: "Spanish (Spain)" },
+    Language { tag: "es-MX", label: "espa\u{00F1}ol (M\u{00E9}xico)", english: "Spanish (Mexico)" },
+    Language { tag: "fr-CA", label: "fran\u{00E7}ais (Canada)", english: "French (Canada)" },
+    Language { tag: "fr-FR", label: "fran\u{00E7}ais (France)", english: "French (France)" },
+    Language { tag: "it-IT", label: "italiano (Italia)", english: "Italian (Italy)" },
+    Language { tag: "ja-JP", label: "\u{65E5}\u{672C}\u{8A9E} (\u{65E5}\u{672C})", english: "Japanese (Japan)" },
+    Language { tag: "pt-BR", label: "portugu\u{00EA}s (Brasil)", english: "Portuguese (Brazil)" },
+    Language { tag: "zh-Hans-CN", label: "\u{4E2D}\u{6587} (\u{7B80}\u{4F53}\u{FF0C}\u{4E2D}\u{56FD})", english: "Chinese (Simplified, China)" },
+    Language { tag: "zh-Hant-HK", label: "\u{4E2D}\u{6587} (\u{7E41}\u{9AD4}\u{FF0C}\u{9999}\u{6E2F})", english: "Chinese (Traditional, Hong Kong S.A.R.)" },
+    Language { tag: "zh-Hant-TW", label: "\u{4E2D}\u{6587} (\u{7E41}\u{9AD4}\u{FF0C}\u{53F0}\u{7063})", english: "Chinese (Traditional, Taiwan)" },
+]
+
+priv fn speech_lang_contains(value: str, query: str) -> bool {
+    if value.is_empty() { return false }
+    let hay = nanocast.fold.text(value)
+    let needle = nanocast.fold.text(query)
+    if needle.is_empty() { return true }
+    if needle.len() > hay.len() { return false }
+    for i in 0..hay.len() - needle.len() + 1 {
+        let same = for j in 0..needle.len() {
+            if hay[i + j] != needle[j] { break false }
+        } else { true }
+        if same { return true }
+    }
+    false
+}
+
+pub fn Language.matches(l: Language, query: str) -> bool {
+    if query.is_empty() { return true }
+    speech_lang_contains(l.label, query) || speech_lang_contains(l.english, query)
+        || speech_lang_contains(l.tag, query)
+}
+
+pub fn choices(saved: str) -> Vec<Language> {
+    let result: Vec<Language> = []
+    result.push(Language { tag: "", label: "Windows default", english: "" })
+    // Offer common speech locales even before their Windows speech packs are installed.
+    for language in SPEECH_LANGUAGE_NAMES { result.push(language.clone()) }
+    let known = for i in 0..result.len() {
+        if std.text.eq_fold(result[i].tag, saved) { break true }
+    } else { false }
+    if known { return result }
+    result.push(Language { tag: saved.clone(), label: saved.clone(), english: "" })
+    result
+}

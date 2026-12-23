@@ -1,0 +1,71 @@
+// Helpers shared by the AI windows: paths, settings sections, dark frames and message boxes.
+namespace nanocast.windows
+
+
+pub fn ai_keys_path(paths: Paths) -> str { "${paths.folder}\\ai-keys.bin" }
+pub fn ai_chats_dir(paths: Paths) -> str { "${paths.folder}\\chats" }
+pub fn ai_mcp_config_path(paths: Paths) -> str { "${paths.folder}\\mcp.json" }
+
+/// `section` as the NUL-separated lines the section parsers take.
+pub fn ai_settings_section(text: str, section: str) -> str {
+    let out = ""
+    for entry in nanocast.ini.entries(text, section) {
+        out.push(entry.first)
+        out.push("=")
+        out.push(entry.second)
+        out.push_scalar(0)
+    }
+    out.push_scalar(0)
+    out
+}
+
+pub fn ai_provider_label(provider: nanocast.ai.Provider) -> str {
+    if provider == .Anthropic { "Anthropic" } else { "OpenAI-compatible" }
+}
+
+pub fn ai_control_text(hwnd: u64) -> str needs { Win } {
+    if hwnd == 0 { return "" }
+    let length = Win.window_text_length(hwnd)
+    if length <= 0 { return "" }
+    let room = length + 1
+    let units: Vec<u16> = Vec.filled(room.to_u64(), 0)
+    let got = Win.window_text(hwnd, mut units, room)
+    if got <= 0 { return "" }
+    std.utf16.utf16_to_utf8_lossy(units[0..got.to_u64()])
+}
+
+pub fn ai_set_control_text(hwnd: u64, text: str) needs { Win } {
+    let _ = Win.set_window_text(hwnd, wide(text))
+}
+
+/// Dark title bar, rounded corners and the palette's quiet border.
+pub fn ai_dark_frame(hwnd: u64) needs { Win } {
+    let dark: u32 = 1
+    let _ = Win.window_attribute(hwnd, 20, mut dark, 4)
+    let corners: u32 = 2
+    let _ = Win.window_attribute(hwnd, 33, mut corners, 4)
+    let caption = COLOR_BACK
+    let _ = Win.window_attribute(hwnd, 35, mut caption, 4)
+    let border = COLOR_BORDER
+    let _ = Win.window_attribute(hwnd, 34, mut border, 4)
+}
+
+pub fn ai_info(owner: u64, text: str, title: str) needs { Win } {
+    let _ = Win.message_box(owner, wide(text), wide(title), MB_ICONINFORMATION)
+}
+
+pub fn ai_alert(owner: u64, text: str, title: str) needs { Win } {
+    let _ = Win.message_box(owner, wide(text), wide(title), MB_ICONERROR)
+}
+
+pub fn ai_confirm(owner: u64, text: str, title: str) -> bool needs { Win } {
+    Win.message_box(owner, wide(text), wide(title), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES
+}
+
+/// Leaves a sent message for the main loop through a window's inbox.
+pub fn ai_leave_event(hwnd: u64, handle: u64, move event: Event) needs { Win } {
+    let inbox = std.hot.box_take<Inbox>(handle)
+    inbox.events.push(move event)
+    std.hot.box_put(handle, move inbox)
+    let _ = Win.post(hwnd, WM_INBOX, 0, 0)
+}

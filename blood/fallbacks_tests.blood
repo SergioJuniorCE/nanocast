@@ -1,0 +1,81 @@
+// tests/fallbacks_test.cpp, case for case.
+namespace nanocast.fallbacks
+
+priv fn fallbacks_test_ids(entries: [Entry]) -> Vec<str> {
+    let out: Vec<str> = []
+    for entry in entries { out.push(entry.id.clone()) }
+    out
+}
+
+priv struct FallbacksTestRow {
+    label: str
+    id: str
+}
+
+test "[Fallbacks] items" {
+    assert parse_items("").is_empty()
+    assert parse_items("  , , ").is_empty()
+    let parsed = parse_items(" nanocast:files , , NANOCAST:SNIPPETS, nanocast:files ")
+    let want: Vec<str> = ["nanocast:files", "NANOCAST:SNIPPETS"]
+    assert parsed == want
+}
+
+test "defaults and explicit lists resolve in order" {
+    let links: Vec<Quicklink> = [
+        Quicklink { id: "quicklink:Search Google", takes_argument: true },
+        Quicklink { id: "quicklink:Notes", takes_argument: false },
+        Quicklink { id: "quicklink:Maps", takes_argument: true },
+    ]
+    let defaults = resolve("", true, links)
+    let want_defaults: Vec<str> = ["nanocast:quick-ai", "nanocast:snippets", "nanocast:files",
+                                   "quicklink:Search Google", "quicklink:Maps"]
+    assert fallbacks_test_ids(defaults) == want_defaults
+    assert defaults[0].kind == Kind.QuickAi
+    assert defaults[1].kind == Kind.Snippets && defaults[2].kind == Kind.Files
+    assert defaults[3].kind == Kind.Quicklink && defaults[3].quicklink == 0
+    assert defaults[4].kind == Kind.Quicklink && defaults[4].quicklink == 2
+    let want_no_ai: Vec<str> = ["nanocast:snippets", "nanocast:files", "quicklink:Search Google",
+                                "quicklink:Maps"]
+    assert fallbacks_test_ids(resolve("   ", false, links)) == want_no_ai
+
+    let custom = resolve(
+        "nanocast:files, quicklink:Search Google, nanocast:quick-ai, nanocast:nope, quicklink:Notes",
+        true, links,
+    )
+    let want_custom: Vec<str> = ["nanocast:files", "quicklink:Search Google", "nanocast:quick-ai"]
+    assert fallbacks_test_ids(custom) == want_custom
+    let want_files_only: Vec<str> = ["nanocast:files"]
+    assert fallbacks_test_ids(resolve("nanocast:quick-ai, nanocast:files", false, links)) == want_files_only
+    let want_order: Vec<str> = ["quicklink:Search Google", "nanocast:files"]
+    assert fallbacks_test_ids(resolve("quicklink:Search Google, nanocast:files", true, links)) == want_order
+    assert section_title("cats") == "Use \"cats\" with..."
+}
+
+test "fallback rows follow real results and group by section" {
+    let links: Vec<Quicklink> = [
+        Quicklink { id: "quicklink:Search Google", takes_argument: true },
+        Quicklink { id: "quicklink:Notes", takes_argument: false },
+        Quicklink { id: "quicklink:Maps", takes_argument: true },
+    ]
+    let defaults = resolve("", true, links)
+    let rows: Vec<FallbacksTestRow> = [
+        FallbacksTestRow { label: "Applications", id: "app:chrome" },
+        FallbacksTestRow { label: "Commands", id: "nanocast:files" },
+        FallbacksTestRow { label: "Applications", id: "app:code" },
+    ]
+    let section = section_title("cats")
+    append_rows(mut rows, defaults, { entry => FallbacksTestRow { label: section.clone(), id: entry.id.clone() } })
+    assert rows.len() == 3 + defaults.len()
+    assert rows[rows.len() - 1].id == "quicklink:Maps"
+    group_by_section(mut rows, { a, b => a.label == b.label })
+    assert rows[0].id == "app:chrome" && rows[1].id == "app:code" && rows[2].id == "nanocast:files"
+    assert rows[3].label == section && rows[3].id == "nanocast:quick-ai"
+    assert rows[rows.len() - 1].label == section && rows[rows.len() - 1].id == "quicklink:Maps"
+    for i in 3..rows.len() { assert rows[i].label == section }
+
+    let empty: Vec<FallbacksTestRow> = []
+    append_rows(mut empty, defaults, { entry => FallbacksTestRow { label: section.clone(), id: entry.id.clone() } })
+    assert defaults.len() == empty.len()
+    group_by_section(mut empty, { a, b => a.label == b.label })
+    assert empty[0].id == "nanocast:quick-ai" && empty[empty.len() - 1].id == "quicklink:Maps"
+}

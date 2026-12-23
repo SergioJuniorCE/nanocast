@@ -1,0 +1,56 @@
+// tests/windowsizes_test.cpp, case for case.
+namespace nanocast.windowsizes
+
+priv fn ws_at(l: i32, t: i32, r: i32, b: i32) -> nanocast.windowlayout.Rect {
+    nanocast.windowlayout.Rect { left: l, top: t, right: r, bottom: b }
+}
+
+test "numbers" {
+    assert parse_number("42") is .Some(v) && v == 42.0
+    assert parse_number("33.5") is .Some(v) && v == 33.5
+    assert parse_number("0.25") is .Some(v) && v == 0.25
+    assert parse_number("").is_none()
+    assert parse_number("-1").is_none()
+    assert parse_number("1e3").is_none()
+    assert parse_number("1.") is .Some(v) && v == 1.0
+    assert parse_number(".5") is .Some(v) && v == 0.5
+    assert parse_number("12abc").is_none()
+    assert parse_number("100001").is_none()
+}
+
+test "values" {
+    assert parse_value(" 50% ") is .Some(v) && v.percent && v.amount == 50.0
+    assert parse_value("800") is .Some(v) && !v.percent && v.amount == 800.0
+    assert parse_value("101%").is_none()
+    assert parse_value("100001").is_none()
+    assert parse_value("%").is_none()
+    assert parse_value("").is_none()
+}
+
+test "sections and placement" {
+    let raw = "Left=0%,0%,50%,100%\0Editor=10%, 10%, 80%, 80%\0Small=640,480\0Fraction=33.3%,50%\0; comment\0# comment\0Bad=1,2,3\0Zero=0,100\0TooBig=101%,50%\0Junk=10px,20\0Missing=50%\0=no name\0editor=duplicate ignored\0"
+    let presets = parse_section(raw)
+    assert presets.len() == 4
+    assert presets[0].name == "Left" && presets[0].id == "windowsize:Left" && presets[0].has_position
+    assert presets[0].x.amount == 0.0 && presets[0].width.amount == 50.0 && presets[0].width.percent
+    assert presets[1].name == "Editor" && presets[1].x.amount == 10.0 && presets[1].height.amount == 80.0
+    assert presets[2].name == "Small" && !presets[2].has_position && presets[2].width.amount == 640.0 && !presets[2].width.percent
+    assert presets[3].width.amount > 33.29 && presets[3].width.amount < 33.31 && presets[3].height.amount == 50.0
+    assert parse_section("").is_empty()
+
+    // Newline form works too.
+    let lines = parse_section("Full=0,0,100%,100%\nCentered=800,600\n")
+    assert lines.len() == 2 && lines[0].has_position && !lines[1].has_position
+
+    let work = ws_at(100, 50, 1100, 650)  // 1000 x 600
+    assert resolve(presets[0], work) == ws_at(100, 50, 600, 650)
+    assert resolve(presets[1], work) == ws_at(200, 110, 1000, 590)
+    assert resolve(presets[2], work) == ws_at(280, 110, 920, 590)
+    // Oversized pixel size clamps to the work area; off-edge positions slide inside.
+    let big_section = parse_section("Big=0,0,5000,5000")
+    assert resolve(big_section[0], work) == work
+    let edge_section = parse_section("Edge=90%,90%,50%,50%")
+    assert resolve(edge_section[0], work) == ws_at(600, 350, 1100, 650)
+    let empty = ws_at(10, 10, 10, 20)
+    assert resolve(presets[0], empty) == empty
+}

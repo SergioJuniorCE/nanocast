@@ -1,0 +1,536 @@
+// tests/notes_test.cpp, case for case, plus UTF-16 emoji positions and note-file safeguards.
+namespace nanocast.notes
+
+priv fn test_run_plan(source: str, plan: EditPlan) -> str {
+    assert plan.valid
+    replace_range(source, plan.range, plan.replacement)
+}
+
+priv fn test_summary_of(summaries: [Summary], id: str) -> Option<Summary> {
+    for s in summaries {
+        if s.id == id { return .Some(s.clone()) }
+    }
+    .None
+}
+
+priv fn test_inlines_of(text: str) -> Vec<Inline> {
+    let md = parse(text)
+    md.inlines_of(md.lines[0])
+}
+
+test "parser: blocks, lists, tasks, fences and tables" {
+    let source = "# Title\n- [ ] task\n- item\n> quote\n```cpp\ncode\n```\n| a | b |\n| - | - |\n| c | d |\n---\n"
+    let md = parse(source)
+    assert md.lines.len() == 12
+    assert md.lines[0].kind is .Heading(1)
+    assert md.lines[0].content_range.location == 2 && text_range(md.units, 2, 7) == "Title"
+    assert md.lines[1].kind is .Task(false)
+    assert md.lines[1].level == 0 && md.lines[1].checkbox_range is .Some(cb) && cb.location == 10
+    assert md.lines[1].marker_range is .Some(mr) && mr.length == 6
+    assert md.lines[2].kind is .Bullet
+    assert md.lines[3].kind is .Quote(1)
+    let fence_lang = match md.lines[4].kind {
+        .FenceOpen(lang) => lang.clone()
+        _ => ""
+    }
+    assert fence_lang == "cpp"
+    assert md.lines[5].kind is .Code
+    assert md.lines[6].kind is .FenceClose
+    assert md.fence_blocks.len() == 1 && md.fence_blocks[0].0 == 4 && md.fence_blocks[0].1 == 6
+    assert md.lines[7].kind is .Table
+    assert md.lines[8].kind is .Table
+    assert md.lines[9].kind is .Table
+    assert md.lines[10].kind is .Rule
+    assert md.lines[11].kind is .Blank
+
+    let ordered = parse("1. first\n2) second\n")
+    assert ordered.lines[0].kind is .Ordered(1)
+    assert ordered.lines[1].kind is .Ordered(2)
+
+    let nested = parse("- a\n  - b\n\t- c\n")
+    assert nested.lines[0].level == 0 && nested.lines[1].level == 1 && nested.lines[2].level == 2
+    let dedent = parse("- a\n    - b\n- c\n")
+    assert dedent.lines[1].level == 1 && dedent.lines[2].level == 0
+
+    let task = parse("- [x] done\n- [ ] todo\n")
+    assert task.lines[0].kind is .Task(true) && task.lines[1].kind is .Task(false)
+
+    let crlf = parse("one\r\ntwo\r\n")
+    assert crlf.lines.len() == 3 && crlf.lines[0].range.length == 5 && crlf.lines[1].range.location == 5
+
+    let empty = parse("")
+    assert empty.lines.len() == 1 && empty.lines[0].kind is .Blank
+
+    let not_table = parse("| a | b |\n| - |\n")
+    assert not_table.lines[0].kind is .Paragraph
+
+    // Fences only close with at least as many markers and nothing after them.
+    let fence = parse("~~~\ncode\n~~~\n")
+    assert fence.lines[0].kind is .FenceOpen(_) && fence.lines[1].kind is .Code
+    assert fence.lines[2].kind is .FenceClose
+    let unclosed = parse("```\ncode\n")
+    assert unclosed.fence_blocks.len() == 1 && unclosed.fence_blocks[0].0 == 0
+        && unclosed.fence_blocks[0].1 == 1
+}
+
+test "parser: a leading UTF-8 byte-order mark and CRLF still parse" {
+    let md = parse("\u{FEFF}# **Title**\r\nbody\r\n")
+    assert md.lines.len() == 3
+    assert md.lines[0].kind is .Heading(1)
+    assert visible_text(md.lines[0], md) == "Title"
+    assert md.lines[1].kind is .Paragraph
+    assert visible_text(md.lines[1], md) == "body"
+}
+
+test "inlines: styles, code, links, autolinks and escapes" {
+    let strong = test_inlines_of("**bold**")
+    assert strong.len() == 1 && strong[0].kind == .Strong
+    assert strong[0].range == range_of(0, 8) && strong[0].content_range == range_of(2, 6)
+    assert strong[0].marker_ranges.len() == 2 && strong[0].marker_ranges[1] == range_of(6, 8)
+
+    let triple = test_inlines_of("***both***")
+    assert triple.len() == 1 && triple[0].kind == .StrongEmphasis
+    assert triple[0].content_range == range_of(3, 7)
+
+    let emph = test_inlines_of("_em_ and *it* and ~~del~~")
+    assert emph.len() == 3
+    assert emph[0].kind == .Emphasis && emph[1].kind == .Emphasis
+    assert emph[2].kind == .Strikethrough
+
+    let code = test_inlines_of("`a` and ``b`c``")
+    assert code.len() == 2 && code[0].kind == .Code && code[1].kind == .Code
+    assert code[1].content_range == range_of(10, 13)
+
+    let link = test_inlines_of("a [link](https://x.com) b")
+    assert link.len() == 1 && link[0].kind == .Link
+    assert link[0].destination == "https://x.com"
+    assert link[0].content_range == range_of(3, 7)
+    assert link[0].marker_ranges.len() == 2
+
+    let nested = test_inlines_of("[**bold**](u)")
+    assert nested.len() == 2
+    let saw_link = false
+    let saw_strong = false
+    for span in nested {
+        if span.kind == .Link { saw_link = true }
+        if span.kind == .Strong { saw_strong = true }
+    }
+    assert saw_link && saw_strong
+
+    let auto_link = test_inlines_of("see https://example.com. ok")
+    assert auto_link.len() == 1 && auto_link[0].kind == .Autolink
+    assert auto_link[0].content_range.location == 4 && auto_link[0].content_range.length == 19
+
+    assert test_inlines_of("snake_case_word").is_empty()
+    assert test_inlines_of("\\*not\\*").is_empty()
+    assert test_inlines_of("![alt](image.png)").is_empty()
+    assert test_inlines_of("a*b*c").len() == 1
+    assert test_inlines_of("``unclosed").is_empty()
+}
+
+test "inlines: spans and editing count UTF-16 units when an emoji precedes styled text" {
+    let md = parse("😀 **bold**")
+    let spans = md.inlines_of(md.lines[0])
+    assert spans.len() == 1 && spans[0].kind == .Strong
+    assert spans[0].range == range_of(3, 11)
+    assert spans[0].content_range == range_of(5, 9)
+    assert spans[0].marker_ranges.len() == 2
+    assert spans[0].marker_ranges[0] == range_of(3, 5)
+    assert spans[0].marker_ranges[1] == range_of(9, 11)
+    assert visible_text(md.lines[0], md) == "😀 bold"
+    assert first_line("😀 **bold**") is .Some(t) && t == "😀 bold"
+
+    let plan = plan_toggle_inline("😀hello", range_of(2, 7), .Bold)
+    assert plan.valid && test_run_plan("😀hello", plan) == "😀**hello**"
+    assert plan.selection == range_of(4, 9)
+}
+
+test "title: unnamed detection, display name and first line" {
+    assert is_unnamed("Untitled")
+    assert is_unnamed("Untitled 2")
+    assert is_unnamed("Untitled 12")
+    assert !is_unnamed("Untitled 2a")
+    assert !is_unnamed("Untitledx")
+    assert !is_unnamed("My Note")
+    assert display_name("Untitled 3") == "Untitled 3"
+    assert display_name("My Note") == "My Note"
+
+    assert first_line("").is_none()
+    assert first_line("\n\n   \n").is_none()
+    assert first_line("# **Hello** *world*") is .Some(t) && t == "Hello world"
+    assert first_line("- [ ] buy milk") is .Some(t) && t == "buy milk"
+    assert first_line("> quote [link](url)") is .Some(t) && t == "quote link"
+    assert first_line("---\n## Real Title") is .Some(t) && t == "Real Title"
+    let long_line = std.text.repeat("x", 200)
+    assert first_line(long_line) is .Some(t) && t.len() == 120
+}
+
+test "naming: validated titles, unique names and note ids" {
+    assert validated_title("  My Note  ") is .Some(v) && v == "My Note"
+    assert validated_title("Note.md") is .Some(v) && v == "Note"
+    assert validated_title("note.MD") is .Some(v) && v == "note"
+    assert validated_title("  .md  ").is_none()
+    assert validated_title("").is_none()
+    assert validated_title(".").is_none()
+    assert validated_title("..").is_none()
+    assert validated_title(".hidden").is_none()
+    assert validated_title("a/b").is_none()
+    assert validated_title("a\\b").is_none()
+    assert validated_title("a:b").is_none()
+    assert validated_title("a?b").is_none()
+    assert validated_title("CON").is_none()
+    assert validated_title("nul").is_none()
+    assert validated_title("COM1").is_none()
+    assert validated_title("Notes 2026") is .Some(v) && v == "Notes 2026"
+
+    assert unique_candidate("Untitled", 1) == "Untitled.md"
+    assert unique_candidate("Untitled", 2) == "Untitled 2.md"
+    assert choose_unique_name("Untitled", ["Untitled.md", "untitled 2.md"]) == "Untitled 3.md"
+    assert choose_unique_name("Untitled", ["Untitled.md"], "Untitled.md") == "Untitled.md"
+    assert choose_unique_name("My Note", ["my note.md"], "my note.md") == "My Note.md"
+    assert choose_unique_name("CAFÉ", ["cafe.md"]) == "CAFÉ 2.md"
+
+    assert valid_note_id("Untitled.md")
+    assert valid_note_id("Note.MD")
+    assert !valid_note_id("a/b.md")
+    assert !valid_note_id("a\\b.md")
+    assert !valid_note_id("a.txt")
+    assert !valid_note_id("..")
+}
+
+test "storage: create, save, read, invalid UTF-8, summaries and newest first" {
+    provide { std.sys.MemFs } {
+        let dir = "/notes"
+        assert ensure_directory(dir)
+        assert list(dir).is_empty()
+
+        let first = create_note(dir) ?? Document {}
+        assert first.id == "Untitled.md"
+        let second = create_note(dir) ?? Document {}
+        assert second.id == "Untitled 2.md"
+        let named = create_note(dir, "Project Plan.md", "# Plan\n") ?? Document {}
+        assert named.id == "Project Plan.md"
+        assert named.source == "# Plan\n"
+
+        let unicode = "héllo → 世界\nline two"
+        assert save_note(dir, "Untitled.md", unicode)
+        let loaded = read_note(dir, "Untitled.md")
+        assert loaded is .Some(t) && t == unicode
+        assert read_note(dir, "../x.md").is_none()
+        // A refused path never overwrites the existing note.
+        assert !save_note(dir, "../Untitled.md", "clobber")
+        assert read_note(dir, "Untitled.md") is .Some(t) && t == unicode
+
+        // Invalid UTF-8 is unreadable, not silently replaced.
+        let bad: Vec<u8> = [0xC3u8, 0x28u8, 0x0Au8]
+        std.sys.Fs.write(std.path.join(dir, "Bad.md"), bad)?
+        assert read_note(dir, "Bad.md").is_none()
+
+        let summaries = list(dir)
+        assert summaries.len() == 4
+        match test_summary_of(summaries, "Untitled.md") {
+            .Some(u) => {
+                assert u.first_line is .Some(fl) && fl == "héllo → 世界"
+                assert u.display_title() == "héllo → 世界"
+            }
+            .None => assert false
+        }
+        match test_summary_of(summaries, "Project Plan.md") {
+            .Some(p) => {
+                assert p.first_line.is_none() && p.display_title() == "Project Plan"
+            }
+            .None => assert false
+        }
+
+        // Newest edit sorts first.
+        let later = std.time.parse_rfc3339("2030-01-01T00:00:00Z")?
+        std.sys.Fs.set_times(std.path.join(dir, "Project Plan.md"), std.sys.FileTime.Omit,
+                             std.sys.FileTime.At { value: later })?
+        let ordered = list(dir)
+        assert ordered[0].id == "Project Plan.md"
+        assert ordered[ordered.len() - 1].id != "Project Plan.md"
+    }
+}
+
+test "storage: a note written with a byte-order mark and CRLF loads" {
+    provide { std.sys.MemFs } {
+        let dir = "/notes-bom"
+        assert save_note(dir, "Untitled.md", "\u{FEFF}# **Héllo**\r\nbody\r\n")
+        let summaries = list(dir)
+        assert summaries.len() == 1
+        assert summaries[0].first_line is .Some(t) && t == "Héllo"
+        let loaded = read_note(dir, "Untitled.md")
+        assert loaded.is_some()
+        let md = parse(loaded ?? "")
+        assert md.lines[0].kind is .Heading(1)
+        assert visible_text(md.lines[0], md) == "Héllo"
+    }
+}
+
+test "storage: a clashing entry and refused writes never lose or overwrite a note" {
+    provide { std.sys.MemFs } {
+        let dir = "/notes-clash"
+        assert ensure_directory(dir)
+        // A directory squatting on the next candidate name is skipped, not reused or overwritten.
+        std.sys.Fs.create_dir(std.path.join(dir, "Untitled.md"))?
+        let doc = create_note(dir) ?? Document {}
+        assert doc.id == "Untitled 2.md"
+        assert create_note(dir, "CON").is_none()
+        assert create_note(dir, "a/b").is_none()
+        assert save_note(dir, "Untitled 2.md", "old")
+        assert !save_note(dir, "../Untitled 2.md", "new")
+        assert read_note(dir, "Untitled 2.md") is .Some(t) && t == "old"
+        assert list(dir).len() == 1
+    }
+}
+
+test "rename: unique names, invalid titles and case-only renames" {
+    provide { std.sys.MemFs } {
+        let dir = "/notes-rename"
+        assert ensure_directory(dir)
+
+        let first = create_note(dir, "Untitled", "body one") ?? Document {}
+        let other = create_note(dir, "Other", "body two") ?? Document {}
+        let cased = create_note(dir, "Case", "body case") ?? Document {}
+        assert first.id == "Untitled.md" && other.id == "Other.md" && cased.id == "Case.md"
+
+        let renamed = rename_note(dir, first.id, "New Name")
+        assert renamed is .Some(r) && r == "New Name.md"
+        assert read_note(dir, first.id).is_none()
+        assert read_note(dir, "New Name.md") is .Some(t) && t == "body one"
+
+        let collided = rename_note(dir, other.id, "New Name")
+        assert collided is .Some(c) && c == "New Name 2.md"
+        assert read_note(dir, "New Name 2.md") is .Some(t) && t == "body two"
+
+        assert rename_note(dir, "New Name.md", "   ").is_none()
+        assert rename_note(dir, "New Name.md", "a/b").is_none()
+        assert rename_note(dir, "missing.md", "Fine").is_none()
+        assert rename_note(dir, "../x.md", "Fine").is_none()
+        assert read_note(dir, "New Name.md").is_some()
+
+        // A directory standing where the new name would go must not be overwritten or moved onto.
+        std.sys.Fs.create_dir(std.path.join(dir, "Blocked.md"))?
+        assert rename_note(dir, "New Name.md", "Blocked").is_none()
+        assert read_note(dir, "New Name.md").is_some()
+
+        let same = rename_note(dir, "New Name.md", "New Name.md")
+        assert same is .Some(r) && r == "New Name.md"
+        let cased_renamed = rename_note(dir, cased.id, "case")
+        assert cased_renamed is .Some(r) && r == "case.md"
+        assert read_note(dir, "case.md") is .Some(t) && t == "body case"
+    }
+}
+
+test "search: query, scoring, end-to-end results and session cache" {
+    let t100 = std.time.parse_rfc3339("1970-01-01T00:01:40Z")?
+    let t200 = std.time.parse_rfc3339("1970-01-01T00:03:20Z")?
+    let alpha = Summary {
+        id: "Untitled.md"
+        title: "Untitled"
+        first_line: .Some("Alpha Project")
+        modified: t100
+    }
+    let other = Summary { id: "Other.md", title: "Other", modified: t200 }
+
+    let q = make_query("  alpha   beta ")
+    assert q.terms.len() == 2 && q.terms[0] == "alpha" && q.terms[1] == "beta"
+    assert make_query("   ").empty()
+
+    let source_text = "body about BETA and café"
+    let title_and_body = score_note(make_query("alpha beta"), alpha, .Some(source_text.clone()))
+    assert title_and_body is .Some(s) && s >= 1000000 && s < 2000000
+    let all_title = score_note(make_query("alpha project"), alpha, .None)
+    assert all_title is .Some(s) && s >= 2000000
+    let body_only = score_note(make_query("cafe"), other, .Some(source_text.clone()))
+    assert body_only is .Some(s) && s >= 0 && s < 1000000
+    assert score_note(make_query("alpha"), other, .Some(source_text.clone())).is_none()
+    assert score_note(make_query("alpha"), other, .None).is_none()
+    let plain = Summary { id: "Plain.md", title: "Plain", modified: t100 }
+    let body_text = "alphaproj body"
+    let fuzzy_body = score_note(make_query("alpa"), plain, .Some(body_text))
+    assert fuzzy_body is .Some(s) && s >= 0 && s < 1000000
+    assert score_note(make_query("  "), alpha, .Some(source_text.clone())).is_none()
+
+    // End-to-end search over a temp folder: title matches outrank body-only matches.
+    provide { std.sys.MemFs } {
+        let dir = "/notes-search"
+        assert save_note(dir, "Untitled.md", "Alpha Project\nbody beta")
+        assert save_note(dir, "Other.md", "body about alpha")
+        let results = search(dir, "alpha")
+        assert results.len() == 2
+        assert results[0].summary.id == "Untitled.md"
+        assert results[1].summary.id == "Other.md"
+        let both = search(dir, "alpha beta")
+        assert both.len() == 1 && both[0].summary.id == "Untitled.md"
+        assert search(dir, "   ").is_empty()
+
+        // Cached search matches list() and search() identically across queries, and releases on clear().
+        let cache = SearchCache {}
+        let listed = list(dir)
+        let cached_empty = search_cached(dir, mut cache, "")
+        assert cached_empty.len() == listed.len()
+        for i in 0..listed.len() { assert cached_empty[i].id == listed[i].id }
+        let cached_alpha = search_cached(dir, mut cache, "alpha")
+        assert cached_alpha.len() == 2 && cached_alpha[0].id == "Untitled.md"
+            && cached_alpha[1].id == "Other.md"
+        let cached_both = search_cached(dir, mut cache, "alpha beta")
+        assert cached_both.len() == 1 && cached_both[0].id == "Untitled.md"
+        assert search_cached(dir, mut cache, "zzzzzz").is_empty()
+        cache.clear()
+        assert !cache.loaded && cache.notes.is_empty()
+    }
+}
+
+test "find: case-insensitive matches, wrapping and UTF-16 positions" {
+    let matches = find_matches("One two one ONE", "one")
+    assert matches.len() == 3
+    assert matches[0] == range_of(0, 3)
+    assert matches[1] == range_of(8, 11)
+    assert matches[2] == range_of(12, 15)
+    assert find_matches("aaa", "aa").len() == 1
+    assert find_matches("anything", "").is_empty()
+    assert find_matches("", "x").is_empty()
+    assert find_matches("short", "longer query").is_empty()
+    assert find_next_index(matches, 0, false) == 0
+    assert find_next_index(matches, 3, false) == 1
+    assert find_next_index(matches, 13, false) == 0
+    assert find_next_index(matches, 13, true) == 2
+    assert find_next_index(matches, 2, true) == 0
+    assert find_next_index(matches, -1, true) == 2
+    let none: Vec<Range> = []
+    assert find_next_index(none, 0, false) == -1
+
+    let emoji = find_matches("😀 one two one", "one")
+    assert emoji.len() == 2 && emoji[0] == range_of(3, 6) && emoji[1] == range_of(11, 14)
+}
+
+test "reveal: markers stay hidden except for the caret line, bullets and fence ends" {
+    let md = parse("# Head\nhello **bold**\n- item\n```\ncode\n```\n- [ ] task\n")
+    let none = revealed_lines(range_of(0, 0), md, false)
+    let any_shown = false
+    for shown in none { if shown { any_shown = true } }
+    assert !any_shown
+    let heading = revealed_lines(range_of(2, 2), md, true)
+    assert heading[0] && !heading[1]
+    assert !hides_marker(md.lines[0], true)
+    assert hides_marker(md.lines[0], false)
+    let fence = revealed_lines(range_of(33, 33), md, true)
+    assert fence[3] && fence[4] && fence[5]
+    let bullet = revealed_lines(range_of(25, 25), md, true)
+    assert bullet[2] && hides_marker(md.lines[2], true)
+    assert hides_marker(md.lines[6], false)
+}
+
+test "editing: newline, backspace and typed space" {
+    // Newline continues lists and quotes; an empty item ends the list.
+    let plan = plan_newline("- item", 6)
+    assert plan.valid && test_run_plan("- item", plan) == "- item\n- "
+    assert plan.selection.location == 9
+
+    plan = plan_newline("- [ ] one", 9)
+    assert plan.valid && test_run_plan("- [ ] one", plan) == "- [ ] one\n- [ ] "
+
+    plan = plan_newline("1. one", 6)
+    assert plan.valid && test_run_plan("1. one", plan) == "1. one\n2. "
+
+    plan = plan_newline("- ", 2)
+    assert plan.valid && test_run_plan("- ", plan) == ""
+
+    plan = plan_newline("> hi", 4)
+    assert plan.valid && test_run_plan("> hi", plan) == "> hi\n> "
+
+    assert !plan_newline("plain", 5).valid
+
+    // Backspace at the content start removes the list/quote marker.
+    plan = plan_delete_backward("- item", 2)
+    assert plan.valid && test_run_plan("- item", plan) == "item"
+    assert !plan_delete_backward("- item", 3).valid
+
+    // [] + space becomes a task list.
+    plan = plan_typed_space("[]", 2)
+    assert plan.valid && test_run_plan("[]", plan) == "- [ ] "
+    plan = plan_typed_space("[ ]", 3)
+    assert plan.valid && test_run_plan("[ ]", plan) == "- [ ] "
+    assert !plan_typed_space("abc", 2).valid
+}
+
+test "editing: inline styles, links and pasted URLs" {
+    // Inline toggles wrap and unwrap.
+    let plan = plan_toggle_inline("hello", range_of(0, 5), .Bold)
+    assert plan.valid && test_run_plan("hello", plan) == "**hello**"
+    assert plan.selection == range_of(2, 7)
+    plan = plan_toggle_inline("**hello**", range_of(2, 7), .Bold)
+    assert plan.valid && test_run_plan("**hello**", plan) == "hello"
+    assert plan.selection == range_of(0, 5)
+
+    plan = plan_toggle_inline("hello", range_of(0, 5), .Italic)
+    assert plan.valid && test_run_plan("hello", plan) == "_hello_"
+    plan = plan_toggle_inline("hello", range_of(0, 5), .Strikethrough)
+    assert plan.valid && test_run_plan("hello", plan) == "~~hello~~"
+    plan = plan_toggle_inline("a`b", range_of(0, 3), .Code)
+    assert plan.valid && test_run_plan("a`b", plan) == "`` a`b ``"
+    plan = plan_toggle_inline("hello world", range_of(5, 5), .Bold)
+    assert plan.valid && test_run_plan("hello world", plan) == "**hello** world"
+
+    // Links.
+    plan = plan_toggle_link("click", range_of(0, 5))
+    assert plan.valid && test_run_plan("click", plan) == "[click](url)"
+    assert plan.selection == range_of(8, 11)
+    plan = plan_toggle_link("https://x.com", range_of(0, 13))
+    assert plan.valid && test_run_plan("https://x.com", plan) == "[](https://x.com)"
+    plan = plan_toggle_link("[link](https://x.com)", range_of(6, 6))
+    assert plan.valid && test_run_plan("[link](https://x.com)", plan) == "link"
+
+    plan = plan_paste_url("hello", range_of(0, 5), " https://x.com ")
+    assert plan.valid && test_run_plan("hello", plan) == "[hello](https://x.com)"
+    assert plan.selection.location == 22
+    assert !plan_paste_url("hello", range_of(0, 5), "not a url").valid
+    assert !plan_paste_url("`code` here", range_of(1, 5), "https://x.com").valid
+}
+
+test "editing: headings, lists, indentation, quotes, tasks, code and renumbering" {
+    let plan = plan_set_heading("Title", range_of(0, 5), 2)
+    assert plan.valid && test_run_plan("Title", plan) == "## Title"
+    plan = plan_set_heading("## Title", range_of(0, 8), 2)
+    assert plan.valid && test_run_plan("## Title", plan) == "Title"
+    assert !plan_set_heading("Title", range_of(0, 5), 0).valid
+
+    plan = plan_toggle_list("item", range_of(0, 4), .Bullet)
+    assert plan.valid && test_run_plan("item", plan) == "- item"
+    plan = plan_toggle_list("- item", range_of(0, 6), .Bullet)
+    assert plan.valid && test_run_plan("- item", plan) == "item"
+    plan = plan_toggle_list("- item", range_of(0, 6), .Ordered)
+    assert plan.valid && test_run_plan("- item", plan) == "1. item"
+    plan = plan_toggle_list("item", range_of(0, 4), .Task)
+    assert plan.valid && test_run_plan("item", plan) == "- [ ] item"
+
+    plan = plan_indent("- a\n- b\n", range_of(4, 4))
+    assert plan.valid && test_run_plan("- a\n- b\n", plan) == "- a\n    - b\n"
+    plan = plan_outdent("- a\n    - b\n", range_of(8, 8))
+    assert plan.valid && test_run_plan("- a\n    - b\n", plan) == "- a\n- b\n"
+
+    plan = plan_toggle_quote("text", range_of(0, 4))
+    assert plan.valid && test_run_plan("text", plan) == "> text"
+    plan = plan_toggle_quote("> text", range_of(0, 6))
+    assert plan.valid && test_run_plan("> text", plan) == "text"
+
+    plan = plan_toggle_task("- [ ] task", 0, range_of(0, 0))
+    assert plan.valid && test_run_plan("- [ ] task", plan) == "- [x] task"
+    plan = plan_toggle_task("- [x] task", 0, range_of(0, 0))
+    assert plan.valid && test_run_plan("- [x] task", plan) == "- [ ] task"
+
+    plan = plan_toggle_code_block("", range_of(0, 0))
+    assert plan.valid && test_run_plan("", plan) == "```\n\n```"
+    plan = plan_toggle_code_block("line", range_of(0, 4))
+    assert plan.valid && test_run_plan("line", plan) == "```\nline\n```"
+    plan = plan_toggle_code_block("```\nline\n```", range_of(5, 5))
+    assert plan.valid && test_run_plan("```\nline\n```", plan) == "line"
+
+    // Ordered lists renumber after a new item is inserted.
+    let list = "1. one\n2. two"
+    plan = plan_newline(list, 6)
+    assert plan.valid
+    let result = test_run_plan(list, plan)
+    assert result == "1. one\n2. \n3. two"
+}

@@ -1,0 +1,260 @@
+// tests/mcp_test.cpp, portable cases. Live Client/Manager stdio and HTTP cases stay with the Windows port.
+namespace nanocast.mcp
+
+test "json parsing, utf8 and serialization" {
+    let parsed = parse_json(
+        "{\"a\":1,\"b\":\"x\\n\\u00e9\\ud83d\\ude00\",\"c\":[true,null,-2.5e3],\"d\":{\"k\":\"v\"}}",
+    )
+    assert parsed is .Some(_)
+    let doc = parsed ?? nanocast.json.Json.Null
+    assert doc.is_object()
+    assert (doc.get("a") ?? nanocast.json.Json.Null).as_int() == .Some(1)
+    assert (doc.get("b") ?? nanocast.json.Json.Null).as_text() == .Some("x\n\u{00e9}\u{1F600}")
+    let c = doc.get("c") ?? nanocast.json.Json.Null
+    let c_items = c.items()
+    assert c_items.len() == 3 && c_items[2].as_number() == .Some(-2500.0)
+    let serialized = serialize_json(doc)
+    let reparsed = parse_json(serialized)
+    assert reparsed is .Some(_)
+    let again = reparsed ?? nanocast.json.Json.Null
+    assert serialize_json(again) == serialized
+    assert parse_json("{").is_none()
+    assert parse_json("{} trailing").is_none()
+    assert PROTOCOL_VERSION == "2025-06-18"
+    assert OUTPUT_LIMIT == 8 * 1024 * 1024
+}
+
+test "json-rpc framing" {
+    assert request_json(1, "initialize", "{\"capabilities\":{}}") ==
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{}}}"
+    assert request_json(2, "tools/list", "", .Newline) ==
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n"
+    assert notification_json("notifications/initialized", "", .Newline) ==
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+    assert notification_json("x", "{}") == "{\"jsonrpc\":\"2.0\",\"method\":\"x\",\"params\":{}}"
+    assert decline_json("7", .Newline) ==
+        "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32601,\"message\":\"NanoCast exposes no MCP capabilities.\"}}\n"
+    // Methods containing quotes are escaped.
+    assert request_json(1, "a\"b") == "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"a\\\"b\"}"
+}
+
+test "message parsing and response matching" {
+    let resp = parse_message("{\"jsonrpc\":\"2.0\",\"id\":42,\"result\":{\"tools\":[]}}")
+    assert resp.kind == .Response && resp.id == 42 && resp.result.get("tools") is .Some(_)
+    let fail = parse_message("{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32602,\"message\":\"bad args\"}}")
+    assert fail.kind == .Failure && fail.id == 3 && fail.error == "bad args"
+    let fail_default = parse_message("{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-1}}")
+    assert fail_default.kind == .Failure && fail_default.error == "The server failed."
+    let note = parse_message("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}")
+    assert note.kind == .Notification && note.method == "notifications/tools/list_changed"
+    let req = parse_message("{\"jsonrpc\":\"2.0\",\"id\":\"req-9\",\"method\":\"roots/list\"}")
+    assert req.kind == .Request && req.method == "roots/list" && req.id_json == "\"req-9\""
+    let num_req = parse_message("{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"sampling/createMessage\"}")
+    assert num_req.kind == .Request && num_req.id == 77 && num_req.id_json == "77"
+    assert decline_json(req.id_json).contains("\"id\":\"req-9\"")
+    assert parse_message("not json").kind == .Invalid
+    assert parse_message("{\"jsonrpc\":\"2.0\",\"id\":\"str\",\"result\":{}}").kind == .Invalid
+    assert parse_message("{\"jsonrpc\":\"2.0\",\"id\":5}").kind == .Invalid
+    let batch: Vec<Message> = [note.clone(), fail.clone(), resp.clone()]
+    match find_response(batch, 42) {
+        .Some(found) => assert found.kind == .Response && found.id == 42 &&
+            found.result.get("tools") is .Some(_)
+        .None => assert false
+    }
+    match find_response(batch, 3) {
+        .Some(found) => assert found.kind == .Failure && found.id == 3 && found.error == "bad args"
+        .None => assert false
+    }
+    assert find_response(batch, 99).is_none()
+}
+
+test "sse parsing" {
+    let sse = ": keepalive\r\n"
+    sse.push("event: message\r\n")
+    sse.push("data: {\"jsonrpc\":\"2.0\",\"id\":1,\r\n")
+    sse.push("data: \"result\":{\"ok\":true}}\r\n")
+    sse.push("\r\n")
+    sse.push("data: second\r\n")
+    sse.push("\r\n")
+    sse.push("data: tail")
+    let parser = SseParser.new()
+    let frames: Vec<str> = []
+    // Feed one byte at a time so boundaries split across chunks.
+    for i in 0..sse.len() {
+        let piece = sse[i..i + 1].clone()
+        let got = parser.feed(piece)
+        for frame in move got { frames.push(frame) }
+    }
+    let rest = parser.finish()
+    for frame in move rest { frames.push(frame) }
+    assert frames.len() == 3
+    assert frames[0] == "{\"jsonrpc\":\"2.0\",\"id\":1,\n\"result\":{\"ok\":true}}"
+    assert frames[1] == "second"
+    assert frames[2] == "tail"
+    let empty_parser = SseParser.new()
+    let empty_frames = empty_parser.finish()
+    assert empty_frames.is_empty()
+}
+
+test "http message decoding" {
+    let json_msgs = messages_from_http(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}",
+        "application/json; charset=utf-8",
+    )
+    assert json_msgs.len() == 1 && json_msgs[0].kind == .Response && json_msgs[0].id == 1
+    let sse_body = "data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"v\":2}}\n\n"
+    sse_body.push("data: {\"jsonrpc\":\"2.0\",\"method\":\"note\"}\n\n")
+    let sse_msgs = messages_from_http(sse_body, "text/event-stream; charset=utf-8")
+    assert sse_msgs.len() == 2 && sse_msgs[0].kind == .Response && sse_msgs[0].id == 2
+    assert sse_msgs[1].kind == .Notification && sse_msgs[1].method == "note"
+    assert is_event_stream(" Text/Event-Stream ; charset=utf-8")
+    assert !is_event_stream("application/json")
+}
+
+test "tool definitions" {
+    let parsed = parse_json(r#"{"tools":[
+        {"name":"echo","description":"Echo text","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}},
+        {"name":"bare"},
+        {"name":""},
+        {"description":"no name"},
+        "junk"
+    ]}"#)
+    assert parsed is .Some(_)
+    let tools = parse_tools(parsed ?? nanocast.json.Json.Null)
+    assert tools.len() == 2
+    assert tools[0].name == "echo" && tools[0].description == "Echo text"
+    assert tools[0].input_schema == r#"{"type":"object","properties":{"text":{"type":"string"}}}"#
+    assert tools[1].name == "bare" && tools[1].description.is_empty()
+    assert tools[1].input_schema == r#"{"type":"object"}"#
+}
+
+test "tool result flattening" {
+    let out_result = parse_json(r#"{"content":[
+        {"type":"text","text":"hello"},
+        {"type":"resource","resource":{"text":"res text"}},
+        {"type":"resource","resource":{"uri":"file:///a"}},
+        {"type":"resource_link","uri":"https://x/y"},
+        {"type":"image","data":"abc"},
+        {"type":"audio"},
+        {"type":"unknown"}
+    ]}"#)
+    let flat = flatten_tool_result(out_result ?? nanocast.json.Json.Null)
+    assert !flat.is_error
+    assert flat.content ==
+        "hello\nres text\n[resource file:///a]\n[resource https://x/y]\n[image content omitted]\n[audio content omitted]"
+    let err_result = parse_json(r#"{"isError":true,"content":[]}"#)
+    let none = flatten_tool_result(err_result ?? nanocast.json.Json.Null)
+    assert none.is_error && none.content == "The tool returned no content."
+    let structured = parse_json("{\"structuredContent\":{\"x\":1,\"s\":\"a\\\"b\"}}")
+    let structured_out = flatten_tool_result(structured ?? nanocast.json.Json.Null)
+    assert !structured_out.is_error && structured_out.content == "{\"x\":1,\"s\":\"a\\\"b\"}"
+}
+
+test "config parsing" {
+    let claude_config = r#"{
+      "mcpServers": {
+        "Files": {
+          "command": "C:\\Program Files\\nodejs\\node.exe",
+          "args": ["server.js", "--stdio"],
+          "env": {"TOKEN": "abc", "NUM": 1}
+        },
+        "Remote": {
+          "url": "https://example.invalid/mcp",
+          "headers": {"Authorization": "Bearer s3cret"}
+        },
+        "Off": {"command": "tool.exe", "disabled": true},
+        "Broken": {"args": ["x"]},
+        "Bad": "not-an-object"
+      }
+    }"#
+    let claude = parse_config(claude_config)
+    assert claude.len() == 3
+    assert claude[0].name == "Files" && claude[0].slug == "files" && claude[0].enabled
+    assert claude[0].transport == .Stdio
+    assert claude[0].command == "C:\\Program Files\\nodejs\\node.exe"
+    assert claude[0].args.len() == 2 && claude[0].args[0] == "server.js" && claude[0].args[1] == "--stdio"
+    assert claude[0].env.len() == 1 && claude[0].env[0].first == "TOKEN" && claude[0].env[0].second == "abc"
+    assert claude[0].summary() == "C:\\Program Files\\nodejs\\node.exe server.js --stdio"
+    assert claude[1].name == "Remote" && claude[1].slug == "remote"
+    assert claude[1].transport == .Http && claude[1].url == "https://example.invalid/mcp"
+    assert claude[1].header_name == "Authorization" && claude[1].header_value == "Bearer s3cret"
+    assert claude[2].name == "Off" && !claude[2].enabled && claude[2].command == "tool.exe"
+
+    // Config: upstream Tinycast's stored [MCPServer] array shape.
+    let upstream_config = r#"[
+      {"name":"Local Tools","slug":"local-tools","isEnabled":true,
+       "transport":{"stdio":{"command":"fake.exe","arguments":["--mcp"],"environmentKeys":["K"]}}},
+      {"name":"Local Tools","slug":"local-tools","isEnabled":false,
+       "transport":{"stdio":{"_0":"other.exe","_1":["-x"]}}},
+      {"name":"Cloud","slug":"cloud",
+       "transport":{"http":{"url":"https://example.invalid/rpc","headerName":"X-Key","headerValue":"k"}}},
+      {"name":"Invalid","transport":{"http":{"headerName":"X"}}},
+      {"name":"","transport":{"stdio":{"command":"x.exe"}}}
+    ]"#
+    let upstream = parse_config(upstream_config)
+    assert upstream.len() == 3
+    assert upstream[0].name == "Local Tools" && upstream[0].slug == "local-tools" && upstream[0].enabled
+    assert upstream[0].command == "fake.exe" && upstream[0].args.len() == 1 && upstream[0].args[0] == "--mcp"
+    assert upstream[1].slug == "local-tools-2" && !upstream[1].enabled
+    assert upstream[1].command == "other.exe" && upstream[1].args.len() == 1 && upstream[1].args[0] == "-x"
+    assert upstream[2].transport == .Http && upstream[2].header_name == "X-Key" &&
+        upstream[2].header_value == "k"
+    assert parse_config("").is_empty()
+    assert parse_config("[]").is_empty()
+    assert parse_config("{}").is_empty()
+}
+
+test "config file loading with BOM and CRLF" {
+    provide { std.sys.MemFs } {
+        let text = "\u{FEFF}"
+        text.push("{\r\n  \"mcpServers\": {\r\n    \"Local\": {\r\n")
+        text.push("      \"command\": \"tool.exe\",\r\n      \"args\": [\"--mcp\"]\r\n")
+        text.push("    }\r\n  }\r\n}\r\n")
+        let path = "/nanocast-mcp-config.json"
+        let bytes = std.bytes.of_str(text)
+        std.sys.Fs.write(path, bytes) ?? ()
+        let servers = load_config_file(path)
+        assert servers.len() == 1 && servers[0].name == "Local" && servers[0].slug == "local"
+        assert servers[0].command == "tool.exe" && servers[0].args.len() == 1
+        assert load_config_file("/missing-mcp-config.json").is_empty()
+        assert read_text_file(path).is_some()
+    }
+}
+
+test "slugs" {
+    assert normalize_slug("My  Fancy__Server!!") == "my-fancy-server"
+    assert normalize_slug("!!!") == "server"
+    assert normalize_slug("Server Name That Is Much Too Long To Keep") == "server-name-that-is-much"
+    assert make_slug("a", ["a"]) == "a-2"
+    assert make_slug("a", ["a", "a-2"]) == "a-3"
+}
+
+test "mcp settings" {
+    // [MCP] enabled=... section parsing: off unless explicitly on.
+    assert !enabled_from_section("")
+    assert !enabled_from_section("enabled=0")
+    assert !enabled_from_section("enabled=off")
+    assert !enabled_from_section("other=1")
+    assert enabled_from_section("other=0\0enabled=1")
+    assert enabled_from_section(" enabled = ON \0")
+    assert !enabled_from_section("enabled=false")
+    // Per-server chat tool opt-in is separate from [MCP] enabled and off by default.
+    assert !server_tools_enabled("", "fake")
+    assert !server_tools_enabled("enabled=1", "fake")
+    assert server_tools_enabled("tools.fake=1", "fake")
+    assert !server_tools_enabled("tools.fake=0", "fake")
+    assert !server_tools_enabled("tools.other=1", "fake")
+    assert server_tools_enabled(" tools.fake = on ", "fake")
+    assert tools_setting_key("fake") == "tools.fake"
+}
+
+test "argument quoting and header safety" {
+    assert quote_arg("plain") == "plain"
+    assert quote_arg("") == "\"\""
+    assert quote_arg("a b") == "\"a b\""
+    assert quote_arg("a\"b") == "\"a\\\"b\""
+    assert quote_arg("a\\b c") == "\"a\\b c\""
+    assert quote_arg("a b\\") == "\"a b\\\\\""
+    assert header_safe("plain") == "plain"
+    assert header_safe("a\r\nb\tc") == "ab\tc"
+}

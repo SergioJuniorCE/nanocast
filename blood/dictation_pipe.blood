@@ -1,0 +1,136 @@
+// Port of src/dictationpipe.h: one type byte, 4-byte little-endian payload length, payload bytes.
+// Text payloads are UTF-8 so partial hypotheses can contain any character or newline.
+// AGPL-3.0, as Tinycast.
+namespace nanocast.dictation
+
+@derive(Copy, Eq)
+pub enum Type {
+    Start
+    Finish
+    Cancel
+    Started
+    Hypothesis
+    Result
+    Completed
+    FailedHResult
+    FailedError
+    FailedStatus
+}
+
+pub const HEADER_SIZE: u64 = 5
+pub const MAX_PAYLOAD: u64 = 4 << 20
+
+pub struct Frame {
+    pub kind: Type = .Start
+    pub payload: Vec<u8> = []
+}
+
+pub fn type_code(kind: Type) -> u8 {
+    match kind {
+        Type.Start => 1
+        Type.Finish => 2
+        Type.Cancel => 3
+        Type.Started => 4
+        Type.Hypothesis => 5
+        Type.Result => 6
+        Type.Completed => 7
+        Type.FailedHResult => 8
+        Type.FailedError => 9
+        Type.FailedStatus => 10
+    }
+}
+
+pub fn type_from_code(value: u8) -> Option<Type> {
+    match value {
+        1 => .Some(.Start)
+        2 => .Some(.Finish)
+        3 => .Some(.Cancel)
+        4 => .Some(.Started)
+        5 => .Some(.Hypothesis)
+        6 => .Some(.Result)
+        7 => .Some(.Completed)
+        8 => .Some(.FailedHResult)
+        9 => .Some(.FailedError)
+        10 => .Some(.FailedStatus)
+        _ => .None
+    }
+}
+
+pub fn valid_type(value: u8) -> bool { type_from_code(value).is_some() }
+
+pub fn encode(kind: Type, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(HEADER_SIZE + payload.len())
+    out.push_byte(type_code(kind))
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn encode_int(kind: Type, value: u32) -> Vec<u8> {
+    let bytes: [u8; 4] = [(value & 0xFF).to_u8(), ((value >> 8) & 0xFF).to_u8(),
+                          ((value >> 16) & 0xFF).to_u8(), ((value >> 24) & 0xFF).to_u8()]
+    encode(kind, bytes)
+}
+
+pub fn payload_int(frame: Frame) -> Option<u32> {
+    if frame.payload.len() != 4 { return .None }
+    let value = frame.payload[0].to_u32() | (frame.payload[1].to_u32() << 8) | (frame.payload[2].to_u32() << 16) | (frame.payload[3].to_u32() << 24)
+    .Some(value)
+}
+
+/// Blood text is UTF-8, so a text payload needs no wide conversion.
+pub fn encode_text(kind: Type, text: str) -> Vec<u8> { encode(kind, std.bytes.of_str(text)) }
+
+pub enum Pull {
+    Ready(Frame)
+    NeedMore
+    Failed
+}
+
+/// Incremental decoder: callers append bytes from ReadFile and pull complete frames.
+pub struct Parser {
+    buffer: Vec<u8> = []
+    offset: u64 = 0
+    broken: bool = false
+}
+
+pub fn Parser.next(mut p: Parser) -> Pull {
+    if p.broken { return .Failed }
+    if p.buffer.len() - p.offset < HEADER_SIZE { return .NeedMore }
+    let code = p.buffer[p.offset]
+    let kind = match type_from_code(code) {
+        .Some(value) => value
+        .None => {
+            p.broken = true
+            return .Failed
+        }
+    }
+    let size = p.buffer[p.offset + 1].to_u64() | p.buffer[p.offset + 2].to_u64() << 8
+        | p.buffer[p.offset + 3].to_u64() << 16 | p.buffer[p.offset + 4].to_u64() << 24
+    if size > MAX_PAYLOAD {
+        p.broken = true
+        return .Failed
+    }
+    let total = HEADER_SIZE + size
+    if p.buffer.len() - p.offset < total { return .NeedMore }
+    let from = p.offset + HEADER_SIZE
+    let payload = p.buffer[from..from + size].to_vec()
+    p.offset += total
+    if p.offset == p.buffer.len() {
+        p.buffer = []
+        p.offset = 0
+    } else if p.offset > 65536 {
+        p.buffer = p.buffer[p.offset..p.buffer.len()].to_vec()
+        p.offset = 0
+    }
+    return .Ready(Frame { kind, payload })
+}
+
+pub fn Parser.append(mut p: Parser, data: [u8]) {
+    if p.broken || data.is_empty() { return }
+    p.buffer.push_bytes(data)
+}
+
+pub fn Parser.failed(p: Parser) -> bool { p.broken }
+
+pub fn Parser.pending(p: Parser) -> bool { p.buffer.len() > p.offset }

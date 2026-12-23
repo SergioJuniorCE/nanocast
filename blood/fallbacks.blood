@@ -1,0 +1,124 @@
+// Root-search fallback commands: [Fallbacks] items parsing and fixed-order resolution.
+// Pure: no UI or settings I/O. AGPL-3.0, as Tinycast.
+namespace nanocast.fallbacks
+
+pub const QUICK_AI_ID: str = "nanocast:quick-ai"
+pub const SNIPPETS_ID: str = "nanocast:snippets"
+pub const FILES_ID: str = "nanocast:files"
+
+@derive(Copy, Eq)
+pub enum Kind { QuickAi, Snippets, Files, Quicklink }
+
+pub struct Entry {
+    pub kind: Kind
+    pub quicklink: i64 = -1
+    pub id: str
+}
+
+pub struct Quicklink {
+    pub id: str
+    pub takes_argument: bool = false
+}
+
+/// Comma-separated custom command IDs; blank entries are skipped and the first mention wins.
+pub fn parse_items(text: view str) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    while start <= text.len() {
+        let comma = text.find_from(",", start) ?? text.len()
+        let item = nanocast.userlists.trim(text[start..comma])
+        start = if comma >= text.len() { text.len() + 1 } else { comma + 1 }
+        if item.is_empty() { continue }
+        let duplicate = false
+        for existing in out {
+            if std.text.eq_fold(existing, item) { duplicate = true }
+        }
+        if duplicate { continue }
+        out.push(item)
+    }
+    out
+}
+
+/// The section header above fallback rows.
+pub fn section_title(query: str) -> str {
+    let out: str = "Use \""
+    out.push(query)
+    out.push("\" with...")
+    out
+}
+
+priv fn fallbacks_seen(entries: [Entry], kind: Kind, quicklink: i64) -> bool {
+    for e in entries {
+        if e.kind == kind && (kind != .Quicklink || e.quicklink == quicklink) { return true }
+    }
+    false
+}
+
+/// Resolves [Fallbacks] items, or the defaults when empty: Ask Quick AI when AI is on,
+/// Search Snippets, Search Files, then quicklinks that take an argument, in settings order.
+pub fn resolve(items: view str, ai_enabled: bool, quicklinks: [Quicklink]) -> Vec<Entry> {
+    let ids = parse_items(items)
+    if ids.is_empty() {
+        if ai_enabled { ids.push(QUICK_AI_ID.clone()) }
+        ids.push(SNIPPETS_ID.clone())
+        ids.push(FILES_ID.clone())
+        for link in quicklinks {
+            if link.takes_argument { ids.push(link.id.clone()) }
+        }
+    }
+    let out: Vec<Entry> = []
+    for id in ids {
+        if std.text.eq_fold(id, QUICK_AI_ID) {
+            if ai_enabled && !fallbacks_seen(out, Kind.QuickAi, -1) {
+                out.push(Entry { kind: Kind.QuickAi, quicklink: -1, id: id.clone() })
+            }
+        } else if std.text.eq_fold(id, SNIPPETS_ID) {
+            if !fallbacks_seen(out, Kind.Snippets, -1) {
+                out.push(Entry { kind: Kind.Snippets, quicklink: -1, id: id.clone() })
+            }
+        } else if std.text.eq_fold(id, FILES_ID) {
+            if !fallbacks_seen(out, Kind.Files, -1) {
+                out.push(Entry { kind: Kind.Files, quicklink: -1, id: id.clone() })
+            }
+        } else {
+            for i in 0..quicklinks.len() {
+                if quicklinks[i].takes_argument && std.text.eq_fold(id, quicklinks[i].id) {
+                    if !fallbacks_seen(out, Kind.Quicklink, i.to_i64()) {
+                        out.push(Entry {
+                            kind: Kind.Quicklink
+                            quicklink: i.to_i64()
+                            id: quicklinks[i].id.clone()
+                        })
+                    }
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Appends fallback rows after real results; callers group by section after this.
+pub fn append_rows<Row>(mut rows: Vec<Row>, entries: [Entry], make_row: Entry -> Row) {
+    for entry in entries { rows.push(make_row(entry)) }
+}
+
+// Groups rows by section in the order each section first appears, keeping rank order inside a section,
+// so the best row stays first and a section never shows its header twice.
+// Slate header: extracted from NanoCast for Windows, licensed under the GNU AGPL-3.0 (see LICENSE).
+pub fn group_by_section<T: std.Clone>(mut rows: Vec<T>, same: (T, T) -> bool) {
+    let out: Vec<T> = Vec.with_capacity(rows.len())
+    let taken: Vec<bool> = Vec.with_capacity(rows.len())
+    for _ in 0..rows.len() { taken.push(false) }
+    for i in 0..rows.len() {
+        if taken[i] { continue }
+        for j in i..rows.len() {
+            if !taken[j] && same(rows[i], rows[j]) {
+                taken[j] = true
+                out.push(rows[j].clone())
+            }
+        }
+    }
+    rows.clear()
+    for item in move out { rows.push(item) }
+}

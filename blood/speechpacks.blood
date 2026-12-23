@@ -1,0 +1,33 @@
+// Port of src/speechpacks.h: speech pack installation status. Phrases that query WinRT, start DISM and wait on
+// the process stay in the Windows layer. AGPL-3.0, as Tinycast.
+namespace nanocast.speechpacks
+
+/// ERROR_SUCCESS_REBOOT_REQUIRED from WinError.h.
+pub const REBOOT_REQUIRED: u32 = 3010
+
+pub struct Installation {
+    /// True while a DISM process started by the app is still running.
+    pub running: bool = false
+    pub tag: str = ""
+    pub result: u32 = 0
+    /// Tags confirmed installed in this session: DISM confirmations are kept in memory only.
+    pub installed: Vec<str> = []
+}
+
+/// The recognizer can become ready before DISM finishes, or retain its pre-install list.
+@derive(Copy, Eq)
+pub enum Status { Ready, Installed, Installing, RestartRequired, Failed, Unknown }
+
+pub fn Installation.status_for(inst: Installation, locale: str, recognized: Option<Vec<str>>) -> Status {
+    if recognized is .Some(tags) {
+        for item in tags {
+            if std.text.eq_fold(item, locale) { return .Ready }
+        }
+    }
+    for item in inst.installed {
+        if std.text.eq_fold(item, locale) { return .Installed }
+    }
+    if inst.running { return .Installing }
+    if inst.tag.is_empty() || !std.text.eq_fold(inst.tag, locale) { return .Unknown }
+    if inst.result == REBOOT_REQUIRED { .RestartRequired } else { .Failed }
+}

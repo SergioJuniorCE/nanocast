@@ -1,0 +1,159 @@
+// tests/customcommands_test.cpp, case for case except captureOutput (Win32 processes).
+namespace nanocast.customcommands
+
+priv fn take_pair(raw: str, trigger: str, head: str, arg: str) -> bool {
+    match take_argument(raw, trigger) {
+        .Some((h, a)) => h == head && a == arg,
+        .None => false,
+    }
+}
+
+// CommandLineToArgvW is Win32, so the round-trip check uses the same quote rules here.
+priv fn parse_single(quoted: str) -> Option<str> {
+    let s = quoted.chars()
+    let chars = Vec.with_capacity<u32>(quoted.len())
+    for c in s {
+        let unit: u32 = c
+        chars.push(unit)
+    }
+    if chars.len() < 2 || chars[0] != '"' { return .None }
+    let backslash: u32 = '\\'
+    let quote: u32 = '"'
+    let out: str = ""
+    let i: u64 = 1
+    let closed = false
+    while i < chars.len() {
+        if chars[i] == backslash {
+            let start = i
+            while i < chars.len() && chars[i] == backslash { i += 1 }
+            let count = i - start
+            if i < chars.len() && chars[i] == quote {
+                for _ in 0..count / 2 { out.push_scalar(backslash) }
+                if count % 2 == 1 {
+                    out.push_scalar(quote)
+                    i += 1
+                } else {
+                    i += 1
+                    closed = true
+                    break
+                }
+            } else {
+                for _ in 0..count { out.push_scalar(backslash) }
+            }
+        } else if chars[i] == quote {
+            i += 1
+            closed = true
+            break
+        } else {
+            out.push_scalar(chars[i])
+            i += 1
+        }
+    }
+    if !closed || i != chars.len() { return .None }
+    .Some(out)
+}
+
+test "parseSection reads entries and drops duplicates case-insensitively" {
+    let raw: str = "Open=C:\\Windows\\notepad.exe\0; comment\0# comment\0 Echo = cmd.exe /d /c echo {query} \0Bang=!cmd.exe /k echo hi\0Equals=set X=a=b\0broken\0Empty=\0=no name\0echo=duplicate ignored\0"
+    let entries = parse_section(raw)
+    assert entries.len() == 4
+    assert entries[0].name == "Open" && entries[0].line == "C:\\Windows\\notepad.exe"
+    assert entries[0].id == "command:Open"
+    assert entries[1].name == "Echo" && entries[1].line == "cmd.exe /d /c echo {query}"
+    assert entries[2].name == "Bang" && shows_output(entries[2].line)
+    assert command_text(entries[2].line) == "cmd.exe /k echo hi"
+    assert entries[3].name == "Equals" && entries[3].line == "set X=a=b"
+    assert parse_section("").is_empty()
+
+    assert has_placeholder("echo {query}")
+    assert !has_placeholder("echo hi")
+    assert has_placeholder(entries[1].line)
+}
+
+test "takeArgument splits a case-insensitive trigger" {
+    assert take_pair("Echo hello world", "echo", "Echo", "hello world")
+    assert take_pair("Echo", "echo", "Echo", "")
+    assert take_pair("Echo   a  b ", "Echo", "Echo", "a  b")
+    assert take_pair("My Cmd x", "my cmd", "My Cmd", "x")
+    assert take_argument("Echoes x", "echo").is_none()
+    assert take_argument("Ech x", "echo").is_none()
+    assert take_argument("", "echo").is_none()
+}
+
+test "quoteArg escapes backslashes and quotes" {
+    // Quoting must round-trip through the Win32/C runtime command line parser.
+    let tricky: Vec<str> = [
+        "", "plain", "with space", "a\"b", "a\\\"b", "a\\b", "C:\\a b\\c\\",
+        "\\\\server\\share", "one\\\"two\"\\three", "tab\there", "\"quoted\"", "back\\\\slash",
+    ]
+    for value in tricky {
+        let parsed = parse_single(quote_arg(value))
+        assert parsed is .Some(got) && got == value
+    }
+    assert quote_arg("") == "\"\""
+    assert quote_arg("a b") == "\"a b\""
+    assert quote_arg("a\"b") == "\"a\\\"b\""
+    assert quote_arg("a\\") == "\"a\\\\\""
+}
+
+test "expand fills placeholders and strips the output marker" {
+    assert expand("echo {query}", "hi") == "echo \"hi\""
+    assert expand("echo {query}", "") == "echo "
+    assert expand("!echo {query} {query}", "a b") == "echo \"a b\" \"a b\""
+    assert expand("! notepad", "ignored") == "notepad"
+    assert expand("tool --q={query}", "x\"y") == "tool --q=\"x\\\"y\""
+}
+
+test "scriptLine picks the interpreter by extension" {
+    assert script_line("C:\\s\\a.ps1", ".ps1") ==
+           "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"C:\\s\\a.ps1\" {query}"
+    assert script_line("C:\\s\\a.cmd", ".CMD") == "cmd.exe /d /c call \"C:\\s\\a.cmd\" {query}"
+    assert script_line("C:\\s\\a.bat", ".bat") == "cmd.exe /d /c call \"C:\\s\\a.bat\" {query}"
+    assert script_line("C:\\s\\a.lnk", ".lnk") == "cmd.exe /d /c start \"\" \"C:\\s\\a.lnk\" {query}"
+    assert script_line("C:\\s\\a.exe", ".exe") == "\"C:\\s\\a.exe\" {query}"
+    assert expand(script_line("C:\\s\\a.exe", ".exe"), "arg one") == "\"C:\\s\\a.exe\" \"arg one\""
+    assert expand(script_line("C:\\s\\a.exe", ".exe"), "") == "\"C:\\s\\a.exe\" "
+}
+
+test "folder scan: extensions filtered, sorted by name, ini commands win on collision" {
+    provide { std.sys.MemFs } {
+        let dir = "/nanocast-customcommands-test"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text("$dir/b tool.ps1", "")?
+        std.sys.write_text("$dir/A Script.CMD", "")?
+        std.sys.write_text("$dir/readme.txt", "")?
+        std.sys.write_text("$dir/noext", "")?
+        std.sys.Fs.create_dir("$dir/sub.exe")?
+        let scanned = scan_folder(dir)
+        assert scanned.len() == 2
+        assert scanned[0].name == "A Script" && scanned[0].id == "command:A Script"
+        assert scanned[1].name == "b tool" && scanned[1].line.starts_with("powershell.exe")
+        let merged: Vec<Entry> = [Entry { name: "a script", line: "echo ini", id: "command:a script" }]
+        append_scripts(mut merged, dir)
+        assert merged.len() == 2 && merged[0].line == "echo ini" && merged[1].name == "b tool"
+    }
+}
+
+test "script output parsing: tail clipping keeps valid UTF-8, line breaks normalize and lines cap" {
+    assert tail_bytes(std.bytes.of_str("abcdef"), 4) == std.bytes.of_str("cdef")
+    assert tail_bytes(std.bytes.of_str("abc"), 10) == std.bytes.of_str("abc")
+    assert tail_bytes(std.bytes.of_str(""), 4).is_empty()
+    let utf8 = std.bytes.of_str("你好")  // two 3-byte characters
+    assert tail_bytes(utf8, 3) == utf8.slice(3, utf8.len())
+    assert tail_bytes(utf8, 4) == utf8.slice(3, utf8.len())  // cut inside the first character drops its tail bytes
+    assert tail_bytes(utf8, 6) == utf8
+    let out_lines = prepare_output(std.bytes.of_str("one\r\ntwo\n\nthree\n"))
+    assert out_lines.len() == 4 && out_lines[0] == "one" && out_lines[1] == "two" && out_lines[2].is_empty()
+        && out_lines[3] == "three"
+    assert prepare_output(std.bytes.of_str("")).is_empty()
+    let one_nl = prepare_output(std.bytes.of_str("\n"))
+    assert one_nl.len() == 1 && one_nl[0].is_empty()
+    let two_nl = prepare_output(std.bytes.of_str("\n\n"))
+    assert two_nl.len() == 2 && two_nl[1].is_empty()
+    let clipped_out = prepare_output(std.bytes.of_str("0123456789"), 4)
+    assert clipped_out.len() == 1 && clipped_out[0] == "6789"
+    let capped = prepare_output(std.bytes.of_str("a\nb\nc\n"), 100, 2)
+    assert capped.len() == 2 && capped[0] == "b" && capped[1] == "c"
+    let unicode_out = prepare_output(std.bytes.of_str("你好\n"))
+    assert unicode_out.len() == 1 && unicode_out[0] == "你好"
+}

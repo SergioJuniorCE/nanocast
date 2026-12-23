@@ -1,0 +1,201 @@
+// Port of src/dates.h formatting from Tinycast. AGPL-3.0, as Tinycast.
+// Pure: the Japanese/English locale output uses the Context's locale rather than reading the OS.
+// shortcut: Windows GetDateFormatEx/GetTimeFormatEx patterns beyond en-US and the formats the
+// calculator uses are not reproduced; a later Win32 layer can supply them when other locales matter.
+namespace nanocast.dates
+
+priv const D_MONTHS_LONG: [str; 12] = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+]
+
+priv const D_MONTHS_SHORT: [str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+]
+
+priv const D_WEEKDAYS_LONG: [str; 7] = [
+    "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+]
+
+priv const D_WEEKDAYS_SHORT: [str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+
+priv fn d_plain_spaces(text_in: str) -> str {
+    let out: str = ""
+    for c in text_in.chars() {
+        let u: u32 = c
+        out.push_scalar(if u == 0x202F || u == 0xA0 { ' ' } else { u })
+    }
+    out
+}
+
+priv fn d_pad2(v: i32) -> str {
+    let out: str = ""
+    if v < 0 { out.push("-") }
+    let a = std.i32.abs(v)
+    if a < 10 { out.push("0") }
+    out.push_u64(a.to_u64())
+    out
+}
+
+priv fn d_pad4(v: i32) -> str {
+    let out: str = ""
+    if v < 0 { out.push("-") }
+    let a = std.i32.abs(v)
+    if a < 1000 { out.push("0") }
+    if a < 100 { out.push("0") }
+    if a < 10 { out.push("0") }
+    out.push_u64(a.to_u64())
+    out
+}
+
+priv fn d_iso_date(d: Date) -> str {
+    "${d_pad4(d.y)}-${d_pad2(d.m)}-${d_pad2(d.d)}"
+}
+
+priv fn d_iso_time(c: Civil, with_seconds: bool) -> str {
+    let out = "${d_pad2(c.hour)}:${d_pad2(c.minute)}"
+    if with_seconds { out.push(":${d_pad2(c.second)}") }
+    out
+}
+
+priv fn d_plain_moment(c: Civil, with_time: bool, with_seconds: bool) -> str {
+    if !with_time { return d_iso_date(date_of(c)) }
+    "${d_iso_date(date_of(c))} ${d_iso_time(c, with_seconds)}"
+}
+
+priv fn d_iso_with_offset(c: Civil, offset_seconds: i32) -> str {
+    let out = "${d_iso_date(date_of(c))}T${d_iso_time(c, true)}"
+    let mut_minutes = offset_seconds / 60
+    let sign = if mut_minutes < 0 { "-" } else { "+" }
+    if mut_minutes < 0 { mut_minutes = -mut_minutes }
+    out.push(sign)
+    out.push(d_pad2(mut_minutes / 60))
+    out.push(":")
+    out.push(d_pad2(mut_minutes % 60))
+    out
+}
+
+priv fn d_format_pattern(c: Civil, format: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while at < format.len() {
+        let rest = format[at..]
+        if rest.starts_with("dddd") {
+            out.push(D_WEEKDAYS_LONG[(d_weekday(date_of(c)) - 1).to_u64()])
+            at += 4
+        } else if rest.starts_with("ddd") {
+            out.push(D_WEEKDAYS_SHORT[(d_weekday(date_of(c)) - 1).to_u64()])
+            at += 3
+        } else if rest.starts_with("dd") {
+            out.push(d_pad2(c.day))
+            at += 2
+        } else if rest.starts_with("d") {
+            out.push_u64(c.day.to_u64())
+            at += 1
+        } else if rest.starts_with("MMMM") {
+            out.push(D_MONTHS_LONG[(c.month - 1).to_u64()])
+            at += 4
+        } else if rest.starts_with("MMM") {
+            out.push(D_MONTHS_SHORT[(c.month - 1).to_u64()])
+            at += 3
+        } else if rest.starts_with("MM") {
+            out.push(d_pad2(c.month))
+            at += 2
+        } else if rest.starts_with("M") {
+            out.push_u64(c.month.to_u64())
+            at += 1
+        } else if rest.starts_with("yyyy") {
+            out.push(d_pad4(c.year))
+            at += 4
+        } else if rest.starts_with("yy") {
+            out.push(d_pad2(c.year % 100))
+            at += 2
+        } else {
+            out.push_scalar(format.byte(at).to_u32())
+            at += 1
+        }
+    }
+    out
+}
+
+/// GetDateFormatEx: an empty format is the locale's long date; custom patterns cover the week card.
+priv fn d_locale_date_format(c: Civil, format: str, ctx: Context) -> str {
+    // Only en-US-style names are built here; Context.locale is kept so a platform layer can
+    // replace them for other locales without changing the query logic.
+    let _ = ctx.locale
+    if format.is_empty() { return d_format_pattern(c, "dddd, MMMM d, yyyy") }
+    d_plain_spaces(d_format_pattern(c, format))
+}
+
+priv fn d_locale_time_format(c: Civil, flags_without_seconds: bool, ctx: Context) -> str {
+    let _ = ctx.locale
+    let out: str = ""
+    let hour12 = c.hour % 12
+    let shown = if hour12 == 0 { 12 } else { hour12 }
+    out.push_u64(shown.to_u64())
+    out.push(":")
+    out.push(d_pad2(c.minute))
+    if !flags_without_seconds {
+        out.push(":")
+        out.push(d_pad2(c.second))
+    }
+    out.push(if c.hour < 12 { " AM" } else { " PM" })
+    d_plain_spaces(out)
+}
+
+priv fn d_long_date(c: Civil, ctx: Context) -> str {
+    d_locale_date_format(c, "", ctx)
+}
+
+priv fn d_clock_locale(c: Civil, with_seconds: bool, ctx: Context) -> str {
+    d_locale_time_format(c, !with_seconds, ctx)
+}
+
+priv fn d_weekday_name(c: Civil, ctx: Context) -> str {
+    let _ = ctx.locale
+    D_WEEKDAYS_LONG[(d_weekday(date_of(c)) - 1).to_u64()].clone()
+}
+
+priv fn d_make_result(display: str, copy: str) -> nanocast.calc.Answer {
+    nanocast.calc.Answer { display: display.clone(), copy: copy.clone() }
+}
+
+priv fn d_moment_result(moment: Moment, zone: ZoneRef, ctx: Context) -> Option<nanocast.calc.Answer> needs { ZoneRules } {
+    let local = d_to_local(moment.utc, zone)?
+    let mut_display = d_long_date(local, ctx)
+    if moment.has_time {
+        mut_display.push(" ")
+        mut_display.push(d_clock_locale(local, local.second != 0, ctx))
+    }
+    let copy = d_plain_moment(local, moment.has_time, local.second != 0)
+    .Some(d_make_result(mut_display, copy))
+}
+
+priv fn d_number_with_suffix(value: f64, suffix: str) -> str {
+    let text = nanocast.calc.copy_text(value)
+    "${nanocast.calc.grouped(text)}$suffix"
+}
+
+priv fn d_timespan_text(seconds: f64) -> str {
+    let sign = if seconds < 0.0 { "-" } else { "" }
+    let mut_remainder = std.f64.round(seconds.abs())
+    let steps: [(f64, str); 5] = [
+        (604800.0, "wk"), (86400.0, "day"), (3600.0, "hr"), (60.0, "min"), (1.0, "s"),
+    ]
+    let out: str = ""
+    for step in steps {
+        if mut_remainder >= step.0 {
+            let count = std.f64.floor(mut_remainder / step.0)
+            mut_remainder -= count * step.0
+            if !out.is_empty() { out.push(" ") }
+            let count_text = std.text.fmt_f64_fixed(count, 0)
+            out.push(nanocast.calc.grouped(count_text))
+            out.push(" ")
+            out.push(step.1)
+        }
+    }
+    if out.is_empty() {
+        return "${sign}${nanocast.calc.grouped(nanocast.calc.copy_text(seconds))} s"
+    }
+    "${sign}$out"
+}

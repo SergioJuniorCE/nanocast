@@ -1,0 +1,13 @@
+namespace nanocast.windows
+
+test "window gap setting clamps to 0..64" {
+    assert parse_window_gap("") == 0
+    assert parse_window_gap("not a number") == 0
+    assert parse_window_gap("-3") == 0
+    assert parse_window_gap("0") == 0
+    assert parse_window_gap("12") == 12
+    assert parse_window_gap(" 8 ") == 8
+    assert parse_window_gap("64") == 64
+    assert parse_window_gap("65") == 64
+    assert parse_window_gap("1000") == 64
+}

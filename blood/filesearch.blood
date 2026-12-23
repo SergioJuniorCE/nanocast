@@ -1,0 +1,190 @@
+// Port of src/filesearch.h: File search through the Windows Search index, pure SQL building from the user's
+// text and the result display rules. The OLE DB lookup stays out. AGPL-3.0, as Tinycast.
+namespace nanocast.filesearch
+
+pub const MIN_CHARS: u64 = 2
+pub const MAX_RESULTS: u64 = 50
+pub const DEBOUNCE_MS: u32 = 150
+
+pub struct Hit {
+    pub path: str = ""
+    pub name: str = ""
+    pub parent: str = ""
+}
+
+pub struct QueryResult {
+    pub ok: bool = false
+    pub hits: Vec<Hit> = []
+}
+
+/// As upstream: whitespace and path separators split the query into terms, each of which must match.
+pub fn terms(query: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let current = ""
+    for c in query.chars() {
+        let u: u32 = c
+        let separator = u == '/' || u == '\\' || u == ' ' || (u >= 9 && u <= 13)
+        if separator {
+            if !current.is_empty() {
+                out.push(current.clone())
+                current = ""
+            }
+        } else {
+            current.push_scalar(u)
+        }
+    }
+    if !current.is_empty() { out.push(current.clone()) }
+    out
+}
+
+priv fn filesearch_utf16_len(s: str) -> u64 {
+    let count: u64 = 0
+    for c in s.chars() {
+        let u: u32 = c
+        if u > 0xFFFF { count += 2 } else { count += 1 }
+    }
+    count
+}
+
+pub fn wants_search(query: str) -> bool {
+    let t = nanocast.userlists.trim(query)
+    filesearch_utf16_len(t) >= MIN_CHARS && !terms(t).is_empty()
+}
+
+/// LIKE metacharacters become bracket literals so typed %, _ and [ only match themselves.
+pub fn escape_like(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let u: u32 = c
+        if u == 0 {
+            continue
+        } else if u == '[' {
+            out.push("[[]")
+        } else if u == '%' {
+            out.push("[%]")
+        } else if u == '_' {
+            out.push("[_]")
+        } else {
+            out.push_scalar(u)
+        }
+    }
+    out
+}
+
+pub fn sql_quote(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let u: u32 = c
+        if u == 0 {
+            continue
+        } else if u == '\'' {
+            out.push("''")
+        } else {
+            out.push_scalar(u)
+        }
+    }
+    out
+}
+
+/// A single-quoted SQL string literal with single quotes doubled.
+pub fn sql_literal(s: str) -> str {
+    let out = "'"
+    out.push(sql_quote(s))
+    out.push("'")
+    out
+}
+
+/// A single-quoted LIKE pattern matching `term` anywhere in the name.
+pub fn like_contains(term: str) -> str {
+    let out = "'%"
+    out.push(sql_quote(escape_like(term)))
+    out.push("%'")
+    out
+}
+
+/// A single-quoted LIKE pattern matching every path under `prefix`.
+pub fn like_prefix(prefix: str) -> str {
+    let out = "'"
+    out.push(sql_quote(escape_like(prefix)))
+    out.push("%'")
+    out
+}
+
+/// Windows Search SQL against SystemIndex, limited to the user's profile.
+pub fn build_query(user_query: str, profile: str) -> str {
+    let scope = nanocast.userlists.trim(profile)
+    if !wants_search(user_query) || scope.is_empty() { return "" }
+    let parts = terms(nanocast.userlists.trim(user_query))
+    let scope_prefix = filesearch_strip_trailing_sep(scope)
+    let sql = "SELECT TOP "
+    sql.push_u64(MAX_RESULTS)
+    sql.push(" System.ItemPathDisplay, System.ItemNameDisplay, System.DateModified FROM SystemIndex WHERE ")
+    for i in 0..parts.len() {
+        if i > 0 { sql.push(" AND ") }
+        sql.push("System.FileName LIKE ")
+        sql.push(like_contains(parts[i]))
+    }
+    sql.push(" AND System.ItemPathDisplay LIKE ")
+    sql.push(like_prefix(scope_prefix))
+    // System.Search.Rank cannot be named in ORDER BY; newest matches lead.
+    sql.push(" ORDER BY System.DateModified DESC")
+    sql
+}
+
+priv fn filesearch_strip_trailing_sep(s: str) -> str {
+    let end = s.len()
+    let units = filesearch_utf16_len(s)
+    while units > 3 && end > 0 && (s.byte(end - 1) == '\\' || s.byte(end - 1) == '/') {
+        end -= 1
+        units -= 1
+    }
+    if end == s.len() { s.clone() } else { s[0..end].clone() }
+}
+
+pub fn parent_folder(path: str) -> str {
+    let .Some(at) = filesearch_last_sep(path) else { return "" }
+    if at == 0 { return path[0..1].clone() }
+    if at == 2 && path.len() > 2 && path.byte(1) == ':' { return path[0..3].clone() }
+    path[0..at].clone()
+}
+
+priv fn filesearch_last_sep(path: str) -> Option<u64> {
+    let i = path.len()
+    while i > 0 {
+        i -= 1
+        let b = path.byte(i)
+        if b == '\\' || b == '/' { return .Some(i) }
+    }
+    .None
+}
+
+/// `~` for the home folder and under it, as upstream's FileSearchResult.parentPath.
+pub fn abbreviate_home(path: str, home: str) -> str {
+    let h = filesearch_strip_trailing_sep(home)
+    if h.is_empty() { return path.clone() }
+    if filesearch_utf16_len(path) == filesearch_utf16_len(h) && std.text.eq_fold(path, h) { return "~" }
+    if path.len() > h.len() && (path.byte(h.len()) == '\\' || path.byte(h.len()) == '/')
+        && path.is_char_boundary(h.len()) && std.text.eq_fold(path[0..h.len()], h) {
+        let out = "~"
+        out.push(path[h.len()..].clone())
+        return out
+    }
+    path.clone()
+}
+
+/// Filter and format one indexed row: empty paths are dropped, a missing name comes from the path, and the
+/// parent folder is abbreviated under the profile.
+pub fn hit_from(path: str, name: str, profile: str) -> Option<Hit> {
+    if path.is_empty() { return .None }
+    let hit_name = if name.is_empty() {
+        let at = if filesearch_last_sep(path) is .Some(separator) { separator + 1 } else { 0 }
+        path[at..].clone()
+    } else {
+        name.clone()
+    }
+    return .Some(Hit {
+        path: path.clone(),
+        name: hit_name,
+        parent: abbreviate_home(parent_folder(path), profile),
+    })
+}

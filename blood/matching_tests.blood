@@ -1,0 +1,53 @@
+// tests/match_test.cpp, case for case.
+namespace nanocast.matching
+
+priv fn score(q: str, t: str) -> i64 {
+    if find(text(q), text(t)) is .Some(o) { o.value() } else { -1 }
+}
+
+test "the fold drops case, accents and width" {
+    assert nanocast.fold.string("Café") == "cafe"
+    assert nanocast.fold.string("ＡＢＣ") == "abc"
+    assert nanocast.fold.string("Ünïcödé") == "unicode"
+}
+
+test "scores" {
+    assert score("chrome", "Chrome") == std.i64.MAX
+    assert score("xyz", "Google Chrome") == -1
+    // g at 0 (4) + word-start c (3) - gap (1)
+    assert score("gc", "Google Chrome") == 6
+}
+
+test "a word start outscores the same letters mid-word" {
+    assert score("code", "Visual Studio Code") > score("code", "Barcode")
+}
+
+test "camel humps count as word starts" {
+    assert score("vsc", "VisualStudioCode") == 8
+    assert score("vsc", "visualstudiocode") == 6
+}
+
+test "a query separator with nothing to land on is skipped, not a miss" {
+    let o = find(text("vs code"), text("VSCode"))
+    assert o is .Some(hit) && hit.skipped == 1
+}
+
+test "sensitivity" {
+    let hit = find(text("gc"), text("Google Chrome"))
+    assert hit is .Some(o) && accepts(o, 2)
+    assert !accepts(Outcome { score: 5 }, 6)
+}
+
+test "one-letter queries, separators and long targets" {
+    let q = text("a")
+    let apple = text("apple")
+    let xyz = text("xyz")
+    assert find_units(q.units, count_letters(q.units), apple.units, []) is .Some(o) && o.score == 4
+    assert find_units(q.units, count_letters(q.units), xyz.units, []) is .None
+    let sep = find(text(" a"), apple)
+    assert sep is .Some(o) && o.skipped == 1 && o.score == 4
+    let long = "${std.text.repeat("x", 300)} needle"
+    // word start n(3) + gap d(2-1) + adjacent l(2)
+    let hit = find(text("ndl"), text(long))
+    assert hit is .Some(o) && o.score == 6
+}

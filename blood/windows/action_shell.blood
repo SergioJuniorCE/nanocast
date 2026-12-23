@@ -1,0 +1,214 @@
+// The shell and registry side of the Ctrl+K actions: which verbs an app supports, invoking one, and uninstalling an
+// app. Port of the Windows parts of src/actions.h. AGPL-3.0, as Tinycast.
+namespace nanocast.windows
+
+const ACTIONS_IID_SHELL_ITEM: Guid = Guid { a: 0x43826D1E, b: 0xE718, c: 0x42EE, d: [0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE] }
+const ACTIONS_IID_ICONTEXT_MENU: Guid = Guid { a: 0x000214E4, b: 0, c: 0, d: [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46] }
+const ACTIONS_BHID_SFUI_OBJECT: Guid = Guid { a: 0x3981E225, b: 0xF559, c: 0x11D3, d: [0x8E, 0x3A, 0x00, 0xC0, 0x4F, 0x68, 0x37, 0xD5] }
+
+const ACTIONS_ITEM_BIND: u64 = 3
+const ACTIONS_MENU_QUERY: u64 = 3
+const ACTIONS_MENU_INVOKE: u64 = 4
+const ACTIONS_MENU_COMMAND_STRING: u64 = 5
+const ACTIONS_GCS_VERBW: u32 = 4
+const ACTIONS_MIIM_SUBMENU: u32 = 0x4
+const ACTIONS_MIIM_ID: u32 = 0x2
+const ACTIONS_MENU_ITEM_INFO_BYTES: u32 = 80
+const ACTIONS_VERB_ROOM: u64 = 64
+const ACTIONS_CMF_NORMAL: u32 = 0
+const ACTIONS_ID_COMMAND_FIRST: u32 = 1
+const ACTIONS_ID_COMMAND_LAST: u32 = 0x6FFF
+
+const ACTIONS_HKEY_CURRENT_USER: u64 = 0xFFFF_FFFF_8000_0001
+const ACTIONS_HKEY_LOCAL_MACHINE: u64 = 0xFFFF_FFFF_8000_0002
+const ACTIONS_KEY_READ: u32 = 0x20019
+const ACTIONS_RRF_RT_REG_SZ: u32 = 0x2
+const ACTIONS_RRF_RT_REG_EXPAND_SZ: u32 = 0x4
+const ACTIONS_REG_DWORD: u32 = 4
+const ACTIONS_REG_NAME_ROOM: u64 = 256
+const ACTIONS_ERROR_NO_MORE_ITEMS: i32 = 259
+const ACTIONS_UNINSTALL_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall"
+const ACTIONS_UNINSTALL_KEY_WOW: str = "Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall"
+const ACTIONS_MS_APPS_FEATURES: str = "ms-settings:appsfeatures"
+/// A warning with Yes and No, where No is the default.
+const ACTIONS_CONFIRM_UNINSTALL: u32 = 0x134
+
+/// What the shell's context menu for an app offers beyond Open.
+@derive(Copy)
+pub struct ShellVerbs {
+    pub run_as: bool = false
+    pub location: bool = false
+}
+
+/// The shell verbs the app's own context menu lists.
+pub fn query_verbs(app_id: str) -> ShellVerbs needs { Win, Com } {
+    let result = ShellVerbs {}
+    let started = Win.com_start(0, APARTMENT_THREADED) >= 0
+    let item: u64 = 0
+    if Win.shell_item(wide("shell:AppsFolder\\$app_id"), 0, ACTIONS_IID_SHELL_ITEM, mut item) >= 0 {
+        let menu: u64 = 0
+        if Com.call_bind(method(item, ACTIONS_ITEM_BIND), item, 0, ACTIONS_BHID_SFUI_OBJECT, ACTIONS_IID_ICONTEXT_MENU, mut menu) >= 0 {
+            let hmenu = Win.create_menu()
+            if hmenu != 0
+                && Com.call_query_menu(method(menu, ACTIONS_MENU_QUERY), menu, hmenu, 0, ACTIONS_ID_COMMAND_FIRST, ACTIONS_ID_COMMAND_LAST,
+                    ACTIONS_CMF_NORMAL) >= 0 {
+                result.run_as = find_verb(menu, hmenu, "runas")
+                result.location = find_verb(menu, hmenu, "openfilelocation")
+            }
+            if hmenu != 0 { let _ = Win.destroy_menu(hmenu) }
+        }
+        release(menu)
+        release(item)
+    }
+    if started { Win.com_stop() }
+    result
+}
+
+priv fn find_verb(menu: u64, hmenu: u64, verb: str) -> bool needs { Win, Com } {
+    let count = Win.menu_item_count(hmenu)
+    if count <= 0 { return false }
+    for i in 0..count.to_u64() {
+        let info = MenuItemInfo { size: ACTIONS_MENU_ITEM_INFO_BYTES, mask: ACTIONS_MIIM_SUBMENU | ACTIONS_MIIM_ID }
+        if Win.menu_item_info(hmenu, i.to_u32(), 1, mut info) == 0 { continue }
+        if info.submenu != 0 {
+            if find_verb(menu, info.submenu, verb) { return true }
+        } else if info.id != 0 {
+            let name: Vec<u16> = Vec.filled(ACTIONS_VERB_ROOM, 0)
+            if Com.call_command_string(method(menu, ACTIONS_MENU_COMMAND_STRING), menu, info.id.to_u64(), ACTIONS_GCS_VERBW, 0,
+                mut name, ACTIONS_VERB_ROOM.to_u32()) >= 0 && std.text.eq_fold(until_nul(name), verb) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Runs one of the app context menu's verbs, such as "runas" or "openfilelocation".
+pub fn invoke_verb(owner: u64, app_id: str, verb: str) needs { Win, Com } {
+    let started = Win.com_start(0, APARTMENT_THREADED) >= 0
+    let item: u64 = 0
+    if Win.shell_item(wide("shell:AppsFolder\\$app_id"), 0, ACTIONS_IID_SHELL_ITEM, mut item) >= 0 {
+        let menu: u64 = 0
+        if Com.call_bind(method(item, ACTIONS_ITEM_BIND), item, 0, ACTIONS_BHID_SFUI_OBJECT, ACTIONS_IID_ICONTEXT_MENU, mut menu) >= 0 {
+            invoke_menu(menu, owner, ansi_bytes(verb))
+        }
+        release(menu)
+        release(item)
+    }
+    if started { Win.com_stop() }
+}
+
+/// `verb` is a parameter so that it outlives the call, which reads it through the address in `info`.
+priv fn invoke_menu(menu: u64, owner: u64, verb: [u8]) needs { Win, Com } {
+    let info = InvokeInfo { size: 56, hwnd: owner, verb: Win.byte_address(verb, 0, 0), show: 1 }
+    let _ = Com.call_invoke(method(menu, ACTIONS_MENU_INVOKE), menu, mut info)
+}
+
+/// `text` as the narrow, NUL-terminated string CMINVOKECOMMANDINFO asks for.
+priv fn ansi_bytes(text: str) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for i in 0..text.len() { bytes.push(text.byte(i)) }
+    bytes.push(0)
+    bytes
+}
+
+/// Every installed program's uninstall entry, from the four places Windows keeps them.
+pub fn uninstall_entries() -> Vec<nanocast.actions.UninstallEntry> needs { Win } {
+    let entries: Vec<nanocast.actions.UninstallEntry> = []
+    collect_uninstall(ACTIONS_HKEY_CURRENT_USER, ACTIONS_UNINSTALL_KEY, mut entries)
+    collect_uninstall(ACTIONS_HKEY_LOCAL_MACHINE, ACTIONS_UNINSTALL_KEY, mut entries)
+    collect_uninstall(ACTIONS_HKEY_CURRENT_USER, ACTIONS_UNINSTALL_KEY_WOW, mut entries)
+    collect_uninstall(ACTIONS_HKEY_LOCAL_MACHINE, ACTIONS_UNINSTALL_KEY_WOW, mut entries)
+    entries
+}
+
+priv fn collect_uninstall(root: u64, path: str, mut out: Vec<nanocast.actions.UninstallEntry>) needs { Win } {
+    let key: u64 = 0
+    if Win.reg_open_key(root, wide(path), 0, ACTIONS_KEY_READ, mut key) != 0 { return }
+    let index: u32 = 0
+    loop {
+        let name: Vec<u16> = Vec.filled(ACTIONS_REG_NAME_ROOM, 0)
+        let length: u32 = ACTIONS_REG_NAME_ROOM.to_u32()
+        let status = Win.reg_enum_key(key, index, mut name, mut length, 0, 0, 0, 0)
+        if status == ACTIONS_ERROR_NO_MORE_ITEMS { break }
+        index += 1
+        if status != 0 { continue }
+        let sub: u64 = 0
+        if Win.reg_open_key(key, name, 0, ACTIONS_KEY_READ, mut sub) != 0 { continue }
+        let component: u32 = 0
+        let kind: u32 = 0
+        let size: u32 = 4
+        let opened = Win.reg_query_value(sub, wide("SystemComponent"), 0, mut kind, mut component, mut size)
+        let hidden = opened == 0 && kind == ACTIONS_REG_DWORD && component == 1
+        if !hidden {
+            let entry = nanocast.actions.UninstallEntry {
+                display_name: reg_text(sub, "DisplayName")
+                install_location: reg_text(sub, "InstallLocation")
+                uninstall_string: reg_text(sub, "UninstallString")
+            }
+            if !entry.display_name.is_empty() || !entry.install_location.is_empty() { out.push(move entry) }
+        }
+        let _ = Win.reg_close_key(sub)
+    }
+    let _ = Win.reg_close_key(key)
+}
+
+priv fn reg_text(key: u64, name: str) -> str needs { Win } {
+    // shortcut: Wine's RegGetValueW rejects RRF_RT_REG_EXPAND_SZ with ERROR_INVALID_PARAMETER, so retry with REG_SZ alone.
+    reg_read_text(key, name, ACTIONS_RRF_RT_REG_SZ | ACTIONS_RRF_RT_REG_EXPAND_SZ)
+        ?? reg_read_text(key, name, ACTIONS_RRF_RT_REG_SZ)
+        ?? ""
+}
+
+priv fn reg_read_text(key: u64, name: str, flags: u32) -> Option<str> needs { Win } {
+    let kind: u32 = 0
+    let size: u32 = 0
+    if Win.reg_get_value(key, 0, wide(name), flags, mut kind, 0, mut size) != 0 || size <= 2 { return .None }
+    let units: Vec<u16> = Vec.filled((size / 2).to_u64(), 0)
+    if Win.reg_get_value(key, 0, wide(name), flags, mut kind, Win.address(units, 0, 0), mut size) != 0 {
+        return .None
+    }
+    .Some(until_nul(units))
+}
+
+/// The command line that uninstalls `name`, or none when packaged or no entry matches.
+pub fn uninstall_command(entries: [nanocast.actions.UninstallEntry], name: str, app_id: str) -> Option<str> {
+    if nanocast.actions.is_packaged_app_id(app_id) { return .None }
+    let at = nanocast.actions.find_uninstall_entry(entries, name, app_id) ?? return .None
+    .Some(entries[at].uninstall_string.clone())
+}
+
+/// The question asked before an app is uninstalled.
+pub fn uninstall_question(name: str) -> str {
+    "Uninstall \"${name}\"?\n\nThe app's own uninstaller will open and may ask for confirmation."
+}
+
+pub fn confirm_uninstall(owner: u64, name: str) -> bool needs { Win } {
+    Win.message_box(owner, wide(uninstall_question(name)), wide("Uninstall app"), ACTIONS_CONFIRM_UNINSTALL) == IDYES
+}
+
+/// Starts the uninstaller with a console window of its own, as the app expects. False when it cannot start.
+pub fn run_uninstall_string(command: str) -> bool needs { Win } {
+    let line = nanocast.actions.trim(command)
+    if line.is_empty() { return false }
+    let units = wide(line)
+    let started = ProcessInfo {}
+    if Win.start_process(0, mut units, 0, 0, 0, 0, 0, .None, StartupInfo {}, mut started) == 0 { return false }
+    let _ = Win.close_handle(started.thread)
+    let _ = Win.close_handle(started.process)
+    true
+}
+
+/// Asks, then runs the app's own uninstaller; when that is not available, opens Apps & features.
+pub fn uninstall_app(owner: u64, name: str, app_id: str) needs { Win } {
+    if !confirm_uninstall(owner, name) { return }
+    let command = if nanocast.actions.is_packaged_app_id(app_id) {
+        ""
+    } else {
+        let entries = uninstall_entries()
+        uninstall_command(entries, name, app_id) ?? ""
+    }
+    if !run_uninstall_string(command) {
+        let _ = Win.shell_execute(owner, .Some(wide("open")), wide(ACTIONS_MS_APPS_FEATURES), 0, 0, SHOW_NORMAL)
+    }
+}

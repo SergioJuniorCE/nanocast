@@ -1,0 +1,517 @@
+// Mapping a Raycast export payload into NanoCast's rows, links, hotkeys and clipboard entries.
+// Port of Tinycast's Features/Backup RaycastImportReader and Raycast*Import. AGPL-3.0, as Tinycast.
+namespace nanocast.raycastimport
+
+pub struct Quicklink {
+    pub name: str = ""
+    pub link: str = ""
+}
+
+pub struct Snippet {
+    pub name: str = ""
+    pub keyword: str = ""
+    pub text: str = ""
+}
+
+pub struct Alias {
+    pub name: str = ""
+    pub target: str = ""
+}
+
+pub struct Favorite {
+    pub target: str = ""
+}
+
+pub struct Hotkey {
+    pub chord: str = ""
+    pub target: str = ""
+}
+
+pub struct Clip {
+    pub text: str = ""
+    pub created_at: f64 = 0.0
+    pub pinned: bool = false
+}
+
+pub struct Parsed {
+    pub quicklinks: Vec<Quicklink> = []
+    pub snippets: Vec<Snippet> = []
+    pub aliases: Vec<Alias> = []
+    pub favorites: Vec<Favorite> = []
+    pub hotkeys: Vec<Hotkey> = []
+    pub clips: Vec<Clip> = []
+    pub skipped_quicklinks: u64 = 0
+    pub skipped_snippets: u64 = 0
+    pub skipped_aliases: u64 = 0
+    pub skipped_favorites: u64 = 0
+    pub skipped_hotkeys: u64 = 0
+    pub skipped_clips: u64 = 0
+}
+
+priv fn ri_is_space(c: u32) -> bool { std.text.is_whitespace(std.text.Char(c)) }
+
+priv fn ri_scalars(s: str) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(s.len())
+    for c in s.chars() {
+        let unit: u32 = c
+        out.push(unit)
+    }
+    out
+}
+
+priv fn ri_text_of(units: [u32]) -> str {
+    let out: str = ""
+    for c in units { out.push_scalar(c) }
+    out
+}
+
+priv fn ri_trim(s: str) -> str {
+    let units = ri_scalars(s)
+    let a: u64 = 0
+    let b = units.len()
+    while a < b && ri_is_space(units[a]) { a += 1 }
+    while b > a && ri_is_space(units[b - 1]) { b -= 1 }
+    ri_text_of(units[a..b])
+}
+
+pub fn string_field(object: nanocast.json.Json, key: str) -> Option<str> {
+    if object.get(key) is .Some(value) {
+        if value is .Text(text) { return .Some(text.clone()) }
+    }
+    .None
+}
+
+priv fn ri_json_int_value(value: nanocast.json.Json) -> Option<i64> {
+    if value is .Int(number) { .Some(number) } else { .None }
+}
+
+priv fn ri_json_int_field(object: nanocast.json.Json, key: str) -> Option<i64> {
+    if object.get(key) is .Some(value) { return ri_json_int_value(value) }
+    .None
+}
+
+priv fn ri_digits(s: str, at: u64, count: u64) -> Option<i64> {
+    if at + count > s.len() { return .None }
+    let v: i64 = 0
+    for i in 0..count {
+        let c = s.byte(at + i)
+        if c < '0' || c > '9' { return .None }
+        v = v * 10 + (c - '0').to_i64()
+    }
+    .Some(v)
+}
+
+/// ISO 8601 timestamp with a zone (`Z` or `±hh:mm`), as seconds since the Unix epoch.
+pub fn parse_iso8601(s: str) -> Option<f64> {
+    if s.len() < 20 { return .None }
+    let .Some(year) = ri_digits(s, 0, 4) else { return .None }
+    if s.byte(4) != '-' { return .None }
+    let .Some(month) = ri_digits(s, 5, 2) else { return .None }
+    if s.byte(7) != '-' { return .None }
+    let .Some(day) = ri_digits(s, 8, 2) else { return .None }
+    if s.byte(10) != 'T' && s.byte(10) != 't' { return .None }
+    let .Some(hour) = ri_digits(s, 11, 2) else { return .None }
+    if s.byte(13) != ':' { return .None }
+    let .Some(minute) = ri_digits(s, 14, 2) else { return .None }
+    if s.byte(16) != ':' { return .None }
+    let .Some(second) = ri_digits(s, 17, 2) else { return .None }
+    if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60 { return .None }
+    let mdays: [i64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    let max_day = mdays[(month - 1).to_u64()]
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    if month == 2 && leap { max_day = 29 }
+    if day > max_day { return .None }
+    let pos: u64 = 19
+    let fraction: f64 = 0.0
+    if pos < s.len() && s.byte(pos) == '.' {
+        pos += 1
+        let start = pos
+        let scale = 0.1
+        while pos < s.len() && s.byte(pos) >= '0' && s.byte(pos) <= '9' {
+            fraction += (s.byte(pos) - '0').to_f64() * scale
+            scale *= 0.1
+            pos += 1
+        }
+        if pos == start { return .None }
+    }
+    let offset_seconds: i64 = 0
+    if pos < s.len() && (s.byte(pos) == 'Z' || s.byte(pos) == 'z') {
+        pos += 1
+    } else if pos < s.len() && (s.byte(pos) == '+' || s.byte(pos) == '-') {
+        let sign: i64 = if s.byte(pos) == '+' { 1 } else { -1 }
+        pos += 1
+        let .Some(oh) = ri_digits(s, pos, 2) else { return .None }
+        if pos + 2 >= s.len() || s.byte(pos + 2) != ':' { return .None }
+        let .Some(om) = ri_digits(s, pos + 3, 2) else { return .None }
+        if oh > 23 || om > 59 { return .None }
+        offset_seconds = sign * (oh * 3600 + om * 60)
+        pos += 5
+    } else {
+        return .None
+    }
+    if pos != s.len() { return .None }
+    let y = year - (if month <= 2 { 1 } else { 0 })
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe - 719468
+    let seconds = days.to_f64() * 86400.0 + hour.to_f64() * 3600.0 + minute.to_f64() * 60.0
+        + second.to_f64() + fraction - offset_seconds.to_f64()
+    .Some(seconds)
+}
+
+/// `{query ...}` placeholders become `{argument ...}`; anything else stays verbatim.
+pub fn rewritten_link(link: str) -> str {
+    let units = ri_scalars(link)
+    let out: Vec<u32> = []
+    let position: u64 = 0
+    while position < units.len() {
+        let opening: Option<u64> = .None
+        let i = position
+        while i < units.len() {
+            if units[i] == '{' {
+                opening = .Some(i)
+                break
+            }
+            i += 1
+        }
+        if opening is .None { break }
+        let open = opening ?? 0
+        let closing: Option<u64> = .None
+        let j = open + 1
+        while j < units.len() {
+            if units[j] == '}' {
+                closing = .Some(j)
+                break
+            }
+            j += 1
+        }
+        if closing is .None { break }
+        let close = closing ?? 0
+        for k in position..open { out.push(units[k]) }
+        let body = units[open + 1..close]
+        let a: u64 = 0
+        let b = body.len()
+        while a < b && ri_is_space(body[a]) { a += 1 }
+        while b > a && ri_is_space(body[b - 1]) { b -= 1 }
+        let trimmed = body[a..b]
+        let command_end: u64 = 0
+        while command_end < trimmed.len() && !ri_is_space(trimmed[command_end])
+            && trimmed[command_end] != '=' && trimmed[command_end] != '|' {
+            command_end += 1
+        }
+        if std.text.eq_fold(ri_text_of(trimmed[0..command_end]), "query") {
+            out.push('{')
+            for c in "argument".chars() {
+                let unit: u32 = c
+                out.push(unit)
+            }
+            for k in command_end..trimmed.len() { out.push(trimmed[k]) }
+            out.push('}')
+        } else {
+            out.push('{')
+            for k in 0..body.len() { out.push(body[k]) }
+            out.push('}')
+        }
+        position = close + 1
+    }
+    for k in position..units.len() { out.push(units[k]) }
+    ri_text_of(out)
+}
+
+pub fn app_path_from_command_id(id: str) -> Option<str> {
+    let at = id.find("::=::") ?? id.len()
+    if at == id.len() { return .None }
+    let tail = id[at + 5..id.len()].clone()
+    if tail.is_empty() { return .None }
+    .Some(tail)
+}
+
+priv fn ri_has_app_suffix(name: str) -> bool {
+    let n = name.len()
+    if n < 4 { return false }
+    if name.byte(n - 4) != '.' { return false }
+    let a = name.byte(n - 3)
+    let p = name.byte(n - 2)
+    let q = name.byte(n - 1)
+    let a_lower = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+    let p_lower = if p >= 'A' && p <= 'Z' { p + 32 } else { p }
+    let q_lower = if q >= 'A' && q <= 'Z' { q + 32 } else { q }
+    a_lower == 'a' && p_lower == 'p' && q_lower == 'p'
+}
+
+pub fn app_name_from_path(raw_path: str) -> Option<str> {
+    let path = ri_trim(raw_path)
+    let end = path.len()
+    while end > 0 && (path.byte(end - 1) == '/' || path.byte(end - 1) == '\\') { end -= 1 }
+    let clean = path[0..end].clone()
+    let at: Option<u64> = .None
+    for i in 0..clean.len() {
+        let c = clean.byte(i)
+        if c == '/' || c == '\\' { at = .Some(i) }
+    }
+    let name = if at is .Some(i) { clean[i + 1..clean.len()].clone() } else { clean.clone() }
+    let stripped = if ri_has_app_suffix(name) { name[0..name.len() - 4].clone() } else { name.clone() }
+    let trimmed = ri_trim(stripped)
+    if trimmed.is_empty() { return .None }
+    .Some(trimmed)
+}
+
+pub fn app_name_from_command(command: nanocast.json.Json) -> Option<str> {
+    let .Some(id) = string_field(command, "id") else { return .None }
+    let .Some(path) = app_path_from_command_id(id) else { return .None }
+    app_name_from_path(path)
+}
+
+const RI_KEY_NAMES: [(i64, str); 81] = [
+    (0, "A"), (1, "S"), (2, "D"), (3, "F"), (4, "H"), (5, "G"),
+    (6, "Z"), (7, "X"), (8, "C"), (9, "V"), (11, "B"), (12, "Q"),
+    (13, "W"), (14, "E"), (15, "R"), (16, "Y"), (17, "T"), (18, "1"),
+    (19, "2"), (20, "3"), (21, "4"), (22, "6"), (23, "5"), (24, "="),
+    (25, "9"), (26, "7"), (27, "-"), (28, "8"), (29, "0"), (30, "]"),
+    (31, "O"), (32, "U"), (33, "["), (34, "I"), (35, "P"), (36, "Enter"),
+    (37, "L"), (38, "J"), (39, "'"), (40, "K"), (41, ";"), (42, "\\"),
+    (43, ","), (44, "/"), (45, "N"), (46, "M"), (47, "."), (48, "Tab"),
+    (49, "Space"), (50, "`"), (51, "Backspace"), (53, "Esc"), (96, "F5"), (97, "F6"),
+    (98, "F7"), (99, "F3"), (100, "F8"), (101, "F9"), (103, "F11"), (105, "F13"),
+    (106, "F16"), (107, "F14"), (109, "F10"), (111, "F12"), (113, "F15"), (115, "Home"),
+    (116, "PageUp"), (117, "Delete"), (118, "F4"), (119, "End"), (120, "F2"), (121, "PageDown"),
+    (122, "F1"), (123, "Left"), (124, "Right"), (125, "Down"), (126, "Up"), (64, "F17"),
+    (79, "F18"), (80, "F19"), (90, "F20"),
+]
+
+pub fn key_name_for_carbon_code(code: i64) -> Option<str> {
+    for row in RI_KEY_NAMES {
+        if row.0 == code { return .Some(row.1.clone()) }
+    }
+    .None
+}
+
+priv fn ri_chord_add(mut chord: str, part: str) {
+    if !chord.is_empty() { chord.push("+") }
+    chord.push(part)
+}
+
+pub fn hotkey_from_json(hotkey: nanocast.json.Json) -> Option<str> {
+    if !hotkey.is_object() { return .None }
+    let .Some(kind) = hotkey.get("kind") else { return .None }
+    let .Some(shortcut) = kind.get("shortcut") else { return .None }
+    if !shortcut.is_object() { return .None }
+    let .Some(key) = shortcut.get("key") else { return .None }
+    if !key.is_object() { return .None }
+    let type_text = string_field(key, "type") ?? ""
+    if type_text != "LayoutIndependent" { return .None }
+    let .Some(code) = ri_json_int_field(key, "code") else { return .None }
+    let .Some(key_name) = key_name_for_carbon_code(code) else { return .None }
+    let meta = false
+    let ctrl = false
+    let alt = false
+    let shift = false
+    if shortcut.get("modifiers") is .Some(mods) && mods.is_list() {
+        for entry in mods.items() {
+            if !entry.is_object() { continue }
+            if string_field(entry, "modifier") is .Some(name) {
+                if name == "Meta" {
+                    meta = true
+                } else if name == "Ctrl" {
+                    ctrl = true
+                } else if name == "Alt" {
+                    alt = true
+                } else if name == "Shift" {
+                    shift = true
+                }
+            }
+        }
+    }
+    let chord = ""
+    if ctrl { ri_chord_add(mut chord, "Ctrl") }
+    if alt { ri_chord_add(mut chord, "Alt") }
+    if shift { ri_chord_add(mut chord, "Shift") }
+    if meta { ri_chord_add(mut chord, "Win") }
+    if !chord.is_empty() { chord.push("+") }
+    chord.push(key_name)
+    if nanocast.hotkey.parse(chord) is .None { return .None }
+    .Some(chord)
+}
+
+struct RiOrderedFavorite {
+    order: i64
+    target: str
+    seq: u64
+}
+
+pub fn map_payload(root: nanocast.json.Json, now: f64) -> Parsed {
+    let out = Parsed {}
+    if !root.is_object() { return out }
+
+    // Quicklinks: object with a quicklinks array, or a bare array.
+    if root.get("quicklinks") is .Some(qroot) {
+        let entries: Vec<nanocast.json.Json> = []
+        if qroot.is_object() {
+            if qroot.get("quicklinks") is .Some(inner) && inner.is_list() { entries = inner.items() }
+        } else if qroot.is_list() {
+            entries = qroot.items()
+        }
+        for entry in entries {
+            if !entry.is_object() {
+                out.skipped_quicklinks += 1
+                continue
+            }
+            let .Some(name_raw) = string_field(entry, "name") else {
+                out.skipped_quicklinks += 1
+                continue
+            }
+            let .Some(link_raw) = string_field(entry, "link") else {
+                out.skipped_quicklinks += 1
+                continue
+            }
+            let name = ri_trim(name_raw)
+            let link = ri_trim(link_raw)
+            let rewritten = rewritten_link(link)
+            if name.is_empty() || ri_trim(rewritten).is_empty() {
+                out.skipped_quicklinks += 1
+                continue
+            }
+            out.quicklinks.push(Quicklink { name: name, link: ri_trim(rewritten) })
+        }
+    }
+
+    // Snippets: top-level snippets object holding a snippets array.
+    if root.get("snippets") is .Some(sroot) && sroot.is_object() {
+        if sroot.get("snippets") is .Some(entries_json) && entries_json.is_list() {
+            for entry in entries_json.items() {
+                if !entry.is_object() {
+                    out.skipped_snippets += 1
+                    continue
+                }
+                let .Some(title_raw) = string_field(entry, "title") else {
+                    out.skipped_snippets += 1
+                    continue
+                }
+                let .Some(text_raw) = string_field(entry, "text") else {
+                    out.skipped_snippets += 1
+                    continue
+                }
+                let title = ri_trim(title_raw)
+                if title.is_empty() {
+                    out.skipped_snippets += 1
+                    continue
+                }
+                let keyword = if string_field(entry, "keyword") is .Some(raw) { ri_trim(raw) } else { "" }
+                out.snippets.push(Snippet { name: title, keyword: keyword, text: text_raw })
+            }
+        }
+    }
+
+    let commands: Vec<nanocast.json.Json> = []
+    if root.get("settings") is .Some(settings) && settings.is_object() {
+        if settings.get("commands") is .Some(commands_json) && commands_json.is_list() {
+            commands = commands_json.items()
+        }
+    }
+    let ordered: Vec<RiOrderedFavorite> = []
+    for command in commands {
+        if !command.is_object() { continue }
+        let .Some(ext) = string_field(command, "extensionId") else { continue }
+
+        // Hotkeys for the built-in commands and applications upstream maps.
+        if command.get("macosHotkey") is .Some(hk) && !hk.is_null() {
+            if ext == "e:r:clipboard-history" || ext == "e:r:emoji-picker" || ext == "e:r:applications" {
+                let target: Option<str> = if ext == "e:r:clipboard-history" {
+                    .Some("nanocast:clipboard")
+                } else if ext == "e:r:emoji-picker" {
+                    .Some("nanocast:emoji")
+                } else {
+                    app_name_from_command(command)
+                }
+                let chord = hotkey_from_json(hk)
+                if target is .Some(t) {
+                    if chord is .Some(c) {
+                        out.hotkeys.push(Hotkey { chord: c.clone(), target: t.clone() })
+                    } else {
+                        out.skipped_hotkeys += 1
+                    }
+                } else {
+                    out.skipped_hotkeys += 1
+                }
+            }
+        }
+
+        if ext != "e:r:applications" { continue }
+        let app_name = app_name_from_command(command) ?? ""
+
+        // Aliases.
+        if string_field(command, "alias") is .Some(alias_raw) {
+            let alias = ri_trim(alias_raw)
+            if !alias.is_empty() {
+                if app_name.is_empty() {
+                    out.skipped_aliases += 1
+                } else {
+                    out.aliases.push(Alias { name: alias, target: app_name.clone() })
+                }
+            }
+        }
+
+        // Favorites.
+        if command.get("favoriteOrder") is .Some(order_json) && !order_json.is_null() {
+            let order = ri_json_int_value(order_json)
+            if order is .Some(value) && !app_name.is_empty() {
+                ordered.push(RiOrderedFavorite { order: value, target: app_name.clone(), seq: ordered.len() })
+            } else {
+                out.skipped_favorites += 1
+            }
+        }
+    }
+    ordered.sort_by { a, b =>
+        if a.order != b.order { a.order.cmp(b.order) } else { a.seq.cmp(b.seq) }
+    }
+    for fav in ordered { out.favorites.push(Favorite { target: fav.target.clone() }) }
+
+    // Clipboard history: text entries only.
+    if root.get("clipboardHistory") is .Some(cb) && cb.is_object() {
+        if cb.get("clipboardEntries") is .Some(entries_json) && entries_json.is_list() {
+            for entry in entries_json.items() {
+                if !entry.is_object() {
+                    out.skipped_clips += 1
+                    continue
+                }
+                let created_at = now
+                if string_field(entry, "createdAt") is .Some(created_raw) {
+                    let parsed = parse_iso8601(created_raw)
+                    if parsed is .Some(value) { created_at = value }
+                }
+                let pinned = false
+                if entry.get("pinned") is .Some(pinned_json) {
+                    if pinned_json is .Bool(value) { pinned = value }
+                }
+                let found_rep = false
+                let content_text = ""
+                if entry.get("items") is .Some(items_json) && items_json.is_list() {
+                    for item in items_json.items() {
+                        if found_rep { break }
+                        if !item.is_object() { continue }
+                        if item.get("representations") is .Some(reps_json) && reps_json.is_list() {
+                            for rep in reps_json.items() {
+                                if found_rep { break }
+                                if !rep.is_object() { continue }
+                                if string_field(rep, "mimeType") is .Some(mime) && mime.starts_with("text/plain") {
+                                    found_rep = true
+                                    if string_field(rep, "content") is .Some(content) { content_text = content }
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                if found_rep && !content_text.is_empty() {
+                    out.clips.push(Clip { text: content_text, created_at: created_at, pinned: pinned })
+                } else {
+                    out.skipped_clips += 1
+                }
+            }
+        }
+    }
+    out
+}

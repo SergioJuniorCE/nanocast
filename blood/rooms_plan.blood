@@ -1,0 +1,303 @@
+// Matching saved room windows to open windows, parking, plans and Tab's layout choices.
+namespace nanocast.rooms
+
+// ---- Matching ----------------------------------------------------------------
+
+pub fn same_app(a: nanocast.layouts.Identity, b: nanocast.layouts.Identity) -> bool {
+    nanocast.layouts.same_identity(a, b)
+}
+
+// An app picked from the launcher has no exe path yet; once launched, its window is found by name.
+pub fn same_saved_app(saved: Window, live: LiveWindow) -> bool {
+    if same_app(
+        nanocast.layouts.Identity { app: saved.app, app_id: saved.app_id },
+        nanocast.layouts.Identity { app: live.app, app_id: live.app_id }) { return true }
+    saved.app.is_empty() && !saved.app_name.is_empty() && !live.app_name.is_empty() &&
+        std.text.eq_fold(saved.app_name, live.app_name)
+}
+
+pub fn is_claimed(window: LiveWindow, claimed: Set<u64>) -> bool {
+    window.hwnd != 0 && claimed.contains(window.hwnd)
+}
+
+// Room window index -> open window index, or -1. `claimed` windows go last: other rooms hold them.
+pub fn match_windows(saved: [Window], live: [LiveWindow],
+                     claimed: Set<u64> = Set.new()) -> Vec<i32> {
+    let result: Vec<i32> = Vec.with_capacity(saved.len())
+    for _ in 0..saved.len() { result.push(-1) }
+    let used: Vec<bool> = Vec.with_capacity(live.len())
+    for _ in 0..live.len() { used.push(false) }
+    for pass in 0..5u64 {
+        for i in 0..saved.len() {
+            if result[i] >= 0 { continue }
+            for j in 0..live.len() {
+                if used[j] { continue }
+                if !same_saved_app(saved[i], live[j]) { continue }
+                let accepts = match pass {
+                    0 => saved[i].hwnd != 0 && saved[i].hwnd == live[j].hwnd
+                    1 => !saved[i].title.is_empty() && saved[i].title == live[j].title
+                    2 => nanocast.layouts.similar_title(saved[i].title, live[j].title) &&
+                         !is_claimed(live[j], claimed)
+                    3 => !is_claimed(live[j], claimed)
+                    _ => true
+                }
+                if accepts {
+                    result[i] = j.to_i32()
+                    used[j] = true
+                    break
+                }
+            }
+        }
+    }
+    result
+}
+
+// ---- Parking -----------------------------------------------------------------
+
+pub fn overlap_area(a: nanocast.windowlayout.Rect, b: nanocast.windowlayout.Rect) -> i64 {
+    let shared = nanocast.windowlayout.intersect(a, b)
+    (shared.right - shared.left).to_i64() * (shared.bottom - shared.top).to_i64()
+}
+
+priv fn park_spill(p: Point, size: Size, avoiding: [nanocast.windowlayout.Rect]) -> i64 {
+    let parked = nanocast.windowlayout.Rect {
+        left: p.x
+        top: p.y
+        right: p.x + size.width
+        bottom: p.y + size.height
+    }
+    let sum: i64 = 0
+    for other in avoiding { sum += overlap_area(other, parked) }
+    sum
+}
+
+// A 1-px sliver stays on `visible`, so Windows keeps the window; no corner may spill onto a display.
+pub fn parking_origin(size: Size, visible: nanocast.windowlayout.Rect,
+                      avoiding: [nanocast.windowlayout.Rect]) -> Point {
+    let corners: [Point; 4] = [
+        Point { x: visible.right - 1, y: visible.bottom - 1 }
+        Point { x: visible.left + 1 - size.width, y: visible.bottom - 1 }
+        Point { x: visible.right - 1, y: visible.top + 1 - size.height }
+        Point { x: visible.left + 1 - size.width, y: visible.top + 1 - size.height }
+    ]
+    for p in corners {
+        if park_spill(p, size, avoiding) == 0 { return p }
+    }
+    let best = corners[0]
+    let least = park_spill(best, size, avoiding)
+    for i in 1..4 {
+        let value = park_spill(corners[i], size, avoiding)
+        if value < least {
+            least = value
+            best = corners[i]
+        }
+    }
+    best
+}
+
+// A way back on a connected display; one on a gone display comes to the first, fitted.
+pub fn return_frame(frame: nanocast.windowlayout.Rect,
+                    screens: [nanocast.windowlayout.Rect]) -> nanocast.windowlayout.Rect {
+    if screens.is_empty() { return frame }
+    for screen in screens {
+        if overlap_area(screen, frame) > 0 { return frame }
+    }
+    let first = screens[0]
+    let w = std.num.min(frame.right - frame.left, first.right - first.left)
+    let h = std.num.min(frame.bottom - frame.top, first.bottom - first.top)
+    let cx = (first.left.to_i64() + first.right.to_i64()).to_f64() / 2.0
+    let cy = (first.top.to_i64() + first.bottom.to_i64()).to_f64() / 2.0
+    nanocast.windowlayout.rounded(cx - w.to_f64() / 2.0, cy - h.to_f64() / 2.0,
+                                  cx + w.to_f64() / 2.0, cy + h.to_f64() / 2.0)
+}
+
+// ---- The plan ----------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub struct Placement {
+    pub index: i32 = 0
+    pub hwnd: u64 = 0
+    pub frame: nanocast.windowlayout.Rect = nanocast.windowlayout.Rect {}
+}
+
+pub struct Plan {
+    pub placements: Vec<Placement> = []
+    pub missing: Vec<i32> = []
+    pub parks: Vec<u64> = []
+    pub keeps: Set<str> = Set.new<str>()
+}
+
+pub fn minimum_for(minimums: Map<str, Size>, w: Window) -> Size {
+    let key = app_key(w.app, w.app_id, w.app_name)
+    minimums.lookup(key) ?? Size {}
+}
+
+pub fn plan_frames(room: Room, indices: [i32], kind: LayoutKind, visible: nanocast.windowlayout.Rect,
+                   gap: f64, minimums: [Size]) -> Vec<nanocast.windowlayout.Rect> {
+    let count = indices.len().to_i32()
+    if kind == .Saved {
+        let rects: Vec<nanocast.windowlayout.Rect> = []
+        for index in indices {
+            if index < 0 || index >= room.windows.len().to_i32() { continue }
+            let saved = room.windows[index.to_u64()]
+            let home = return_frame(frame_in(saved.unit_frame, visible), [visible])
+            rects.push(nanocast.windowlayout.clamped(home, visible))
+        }
+        let inside = rects.len() == count.to_u64() && rects.len() == indices.len()
+        if inside {
+            for r in rects {
+                if r.left < visible.left || r.top < visible.top || r.right > visible.right ||
+                    r.bottom > visible.bottom {
+                    inside = false
+                }
+            }
+        }
+        if inside { return rects }
+        return frames(count, .Auto, visible, gap, minimums)
+    }
+    if kind == .Custom {
+        let cells: Vec<Cell> = []
+        for index in indices {
+            if index >= 0 && index < room.windows.len().to_i32() && room.windows[index.to_u64()].cell.is_some() {
+                if room.windows[index.to_u64()].cell is .Some(cell) { cells.push(cell) }
+            }
+        }
+        if cells.len() != count.to_u64() || room.windows.len() != count.to_u64() {
+            return frames(count, .Auto, visible, gap, minimums)
+        }
+        let .Some(rects) = grid_frames(cells, visible, gap, minimums) else {
+            return frames(count, .Auto, visible, gap, minimums)
+        }
+        let box = area_for(visible, gap).canvas
+        let expanded = nanocast.windowlayout.Rect {
+            left: box.left - 1
+            top: box.top - 1
+            right: box.right + 1
+            bottom: box.bottom + 1
+        }
+        if is_clean(rects, expanded) { return rects }
+        return frames(count, .Auto, visible, gap, minimums)
+    }
+    if kind == .Focus || kind == .Columns || kind == .Grid {
+        if !fits(count, kind, visible, gap, minimums) {
+            return frames(count, .Auto, visible, gap, minimums)
+        }
+        return frames(count, kind, visible, gap, minimums)
+    }
+    frames(count, kind, visible, gap, minimums)
+}
+
+pub fn make_plan(room: Room, live: [LiveWindow], screen: Display, gap: f64,
+                 minimums: Map<str, Size>, claimed: Set<u64> = Set.new()) -> Plan {
+    let plan = Plan {}
+    let assignment = match_windows(room.windows, live, claimed)
+    let found: Vec<i32> = []
+    for i in 0..room.windows.len() {
+        if assignment[i] >= 0 {
+            found.push(i.to_i32())
+        } else {
+            plan.missing.push(i.to_i32())
+        }
+    }
+    let sizes: Vec<Size> = Vec.with_capacity(found.len())
+    for index in found { sizes.push(minimum_for(minimums, room.windows[index.to_u64()])) }
+    let target_frames = plan_frames(room, found, room.layout_on(screen.device), screen.work, gap, sizes)
+    for i in 0..found.len() {
+        if i >= target_frames.len() { break }
+        let live_index = assignment[found[i].to_u64()]
+        if live_index < 0 || live_index >= live.len().to_i32() { continue }
+        plan.placements.push(Placement {
+            index: found[i]
+            hwnd: live[live_index.to_u64()].hwnd
+            frame: target_frames[i]
+        })
+    }
+    let placed: Set<u64> = Set.new()
+    let room_apps: Set<str> = Set.new()
+    for p in plan.placements {
+        placed.insert(p.hwnd)
+        let w = room.windows[p.index.to_u64()]
+        room_apps.insert(app_key(w.app, w.app_id, w.app_name))
+    }
+    for w in live {
+        if placed.contains(w.hwnd) || w.minimized { continue }
+        if room_apps.contains(app_key(w.app, w.app_id, w.app_name)) { plan.parks.push(w.hwnd) }
+    }
+    for w in room.windows { plan.keeps.insert(app_key(w.app, w.app_id, w.app_name)) }
+    plan
+}
+
+// What Tab steps through here: every layout that fits and looks unlike the others.
+pub fn layout_choices(room: Room, live: [LiveWindow], screen: Display, gap: f64,
+                      minimums: Map<str, Size>, claimed: Set<u64> = Set.new()) -> Vec<LayoutKind> {
+    let visible = screen.work
+    let assignment = match_windows(room.windows, live, claimed)
+    let present: Vec<i32> = []
+    for i in 0..room.windows.len() {
+        if assignment[i] >= 0 { present.push(i.to_i32()) }
+    }
+    let count = present.len().to_i32()
+    let current = room.layout_on(screen.device)
+    let choices: Vec<LayoutKind> = []
+    if count <= 1 {
+        choices.push(.Auto)
+        if current != .Auto { choices.push(current) }
+        return choices
+    }
+    let sizes: Vec<Size> = Vec.with_capacity(present.len())
+    for index in present { sizes.push(minimum_for(minimums, room.windows[index.to_u64()])) }
+    let auto_frames = frames(count, .Auto, visible, gap, sizes)
+    let seen: Vec<Vec<nanocast.windowlayout.Rect>> = []
+    for kind in all_kinds() {
+        if kind == .Custom {
+            let complete = present.len() == room.windows.len()
+            for index in present {
+                if room.windows[index.to_u64()].cell.is_none() { complete = false }
+            }
+            if complete {
+                let custom_frames = plan_frames(room, present, .Custom, visible, gap, sizes)
+                if custom_frames != auto_frames { choices.push(kind) }
+            }
+        } else if kind == .Saved {
+            if current == .Saved { choices.push(kind) }
+        } else {
+            if !fits(count, kind, visible, gap, sizes) { continue }
+            let rects = frames(count, kind, visible, gap, sizes)
+            if kind != .Auto {
+                let duplicate = false
+                for prior in seen {
+                    if prior == rects { duplicate = true }
+                }
+                if duplicate { continue }
+            }
+            seen.push(rects)
+            choices.push(kind)
+        }
+    }
+    let tidy = false
+    for kind in choices {
+        if kind == .Focus || kind == .Columns || kind == .Grid { tidy = true }
+    }
+    if current != .Stack && tidy {
+        let kept: Vec<LayoutKind> = []
+        for kind in choices {
+            if kind != .Stack { kept.push(kind) }
+        }
+        return kept
+    }
+    choices
+}
+
+pub fn next_layout(current: LayoutKind, choices: [LayoutKind], backwards: bool) -> Option<LayoutKind> {
+    if choices.len() <= 1 { return .None }
+    let index: u64 = 0
+    for i in 0..choices.len() {
+        if choices[i] == current {
+            index = i
+            break
+        }
+    }
+    let step = if backwards { choices.len() - 1 } else { 1 }
+    let next = (index + step) % choices.len()
+    .Some(choices[next])
+}

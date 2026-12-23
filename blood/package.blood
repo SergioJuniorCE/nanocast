@@ -1,0 +1,5 @@
+/// NanoCast in Blood. The C++ app in ../src stays the shipping version until this one matches it.
+Package {
+    name: "nanocast"
+    version: "0.4.0"
+}

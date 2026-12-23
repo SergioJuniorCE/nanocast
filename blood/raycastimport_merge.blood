@@ -1,0 +1,340 @@
+// Merging a mapped Raycast export into settings.ini, snippets.ini and clipboard history.
+// Port of Tinycast's Features/Backup RaycastImport merging. AGPL-3.0, as Tinycast.
+namespace nanocast.raycastimport
+
+@derive(Copy, Eq)
+pub struct Counts {
+    pub imported: u64 = 0
+    pub skipped: u64 = 0
+}
+
+@derive(Eq)
+pub struct Summary {
+    pub quicklinks: Counts = Counts {}
+    pub snippets: Counts = Counts {}
+    pub aliases: Counts = Counts {}
+    pub favorites: Counts = Counts {}
+    pub hotkeys: Counts = Counts {}
+    pub clipboard: Counts = Counts {}
+    pub settings_changed: bool = false
+    pub snippets_changed: bool = false
+    pub clipboard_changed: bool = false
+}
+
+priv fn ri_eol_for(text: str) -> str {
+    if text.contains("\r\n") { return "\r\n" }
+    if text.contains("\n") { return "\n" }
+    "\r\n"
+}
+
+priv fn ri_header_line(line: str) -> Option<str> {
+    let t = ri_trim(line)
+    if t.len() < 2 || t.byte(0) != '[' || t.byte(t.len() - 1) != ']' { return .None }
+    .Some(ri_trim(t[1..t.len() - 1]))
+}
+
+/// The section's `[contentStart, contentEnd)` byte range in `text`.
+priv fn ri_find_section(text: str, name: str) -> Option<(u64, u64)> {
+    let pos: u64 = 0
+    let in_target = false
+    let start: u64 = 0
+    while pos < text.len() {
+        let line_start = pos
+        let line_end = pos
+        while line_end < text.len() && text.byte(line_end) != '\r' && text.byte(line_end) != '\n' { line_end += 1 }
+        let next = line_end
+        if next < text.len() && text.byte(next) == '\r' { next += 1 }
+        if next < text.len() && text.byte(next) == '\n' { next += 1 }
+        let line = text[line_start..line_end]
+        if ri_header_line(line) is .Some(header) {
+            if in_target { return .Some((start, line_start)) }
+            if std.text.eq_fold(header, name) {
+                start = next
+                in_target = true
+            }
+        }
+        pos = next
+        if pos == line_start { break }
+    }
+    if !in_target { return .None }
+    .Some((start, text.len()))
+}
+
+priv fn ri_section_entries(text: str, name: str) -> Vec<nanocast.userlists.Pair> {
+    if ri_find_section(text, name) is .Some(range) {
+        return nanocast.userlists.parse(text[range.0..range.1])
+    }
+    []
+}
+
+priv fn ri_append_section(text: str, name: str, lines: [str]) -> str {
+    if lines.is_empty() { return text.clone() }
+    let eol = ri_eol_for(text)
+    if ri_find_section(text, name) is .None {
+        let out = text.clone()
+        if !out.is_empty() && out.byte(out.len() - 1) != '\n' && out.byte(out.len() - 1) != '\r' {
+            out.push(eol)
+        }
+        out.push("["); out.push(name); out.push("]"); out.push(eol)
+        for line in lines {
+            out.push(line)
+            out.push(eol)
+        }
+        return out
+    }
+    let range = ri_find_section(text, name) ?? (0, 0)
+    let end = range.1
+    let insert = ""
+    if end > 0 && text.byte(end - 1) != '\n' && text.byte(end - 1) != '\r' { insert.push(eol) }
+    for line in lines {
+        insert.push(line)
+        insert.push(eol)
+    }
+    let out = ""
+    out.push(text[0..end])
+    out.push(insert)
+    out.push(text[end..text.len()])
+    out
+}
+
+priv fn ri_has_line_break(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '\r' || c == '\n' || c == 0 { return true }
+    }
+    false
+}
+
+priv fn ri_contains_nul(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) == 0 { return true } }
+    false
+}
+
+priv fn ri_has_terminator_line(body: str) -> bool {
+    let pos: u64 = 0
+    while pos <= body.len() {
+        let end = pos
+        while end < body.len() && body.byte(end) != '\n' { end += 1 }
+        let len = end - pos
+        if len > 0 && body.byte(pos + len - 1) == '\r' { len -= 1 }
+        if len == 3 && body.byte(pos) == '=' && body.byte(pos + 1) == '=' && body.byte(pos + 2) == '=' {
+            return true
+        }
+        if end >= body.len() { break }
+        pos = end + 1
+    }
+    false
+}
+
+pub fn merge_settings(existing: str, parsed: Parsed, mut summary: Summary) -> str {
+    let text = existing.clone()
+    summary.quicklinks.skipped += parsed.skipped_quicklinks
+    summary.aliases.skipped += parsed.skipped_aliases
+    summary.favorites.skipped += parsed.skipped_favorites
+    summary.hotkeys.skipped += parsed.skipped_hotkeys
+
+    // [Quicklinks]
+    {
+        let names: Set<str> = Set.new()
+        let links: Set<str> = Set.new()
+        for entry in ri_section_entries(text, "Quicklinks") {
+            names.insert(std.text.lower(ri_trim(entry.first)))
+            links.insert(ri_trim(entry.second))
+        }
+        let added: Vec<str> = []
+        for q in parsed.quicklinks {
+            let name = ri_trim(q.name)
+            let link = ri_trim(q.link)
+            if name.is_empty() || link.is_empty() || ri_has_line_break(name) || ri_has_line_break(link)
+                || name.contains("=") {
+                summary.quicklinks.skipped += 1
+                continue
+            }
+            let norm_name = std.text.lower(name)
+            if names.contains(norm_name) || links.contains(link) {
+                summary.quicklinks.skipped += 1
+                continue
+            }
+            names.insert(norm_name)
+            links.insert(link.clone())
+            added.push("${name}=${link}")
+        }
+        if !added.is_empty() {
+            text = ri_append_section(text, "Quicklinks", added.view_of())
+            summary.quicklinks.imported += added.len()
+        }
+    }
+
+    // [Aliases]
+    {
+        let existing_names: Set<str> = Set.new()
+        for entry in ri_section_entries(text, "Aliases") {
+            existing_names.insert(std.text.lower(ri_trim(entry.first)))
+        }
+        let added: Vec<str> = []
+        for a in parsed.aliases {
+            let name = ri_trim(a.name)
+            let target = ri_trim(a.target)
+            if name.is_empty() || target.is_empty() || ri_has_line_break(name) || ri_has_line_break(target)
+                || name.contains("=") {
+                summary.aliases.skipped += 1
+                continue
+            }
+            let norm = std.text.lower(name)
+            if existing_names.contains(norm) {
+                summary.aliases.skipped += 1
+                continue
+            }
+            existing_names.insert(norm)
+            added.push("${name}=${target}")
+        }
+        if !added.is_empty() {
+            text = ri_append_section(text, "Aliases", added.view_of())
+            summary.aliases.imported += added.len()
+        }
+    }
+
+    // [Favorites]
+    {
+        let existing_targets: Set<str> = Set.new()
+        if ri_find_section(text, "Favorites") is .Some(range) {
+            for target in nanocast.userlists.parse_favorites(text[range.0..range.1]) {
+                existing_targets.insert(std.text.lower(ri_trim(target)))
+            }
+        }
+        let max_number: i64 = 0
+        for entry in ri_section_entries(text, "Favorites") {
+            let key = entry.first
+            if key.is_empty() || key.len() > 9 { continue }
+            let all_digits = for i in 0..key.len() {
+                let c = key.byte(i)
+                if c < '0' || c > '9' { break false }
+            } else {
+                true
+            }
+            if !all_digits { continue }
+            let number = std.num.parse_i64(key) ?? 0
+            if number > max_number { max_number = number }
+        }
+        let added: Vec<str> = []
+        for f in parsed.favorites {
+            let target = ri_trim(f.target)
+            if target.is_empty() || ri_has_line_break(target) {
+                summary.favorites.skipped += 1
+                continue
+            }
+            let norm = std.text.lower(target)
+            if existing_targets.contains(norm) {
+                summary.favorites.skipped += 1
+                continue
+            }
+            existing_targets.insert(norm)
+            max_number += 1
+            added.push("${max_number}=${target}")
+        }
+        if !added.is_empty() {
+            text = ri_append_section(text, "Favorites", added.view_of())
+            summary.favorites.imported += added.len()
+        }
+    }
+
+    // [Hotkeys]
+    {
+        let existing_chords: Set<str> = Set.new()
+        let existing_targets: Set<str> = Set.new()
+        for entry in ri_section_entries(text, "Hotkeys") {
+            existing_chords.insert(std.text.lower(ri_trim(entry.first)))
+            existing_targets.insert(std.text.lower(ri_trim(entry.second)))
+        }
+        let added: Vec<str> = []
+        for h in parsed.hotkeys {
+            let chord = ri_trim(h.chord)
+            let target = ri_trim(h.target)
+            let valid_chord = nanocast.hotkey.parse(chord).is_some()
+            if chord.is_empty() || target.is_empty() || chord.contains("=")
+                || ri_has_line_break(chord) || ri_has_line_break(target) || !valid_chord {
+                summary.hotkeys.skipped += 1
+                continue
+            }
+            let norm_chord = std.text.lower(chord)
+            let norm_target = std.text.lower(target)
+            if existing_chords.contains(norm_chord) || existing_targets.contains(norm_target) {
+                summary.hotkeys.skipped += 1
+                continue
+            }
+            existing_chords.insert(norm_chord)
+            existing_targets.insert(norm_target)
+            added.push("${chord}=${target}")
+        }
+        if !added.is_empty() {
+            text = ri_append_section(text, "Hotkeys", added.view_of())
+            summary.hotkeys.imported += added.len()
+        }
+    }
+
+    summary.settings_changed = summary.quicklinks.imported + summary.aliases.imported
+        + summary.favorites.imported + summary.hotkeys.imported > 0
+    text
+}
+
+pub fn merge_snippets(existing: str, parsed: Parsed, mut summary: Summary) -> str {
+    summary.snippets.skipped += parsed.skipped_snippets
+    let existing_pairs: Set<(str, str)> = Set.new()
+    for s in nanocast.snippets.parse(existing) {
+        existing_pairs.insert((s.name.clone(), s.text.clone()))
+    }
+    let eol = ri_eol_for(existing)
+    let out = existing.clone()
+    let added: u64 = 0
+    for s in parsed.snippets {
+        let name = ri_trim(s.name)
+        let keyword = ri_trim(s.keyword)
+        if name.is_empty() || ri_has_line_break(name) || ri_has_line_break(keyword)
+            || ri_contains_nul(s.text) || ri_has_terminator_line(s.text) {
+            summary.snippets.skipped += 1
+            continue
+        }
+        if !existing_pairs.insert((name.clone(), s.text.clone())) {
+            summary.snippets.skipped += 1
+            continue
+        }
+        if !out.is_empty() && out.byte(out.len() - 1) != '\n' && out.byte(out.len() - 1) != '\r' {
+            out.push(eol)
+        }
+        out.push("["); out.push(name); out.push("]"); out.push(eol)
+        if !keyword.is_empty() {
+            out.push("keyword=")
+            out.push(keyword)
+            out.push(eol)
+        }
+        out.push("---"); out.push(eol)
+        out.push(s.text)
+        out.push(eol); out.push("==="); out.push(eol)
+        added += 1
+    }
+    if added > 0 { summary.snippets.imported += added }
+    summary.snippets_changed = added > 0
+    if added > 0 { out } else { existing.clone() }
+}
+
+pub fn merge_clipboard(mut history: nanocast.clipboard.History, parsed: Parsed, now: f64, mut summary: Summary)
+    needs { std.sys.Fs, nanocast.clipboard.Protector } {
+    summary.clipboard.skipped += parsed.skipped_clips
+    for c in parsed.clips {
+        if c.text.is_empty() || history.find_text(c.text).is_some() {
+            summary.clipboard.skipped += 1
+            continue
+        }
+        let at = if c.created_at != 0.0 { c.created_at } else { now }
+        if !history.add(c.text, at) {
+            summary.clipboard.skipped += 1
+            continue
+        }
+        if history.find_text(c.text) is .Some(index) {
+            history.entries[index].copied_at = at
+            history.entries[index].pinned_at = if c.pinned { at } else { 0.0 }
+        }
+        summary.clipboard.imported += 1
+    }
+    summary.clipboard_changed = summary.clipboard.imported > 0
+}

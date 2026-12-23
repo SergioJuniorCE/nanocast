@@ -1,0 +1,161 @@
+// The room grid: tiling cells of the 12-unit display grid.
+namespace nanocast.rooms
+
+pub const GRID_UNITS: i32 = 12
+
+pub fn grid_valid(cells: [Cell]) -> bool {
+    for c in cells {
+        if c.column < 0 || c.column >= GRID_UNITS || c.row < 0 || c.row >= GRID_UNITS { return false }
+        if c.columns <= 0 || c.columns > GRID_UNITS - c.column { return false }
+        if c.rows <= 0 || c.rows > GRID_UNITS - c.row { return false }
+    }
+    true
+}
+
+pub fn cell_overlaps(lhs: Cell, rhs: Cell) -> bool {
+    lhs.column < rhs.column + rhs.columns && rhs.column < lhs.column + lhs.columns &&
+        lhs.row < rhs.row + rhs.rows && rhs.row < lhs.row + lhs.rows
+}
+
+priv fn grid_hole_free(cells: [Cell], column: i32, row: i32, except: u64) -> bool {
+    if column < 0 || column >= GRID_UNITS || row < 0 || row >= GRID_UNITS { return false }
+    for other in 0..cells.len() {
+        if other == except { continue }
+        let c = cells[other]
+        if column >= c.column && column < c.column + c.columns && row >= c.row &&
+            row < c.row + c.rows {
+            return false
+        }
+    }
+    true
+}
+
+// Grows each window into empty grid space beside it, so no hole survives loose dragging.
+pub fn filling_holes(cells: [Cell]) -> Vec<Cell> {
+    let work: Vec<Cell> = Vec.with_capacity(cells.len())
+    for c in cells { work.push(c) }
+    if !grid_valid(cells) { return work }
+    let grew = true
+    while grew {
+        grew = false
+        for index in 0..work.len() {
+            let cell = work[index]
+            let left = true
+            let right = true
+            for row in cell.row..cell.row + cell.rows {
+                if !grid_hole_free(work, cell.column - 1, row, index) { left = false }
+                if !grid_hole_free(work, cell.column + cell.columns, row, index) { right = false }
+            }
+            if left {
+                work[index].column -= 1
+                work[index].columns += 1
+                grew = true
+            }
+            if right {
+                work[index].columns += 1
+                grew = true
+            }
+            let column_start = work[index].column
+            let column_end = work[index].column + work[index].columns
+            let up = true
+            let down = true
+            for column in column_start..column_end {
+                if !grid_hole_free(work, column, cell.row - 1, index) { up = false }
+                if !grid_hole_free(work, column, cell.row + cell.rows, index) { down = false }
+            }
+            if up {
+                work[index].row -= 1
+                work[index].rows += 1
+                grew = true
+            }
+            if down {
+                work[index].rows += 1
+                grew = true
+            }
+        }
+    }
+    work
+}
+
+priv fn grid_snap(value: f64, origin: f64, length: f64) -> i32 {
+    let scaled = (value - origin) / length * GRID_UNITS.to_f64()
+    let v = std.f64.round(scaled).to_i64()
+    std.num.min(GRID_UNITS.to_i64(), std.num.max(0i64, v)).to_i32()
+}
+
+pub fn cells_for(frames_in: [nanocast.windowlayout.Rect], visible: nanocast.windowlayout.Rect,
+                 gap: f64) -> Option<Vec<Cell>> {
+    if visible.right - visible.left <= 0 || visible.bottom - visible.top <= 0 { return .None }
+    let area = area_for(visible, gap)
+    let box = area.canvas
+    let w = (box.right - box.left).to_f64()
+    let h = (box.bottom - box.top).to_f64()
+    if !std.f64.is_finite(w) || !std.f64.is_finite(h) || w <= 0.0 || h <= 0.0 { return .None }
+    let cells: Vec<Cell> = Vec.with_capacity(frames_in.len())
+    for frame in frames_in {
+        let column = grid_snap(frame.left.to_f64(), box.left.to_f64(), w)
+        let end = grid_snap(frame.right.to_f64(), box.left.to_f64(), w)
+        let row = grid_snap(frame.top.to_f64(), box.top.to_f64(), h)
+        let bottom = grid_snap(frame.bottom.to_f64(), box.top.to_f64(), h)
+        if end <= column || bottom <= row { return .None }
+        cells.push(Cell { column, columns: end - column, row, rows: bottom - row })
+    }
+    for i in 0..cells.len() {
+        for j in i + 1..cells.len() {
+            if cell_overlaps(cells[i], cells[j]) { return .None }
+        }
+    }
+    .Some(filling_holes(cells))
+}
+
+priv fn grid_edge(sizes: [i32], start: f64, index: i32, gap: f64) -> f64 {
+    let value = start
+    for i in 0..index.to_u64() { value += sizes[i].to_f64() }
+    value + gap * index.to_f64()
+}
+
+pub fn grid_frames(given_cells: [Cell], visible: nanocast.windowlayout.Rect, gap: f64,
+                   given_minimums: [Size] = ROOMS_NO_SIZES) -> Option<Vec<nanocast.windowlayout.Rect>> {
+    if !grid_valid(given_cells) { return .None }
+    let area = area_for(visible, gap)
+    let box = area.canvas
+    let minimums: Vec<Size> = Vec.with_capacity(given_cells.len())
+    if given_minimums.len() == given_cells.len() {
+        for m in given_minimums { minimums.push(m) }
+    } else {
+        for _ in 0..given_cells.len() { minimums.push(Size {}) }
+    }
+    let cells = filling_holes(given_cells)
+    let column_minimums: Vec<f64> = Vec.with_capacity(GRID_UNITS.to_u64())
+    let row_minimums: Vec<f64> = Vec.with_capacity(GRID_UNITS.to_u64())
+    for _ in 0..GRID_UNITS.to_u64() {
+        column_minimums.push(0.0)
+        row_minimums.push(0.0)
+    }
+    for i in 0..cells.len() {
+        let c = cells[i]
+        let per_column = (minimums[i].width.to_f64() - area.gap * (c.columns - 1).to_f64()) / c.columns.to_f64()
+        for column in c.column..c.column + c.columns {
+            let at = column.to_u64()
+            column_minimums[at] = std.f64.max(column_minimums[at], per_column)
+        }
+        let per_row = (minimums[i].height.to_f64() - area.gap * (c.rows - 1).to_f64()) / c.rows.to_f64()
+        for row in c.row..c.row + c.rows {
+            let at = row.to_u64()
+            row_minimums[at] = std.f64.max(row_minimums[at], per_row)
+        }
+    }
+    let even: Vec<f64> = Vec.with_capacity(GRID_UNITS.to_u64())
+    for _ in 0..GRID_UNITS.to_u64() { even.push(1.0) }
+    let widths = distribute((box.right - box.left).to_f64(), area.gap, column_minimums, even)
+    let heights = distribute((box.bottom - box.top).to_f64(), area.gap, row_minimums, even)
+    let out: Vec<nanocast.windowlayout.Rect> = Vec.with_capacity(cells.len())
+    for cell in cells {
+        let left = grid_edge(widths, box.left.to_f64(), cell.column, area.gap)
+        let right = grid_edge(widths, box.left.to_f64(), cell.column + cell.columns, area.gap) - area.gap
+        let top = grid_edge(heights, box.top.to_f64(), cell.row, area.gap)
+        let bottom = grid_edge(heights, box.top.to_f64(), cell.row + cell.rows, area.gap) - area.gap
+        out.push(nanocast.windowlayout.rounded(left, top, right, bottom))
+    }
+    .Some(out)
+}

@@ -1,0 +1,196 @@
+// tests/windowlayout_test.cpp, case for case.
+namespace nanocast.windowlayout
+
+priv fn wl_at(l: i32, t: i32, r: i32, b: i32) -> Rect {
+    Rect { left: l, top: t, right: r, bottom: b }
+}
+
+priv fn wl_layout(c: Command, frame: Rect, screens: [Screen], restore: Option<Rect> = .None,
+                  last_tile: Option<Command> = .None) -> Rect {
+    let hit = placement(Input { command: c, frame, screens, restore, last_tile })
+    assert hit.is_some()
+    let .Some(p) = hit else { return Rect {} }
+    p.rect
+}
+
+test "halves, quarters and thirds fill the work area" {
+    // One 1920x1080 display with a 40 px taskbar at the bottom and a 16 px strip on top.
+    let one: Vec<Screen> = [Screen { id: 1, frame: wl_at(0, 0, 1920, 1080), work: wl_at(0, 16, 1920, 1040) }]
+    let screen1 = wl_at(100, 100, 900, 700)
+
+    // Halves use the work area, not the full display.
+    assert wl_layout(.LeftHalf, screen1, one) == wl_at(0, 16, 960, 1040)
+    assert wl_layout(.RightHalf, screen1, one) == wl_at(960, 16, 1920, 1040)
+    assert wl_layout(.TopHalf, screen1, one) == wl_at(0, 16, 1920, 528)
+    assert wl_layout(.BottomHalf, screen1, one) == wl_at(0, 528, 1920, 1040)
+
+    // Four quarters.
+    assert wl_layout(.TopLeftQuarter, screen1, one) == wl_at(0, 16, 960, 528)
+    assert wl_layout(.TopRightQuarter, screen1, one) == wl_at(960, 16, 1920, 528)
+    assert wl_layout(.BottomLeftQuarter, screen1, one) == wl_at(0, 528, 960, 1040)
+    assert wl_layout(.BottomRightQuarter, screen1, one) == wl_at(960, 528, 1920, 1040)
+
+    // Thirds on an odd width share rounded edges with no seam or overlap.
+    let odd: Vec<Screen> = [Screen { id: 1, frame: wl_at(0, 0, 1441, 900), work: wl_at(0, 0, 1441, 900) }]
+    let left = wl_layout(.FirstThird, screen1, odd)
+    let middle = wl_layout(.CenterThird, screen1, odd)
+    let right = wl_layout(.LastThird, screen1, odd)
+    assert left == wl_at(0, 0, 480, 900)
+    assert middle == wl_at(480, 0, 961, 900)
+    assert right == wl_at(961, 0, 1441, 900)
+    assert left.right == middle.left && middle.right == right.left
+    assert left.left == 0 && right.right == 1441
+
+    // Portrait display: order-named thirds stack top to bottom, halves keep their side.
+    let portrait: Vec<Screen> = [Screen { id: 2, frame: wl_at(0, 0, 1080, 1920), work: wl_at(0, 0, 1080, 1880) }]
+    assert wl_layout(.FirstThird, screen1, portrait) == wl_at(0, 0, 1080, 627)
+    assert wl_layout(.CenterThird, screen1, portrait) == wl_at(0, 627, 1080, 1253)
+    assert wl_layout(.LastThird, screen1, portrait) == wl_at(0, 1253, 1080, 1880)
+    assert wl_layout(.TopHalf, screen1, portrait) == wl_at(0, 0, 1080, 940)
+    assert wl_layout(.BottomHalf, screen1, portrait) == wl_at(0, 940, 1080, 1880)
+}
+
+test "maximize and centered sizes" {
+    let one: Vec<Screen> = [Screen { id: 1, frame: wl_at(0, 0, 1920, 1080), work: wl_at(0, 16, 1920, 1040) }]
+    let screen1 = wl_at(100, 100, 900, 700)
+
+    // Maximize fills the work area.
+    assert wl_layout(.Maximize, screen1, one) == wl_at(0, 16, 1920, 1040)
+
+    // Almost Maximize is 90% centred; Reasonable Size is 60% capped at 1025x900 and centred.
+    assert wl_layout(.AlmostMaximize, screen1, one) == wl_at(96, 67, 1824, 989)
+    assert wl_layout(.ReasonableSize, screen1, one) == wl_at(448, 221, 1473, 835)
+    let big: Vec<Screen> = [Screen { id: 1, frame: wl_at(0, 0, 3840, 2160), work: wl_at(0, 0, 3840, 2160) }]
+    assert wl_layout(.ReasonableSize, screen1, big) == wl_at(1408, 630, 2433, 1530)
+
+    // Center keeps its size, capped to the work area, centred.
+    assert wl_layout(.Center, wl_at(100, 120, 700, 620), one) == wl_at(660, 278, 1260, 778)
+    assert wl_layout(.Center, wl_at(0, 0, 3000, 2000), one) == wl_at(0, 16, 1920, 1040)
+    assert wl_layout(.Center, wl_at(0, 0, 400, 300), one) == wl_at(760, 378, 1160, 678)
+}
+
+test "moving between displays" {
+    // Two displays side by side: proportional move, wrap around, and single-display no-op.
+    let two: Vec<Screen> = [
+        Screen { id: 1, frame: wl_at(0, 0, 1920, 1080), work: wl_at(0, 0, 1920, 1040) }
+        Screen { id: 2, frame: wl_at(1920, 0, 3840, 1080), work: wl_at(1920, 0, 3840, 1040) }
+    ]
+    let window2 = wl_at(480, 260, 1440, 780)
+    assert wl_layout(.NextDisplay, window2, two) == wl_at(2400, 260, 3360, 780)
+    assert wl_layout(.PreviousDisplay, window2, two) == wl_at(2400, 260, 3360, 780)
+    let prev_from_second = placement(Input {
+        command: .PreviousDisplay
+        frame: wl_at(2400, 260, 3360, 780)
+        screens: two
+        restore: .None
+        last_tile: .None
+    })
+    assert prev_from_second is .Some(p) && p.rect == wl_at(480, 260, 1440, 780)
+    let prev_p = prev_from_second ?? Placement {}
+    assert prev_p.screen_id == 1
+    let one: Vec<Screen> = [Screen { id: 1, frame: wl_at(0, 0, 1920, 1080), work: wl_at(0, 16, 1920, 1040) }]
+    assert placement(Input { command: .NextDisplay, frame: window2, screens: one, restore: .None, last_tile: .None }).is_none()
+    assert placement(Input { command: .PreviousDisplay, frame: window2, screens: one, restore: .None, last_tile: .None }).is_none()
+
+    // A window tiled on one display re-derives the same tile on the next, including portrait orientation.
+    let left_half_on_1 = wl_layout(.LeftHalf, window2, two)
+    let moved_tile = placement(Input {
+        command: .NextDisplay
+        frame: left_half_on_1
+        screens: two
+        restore: .None
+        last_tile: .Some(.LeftHalf)
+    })
+    assert moved_tile is .Some(t) && t.rect == wl_at(1920, 0, 2880, 1040)
+    let moved_p = moved_tile ?? Placement {}
+    assert moved_p.screen_id == 2 && moved_p.tile == .Some(.LeftHalf)
+    let landscape_then_portrait: Vec<Screen> = [
+        Screen { id: 1, frame: wl_at(0, 0, 1920, 1080), work: wl_at(0, 0, 1920, 1040) }
+        Screen { id: 2, frame: wl_at(1920, 0, 3000, 1920), work: wl_at(1920, 0, 3000, 1880) }
+    ]
+    let portrait_tile = placement(Input {
+        command: .NextDisplay
+        frame: wl_at(0, 0, 640, 1040)
+        screens: landscape_then_portrait
+        restore: .None
+        last_tile: .Some(.FirstThird)
+    })
+    assert portrait_tile is .Some(t) && t.rect == wl_at(1920, 0, 3000, 627)
+    let portrait_p = portrait_tile ?? Placement {}
+    assert portrait_p.tile == .Some(.FirstThird)
+}
+
+test "host display, restore, borders and memory" {
+    // Host display: overlap wins over centre, then centre, then first display.
+    let stacked: Vec<Screen> = [
+        Screen { id: 1, frame: wl_at(0, 0, 1000, 1000), work: wl_at(0, 0, 1000, 1000) }
+        Screen { id: 2, frame: wl_at(2000, 0, 3000, 1000), work: wl_at(2000, 0, 3000, 1000) }
+    ]
+    let p = placement(Input {
+        command: .LeftHalf
+        frame: wl_at(950, 100, 2300, 900)
+        screens: stacked
+        restore: .None
+        last_tile: .None
+    })
+    assert p is .Some(hit) && hit.screen_id == 2 && hit.rect == wl_at(2000, 0, 2500, 1000)
+    let p2 = placement(Input {
+        command: .LeftHalf
+        frame: wl_at(5000, 5000, 5200, 5200)
+        screens: stacked
+        restore: .None
+        last_tile: .None
+    })
+    assert p2 is .Some(hit) && hit.screen_id == 1
+
+    // Restore returns the saved rect on its display, or centres a stranded one.
+    let one: Vec<Screen> = [Screen { id: 1, frame: wl_at(0, 0, 1920, 1080), work: wl_at(0, 16, 1920, 1040) }]
+    let screen1 = wl_at(100, 100, 900, 700)
+    let restored1 = placement(Input {
+        command: .Restore
+        frame: screen1
+        screens: one
+        restore: .Some(wl_at(200, 200, 1000, 800))
+        last_tile: .None
+    })
+    assert restored1 is .Some(r) && r.rect == wl_at(200, 200, 1000, 800) && r.screen_id == 1
+    let restored2 = placement(Input {
+        command: .Restore
+        frame: screen1
+        screens: one
+        restore: .Some(wl_at(-500, -500, -300, -250))
+        last_tile: .None
+    })
+    assert restored2 is .Some(r) && r.rect == wl_at(860, 403, 1060, 653)
+    let restored3 = placement(Input {
+        command: .Restore
+        frame: screen1
+        screens: one
+        restore: .Some(wl_at(-95, 100, 10, 300))
+        last_tile: .None
+    })
+    // only 10x200 visible -> centred
+    assert restored3 is .Some(r) && r.rect == wl_at(908, 428, 1013, 628)
+    assert placement(Input { command: .Restore, frame: screen1, screens: one, restore: .None, last_tile: .None }).is_none()
+
+    // Invisible resize borders: shift the target by the DWM margins so visible bounds land flush.
+    let target = wl_at(0, 16, 960, 520)
+    assert window_rect_for(target, wl_at(100, 100, 900, 700), wl_at(107, 100, 893, 693)) == wl_at(-7, 16, 967, 527)
+    assert window_rect_for(target, wl_at(100, 100, 900, 700), wl_at(100, 100, 900, 700)) == target
+    assert window_rect_for(wl_at(-1920, 0, 0, 1080), wl_at(-1800, 100, -200, 900), wl_at(-1793, 100, -207, 893)) == wl_at(-1927, 0, 7, 1087)
+
+    // Bounded memory: newest commits survive, oldest are evicted.
+    let memory: Memory<i32> = Memory.new(2)
+    memory.commit(1, wl_at(0, 0, 10, 10), wl_at(1, 1, 11, 11), .Some(.LeftHalf))
+    memory.commit(2, wl_at(0, 0, 20, 20), wl_at(2, 2, 22, 22), .None)
+    assert memory.size() == 2 && memory.find(1).is_some() && memory.find(2).is_some()
+    memory.commit(3, wl_at(0, 0, 30, 30), wl_at(3, 3, 33, 33), .None)
+    assert memory.size() == 2 && memory.find(1).is_none() && memory.find(2).is_some() && memory.find(3).is_some()
+    // refresh keeps it newest
+    memory.commit(2, wl_at(0, 0, 40, 40), wl_at(4, 4, 44, 44), .Some(.RightHalf))
+    assert memory.size() == 2 && memory.find(2).is_some() && memory.find(3).is_some() && memory.find(1).is_none()
+    memory.forget(3)
+    assert memory.size() == 1 && memory.find(3).is_none()
+    assert approximately_equal(wl_at(100, 100, 500, 500), wl_at(102, 98, 502, 498))
+    assert !approximately_equal(wl_at(100, 100, 500, 500), wl_at(103, 100, 500, 500))
+}

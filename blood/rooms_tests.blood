@@ -1,0 +1,915 @@
+// tests/rooms_test.cpp, case for case.
+namespace nanocast.rooms
+
+priv const RMS_GAP: f64 = 16.0
+priv const RMS_AREA: nanocast.windowlayout.Rect =
+    nanocast.windowlayout.Rect { left: 0, top: 37, right: 1728, bottom: 1117 }
+priv const RMS_LAPTOP: nanocast.windowlayout.Rect =
+    nanocast.windowlayout.Rect { left: 0, top: 33, right: 1728, bottom: 1033 }
+priv const RMS_MONITOR: nanocast.windowlayout.Rect =
+    nanocast.windowlayout.Rect { left: 0, top: 25, right: 2560, bottom: 1415 }
+
+priv fn rms_at(l: i32, t: i32, r: i32, b: i32) -> nanocast.windowlayout.Rect {
+    nanocast.windowlayout.Rect { left: l, top: t, right: r, bottom: b }
+}
+
+priv fn rms_size(w: i32, h: i32) -> Size {
+    Size { width: w, height: h }
+}
+
+priv fn rms_overlapping(frames: [nanocast.windowlayout.Rect]) -> bool {
+    for i in 0..frames.len() {
+        for j in i + 1..frames.len() {
+            let shared = nanocast.windowlayout.intersect(frames[i], frames[j])
+            if shared.right - shared.left > 0 && shared.bottom - shared.top > 0 { return true }
+        }
+    }
+    false
+}
+
+priv fn rms_inside(frames: [nanocast.windowlayout.Rect], box: nanocast.windowlayout.Rect) -> bool {
+    for r in frames {
+        if r.left < box.left - 1 || r.top < box.top - 1 || r.right > box.right + 1 ||
+            r.bottom > box.bottom + 1 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn rms_window(app: str, title: str = "", hwnd: u64 = 0) -> Window {
+    Window { app: app.clone(), app_name: app.clone(), title: title.clone(), hwnd }
+}
+
+priv fn rms_live(hwnd: u64, app: str, title: str = "",
+                 frame: nanocast.windowlayout.Rect = nanocast.windowlayout.Rect { left: 100, top: 100, right: 900, bottom: 700 },
+                 minimized: bool = false) -> LiveWindow {
+    LiveWindow { hwnd, app: app.clone(), app_name: app.clone(), title: title.clone(), frame, minimized }
+}
+
+priv fn rms_display(device: str, frame: nanocast.windowlayout.Rect,
+                    work: nanocast.windowlayout.Rect) -> Display {
+    Display { device: device.clone(), frame, work }
+}
+
+priv fn rms_monitor_display() -> Display {
+    Display { device: "MONITOR", frame: RMS_MONITOR, work: RMS_MONITOR }
+}
+
+priv fn rms_area_display() -> Display {
+    Display { device: "DISPLAY-A", frame: RMS_AREA, work: RMS_AREA }
+}
+
+priv fn rms_has_kind(choices: [LayoutKind], kind: LayoutKind) -> bool {
+    for c in choices {
+        if c == kind { return true }
+    }
+    false
+}
+
+test "tiling layouts" {
+    // ---- Tiling ----
+    let canvas = area_for(RMS_AREA, RMS_GAP).canvas
+    let one_want: Vec<nanocast.windowlayout.Rect> = [canvas]
+    assert frames(1, .Auto, RMS_AREA, RMS_GAP) == one_want
+    let focus = frames(3, .Focus, RMS_AREA, RMS_GAP)
+    let box = area_for(RMS_AREA, RMS_GAP).canvas
+    assert focus.len() == 3 && focus[0].left == box.left && focus[0].bottom == box.bottom
+    assert focus[0].right - focus[0].left > focus[1].right - focus[1].left
+    assert focus[1].left == focus[2].left &&
+        (focus[2].top - focus[1].bottom).to_f64() == RMS_GAP
+    assert (focus[1].left - focus[0].right).to_f64() == RMS_GAP
+    assert !rms_overlapping(focus) && rms_inside(focus, box)
+
+    let tile_kinds: [LayoutKind; 3] = [.Focus, .Columns, .Grid]
+    for kind in tile_kinds {
+        let last: i32 = 8
+        for count in 1..=last {
+            let placed = frames(count, kind, RMS_AREA, RMS_GAP)
+            assert placed.len() == count.to_u64()
+            assert !rms_overlapping(placed) && rms_inside(placed, box)
+        }
+    }
+
+    let grid = frames(3, .Grid, RMS_AREA, RMS_GAP)
+    assert grid[2].right - grid[2].left > grid[0].right - grid[0].left &&
+        grid[2].left == grid[0].left
+
+    for kind in all_kinds() {
+        assert frames(0, kind, RMS_AREA, RMS_GAP).is_empty()
+        assert !fits(0, kind, RMS_AREA, RMS_GAP)
+    }
+
+    let split_thirds = distribute(1000.0, RMS_GAP, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
+    assert split_thirds.len() == 3 && split_thirds[0] + split_thirds[1] + split_thirds[2] == 968
+    let want_thirds: Vec<i32> = [600, 400]
+    assert distribute(1016.0, RMS_GAP, [0.0, 0.0], [0.6, 0.4]) == want_thirds
+    let want_fixed: Vec<i32> = [384, 600]
+    assert distribute(1000.0, RMS_GAP, [0.0, 600.0], [0.6, 0.4]) == want_fixed
+
+    // Minimum sizes widen slots instead of squeezing windows.
+    let wide_mins: [Size; 3] = [Size {}, Size {}, Size { width: 900, height: 600 }]
+    let wide = frames(3, .Focus, RMS_AREA, RMS_GAP, wide_mins)
+    assert wide[2].right - wide[2].left >= 900 && wide[1].right - wide[1].left >= 900
+    assert wide[0].right.to_f64() + RMS_GAP == wide[1].left.to_f64()
+    assert !rms_overlapping(wide) && rms_inside(wide, box)
+    let tall_mins: [Size; 3] = [Size {}, Size { height: 684 }, Size {}]
+    let tall = frames(3, .Focus, RMS_AREA, RMS_GAP, tall_mins)
+    assert tall[1].bottom - tall[1].top >= 684 &&
+        (tall[2].top - tall[1].bottom).to_f64() == RMS_GAP
+    let column_mins: [Size; 3] = [Size { width: 900 }, Size {}, Size {}]
+    let columns = frames(3, .Columns, RMS_AREA, RMS_GAP, column_mins)
+    assert columns[0].right - columns[0].left >= 900 &&
+        std.i32.abs((columns[1].right - columns[1].left) - (columns[2].right - columns[2].left)) <= 1
+
+    // Overflowing minimums clamp inside the canvas instead of leaving the screen.
+    let tiny_box = rms_at(0, 0, 1000, 600)
+    let tiny_canvas = area_for(tiny_box, RMS_GAP).canvas
+    let huge_mins: [Size; 4] = [rms_size(800, 500), rms_size(800, 500), rms_size(800, 500), rms_size(800, 500)]
+    let squeezed_kinds: [LayoutKind; 3] = [.Focus, .Columns, .Grid]
+    for kind in squeezed_kinds {
+        let squeezed = frames(4, kind, tiny_box, RMS_GAP, huge_mins)
+        assert rms_inside(squeezed, tiny_canvas)
+    }
+}
+
+test "auto layout, stack and gaps" {
+    // Auto picks the layout for the display and window count; Stack only when nothing tidy fits.
+    assert auto_kind(3, RMS_AREA, RMS_GAP) == .Focus
+    assert auto_kind(4, RMS_AREA, RMS_GAP) == .Grid
+    assert auto_kind(4, RMS_MONITOR, RMS_GAP) == .Focus
+    assert auto_kind(6, RMS_MONITOR, RMS_GAP) == .Grid
+    assert auto_kind(2, RMS_LAPTOP, RMS_GAP) == .Focus
+    assert frames(6, .Auto, RMS_MONITOR, RMS_GAP) == frames(6, .Grid, RMS_MONITOR, RMS_GAP)
+    let mixed_mins: [Size; 3] = [rms_size(600, 400), rms_size(480, 721), rms_size(360, 360)]
+    assert auto_kind(3, RMS_LAPTOP, RMS_GAP, mixed_mins) == .Columns
+    let big_mins3: [Size; 3] = [rms_size(900, 600), rms_size(900, 600), rms_size(900, 600)]
+    assert auto_kind(3, RMS_LAPTOP, RMS_GAP, big_mins3) == .Stack
+    let big_mins2: [Size; 2] = [rms_size(900, 600), rms_size(900, 600)]
+    assert !fits(2, .Columns, RMS_LAPTOP, RMS_GAP, big_mins2)
+
+    // Stack fans side windows with title-bar peeks.
+    let stack_mins: [Size; 4] = [Size {}, rms_size(360, 360), rms_size(606, 454), rms_size(600, 400)]
+    let stack = frames(4, .Stack, RMS_LAPTOP, RMS_GAP, stack_mins)
+    let stack_box = area_for(RMS_LAPTOP, RMS_GAP).canvas
+    assert rms_inside(stack, stack_box)
+    assert (stack[0].right - stack[0].left).to_f64() >=
+        ((stack_box.right - stack_box.left).to_f64() - RMS_GAP) * 0.6 - 1.0
+    assert stack[1].bottom - stack[1].top == stack[2].bottom - stack[2].top
+    assert stack[1].top - stack[2].top == 32 && stack[2].top > stack[3].top
+
+    // Gaps: zero touches edges and neighbours; 24 insets and separates by one gap; absurd gaps cap.
+    let no_gap = frames(2, .Columns, RMS_AREA, 0.0)
+    assert no_gap[0].left == RMS_AREA.left && no_gap[1].right == RMS_AREA.right &&
+        no_gap[1].left == no_gap[0].right
+    let gapped = frames(2, .Columns, RMS_AREA, 24.0)
+    assert gapped[0].left - RMS_AREA.left == 24 && RMS_AREA.right - gapped[1].right == 24 &&
+        gapped[1].left - gapped[0].right == 24
+    let absurd = frames(2, .Columns, RMS_AREA, 10000.0)
+    assert rms_inside(absurd, area_for(RMS_AREA, 10000.0).canvas)
+}
+
+test "the grid" {
+    // ---- Grid ----
+    let hand_made: Vec<Cell> = [
+        Cell { column: 0, columns: 4, row: 0, rows: 6 }
+        Cell { column: 4, columns: 4, row: 0, rows: 6 }
+        Cell { column: 8, columns: 4, row: 0, rows: 6 }
+        Cell { column: 0, columns: 8, row: 6, rows: 6 }
+        Cell { column: 8, columns: 4, row: 6, rows: 6 }
+    ]
+    let x = RMS_MONITOR.left
+    let y = RMS_MONITOR.top
+    let w = RMS_MONITOR.right - RMS_MONITOR.left
+    let h = RMS_MONITOR.bottom - RMS_MONITOR.top
+    let by_hand: Vec<nanocast.windowlayout.Rect> = [
+        rms_at(x + 10, y + 12, x + 10 + w / 3 - 22, y + 12 + h / 2 - 20)
+        rms_at(x + w / 3 + 4, y + 8, x + w / 3 + 4 + w / 3 - 14, y + 8 + h / 2 - 14)
+        rms_at(x + 2 * w / 3 + 6, y + 14, x + 2 * w / 3 + 6 + w / 3 - 20, y + 14 + h / 2 - 22)
+        rms_at(x + 12, y + h / 2 + 6, x + 12 + 2 * w / 3 - 24, y + h / 2 + 6 + h / 2 - 18)
+        rms_at(x + 2 * w / 3 + 8, y + h / 2 + 10, x + 2 * w / 3 + 8 + w / 3 - 20, y + h / 2 + 10 + h / 2 - 22)
+    ]
+    let reading = read_arrangement(by_hand, RMS_MONITOR, RMS_GAP)
+    assert reading.kind == .Custom && reading.cells.is_some()
+    match reading.cells {
+        .Some(cells) => assert cells == hand_made
+        .None => assert false
+    }
+    let custom_frames = grid_frames(hand_made, RMS_MONITOR, RMS_GAP)
+    assert custom_frames.is_some()
+    let no_rects: Vec<nanocast.windowlayout.Rect> = []
+    let cf = custom_frames ?? no_rects
+    assert (cf[1].left - cf[0].right).to_f64() == RMS_GAP
+    assert (cf[2].left - cf[1].right).to_f64() == RMS_GAP
+    assert (cf[4].left - cf[3].right).to_f64() == RMS_GAP
+    assert (cf[3].top - cf[0].bottom).to_f64() == RMS_GAP
+    assert cf[3].left == cf[0].left && cf[3].right == cf[1].right
+    assert cf[4].right == cf[2].right
+    let moved = grid_frames(hand_made, RMS_LAPTOP, RMS_GAP)
+    assert moved is .Some(moved_rects) && moved_rects.len() == 5 && rms_inside(moved_rects, RMS_LAPTOP)
+
+    let thirds: Vec<Cell> = [
+        Cell { column: 0, columns: 4, row: 0, rows: 12 }
+        Cell { column: 4, columns: 4, row: 0, rows: 12 }
+        Cell { column: 8, columns: 4, row: 0, rows: 12 }
+    ]
+    let third_mins: [Size; 3] = [rms_size(400, 300), rms_size(900, 600), rms_size(600, 400)]
+    let widened = grid_frames(thirds, rms_at(0, 0, 2366, 1331), RMS_GAP, third_mins)
+    assert widened.is_some()
+    let wf = widened ?? no_rects
+    assert wf[1].right - wf[1].left >= 900 && wf[2].right - wf[2].left >= 600 &&
+        wf[0].right - wf[0].left >= 400
+    assert (wf[1].left - wf[0].right).to_f64() == RMS_GAP
+    assert (wf[2].left - wf[1].right).to_f64() == RMS_GAP
+
+    let holey: Vec<Cell> = [
+        Cell { column: 7, columns: 5, row: 0, rows: 12 }
+        Cell { column: 0, columns: 7, row: 6, rows: 6 }
+        Cell { column: 0, columns: 7, row: 0, rows: 5 }
+    ]
+    let filled = filling_holes(holey)
+    let cells_area = 0
+    for c in filled { cells_area += c.columns * c.rows }
+    assert cells_area == 144 && filled[0] == holey[0]
+    let diagonal: Vec<Cell> = [
+        Cell { column: 1, columns: 1, row: 1, rows: 1 }
+        Cell { column: 0, columns: 1, row: 0, rows: 1 }
+    ]
+    let diagonal_filled = filling_holes(diagonal)
+    assert !cell_overlaps(diagonal_filled[0], diagonal_filled[1])
+
+    let malformed = Cell { column: -1, columns: 4, row: 0, rows: 12 }
+    let bad_cells: Vec<Cell> = [malformed]
+    let bad_filled = filling_holes(bad_cells)
+    let bad_want: Vec<Cell> = [malformed]
+    assert bad_filled == bad_want
+    let bad_only: Vec<Cell> = [malformed]
+    assert grid_frames(bad_only, RMS_AREA, RMS_GAP).is_none()
+    assert grid_valid([Cell { column: 0, columns: 12, row: 0, rows: 12 }])
+    assert !grid_valid([Cell { column: 0, columns: 13, row: 0, rows: 1 }])
+    let overlapping_frames: Vec<nanocast.windowlayout.Rect> = [rms_at(100, 100, 900, 700), rms_at(200, 200, 800, 600)]
+    assert cells_for(overlapping_frames, RMS_MONITOR, RMS_GAP).is_none()
+}
+
+test "reading arrangements" {
+    // ---- Reading an arrangement ----
+    let exact = frames(3, .Columns, RMS_MONITOR, RMS_GAP)
+    let rough: Vec<nanocast.windowlayout.Rect> = []
+    for r in exact {
+        rough.push(nanocast.windowlayout.Rect {
+            left: r.left + 12
+            top: r.top - 9
+            right: r.right - 6
+            bottom: r.bottom - 4
+        })
+    }
+    let rough_reading = read_arrangement(rough, RMS_MONITOR, RMS_GAP)
+    let rough_order: Vec<i32> = [0, 1, 2]
+    assert rough_reading.kind == .Columns && rough_reading.order == rough_order
+
+    let focus_frames = frames(3, .Focus, RMS_MONITOR, RMS_GAP)
+    let reordered: Vec<nanocast.windowlayout.Rect> = [focus_frames[1], focus_frames[2], focus_frames[0]]
+    let focus_reading = read_arrangement(reordered, RMS_MONITOR, RMS_GAP)
+    assert focus_reading.kind == .Focus && focus_reading.order[0] == 2
+    let sorted_order: Vec<i32> = []
+    for item in focus_reading.order { sorted_order.push(item) }
+    sorted_order.sort()
+    let want_order: Vec<i32> = [0, 1, 2]
+    assert sorted_order == want_order
+
+    let loose: Vec<nanocast.windowlayout.Rect> = [
+        rms_at(100, 200, 800, 700)
+        rms_at(900, 120, 2000, 1320)
+        rms_at(300, 800, 800, 1200)
+    ]
+    let loose_reading = read_arrangement(loose, RMS_MONITOR, RMS_GAP)
+    assert loose_reading.kind == .Custom
+    match loose_reading.cells {
+        .Some(cells) => assert cells.len() == 3
+        .None => assert false
+    }
+
+    let stack_frames = frames(4, .Stack, RMS_MONITOR, RMS_GAP)
+    assert read_arrangement(stack_frames, RMS_MONITOR, RMS_GAP).kind == .Stack
+    let cascade: Vec<nanocast.windowlayout.Rect> = [
+        rms_at(100, 100, 1000, 800)
+        rms_at(140, 140, 1040, 840)
+        rms_at(180, 180, 1080, 880)
+    ]
+    assert read_arrangement(cascade, RMS_MONITOR, RMS_GAP).kind == .Saved
+    assert read_arrangement([RMS_AREA], RMS_AREA, RMS_GAP).kind == .Focus
+    let no_frames: Vec<nanocast.windowlayout.Rect> = []
+    assert read_arrangement(no_frames, RMS_AREA, RMS_GAP).kind == .Saved
+}
+
+test "learning rooms" {
+    // ---- Learning rooms ----
+    let monitor_display = rms_monitor_display()
+    let two_columns = frames(2, .Columns, RMS_MONITOR, RMS_GAP)
+    let side_by_side: Vec<LiveWindow> = [
+        rms_live(101, "app.a", "A", two_columns[1])
+        rms_live(102, "app.b", "B", two_columns[0])
+    ]
+    let build = Room { name: "Build", windows: [rms_window("app.gone", "Closed", 99)] }
+    let two_sizes: [Size; 2] = [Size {}, Size {}]
+    let remembered = learn_room(build, side_by_side, build.windows, monitor_display, RMS_GAP, two_sizes, LearnOptions {})
+    assert remembered.1.kind == .Columns
+    assert remembered.0.windows.len() == 3
+    assert remembered.0.windows[0].app == "app.b" && remembered.0.windows[1].app == "app.a" &&
+        remembered.0.windows[2].app == "app.gone"
+    assert remembered.0.layout_on("monitor") == .Columns
+    assert remembered.0.layout_on("laptop") == .Auto
+    let no_windows: Vec<Window> = []
+    let reordered = learn_room(build, side_by_side, no_windows, monitor_display, RMS_GAP, two_sizes, LearnOptions { keeps_order: true })
+    assert reordered.1.kind == .Columns  // picker order wins
+    assert reordered.0.windows[0].app == "app.a"
+    let picked_cascade: Vec<LiveWindow> = [
+        rms_live(1, "app.0", "", rms_at(100, 100, 1000, 800))
+        rms_live(2, "app.1", "", rms_at(140, 100, 1040, 800))
+    ]
+    let no_sizes: Vec<Size> = []
+    assert learn_room(build, picked_cascade, no_windows, monitor_display, RMS_GAP, no_sizes, LearnOptions { keeps_order: true }).1.kind == .Auto
+    assert remembered.0.windows[0].unit_frame.x >= 0.0
+
+    let loose: Vec<nanocast.windowlayout.Rect> = [
+        rms_at(100, 200, 800, 700)
+        rms_at(900, 120, 2000, 1320)
+        rms_at(300, 800, 800, 1200)
+    ]
+    let loose_live: Vec<LiveWindow> = []
+    for i in 0..loose.len() {
+        loose_live.push(rms_live(i + 1, "app.${i}", "", loose[i]))
+    }
+    let custom_learned = learn_room(build, loose_live, no_windows, monitor_display, RMS_GAP, no_sizes, LearnOptions {})
+    assert custom_learned.0.windows.len() == 3 && custom_learned.0.windows[0].cell.is_some()
+    assert frame_in(custom_learned.0.windows[0].unit_frame, RMS_MONITOR) == loose[0]
+    let span = learn_room(build, side_by_side, no_windows, monitor_display, RMS_GAP, no_sizes, LearnOptions { spans_displays: true })
+    assert span.1.kind == .Auto
+}
+
+test "matching saved windows to live windows" {
+    // ---- Matching ----
+    let chrome_saved: Vec<Window> = [rms_window("chrome", "Old title", 42)]
+    let chrome_live: Vec<LiveWindow> = [rms_live(7, "chrome", "Old title"), rms_live(42, "chrome", "Other")]
+    let chrome_matched = match_windows(chrome_saved, chrome_live)
+    assert chrome_matched[0] == 1  // window handle wins over title
+
+    let figma_saved: Vec<Window> = [
+        rms_window("figma", "Design \u{2014} Flows v3", 1)
+        rms_window("figma", "Portfolio \u{2014} Case studies", 2)
+    ]
+    let figma_live: Vec<LiveWindow> = [
+        rms_live(90, "figma", "Portfolio \u{2014} Case studies")
+        rms_live(91, "figma", "Design \u{2014} Flows v4")
+    ]
+    let figma_assigned = match_windows(figma_saved, figma_live)
+    assert figma_assigned[0] == 1 && figma_assigned[1] == 0  // titles find them after relaunch
+
+    let partial_saved: Vec<Window> = [
+        rms_window("chrome", "A", 0)
+        rms_window("chrome", "B", 0)
+        rms_window("chrome", "C", 0)
+    ]
+    let partial_live: Vec<LiveWindow> = [rms_live(1, "chrome", "Z"), rms_live(2, "chrome", "B")]
+    let partial = match_windows(partial_saved, partial_live)
+    assert partial[1] == 1 && partial[2] == -1 && partial[0] == 0  // no window is used twice
+    let teams_saved: Vec<Window> = [rms_window("teams", "Chat")]
+    let chat_live: Vec<LiveWindow> = [rms_live(1, "chrome", "Chat")]
+    assert match_windows(teams_saved, chat_live)[0] == -1
+
+    let claimed_saved = rms_window("chrome", "Project A", 1)
+    let claimed_live: Vec<LiveWindow> = [rms_live(20, "chrome", "Project B"), rms_live(30, "chrome", "New Tab")]
+    let claimed: Set<u64> = Set.new()
+    claimed.insert(20)
+    let claimed_saved_a: Vec<Window> = [claimed_saved.clone()]
+    assert match_windows(claimed_saved_a, claimed_live, claimed)[0] == 1
+    let claimed_saved_b: Vec<Window> = [claimed_saved.clone()]
+    let claimed_live_one: Vec<LiveWindow> = [rms_live(20, "chrome", "Project B")]
+    assert match_windows(claimed_saved_b, claimed_live_one, claimed)[0] == 0
+
+    // An app picked from the launcher has no exe path yet, so its launched window matches by name.
+    let app_only = Window { app_id: "Installed!App", app_name: "Thing" }
+    let launched = rms_live(70, "C:\\Apps\\Thing.exe", "Thing")
+    launched.app_name = "Thing"
+    let app_only_saved: Vec<Window> = [app_only.clone()]
+    let launched_live: Vec<LiveWindow> = [launched.clone()]
+    assert match_windows(app_only_saved, launched_live)[0] == 0
+    assert app_key(app_only.app, app_only.app_id, app_only.app_name) ==
+        app_key(launched.app, launched.app_id, launched.app_name)
+    assert nanocast.layouts.similar_title("Report \u{2014} draft 3", "Report \u{2014} draft 4")
+    assert nanocast.layouts.similar_title("Caf\u{e9} Notes", "cafe notes")
+    assert !nanocast.layouts.similar_title("abc", "abc")
+    assert !nanocast.layouts.similar_title("Inbox", "Calendar")
+}
+
+test "parking and returning frames" {
+    // ---- Parking ----
+    let screen = rms_at(0, 25, 1728, 1117)
+    let no_avoid: Vec<nanocast.windowlayout.Rect> = []
+    assert parking_origin(rms_size(800, 600), screen, no_avoid) == Point { x: 1727, y: 1116 }
+    let avoid_one: Vec<nanocast.windowlayout.Rect> = [rms_at(1728, 0, 4288, 1440)]
+    assert parking_origin(rms_size(800, 600), screen, avoid_one) == Point { x: -799, y: 1116 }
+    let laptop_screen = rms_at(0, 0, 1728, 1117)
+    let others: [nanocast.windowlayout.Rect; 4] = [
+        rms_at(-823, -1418, 2537, 0)
+        rms_at(1728, 0, 4288, 1440)
+        rms_at(0, 1117, 2560, 2557)
+        rms_at(-2560, 0, 0, 1440)
+    ]
+    for other in others {
+        let p = parking_origin(rms_size(1000, 700), laptop_screen, [other])
+        let parked = rms_at(p.x, p.y, p.x + 1000, p.y + 700)
+        assert overlap_area(parked, other) == 0 && overlap_area(laptop_screen, parked) > 0
+    }
+    let boxed_in: Vec<nanocast.windowlayout.Rect> = [
+        rms_at(1728, -2000, 4728, 3000)
+        rms_at(-3000, -2000, 0, 3000)
+    ]
+    let cornered_point = parking_origin(rms_size(1000, 700), laptop_screen, boxed_in)
+    let cornered = rms_at(cornered_point.x, cornered_point.y, cornered_point.x + 1000, cornered_point.y + 700)
+    assert overlap_area(laptop_screen, cornered) > 0
+    let gone = rms_at(500, -1200, 2500, -300)
+    let laptop_screens: Vec<nanocast.windowlayout.Rect> = [laptop_screen]
+    let home = return_frame(gone, laptop_screens)
+    assert home.left >= laptop_screen.left && home.top >= laptop_screen.top &&
+        home.right <= laptop_screen.right && home.bottom <= laptop_screen.bottom
+    let on_laptop = rms_at(100, 100, 900, 700)
+    assert return_frame(on_laptop, laptop_screens) == on_laptop
+}
+
+test "plans and tab choices" {
+    // ---- Plan ----
+    let build_room = Room {
+        name: "Build"
+        windows: [
+            rms_window("editor", "main.swift", 11)
+            rms_window("browser", "Docs", 12)
+            rms_window("gone", "", 0)
+        ]
+    }
+    let desktop: Vec<LiveWindow> = [
+        rms_live(12, "browser", "Docs")
+        rms_live(13, "browser", "Mail")
+        rms_live(11, "editor", "main.swift")
+        rms_live(14, "chat", "Team")
+        rms_live(15, "browser", "Old", rms_at(100, 100, 900, 700), true)
+    ]
+    let no_mins: Map<str, Size> = Map.new()
+    let area_display = rms_area_display()
+    let build_plan = make_plan(build_room, desktop, area_display, RMS_GAP, no_mins)
+    assert build_plan.placements.len() == 2
+    assert build_plan.placements[0].index == 0 && build_plan.placements[0].hwnd == 11
+    assert build_plan.placements[1].index == 1 && build_plan.placements[1].hwnd == 12
+    let want_missing: Vec<i32> = [2]
+    assert build_plan.missing == want_missing
+    let want_parks: Vec<u64> = [13]
+    assert build_plan.parks == want_parks
+    let want_keeps: Set<str> = Set.new()
+    want_keeps.insert("editor")
+    want_keeps.insert("browser")
+    want_keeps.insert("gone")
+    assert build_plan.keeps == want_keeps
+    let plan_auto = frames(2, .Auto, RMS_AREA, RMS_GAP)
+    assert build_plan.placements[0].frame == plan_auto[0] && build_plan.placements[1].frame == plan_auto[1]
+
+    let columns_room = build_room.clone()
+    columns_room.layouts_by_display.insert("display-a", .Columns)
+    let columns_plan = make_plan(columns_room, desktop, area_display, RMS_GAP, no_mins)
+    let columns_frames = frames(2, .Columns, RMS_AREA, RMS_GAP)
+    assert columns_plan.placements[0].frame == columns_frames[0]
+    let other_display = rms_display("other", RMS_AREA, RMS_AREA)
+    let other_plan = make_plan(columns_room, desktop, other_display, RMS_GAP, no_mins)
+    assert other_plan.placements[0].frame == plan_auto[0]
+
+    let saved_window = Window {
+        app: "editor"
+        app_name: "editor"
+        hwnd: 11
+        unit_frame: UnitFrame { x: 0.25, y: 0.25, width: 0.5, height: 0.5 }
+    }
+    let saved_room = Room { name: "Saved", layout: .Saved, windows: [saved_window] }
+    let editor_live: Vec<LiveWindow> = [rms_live(11, "editor")]
+    let saved_plan = make_plan(saved_room, editor_live, area_display, RMS_GAP, no_mins)
+    assert saved_plan.placements[0].frame == frame_in(saved_room.windows[0].unit_frame, RMS_AREA)
+    saved_room.windows[0].unit_frame = UnitFrame { x: 0.0, y: 0.0, width: 2.0, height: 2.0 }
+    let saved_plan2 = make_plan(saved_room, editor_live, area_display, RMS_GAP, no_mins)
+    assert saved_plan2.placements[0].frame == area_for(RMS_AREA, RMS_GAP).canvas
+
+    let custom_room = Room {
+        name: "Custom"
+        layout: .Custom
+        windows: [rms_window("editor", "", 11), rms_window("gone", "", 0)]
+    }
+    custom_room.windows[0].cell = .Some(Cell { column: 0, columns: 6, row: 0, rows: 12 })
+    custom_room.windows[1].cell = .Some(Cell { column: 6, columns: 6, row: 0, rows: 12 })
+    let custom_plan = make_plan(custom_room, editor_live, area_display, RMS_GAP, no_mins)
+    assert custom_plan.placements[0].frame == area_for(RMS_AREA, RMS_GAP).canvas
+
+    let big_room = build_room.clone()
+    big_room.layout = .Columns
+    let big = rms_size(1500, 900)
+    let big_minimums: Map<str, Size> = Map.new()
+    big_minimums.insert("editor", big)
+    big_minimums.insert("browser", big)
+    let big_plan = make_plan(big_room, desktop, area_display, RMS_GAP, big_minimums)
+    let big_frames = frames(2, .Auto, RMS_AREA, RMS_GAP, [big, big])
+    assert big_plan.placements[0].frame == big_frames[0]
+
+    // ---- Tab's choices ----
+    let three = Room {
+        name: "Three"
+        windows: [rms_window("app.0", "", 1), rms_window("app.1", "", 2), rms_window("app.2", "", 3)]
+    }
+    let three_live: Vec<LiveWindow> = [rms_live(1, "app.0"), rms_live(2, "app.1"), rms_live(3, "app.2")]
+    let monitor_display = rms_monitor_display()
+    let choices = layout_choices(three, three_live, monitor_display, RMS_GAP, no_mins)
+    assert !choices.is_empty() && choices[0] == .Auto && choices.len() > 1
+    assert !rms_has_kind(choices, .Focus)
+    assert !rms_has_kind(choices, .Stack)
+    assert !rms_has_kind(choices, .Saved)
+    assert !rms_has_kind(choices, .Custom)
+    let indices: Vec<i32> = [0, 1, 2]
+    let no_sizes: Vec<Size> = []
+    let seen: Vec<Vec<nanocast.windowlayout.Rect>> = []
+    for kind in choices {
+        if kind != .Auto {
+            let rects = plan_frames(three, indices, kind, RMS_MONITOR, RMS_GAP, no_sizes)
+            let duplicate = false
+            for prior in seen {
+                if prior == rects { duplicate = true }
+            }
+            assert !duplicate
+            seen.push(rects)
+        }
+    }
+    let one = three.clone()
+    one.windows.truncate(1)
+    let one_live: Vec<LiveWindow> = [three_live[0].clone()]
+    let one_choices = layout_choices(one, one_live, monitor_display, RMS_GAP, no_mins)
+    let want_one: Vec<LayoutKind> = [.Auto]
+    assert one_choices == want_one
+    let stacked = three.clone()
+    stacked.layout = .Stack
+    let stacked_choices = layout_choices(stacked, three_live, monitor_display, RMS_GAP, no_mins)
+    assert rms_has_kind(stacked_choices, .Stack)
+    let cycle: Vec<LayoutKind> = [.Auto, .Focus, .Grid]
+    assert next_layout(.Auto, cycle, false) == .Some(.Focus)
+    assert next_layout(.Auto, cycle, true) == .Some(.Grid)
+    let cycle2: Vec<LayoutKind> = [.Auto, .Focus]
+    assert next_layout(.Columns, cycle2, false) == .Some(.Focus)
+    let cycle1: Vec<LayoutKind> = [.Auto]
+    assert next_layout(.Auto, cycle1, false).is_none()
+}
+
+test "rooms.ini round trip and parsing" {
+    // ---- rooms.ini, validation, lookup and ordering ----
+    let design_window = rms_window("figma", "Flows")
+    design_window.cell = .Some(Cell { column: 0, columns: 12, row: 0, rows: 12 })
+    design_window.unit_frame = UnitFrame { x: 0.1, y: 0.2, width: 0.5, height: 0.25 }
+    let design = Room { name: "Design", layout: .Grid, windows: [design_window], last_entered: 30 }
+    design.layouts_by_display.insert("abc", .Stack)
+    let source: Vec<Room> = [design.clone()]
+    let text = write_rooms(source)
+    let parsed = parse_rooms(text)
+    assert parsed.len() == 1 && parsed[0] == design
+    assert design.layout_on("ABC") == .Stack
+    assert design.layout_on("none") == .Grid
+    assert id(design.name) == "room:Design"
+    assert find_by_name(parsed, " design ") == 0 && find_by_name(parsed, "missing") == -1
+    assert find_by_id(parsed, "room:DESIGN") == 0 && find_by_id(parsed, "layout:Design") == -1
+    assert summary(design) == "1 windows"
+
+    let raw = "\u{FEFF}; comment\r\n"
+    raw.push("  [ Zeta ]  \r\n")
+    raw.push("layout=columns\r\n")
+    raw.push("entered=20\r\n")
+    raw.push("display.DISPLAY1=grid\r\n")
+    raw.push("display.BAD=nonsense\r\n")
+    raw.push("1.app=C:\\B.exe\r\n")
+    raw.push("1.appName=Beta\r\n")
+    raw.push("1.frame=0.1,0.2,0.5,0.5\r\n")
+    raw.push("1.cell=0,6,0,12\r\n")
+    raw.push("2.app=\r\n")
+    raw.push("3.app=C:\\Bad.exe\r\n")
+    raw.push("3.frame=2,0,0,0\r\n")
+    raw.push("3.cell=-1,4,0,12\r\n")
+    raw.push("\r\n")
+    raw.push("[alpha]\r\n")
+    raw.push("layout=bogus\r\n")
+    raw.push("1.appId=Some!App\r\n")
+    raw.push("1.frame=bad\r\n")
+    raw.push("\r\n")
+    raw.push("[ALPHA]\r\n")
+    raw.push("1.app=C:\\Dup.exe\r\n")
+    raw.push("[Empty]\r\n")
+    let hand = parse_rooms(raw)
+    assert hand.len() == 2
+    assert hand[0].name == "alpha" && hand[0].layout == .Auto
+    assert hand[0].windows.len() == 1 && hand[0].windows[0].app_id == "Some!App"
+    assert hand[0].windows[0].app_name == "Some!App"
+    assert hand[0].windows[0].unit_frame == UnitFrame {}
+    assert hand[1].name == "Zeta" && hand[1].layout == .Columns && hand[1].last_entered == 20
+    assert hand[1].layout_on("display1") == .Grid
+    assert hand[1].windows.len() == 2
+    assert hand[1].windows[0].app == "C:\\B.exe" &&
+        hand[1].windows[0].cell == .Some(Cell { column: 0, columns: 6, row: 0, rows: 12 })
+    assert hand[1].windows[1].unit_frame == UnitFrame {}
+    assert hand[1].windows[1].cell.is_none()
+    assert parse_rooms("").is_empty()
+    assert parse_rooms("; only comments\n[NoWindows]\n").is_empty()
+}
+
+test "validation, lookup and ordering" {
+    let design_window = rms_window("figma", "Flows")
+    let design = Room { name: "Design", layout: .Grid, windows: [design_window], last_entered: 30 }
+    let others: Vec<Room> = [design.clone()]
+    let no_rooms: Vec<Room> = []
+
+    // Validation trims names, drops empty windows, rejects empty, duplicate and NUL names.
+    let draft = Room {
+        name: " Design "
+        windows: [rms_window("figma", "", 1), Window { app: " ", app_name: " " }]
+    }
+    assert validate_room(others, mut draft, "Design") == .Ok
+    assert draft.name == "Design" && draft.windows.len() == 1
+    let duplicate = Room { name: "design", windows: [rms_window("a")] }
+    assert validate_room(others, mut duplicate) == .DuplicateName
+    let blank = Room { name: "  ", windows: [rms_window("a")] }
+    assert validate_room(no_rooms, mut blank) == .EmptyName
+    let empty = Room { name: "X" }
+    assert validate_room(no_rooms, mut empty) == .NoWindows
+    let nul = Room { name: "A\0B", windows: [rms_window("a")] }
+    assert validate_room(no_rooms, mut nul) == .InvalidCharacter
+
+    // Recency, previous room, search by name or app, claimed handles.
+    let older = Room { name: "B", last_entered: 10, windows: [rms_window("mail", "", 5)] }
+    let newer = Room { name: "A", last_entered: 20, windows: [rms_window("editor", "", 6)] }
+    let never = Room { name: "0", windows: [rms_window("notes", "", 7)] }
+    let library: Vec<Room> = [older.clone(), never.clone(), newer.clone()]
+    let by_recent = search(library, "")
+    assert by_recent.len() == 3 && by_recent[0] == 2 && by_recent[1] == 0 && by_recent[2] == 1
+    assert previous(library, "A") == 0
+    assert previous(library, "") == 2
+    let smaller: Vec<Room> = [never, newer]
+    assert previous(smaller, "A") == -1
+    let by_app = search(library, "mail")
+    assert by_app.len() == 1 && by_app[0] == 0
+    let by_name = search(library, "0")
+    assert !by_name.is_empty() && by_name[0] == 1
+    let claimed = claimed_hwnds(library, "A")
+    let want_claimed: Set<u64> = Set.new()
+    want_claimed.insert(5)
+    want_claimed.insert(7)
+    assert claimed == want_claimed
+    assert claimed_hwnds(library).len() == 3
+}
+
+test "parking ledger and minimum sizes" {
+    let parked = LedgerEntry {
+        hwnd: 5
+        app: "chrome"
+        app_name: "chrome"
+        title: "X"
+        frame: rms_at(1, 2, 4, 6)
+    }
+    let ledger_entries: Vec<LedgerEntry> = [parked.clone()]
+    let ledger_text = write_ledger(ledger_entries)
+    let ledger_parsed = parse_ledger(ledger_text)
+    assert ledger_parsed.len() == 1 && ledger_parsed[0] == parked
+
+    provide { std.sys.MemFs } {
+        let ledger_path = "nanocast-rooms-ledger-test.ini"
+        assert Ledger.load("missing-ledger.ini").entries.is_empty()
+        let ledger = Ledger {}
+        assert ledger.entries.is_empty()
+        assert ledger.record(parked, ledger_path)
+        let again = parked.clone()
+        again.frame = rms_at(5000, 5000, 5003, 5004)
+        assert ledger.record(again, ledger_path)
+        let found = ledger.find(5, false)
+        assert found.is_some()
+        match found {
+            .Some(e) => assert e.frame == parked.frame
+            .None => assert false
+        }
+        let reloaded = Ledger.load(ledger_path)
+        assert reloaded.entries.len() == 1 && reloaded.entries[0] == parked
+        ledger.forget([5], ledger_path)
+        assert Ledger.load(ledger_path).entries.is_empty()
+        let bad_path = "nanocast-no-such-dir/ledger.ini"
+        let unwritable = Ledger {}
+        assert !unwritable.record(parked, bad_path)
+    }
+
+    let minimums = MinimumStore {}
+    assert minimums.size_for("app").width == 0
+    assert minimums.learn(rms_size(900, 0), "app")
+    assert !minimums.learn(rms_size(800, 0), "app")
+    assert minimums.learn(rms_size(0, 600), "app")
+    assert !minimums.learn(rms_size(0, 0), "app")
+    let minimums_reloaded = MinimumStore.parse(minimums.serialize())
+    assert minimums_reloaded.size_for("app") == rms_size(900, 600)
+}
+
+test "parking ledger safeguards" {
+    // Hidden entries need no frame; parked entries need a positive frame.
+    let raw = "; header\r\n"
+    raw.push("[1]\r\nhwnd=10\r\nkind=parked\r\nstate=1\r\napp=C:\\A.exe\r\nframe=0,0,100,100\r\n")
+    raw.push("[2]\r\nhwnd=11\r\nkind=hidden\r\nstate=2\r\nappId=Pkg!App\r\n")
+    raw.push("[3]\r\nhwnd=12\r\nkind=parked\r\nstate=0\r\napp=C:\\NoFrame.exe\r\n")
+    raw.push("[4]\r\nhwnd=13\r\nkind=parked\r\nstate=0\r\napp=C:\\BadFrame.exe\r\nframe=10,10,10,50\r\n")
+    raw.push("[5]\r\nhwnd=0\r\nkind=hidden\r\napp=C:\\Zero.exe\r\n")
+    raw.push("[6]\r\nhwnd=14\r\nkind=parked\r\nstate=9\r\napp=\r\nframe=0,0,50,50\r\n")
+    raw.push("[7]\r\nhwnd=15\r\nkind=parked\r\nstate=0\r\nappName=\r\nframe=0,0,50,50\r\n")
+    raw.push("[8]\r\nhwnd=10\r\nkind=parked\r\napp=C:\\Duplicate.exe\r\nframe=0,0,1,1\r\n")
+    raw.push("[9]\r\nhwnd=10\r\nkind=hidden\r\napp=C:\\HiddenCopy.exe\r\n")
+    raw.push("[10]\r\nhwnd=16\r\nkind=parked\r\nstate=0\r\napp=C:\\Nul.exe\u{0}bad\r\nframe=0,0,50,50\r\n")
+    raw.push("[11]\r\nhwnd=17\r\nkind=parked\r\nstate=0\r\napp=C:\\Tab.exe\r\nframe=0,0,50,50\r\n")
+    raw.push("[12]\r\nhwnd=18\r\nkind=parked\r\nstate=9\r\napp=C:\\State.exe\r\nframe=0,0,50,50\r\n")
+    let entries = parse_ledger(raw)
+    assert entries.len() == 5
+    assert entries[0].hwnd == 10 && !entries[0].hidden && entries[0].state == 1 &&
+        entries[0].app == "C:\\A.exe" && entries[0].app_name == "C:\\A.exe"
+    assert entries[1].hwnd == 11 && entries[1].hidden && entries[1].state == 2 &&
+        entries[1].app_name == "Pkg!App"
+    assert entries[2].hwnd == 10 && entries[2].hidden && entries[2].app == "C:\\HiddenCopy.exe"
+    assert entries[3].hwnd == 17 && entries[3].app == "C:\\Tab.exe"
+    assert entries[4].hwnd == 18 && entries[4].state == 0
+
+    // Header-only, malformed lines and comments are ignored.
+    let empty_text = "; only comments\n[]\n[Broken]\nno equals here\nhwnd=12\n"
+    assert parse_ledger(empty_text).is_empty()
+    let empty_entries: Vec<LedgerEntry> = []
+    assert write_ledger(empty_entries).starts_with("; NanoCast room parking ledger.")
+
+    // Entries sort by handle, parked before hidden, and oneLine cleans values.
+    let parked = LedgerEntry {
+        hwnd: 9
+        hidden: false
+        state: 0
+        app: "C:\\A.exe"
+        app_id: ""
+        app_name: "A"
+        title: "A\nB"
+        frame: rms_at(1, 2, 3, 4)
+    }
+    let hidden = LedgerEntry {
+        hwnd: 9
+        hidden: true
+        state: 2
+        app: "C:\\A.exe"
+        app_id: ""
+        app_name: "A"
+        title: "H"
+        frame: rms_at(0, 0, 0, 0)
+    }
+    let lower = LedgerEntry {
+        hwnd: 4
+        hidden: true
+        state: 1
+        app: "C:\\B.exe"
+        app_id: ""
+        app_name: "B"
+        title: ""
+        frame: rms_at(0, 0, 0, 0)
+    }
+    let unsorted: Vec<LedgerEntry> = [hidden.clone(), parked.clone(), lower]
+    let sorted_text = write_ledger(unsorted)
+    let sorted_entries = parse_ledger(sorted_text)
+    assert sorted_entries.len() == 3
+    assert sorted_entries[0].hwnd == 4
+    assert sorted_entries[1].hwnd == 9 && !sorted_entries[1].hidden
+    assert sorted_entries[2].hwnd == 9 && sorted_entries[2].hidden
+    assert sorted_entries[1].title == "A B"
+
+    // A failed save leaves the recorded in-memory entry, and forget only saves when something changed.
+    provide { std.sys.MemFs } {
+        let ledger = Ledger {}
+        assert !ledger.record(parked, "missing-dir/ledger.ini")
+        assert ledger.entries.len() == 1
+        assert !ledger.record(hidden, "missing-dir/ledger.ini")
+        assert ledger.entries.len() == 2
+        ledger.forget([999], "missing-dir/ledger.ini")
+        assert ledger.entries.len() == 2
+    }
+}
+
+test "pure win32 glue decisions" {
+    let displays: Vec<Display> = [
+        Display { device: "DISPLAY-1", frame: rms_at(0, 0, 1920, 1080), work: rms_at(0, 0, 1920, 1040) }
+        Display { device: "DISPLAY-2", frame: rms_at(1920, 0, 3840, 1080), work: rms_at(1920, 0, 3840, 1040) }
+    ]
+    assert display_for_rect(rms_at(1800, 100, 2200, 500), displays) == 1
+    assert display_for_rect(rms_at(-100, 100, 100, 500), displays) == 0
+    assert display_for_rect(rms_at(6000, 6000, 6100, 6100), displays) == 1
+    let no_displays: Vec<Display> = []
+    assert display_for_rect(rms_at(0, 0, 10, 10), no_displays) == -1
+
+    assert target_display_index(displays, "display-2") == 1
+    assert target_display_index(displays, "GONE") == 0
+    assert target_display_index(no_displays, "DISPLAY-1") == -1
+
+    assert display_name_from_path("C:\\Apps\\Thing.exe") == "Thing"
+    assert display_name_from_path("C:\\Apps\\Thing") == "Thing"
+    assert display_name_from_path("C\\.hidden") == ""
+    assert display_name_from_path("") == ""
+
+    let screen = rms_at(0, 0, 1920, 1080)
+    assert covers_screen(rms_at(0, 0, 1920, 1080), screen)
+    assert covers_screen(rms_at(-10, -10, 1930, 1090), screen)
+    assert !covers_screen(rms_at(0, 0, 1919, 1080), screen)
+
+    let parked = LedgerEntry { hwnd: 7, hidden: false, state: 1, app: "C:\\A.exe", frame: rms_at(0, 0, 100, 100) }
+    assert process_matches(parked, "C:\\A.exe", "")
+    assert !process_matches(parked, "", "id")
+    assert !process_matches(parked, "C:\\B.exe", "")
+    let by_id = LedgerEntry { app_id: "Pkg!App" }
+    assert process_matches(by_id, "", "pkg!app")
+    let unidentified = LedgerEntry {}
+    assert process_matches(unidentified, "C:\\B.exe", "")
+    assert restore_state(LedgerEntry { state: 0 }) == .Normal
+    assert restore_state(LedgerEntry { state: 1 }) == .Maximized
+    assert restore_state(LedgerEntry { state: 2 }) == .Minimized
+    assert restore_state(LedgerEntry { state: 9 }) == .Normal
+
+    let wanted = rms_at(100, 100, 900, 700)
+    let min = rms_size(700, 500)
+    assert lands_on(wanted, wanted, min)
+    assert lands_on(rms_at(104, 96, 1004, 696), wanted, rms_size(900, 600))
+    assert !lands_on(rms_at(105, 100, 905, 700), wanted, min)
+    assert !lands_on(rms_at(100, 100, 1000, 700), wanted, min)
+
+    let live = rms_live(9, "C:\\A.exe", "A", wanted)
+    live.maximized = true
+    let park_entry = parked_ledger_entry(live)
+    assert park_entry.hwnd == 9 && !park_entry.hidden && park_entry.state == 1 &&
+        park_entry.app == "C:\\A.exe" && park_entry.title == "A" && park_entry.frame == wanted
+    live.minimized = true
+    let hide_entry = hidden_ledger_entry(live)
+    assert hide_entry.hwnd == 9 && hide_entry.hidden && hide_entry.state == 2
+    live.minimized = false
+    live.maximized = false
+    assert parked_ledger_entry(live).state == 0
+    assert hidden_ledger_entry(live).state == 0
+
+    let room = Room {
+        name: "R"
+        windows: [rms_window("b", "", 2), rms_window("a", "Alpha"), rms_window("", "", 0)]
+    }
+    let missing: Vec<i32> = [0, 1, 2, 9]
+    let names = missing_app_names(room, missing)
+    let want_names: Vec<str> = ["b", "a"]
+    assert names == want_names
+}
+
+test "minimum store safeguards" {
+    let input = "\u{FEFF}; comment\r\n"
+    input.push("[2]\r\n")
+    input.push("key=App.B\r\n")
+    input.push("width=400\r\n")
+    input.push("height=300\r\n")
+    input.push("[1]\r\n")
+    input.push("key=App.A\r\n")
+    input.push("width=bad\r\n")
+    input.push("height=200\r\n")
+    input.push("[3]\r\n")
+    input.push("key=\r\n")
+    input.push("width=999\r\n")
+    input.push("[4]\r\n")
+    input.push("key=Zero\r\n")
+    input.push("width=0\r\n")
+    input.push("height=0\r\n")
+    input.push("key=App.C\r\n")
+    input.push("width=50\r\n")
+    input.push("height=bad\r\n")
+    let store = MinimumStore.parse(input)
+    // The bad width leaves the earlier width intact; Zero is dropped; App.C keeps 50.
+    assert store.size_for("App.A").width == 0 && store.size_for("App.A").height == 200
+    assert store.size_for("App.B") == rms_size(400, 300)
+    assert store.size_for("Zero").width == 0 && store.size_for("Zero").height == 0
+    assert store.size_for("App.C") == rms_size(50, 0)
+    let serialized = store.serialize()
+    let lines = serialized.lines()
+    assert lines[0] == "; NanoCast room minimum window sizes learned by trying."
+    let app_a_at = serialized.find("key=App.A") ?? std.u64.MAX
+    let app_b_at = serialized.find("key=App.B") ?? std.u64.MAX
+    let app_c_at = serialized.find("key=App.C") ?? std.u64.MAX
+    assert app_a_at < app_b_at && app_b_at < app_c_at
+
+    // learn clamps negatives to zero and does not report a change when nothing grew.
+    let fresh = MinimumStore {}
+    let negative = rms_size(-10, -20)
+    assert !fresh.learn(negative, "app")
+    assert fresh.size_for("app") == rms_size(0, 0)
+    assert fresh.learn(rms_size(-5, 40), "app")
+    assert fresh.size_for("app") == rms_size(0, 40)
+
+    provide { std.sys.MemFs } {
+        let stored = MinimumStore {}
+        stored.learn(rms_size(500, 400), "a.app")
+        assert stored.save("min.ini")
+        let loaded = MinimumStore.load("min.ini")
+        assert loaded.size_for("a.app") == rms_size(500, 400)
+        assert MinimumStore.load("missing.ini").sizes.is_empty()
+    }
+}

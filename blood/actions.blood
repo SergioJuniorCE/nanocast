@@ -1,0 +1,371 @@
+// Port of src/actions.h (the pure row-action selection and uninstall matching) and the matching logic of
+// src/actionmenu.h (plain labels, filtering, layout and scroll arithmetic). AGPL-3.0, as Tinycast.
+namespace nanocast.actions
+
+/// Secondary actions for the selected palette row (Ctrl+K).
+@derive(Copy, Eq)
+pub enum Kind {
+    App,
+    Answer,
+    PlainAnswer,
+    ClipboardCommand,
+    Clip,
+    Window,
+    Emoji,
+    File,
+    Layout,
+    Room,
+    Calendar,
+    Note,
+    Dictionary,
+    McpTool,
+    /// The open AI chat.
+    Chat,
+    /// A row in the list of saved chats.
+    SavedChat,
+}
+
+@derive(Copy, Eq)
+pub enum Id {
+    Open,
+    RunAsAdmin,
+    OpenFileLocation,
+    CopyName,
+    CopyAppId,
+    Uninstall,
+    CopyAnswer,
+    CopyAnswerGrouped,
+    Paste,
+    Copy,
+    DeleteEntry,
+    TogglePin,
+    CopyPath,
+    CloseWindow,
+    MinimizeWindow,
+    DeleteLayout,
+    EnterRoom,
+    NextLayout,
+    RememberArrangement,
+    ChooseWindows,
+    DeleteRoom,
+    JoinMeeting,
+    CopyMeetingLink,
+    CopyContents,
+    DeleteNote,
+    CopyWord,
+    CopyDefinition,
+    CopyToolName,
+    PasteAnswer,
+    CopyCode,
+    NewChat,
+    DeleteChat,
+    /// Offers the AI the tools of a server, by its place in the list of servers, or stops that.
+    ToggleTools(u64),
+}
+
+pub struct Item {
+    pub id: Id
+    /// '&' marks the keyboard accelerator.
+    pub label: str
+}
+
+/// What the shell knows about the row's optional actions.
+@derive(Copy)
+pub struct Options {
+    pub run_as_administrator: bool = false
+    pub open_file_location: bool = false
+    /// Clip: whether the entry is pinned, so the menu offers Unpin instead of Pin.
+    pub pinned: bool = false
+    pub calendar_has_link: bool = false
+    /// Chat: whether it has messages, an answer, and code in that answer.
+    pub chat_started: bool = false
+    pub chat_answered: bool = false
+    pub chat_has_code: bool = false
+}
+
+pub fn items_for(kind: Kind, options: Options = Options {}) -> Vec<Item> {
+    let out: Vec<Item> = []
+    match kind {
+        Kind.App => {
+            out.push(Item { id: Id.Open, label: "&Open" })
+            if options.run_as_administrator {
+                out.push(Item { id: Id.RunAsAdmin, label: "&Run as administrator" })
+            }
+            if options.open_file_location {
+                out.push(Item { id: Id.OpenFileLocation, label: "Open &file location" })
+            }
+            out.push(Item { id: Id.CopyName, label: "&Copy name" })
+            out.push(Item { id: Id.CopyAppId, label: "Copy app &ID" })
+            out.push(Item { id: Id.Uninstall, label: "&Uninstall" })
+        }
+        Kind.Answer | Kind.PlainAnswer => {
+            out.push(Item { id: Id.CopyAnswer, label: "&Copy answer" })
+            if kind == Kind.Answer {
+                out.push(Item { id: Id.CopyAnswerGrouped, label: "Copy &with grouping" })
+            }
+        }
+        Kind.ClipboardCommand => {
+            out.push(Item { id: Id.Open, label: "&Open" })
+        }
+        Kind.Clip => {
+            out.push(Item { id: Id.Paste, label: "&Paste" })
+            out.push(Item { id: Id.Copy, label: "&Copy" })
+            out.push(Item { id: Id.TogglePin, label: if options.pinned { "&Unpin" } else { "P&in" } })
+            out.push(Item { id: Id.DeleteEntry, label: "&Delete entry" })
+        }
+        Kind.Emoji => {
+            out.push(Item { id: Id.Paste, label: "&Paste" })
+            out.push(Item { id: Id.Copy, label: "&Copy" })
+        }
+        Kind.Window => {
+            out.push(Item { id: Id.CloseWindow, label: "&Close window" })
+            out.push(Item { id: Id.MinimizeWindow, label: "&Minimize" })
+        }
+        Kind.File => {
+            out.push(Item { id: Id.Open, label: "&Open" })
+            out.push(Item { id: Id.OpenFileLocation, label: "Open &file location" })
+            out.push(Item { id: Id.CopyPath, label: "Copy &path" })
+        }
+        Kind.Layout => {
+            out.push(Item { id: Id.DeleteLayout, label: "&Delete layout" })
+        }
+        Kind.Room => {
+            out.push(Item { id: Id.EnterRoom, label: "&Enter room" })
+            out.push(Item { id: Id.NextLayout, label: "&Next layout" })
+            out.push(Item { id: Id.RememberArrangement, label: "&Remember arrangement" })
+            out.push(Item { id: Id.ChooseWindows, label: "Choose &windows" })
+            out.push(Item { id: Id.DeleteRoom, label: "&Delete room" })
+        }
+        Kind.Calendar => {
+            if options.calendar_has_link {
+                out.push(Item { id: Id.JoinMeeting, label: "&Join meeting" })
+                out.push(Item { id: Id.CopyMeetingLink, label: "Copy &link" })
+            }
+        }
+        Kind.Note => {
+            out.push(Item { id: Id.Open, label: "&Open" })
+            out.push(Item { id: Id.CopyContents, label: "Copy &contents" })
+            out.push(Item { id: Id.DeleteNote, label: "&Delete note" })
+        }
+        Kind.Dictionary => {
+            out.push(Item { id: Id.CopyWord, label: "Copy &word" })
+            out.push(Item { id: Id.CopyDefinition, label: "Copy &definition" })
+        }
+        Kind.McpTool => {
+            out.push(Item { id: Id.CopyToolName, label: "Copy tool &name" })
+        }
+        Kind.Chat => {
+            if options.chat_answered {
+                out.push(Item { id: Id.PasteAnswer, label: "&Paste answer" })
+                out.push(Item { id: Id.CopyAnswer, label: "&Copy answer" })
+            }
+            if options.chat_has_code { out.push(Item { id: Id.CopyCode, label: "Copy last code &block" }) }
+            if options.chat_started {
+                out.push(Item { id: Id.NewChat, label: "&New chat" })
+                out.push(Item { id: Id.DeleteChat, label: "&Delete chat" })
+            }
+        }
+        Kind.SavedChat => {
+            out.push(Item { id: Id.Open, label: "&Open" })
+            out.push(Item { id: Id.DeleteChat, label: "&Delete chat" })
+        }
+    }
+    out
+}
+
+pub fn glyph(id: Id) -> u32 {
+    match id {
+        Id.Open | Id.EnterRoom => 0xE8A7  // OpenInNewWindow
+        Id.RunAsAdmin => 0xEA18  // Shield
+        Id.OpenFileLocation => 0xE838  // FolderOpen
+        Id.Paste | Id.PasteAnswer => 0xE77F
+        Id.CopyCode => 0xE943  // Code
+        Id.NewChat => 0xE710  // Add
+        Id.ToggleTools(_) => 0xE90F  // Repair
+        Id.TogglePin => 0xE718
+        Id.CloseWindow => 0xE711  // Cancel
+        Id.MinimizeWindow => 0xE921  // ChromeMinimize
+        Id.NextLayout => 0xE8AB  // Switch
+        Id.RememberArrangement => 0xE74E  // Save
+        Id.ChooseWindows => 0xE762  // MultiSelect
+        Id.JoinMeeting => 0xE714  // Video
+        Id.CopyMeetingLink => 0xE71B  // Link
+        Id.Uninstall | Id.DeleteEntry | Id.DeleteLayout | Id.DeleteRoom | Id.DeleteNote | Id.DeleteChat => 0xE74D  // Delete
+        _ => 0xE8C8  // Copy: every remaining action copies something
+    }
+}
+
+/// Run, copy, manage, then destructive last, as Raycast groups them.
+pub fn group(id: Id) -> i32 {
+    match id {
+        Id.Open | Id.Paste | Id.RunAsAdmin | Id.OpenFileLocation | Id.EnterRoom | Id.JoinMeeting | Id.PasteAnswer => 0
+        Id.TogglePin | Id.MinimizeWindow | Id.NextLayout | Id.RememberArrangement | Id.ChooseWindows | Id.NewChat | Id.ToggleTools(_) => 2
+        Id.Uninstall | Id.DeleteEntry | Id.DeleteLayout | Id.DeleteRoom | Id.DeleteNote | Id.DeleteChat | Id.CloseWindow => 3
+        _ => 1
+    }
+}
+
+/// Only what the palette's Enter and Ctrl+Enter run (handlers.run), so the keycaps never promise more.
+pub fn keys(id: Id) -> Option<str> {
+    match id {
+        Id.Open | Id.Paste | Id.JoinMeeting => .Some("\u{E751}")  // Return key glyph
+        Id.Copy | Id.CopyMeetingLink => .Some("Ctrl \u{E751}")
+        Id.NewChat => .Some("Ctrl N")
+        _ => .None
+    }
+}
+
+/// A row action shown in the Ctrl+K popover.
+pub struct Entry {
+    /// Glyph from the icon font.
+    pub glyph: u32
+    /// '&' marks are hidden and not searched.
+    pub label: str
+    /// Keycaps separated by spaces, an icon-font glyph allowed; `None` for none.
+    pub keys: Option<str>
+    /// A divider separates neighbours of different groups.
+    pub group: i32
+}
+
+pub fn plain(label: str) -> str {
+    let chars: Vec<u32> = []
+    for c in label.chars() {
+        let unit: u32 = c
+        chars.push(unit)
+    }
+    let out = ""
+    let i: u64 = 0
+    while i < chars.len() {
+        if chars[i] == '&' {
+            if i + 1 < chars.len() && chars[i + 1] == '&' {
+                i += 1  // "&&" is a literal ampersand
+            } else {
+                i += 1
+                continue
+            }
+        }
+        out.push_scalar(chars[i])
+        i += 1
+    }
+    out
+}
+
+/// Indices of the entries that match the query, in their own order so groups stay together.
+pub fn filter(entries: [Entry], query: str) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let q = nanocast.matching.text(query)
+    for i in 0..entries.len() {
+        if q.units.is_empty() {
+            out.push(i.to_i32())
+            continue
+        }
+        let o = nanocast.matching.find(q, nanocast.matching.text(plain(entries[i].label)))
+        if o is .Some(result) && nanocast.matching.accepts(result, q.units.len()) {
+            out.push(i.to_i32())
+        }
+    }
+    out
+}
+
+// 96-dpi sizes, measured from Raycast for Windows.
+pub const WIDTH: i32 = 350
+pub const MAX_HEIGHT: i32 = 420
+pub const HEADER: i32 = 30
+pub const ROW: i32 = 32
+pub const DIVIDER: i32 = 9
+pub const LIST_PAD: i32 = 6
+pub const SEARCH: i32 = 40
+
+/// Windows MulDiv: scales a 96-dpi coordinate to `dpi`, rounding halves up.
+pub fn scaled(v: i32, dpi: u32) -> i32 {
+    let n = v.to_i64() * dpi.to_i64()
+    let q: i64 = if n >= 0 { (n + 48) / 96 } else { -((-n + 48) / 96) }
+    q.to_i32()
+}
+
+/// Row tops relative to the list's top, in pixels; an empty list keeps one row for "No actions".
+pub struct Layout {
+    pub tops: Vec<i32> = []
+    pub content: i32 = 0
+}
+
+pub fn layout(entries: [Entry], shown: [i32], dpi: u32) -> Layout {
+    let l = Layout {}
+    for i in 0..shown.len() {
+        let entry_index = shown[i].to_u64()
+        if i > 0 && entries[entry_index].group != entries[shown[i - 1].to_u64()].group {
+            l.content += scaled(DIVIDER, dpi)
+        }
+        l.tops.push(l.content)
+        l.content += scaled(ROW, dpi)
+    }
+    if shown.is_empty() { l.content = scaled(ROW, dpi) }
+    l
+}
+
+pub fn chrome(dpi: u32) -> i32 {
+    scaled(HEADER, dpi) + scaled(LIST_PAD, dpi) + 1 + scaled(SEARCH, dpi)
+}
+
+pub fn height(content: i32, max_height: i32, dpi: u32) -> i32 {
+    let h = chrome(dpi) + content
+    if h < max_height { h } else { max_height }
+}
+
+/// The smallest scroll that shows the row from `top` to `top + row` in a list `view` pixels tall.
+pub fn scroll_for(scroll: i32, top: i32, row: i32, view: i32) -> i32 {
+    let s = scroll
+    if top + row > s + view { s = top + row - view }
+    if top < s { s = top }
+    if s < 0 { 0 } else { s }
+}
+
+pub struct UninstallEntry {
+    pub display_name: str
+    pub install_location: str
+    pub uninstall_string: str
+}
+
+pub fn trim(s: str) -> str { nanocast.userlists.trim(s) }
+
+pub fn normalize_location(s: str) -> str {
+    let t = nanocast.userlists.trim(s)
+    let replaced = std.text.replace(t, "/", "\\")
+    let lowered = std.text.ascii_lower_str(replaced)
+    let end = lowered.len()
+    while end > 0 && lowered.byte(end - 1) == '\\' { end -= 1 }
+    lowered[0..end].clone()
+}
+
+/// Display name match wins; else the longest InstallLocation containing the hint. Entries without an
+/// UninstallString are skipped (QuietUninstallString is never used).
+pub fn find_uninstall_entry(entries: [UninstallEntry], app_name: str, location_hint: str = "") -> Option<u64> {
+    let name = nanocast.userlists.trim(app_name)
+    if !name.is_empty() {
+        for i in 0..entries.len() {
+            if nanocast.userlists.trim(entries[i].uninstall_string).is_empty() { continue }
+            if std.text.eq_fold(nanocast.userlists.trim(entries[i].display_name), name) { return .Some(i) }
+        }
+    }
+    let hint = normalize_location(location_hint)
+    if !hint.is_empty() {
+        let best: Option<u64> = .None
+        let best_len: u64 = 0
+        for i in 0..entries.len() {
+            if nanocast.userlists.trim(entries[i].uninstall_string).is_empty() { continue }
+            let loc = normalize_location(entries[i].install_location)
+            if loc.is_empty() || loc.len() < best_len { continue }
+            let contains = hint == loc
+                || (hint.len() > loc.len() && hint.starts_with(loc) && hint.byte(loc.len()) == '\\')
+            if contains {
+                best = .Some(i)
+                best_len = loc.len()
+            }
+        }
+        if best.is_some() { return best }
+    }
+    .None
+}
+
+/// Packaged (UWP/MSIX) apps have an AppUserModelID of the form PackageFamilyName!AppId.
+pub fn is_packaged_app_id(app_id: str) -> bool { app_id.contains("!") }

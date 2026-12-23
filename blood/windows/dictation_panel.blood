@@ -1,0 +1,272 @@
+// The floating dictation indicator: status line, live transcript; Enter finishes and Esc cancels.
+// Port of src/dictationui.h. Resources exist only while the window is open.
+namespace nanocast.windows
+
+const DICTATION_PANEL_CLASS: str = "NanoCastDictationIndicator"
+const DICTATION_PANEL_TITLE: str = "NanoCast Dictation"
+const DICTATION_PANEL_USER_DATA: i32 = -21
+const DICTATION_PANEL_TOOL: u32 = 0x80
+const DICTATION_PANEL_TOPMOST: u32 = 0x8
+const DICTATION_PANEL_POPUP: u32 = 0x8000_0000
+const DICTATION_PANEL_ARROW: u64 = 32512
+const DICTATION_PANEL_SHOW: i32 = 5
+const DICTATION_PANEL_NEAREST: u32 = 2
+const DICTATION_PANEL_EFFECTIVE_DPI: i32 = 0
+const DICTATION_PANEL_VK_RETURN: u32 = 0x0D
+const DICTATION_PANEL_VK_ESCAPE: u32 = 0x1B
+const DICTATION_PANEL_WEIGHT: i32 = 400
+const DICTATION_PANEL_CHARSET: u32 = 1
+const DICTATION_PANEL_QUALITY: u32 = 5
+const DICTATION_PANEL_ALREADY_EXISTS: u32 = 1410
+const DICTATION_PANEL_DARK_MODE: u32 = 20
+const DICTATION_PANEL_CORNERS: u32 = 33
+const DICTATION_PANEL_EDGE_COLOR: u32 = 34
+const DICTATION_PANEL_CAPTION_COLOR: u32 = 35
+const DICTATION_PANEL_ROUND: u32 = 2
+const DICTATION_PANEL_SOURCE_COPY: u32 = 0x00CC0020
+
+@derive(Copy, Eq)
+pub enum DictationPanelEvent { Finish, Cancel }
+
+pub struct DictationPanelInbox {
+    pub events: Vec<DictationPanelEvent> = []
+    pub picture: u64 = 0
+    pub width: i32 = 0
+    pub height: i32 = 0
+}
+
+pub struct DictationPanel {
+    pub window: u64 = 0
+    pub inbox: u64 = 0
+    pub dpi: i32 = 96
+    pub bg: u64 = 0
+    pub status_font: u64 = 0
+    pub text_font: u64 = 0
+    pub picture: Picture = Picture {}
+    pub status: str = ""
+    pub text: str = ""
+}
+
+pub fn DictationPanel.visible(panel: DictationPanel) -> bool { panel.window != 0 }
+
+pub fn DictationPanel.show(mut panel: DictationPanel, status: str, text: str) needs { Win } {
+    panel.status = status.clone()
+    panel.text = text.clone()
+    if panel.window != 0 {
+        panel.render()
+        return
+    }
+    let cursor = Point {}
+    let _ = Win.cursor_position(mut cursor)
+    let monitor = Win.monitor_at(cursor, DICTATION_PANEL_NEAREST)
+    let info = MonitorInfo {}
+    let _ = Win.monitor_info(monitor, mut info)
+    let dpi_x: u32 = 96
+    let dpi_y: u32 = 96
+    if Win.monitor_dpi(monitor, DICTATION_PANEL_EFFECTIVE_DPI, mut dpi_x, mut dpi_y) < 0 { panel.dpi = 96 } else {
+        panel.dpi = dpi_x.to_i32()
+    }
+    let dpi = panel.dpi
+    let width = scaled(480, dpi)
+    let height = scaled(108, dpi)
+    let work = info.work
+    let x = work.left + (work.right - work.left - width) / 2
+    let y = work.bottom - (work.bottom - work.top) / 10 - height / 2
+    if y < work.top { y = work.top }
+    if y + height > work.bottom { y = work.bottom - height }
+    let instance = Win.module(.None)
+    let class_text = wide(DICTATION_PANEL_CLASS)
+    let registered = Win.register_class(WindowClass {
+        proc: Win.dictation_panel_proc()
+        instance
+        cursor: Win.load_cursor(0, DICTATION_PANEL_ARROW)
+        class_name: Win.address(class_text, 0, 0)
+    })
+    if registered == 0 && Win.last_error() != DICTATION_PANEL_ALREADY_EXISTS { return }
+    panel.destroy_resources()
+    panel.bg = Win.solid_brush(COLOR_BACK)
+    let face = find_faces().text
+    panel.status_font = Win.create_font(-scaled(13, dpi), 0, 0, 0, DICTATION_PANEL_WEIGHT, 0, 0, 0,
+        DICTATION_PANEL_CHARSET, 0, 0, DICTATION_PANEL_QUALITY, 0, wide(face))
+    panel.text_font = Win.create_font(-scaled(16, dpi), 0, 0, 0, DICTATION_PANEL_WEIGHT, 0, 0, 0,
+        DICTATION_PANEL_CHARSET, 0, 0, DICTATION_PANEL_QUALITY, 0, wide(face))
+    let window = Win.create_window(DICTATION_PANEL_TOOL | DICTATION_PANEL_TOPMOST, class_text,
+        wide(DICTATION_PANEL_TITLE), DICTATION_PANEL_POPUP, x, y, width, height, 0, 0, instance, 0)
+    if window == 0 {
+        panel.destroy_resources()
+        return
+    }
+    panel.window = window
+    panel.inbox = std.hot.box_new<DictationPanelInbox>(DictationPanelInbox {})
+    let _ = Win.set_window_long(window, DICTATION_PANEL_USER_DATA, panel.inbox)
+    let dark: u32 = 1
+    let _ = Win.window_attribute(window, DICTATION_PANEL_DARK_MODE, mut dark, 4)
+    let corners: u32 = DICTATION_PANEL_ROUND
+    let _ = Win.window_attribute(window, DICTATION_PANEL_CORNERS, mut corners, 4)
+    let caption: u32 = COLOR_BACK
+    let _ = Win.window_attribute(window, DICTATION_PANEL_CAPTION_COLOR, mut caption, 4)
+    let border: u32 = COLOR_BORDER
+    let _ = Win.window_attribute(window, DICTATION_PANEL_EDGE_COLOR, mut border, 4)
+    panel.render()
+    let _ = Win.show_window(window, DICTATION_PANEL_SHOW)
+    let _ = Win.set_foreground(window)
+    let _ = Win.set_focus(window)
+}
+
+pub fn DictationPanel.update(mut panel: DictationPanel, status: str, text: str) needs { Win } {
+    panel.status = status.clone()
+    panel.text = text.clone()
+    if panel.window != 0 { panel.render() }
+}
+
+pub fn DictationPanel.close(mut panel: DictationPanel) needs { Win } {
+    let window = panel.window
+    panel.window = 0
+    if window != 0 { let _ = Win.destroy_window(window) }
+    panel.destroy_resources()
+    panel.status = ""
+    panel.text = ""
+}
+
+priv fn DictationPanel.destroy_resources(mut panel: DictationPanel) needs { Win } {
+    if panel.status_font != 0 { let _ = Win.delete_object(panel.status_font) }
+    if panel.text_font != 0 { let _ = Win.delete_object(panel.text_font) }
+    if panel.bg != 0 { let _ = Win.delete_object(panel.bg) }
+    panel.status_font = 0
+    panel.text_font = 0
+    panel.bg = 0
+    panel.free_picture()
+    if panel.inbox != 0 {
+        std.hot.box_drop<DictationPanelInbox>(panel.inbox)
+        panel.inbox = 0
+    }
+}
+
+priv fn DictationPanel.free_picture(mut panel: DictationPanel) needs { Win } {
+    let picture = panel.picture
+    panel.picture = Picture {}
+    if panel.inbox != 0 { dictation_panel_set_picture(panel.inbox, 0, 0, 0) }
+    if picture.dc == 0 { return }
+    let _ = Win.select(picture.dc, picture.old)
+    let _ = Win.delete_object(picture.bitmap)
+    let _ = Win.delete_dc(picture.dc)
+}
+
+priv fn DictationPanel.need_picture(mut panel: DictationPanel, size: Size) needs { Win } {
+    if panel.picture.dc != 0 && panel.picture.size == size { return }
+    panel.free_picture()
+    let screen = Win.window_dc(panel.window)
+    let dc = Win.memory_dc(screen)
+    let bitmap = Win.create_bitmap(screen, size.cx, size.cy)
+    let _ = Win.release_dc(panel.window, screen)
+    if dc == 0 || bitmap == 0 {
+        if dc != 0 { let _ = Win.delete_dc(dc) }
+        if bitmap != 0 { let _ = Win.delete_object(bitmap) }
+        return
+    }
+    panel.picture = Picture { dc, bitmap, old: Win.select(dc, bitmap), size }
+}
+
+priv fn DictationPanel.render(mut panel: DictationPanel) needs { Win } {
+    if panel.window == 0 { return }
+    let rc = Rect {}
+    let _ = Win.client_rect(panel.window, mut rc)
+    let width = rc.right - rc.left
+    let height = rc.bottom - rc.top
+    if width <= 0 || height <= 0 { return }
+    panel.need_picture(Size { cx: width, cy: height })
+    let dc = panel.picture.dc
+    if dc == 0 { return }
+    let canvas = Canvas { dc, dpi: panel.dpi, fonts: Fonts {} }
+    canvas.fill(rc, COLOR_BACK)
+    let _ = Win.back_mode(dc, 1)
+    let pad = scaled(16, panel.dpi)
+    let status_area = Rect { left: pad, top: pad, right: width - pad, bottom: pad + scaled(22, panel.dpi) }
+    if panel.status_font != 0 { let _ = Win.select(dc, panel.status_font) }
+    let _ = Win.text_color(dc, COLOR_DIM)
+    let status_units = wide(panel.status)
+    let status_place = status_area
+    let _ = Win.draw_text(dc, status_units, status_units.len().to_i32() - 1, mut status_place,
+        DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX)
+    let text_area = Rect {
+        left: pad
+        top: status_area.bottom + scaled(4, panel.dpi)
+        right: width - pad
+        bottom: height - pad
+    }
+    if panel.text_font != 0 { let _ = Win.select(dc, panel.text_font) }
+    let _ = Win.text_color(dc, COLOR_TEXT)
+    let text_units = wide(panel.text)
+    let text_place = text_area
+    let _ = Win.draw_text(dc, text_units, text_units.len().to_i32() - 1, mut text_place,
+        DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX)
+    dictation_panel_set_picture(panel.inbox, dc, width, height)
+    let _ = Win.invalidate(panel.window, 0, 0)
+}
+
+pub fn dictation_panel_take_events(handle: u64) -> Vec<DictationPanelEvent> {
+    if handle == 0 { return [] }
+    let inbox = std.hot.box_take<DictationPanelInbox>(handle)
+    let events = inbox.events
+    inbox.events = []
+    std.hot.box_put<DictationPanelInbox>(handle, move inbox)
+    events
+}
+
+priv fn dictation_panel_push(hwnd: u64, handle: u64, event: DictationPanelEvent) needs { Win } {
+    let inbox = std.hot.box_take<DictationPanelInbox>(handle)
+    inbox.events.push(event)
+    std.hot.box_put<DictationPanelInbox>(handle, move inbox)
+    let _ = Win.post(hwnd, WM_INBOX, 0, 0)
+}
+
+priv fn dictation_panel_set_picture(handle: u64, picture: u64, width: i32, height: i32) {
+    let inbox = std.hot.box_take<DictationPanelInbox>(handle)
+    inbox.picture = picture
+    inbox.width = width
+    inbox.height = height
+    std.hot.box_put<DictationPanelInbox>(handle, move inbox)
+}
+
+@c_fn("nanocast_dictation_panel_proc")
+pub fn dictation_panel_proc(hwnd: u64, message: u32, wparam: u64, lparam: i64) -> i64 needs { Win } {
+    let handle = Win.window_long(hwnd, DICTATION_PANEL_USER_DATA)
+    if handle == 0 { return Win.default_proc(hwnd, message, wparam, lparam) }
+    match message {
+        WM_ERASEBKGND => 1
+        WM_PAINT => {
+            dictation_panel_paint(hwnd, handle)
+            0
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.to_u32()
+            if vk == DICTATION_PANEL_VK_RETURN {
+                dictation_panel_push(hwnd, handle, .Finish)
+                0
+            } else if vk == DICTATION_PANEL_VK_ESCAPE {
+                dictation_panel_push(hwnd, handle, .Cancel)
+                0
+            } else {
+                Win.default_proc(hwnd, message, wparam, lparam)
+            }
+        }
+        WM_CHAR => 0
+        WM_CLOSE => {
+            dictation_panel_push(hwnd, handle, .Cancel)
+            0
+        }
+        _ => Win.default_proc(hwnd, message, wparam, lparam)
+    }
+}
+
+priv fn dictation_panel_paint(hwnd: u64, handle: u64) needs { Win } {
+    let inbox = std.hot.box_take<DictationPanelInbox>(handle)
+    let picture = inbox.picture
+    let width = inbox.width
+    let height = inbox.height
+    std.hot.box_put<DictationPanelInbox>(handle, move inbox)
+    let info = PaintInfo {}
+    let dc = Win.begin_paint(hwnd, mut info)
+    if picture != 0 { let _ = Win.blit(dc, 0, 0, width, height, picture, 0, 0, DICTATION_PANEL_SOURCE_COPY) }
+    let _ = Win.end_paint(hwnd, info)
+}

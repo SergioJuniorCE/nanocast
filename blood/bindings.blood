@@ -1,0 +1,95 @@
+// Port of src/bindings.h: [Hotkeys] parsing and target resolution for per-command hotkeys.
+// AGPL-3.0, as Tinycast.
+namespace nanocast.bindings
+
+pub struct Binding {
+    /// Trimmed, as written in settings.ini.
+    pub hotkey_text: str
+    /// Trimmed app name, app ID or command ID.
+    pub target: str
+    pub key: nanocast.hotkey.Hotkey
+}
+
+pub struct Parsed {
+    pub bindings: Vec<Binding>
+    /// Trimmed offending lines.
+    pub invalid: Vec<str>
+}
+
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == 11 || b == 12 || b == '\r'
+}
+
+pub fn trim(s: str) -> str {
+    let a: u64 = 0
+    while a < s.len() && is_space(s.byte(a)) { a += 1 }
+    let b: u64 = s.len()
+    while b > a && is_space(s.byte(b - 1)) { b -= 1 }
+    s[a..b].clone()
+}
+
+/// `section` is "key=value" entries, a line each or NUL-separated as GetPrivateProfileSectionW has them.
+pub fn parse_section(section: str) -> Parsed {
+    let out = Parsed { bindings: [], invalid: [] }
+    let start: u64 = 0
+    while start < section.len() {
+        let end = loop (i: u64 = start) {
+            if i < section.len() && section.byte(i) != 0 && section.byte(i) != '\n' { continue(i + 1) } else { break i }
+        }
+        let line = trim(section[start..end].clone())
+        start = end + 1
+        if line.is_empty() || line.byte(0) == ';' { continue }
+        let eq = line.find("=") ?? line.len()
+        if eq == line.len() {
+            out.invalid.push(line)
+            continue
+        }
+        let hotkey_text = trim(line[0..eq].clone())
+        let target = trim(line[eq + 1..].clone())
+        if hotkey_text.is_empty() || target.is_empty() {
+            out.invalid.push(line)
+            continue
+        }
+        let .Some(key) = nanocast.hotkey.parse(hotkey_text) else {
+            out.invalid.push(line)
+            continue
+        }
+        out.bindings.push(Binding { hotkey_text, target, key })
+    }
+    out
+}
+
+/// What resolve reads from an app entry: its name and ID.
+pub trait AppInfo {
+    fn app_id(app: Self) -> str
+    fn app_name(app: Self) -> str
+}
+
+@derive(Copy, Eq)
+pub enum ResolvedKind { None, App, Command }
+
+pub struct Resolved {
+    pub kind: ResolvedKind = .None
+    pub app: i64 = -1
+    pub command: str = ""
+}
+
+/// App ID, then command ID, then app name case-blind.
+pub fn resolve<T: AppInfo>(target: str, apps: [T], commands: [str]) -> Resolved {
+    for i in 0..apps.len() {
+        if AppInfo.app_id(apps[i]) == target {
+            return Resolved { kind: .App, app: i.to_i64() }
+        }
+    }
+    for id in commands {
+        if id == target {
+            return Resolved { kind: .Command, command: id.clone() }
+        }
+    }
+    for i in 0..apps.len() {
+        if std.text.eq_fold(AppInfo.app_name(apps[i]), target) {
+            return Resolved { kind: .App, app: i.to_i64() }
+        }
+    }
+    Resolved {}
+}

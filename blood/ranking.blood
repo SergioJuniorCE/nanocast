@@ -1,0 +1,254 @@
+// Port of src/ranking.h: Tinycast's LauncherRankingStore.swift and the parts of LauncherOrder.swift an app list
+// needs (no subtitles, keywords, boosts or kind priority). AGPL-3.0, as Tinycast.
+namespace nanocast.ranking
+
+/// Each visit adds 100 to a score that halves every ten days and never drops below 1.
+pub const HALF_LIFE: f64 = 864000.0
+const VISIT_WEIGHT: f64 = 100.0
+/// Past this since the last open, an entry's search terms stop steering the ranking.
+pub const TERM_WINDOW: f64 = 1468800.0
+const TERM_LIMIT: u64 = 3
+const QUERY_LIMIT: u64 = 64
+/// How far a query may run past a stored term and still be read as it, and how long a term must be to count.
+const OVERBOUNDS_REACH: u64 = 3
+const OVERBOUNDS_FLOOR: u64 = 3
+/// ln 2 / HALF_LIFE.
+const DECAY: f64 = 8.022536812036408e-7
+
+/// Times are seconds since the Unix epoch. `anchor` is when the decayed score falls back to 1.
+@derive(Eq)
+pub struct Visit {
+    pub anchor: f64 = 0.0
+    pub opened_at: f64 = 0.0
+    /// Folded, distinct, most recent last.
+    pub terms: Vec<str> = []
+}
+
+pub fn frecency(anchor: f64, now: f64) -> f64 {
+    // exp overflows past 709.78
+    std.f64.max(1.0, std.f64.exp(std.f64.min(DECAY * (anchor - now), 709.78)))
+}
+
+/// `term` is the query as the search fold leaves it; empty when the open was no search.
+pub fn visit(mut table: Map<str, Visit>, key: str, term: str, now: f64) {
+    if key.is_empty() { return }
+    let v = table.remove(key) ?? Visit {}
+    let score = if v.anchor != 0.0 { frecency(v.anchor, now) } else { 1.0 }
+    // shortcut: a term with a tab or newline is not stored, since the file is tab-separated lines.
+    if !term.is_empty() && storable(term) {
+        v.terms.retain { t => t != term }
+        v.terms.push(term.clone())
+        if v.terms.len() > TERM_LIMIT { v.terms = v.terms.slice(1, v.terms.len()) }
+    }
+    v.anchor = now + std.f64.ln(score + VISIT_WEIGHT) / DECAY
+    v.opened_at = now
+    table.insert(key.clone(), move v)
+}
+
+priv fn storable(term: str) -> bool {
+    let n: u64 = 0
+    for c in term.chars() {
+        if c == '\t' || c == '\r' || c == '\n' { return false }
+        n += 1
+    }
+    n <= QUERY_LIMIT
+}
+
+/// The terms only count for an entry opened recently enough; a passed anchor counts as never opened.
+pub fn terms_count(v: Visit, now: f64) -> bool {
+    frecency(v.anchor, now) > 1.0 && now - v.opened_at < TERM_WINDOW
+}
+
+/// Every opened key, most recently opened first, for the empty-query home view.
+pub fn most_recent(table: Map<str, Visit>) -> Vec<str> {
+    let opened: Vec<(f64, str)> = []
+    table.for_each { key, v => if v.opened_at > 0.0 { opened.push((v.opened_at, key.clone())) } }
+    opened.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
+    let keys: Vec<str> = []
+    for entry in opened { keys.push(entry.1.clone()) }
+    keys
+}
+
+/// One line per entry: anchor, opened_at, key, then its terms, tab-separated. Unreadable lines are dropped.
+/// The C++ app writes a byte-order mark and CRLF, so both are accepted.
+pub fn parse(file: str, now: f64) -> Map<str, Visit> {
+    let table: Map<str, Visit> = Map.new()
+    let body = file.strip_prefix("\u{FEFF}") ?? file.clone()
+    for line in body.lines() {
+        let fields = line.split("\t")
+        if fields.len() < 3 || fields[2].is_empty() { continue }
+        let anchor = std.num.parse_f64(fields[0]) ?? 0.0
+        // passed, or not a number
+        if !(anchor > now) { continue }
+        let v = Visit { anchor, opened_at: std.num.parse_f64(fields[1]) ?? 0.0 }
+        for i in 3..fields.len() {
+            if !fields[i].is_empty() && v.terms.len() < TERM_LIMIT { v.terms.push(fields[i].clone()) }
+        }
+        table.insert(fields[2].clone(), move v)
+    }
+    table
+}
+
+pub fn format(table: Map<str, Visit>) -> str {
+    let out: str = ""
+    table.for_each { key, v =>
+        out.push_f64(v.anchor, 3)
+        out.push("\t")
+        out.push_f64(v.opened_at, 3)
+        out.push("\t$key")
+        for t in v.terms { out.push("\t$t") }
+        out.push("\n")
+    }
+    out
+}
+
+/// A missing or unreadable file is an empty table.
+pub fn load(path: str, now: f64) -> Map<str, Visit> needs { std.sys.Fs } {
+    parse(std.sys.Fs.read_text(path) ?? "", now)
+}
+
+/// Written whole and swapped in, so a crash mid-write keeps the old file.
+pub fn save(table: Map<str, Visit>, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tmp = "$path.tmp"
+    std.sys.write_text(tmp, format(table))?
+    std.sys.Fs.rename(tmp, path)?
+}
+
+/// How a past search term relates to the query, in order of strength.
+@derive(Copy, Eq, Ord)
+pub enum HitKind { None, Overbounds, Prefix, Exact }
+
+/// `length` is the stored term's.
+@derive(Copy, Eq)
+pub struct TermHit {
+    pub kind: HitKind = .None
+    pub length: u64 = 0
+}
+
+priv fn long_overbounds(h: TermHit) -> bool { h.kind == .Overbounds && h.length >= OVERBOUNDS_FLOOR }
+
+/// Newest term first: an exact one wins outright, then the newest prefix.
+pub fn term_hit(terms: [str], q: str) -> TermHit {
+    let best = TermHit {}
+    let query_length = char_count(q)
+    for back in 0..terms.len() {
+        let s = terms[terms.len() - 1 - back].clone()
+        if s.is_empty() { continue }
+        let length = char_count(s)
+        if s == q { return TermHit { kind: .Exact, length } }
+        if s.starts_with(q) {
+            if best.kind != .Prefix { best = TermHit { kind: .Prefix, length } }
+        } else if q.starts_with(s) && query_length - length <= OVERBOUNDS_REACH {
+            if best.kind == .None || (best.kind == .Overbounds && length > best.length) {
+                best = TermHit { kind: .Overbounds, length }
+            }
+        }
+    }
+    best
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+/// How a user alias relates to the query, both folded. A prefix hit leaves some of the alias untyped.
+@derive(Copy, Eq)
+pub enum AliasHit { None, Prefix, Exact }
+
+pub fn alias_hit(alias: str, query: str) -> AliasHit {
+    if alias == query { .Exact } else if alias.starts_with(query) { .Prefix } else { .None }
+}
+
+pub struct Candidate {
+    /// matching.Outcome.value(), so an exact match is i64.MAX.
+    pub title: i64
+    pub title_exact: bool = false
+    pub title_prefix: bool = false
+    pub term: TermHit = TermHit {}
+    pub frecency: f64 = 1.0
+    pub name: str
+    pub alias: AliasHit = .None
+    pub has_alias: bool = false
+}
+
+/// Numeric and case-blind: "Item 2" before "Item 10".
+// shortcut: compares folded characters, not the user's locale order as CompareStringEx does on Windows.
+pub fn collate(a: str, b: str) -> Ordering {
+    let x = nanocast.fold.text(a)
+    let y = nanocast.fold.text(b)
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < x.len() && j < y.len() {
+        if is_digit(x[i]) && is_digit(y[j]) {
+            while i < x.len() && x[i] == '0' { i += 1 }
+            while j < y.len() && y[j] == '0' { j += 1 }
+            let from_x = i
+            let from_y = j
+            while i < x.len() && is_digit(x[i]) { i += 1 }
+            while j < y.len() && is_digit(y[j]) { j += 1 }
+            if i - from_x != j - from_y { return (i - from_x).cmp(j - from_y) }
+            for k in 0..i - from_x {
+                if x[from_x + k] != y[from_y + k] { return x[from_x + k].cmp(y[from_y + k]) }
+            }
+        } else {
+            if x[i] != y[j] { return x[i].cmp(y[j]) }
+            i += 1
+            j += 1
+        }
+    }
+    (x.len() - i).cmp(y.len() - j)
+}
+
+priv fn is_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+
+/// `Less` when the first is the greater or the only true one, `Equal` when nothing separates them.
+priv fn descending<T: std.Ord>(a: T, b: T) -> Ordering { std.Ord.cmp(b, a) }
+priv fn first_true(a: bool, b: bool) -> Ordering { if a == b { .Equal } else if a { .Less } else { .Greater } }
+
+priv fn tiebreak(a: Candidate, b: Candidate) -> Ordering {
+    let used = descending(a.frecency, b.frecency)
+    if used != .Equal { return used }
+    let aliased = first_true(a.has_alias, b.has_alias)
+    if aliased != .Equal { return aliased }
+    collate(a.name, b.name)
+}
+
+/// `Less` puts `x` first; the first rule that separates the two decides. `length` is the query's.
+pub fn compare(x: Candidate, y: Candidate, length: u64) -> Ordering {
+    let by_alias = first_true(x.alias == .Exact, y.alias == .Exact)
+    if by_alias != .Equal { return by_alias }
+    if length > 3 && (x.title_exact || y.title_exact) {
+        if x.title_exact != y.title_exact { return first_true(x.title_exact, y.title_exact) }
+        let by_kind = descending(x.term.kind, y.term.kind)
+        if by_kind != .Equal { return by_kind }
+        if x.term.kind == .Overbounds && x.term.length != y.term.length {
+            return descending(x.term.length, y.term.length)
+        }
+        return tiebreak(x, y)
+    }
+    if x.term.kind == .Exact || y.term.kind == .Exact {
+        let by_term = first_true(x.term.kind == .Exact, y.term.kind == .Exact)
+        return if by_term != .Equal { by_term } else { tiebreak(x, y) }
+    }
+    let by_alias_prefix = first_true(x.alias == .Prefix, y.alias == .Prefix)
+    if by_alias_prefix != .Equal { return by_alias_prefix }
+    let by_term_prefix = first_true(x.term.kind == .Prefix, y.term.kind == .Prefix)
+    if by_term_prefix != .Equal { return by_term_prefix }
+    let x_long = long_overbounds(x.term)
+    let y_long = long_overbounds(y.term)
+    if x.term.kind != .None && y.term.kind != .None {
+        if x.term.kind == .Prefix && x.frecency != y.frecency { return descending(x.frecency, y.frecency) }
+        if x.term.kind == .Overbounds && x.term.length != y.term.length && (x_long || y_long) {
+            return descending(x.term.length, y.term.length)
+        }
+    }
+    if x_long && y.term.kind == .None { return .Less }
+    if y_long && x.term.kind == .None { return .Greater }
+    if x.title != y.title { return descending(x.title, y.title) }
+    if x.frecency != y.frecency { return descending(x.frecency, y.frecency) }
+    let by_title_prefix = first_true(x.title_prefix, y.title_prefix)
+    if by_title_prefix != .Equal { return by_title_prefix }
+    collate(x.name, y.name)
+}

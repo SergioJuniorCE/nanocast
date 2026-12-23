@@ -1,0 +1,117 @@
+// tests/listview_test.cpp, case for case. `scrollBy` is `clamp_scroll(scroll + delta, ..)` here.
+namespace nanocast.listview
+
+const GROUPS: [i32; 6] = [0, 0, 1, 1, 1, 0]
+
+priv fn grouped_slots(scroll: i32, count: i32, page: i32, top: i32) -> Vec<Slot> {
+    let list = Window { scroll, count, page, header_height: 20, top }
+    layout(list, { _ => 40 }, { a, b => GROUPS[a.to_u64()] == GROUPS[b.to_u64()] })
+}
+
+priv fn slot(row: i32, top: i32, height: i32, header: bool) -> Slot { Slot { row, top, height, header } }
+
+test "at most a page of rows shows and scrolling stays in range" {
+    assert visible_count(0, 8) == 0
+    assert visible_count(5, 8) == 5
+    assert visible_count(50, 8) == 8
+    assert clamp_scroll(-2, 20, 8) == 0
+    assert clamp_scroll(3, 20, 8) == 3
+    assert clamp_scroll(99, 20, 8) == 12
+    assert clamp_scroll(4, 5, 8) == 0
+    assert clamp_scroll(0 + 3, 20, 8) == 3
+    assert clamp_scroll(10 + 3, 20, 8) == 12
+    assert clamp_scroll(0 - 3, 20, 8) == 0
+}
+
+test "moving the selection scrolls only when it would leave the window" {
+    assert reveal(0, 3, 20, 8) == 0
+    assert reveal(0, 8, 20, 8) == 1
+    assert reveal(5, 6, 20, 8) == 5
+    assert reveal(5, 4, 20, 8) == 4
+    assert reveal(12, 19, 20, 8) == 12
+    assert reveal(0, 19, 5, 8) == 0
+}
+
+test "arrows wrap, page keys stop at the ends" {
+    assert wrap(0, -1, 20) == 19
+    assert wrap(19, 1, 20) == 0
+    assert wrap(0, -8, 5) == 2
+    assert wrap(3, 8, 1) == 0
+    assert wrap(0, 0, 0) == 0
+    assert wrap(-1, 1, 4) == 0
+    assert wrap(-1, -1, 4) == 3
+    assert wrap(-1, 1, 0) == 0
+    assert wrap(0, -1, 4) == 3
+    assert wrap(3, 1, 4) == 0
+    assert page_move(0, 8, 20) == 8
+    assert page_move(8, 8, 20) == 16
+    assert page_move(16, 8, 20) == 19
+    assert page_move(0, -8, 20) == 0
+    assert page_move(3, 8, 5) == 4
+}
+
+test "a click maps through the scroll offset and ignores outside rows" {
+    assert hit_row(-1, 44, 2, 20, 8) is .None
+    assert hit_row(0, 44, 2, 20, 8) == .Some(2)
+    assert hit_row(44, 44, 2, 20, 8) == .Some(3)
+    assert hit_row(43, 44, 2, 20, 8) == .Some(2)
+    assert hit_row(7 * 44 + 43, 44, 2, 20, 8) == .Some(9)
+    assert hit_row(8 * 44, 44, 2, 20, 8) is .None
+    assert hit_row(4 * 44, 44, 0, 5, 8) == .Some(4)
+    assert hit_row(5 * 44, 44, 0, 5, 8) is .None
+    assert hit_row(0, 0, 0, 5, 8) is .None
+}
+
+test "a header precedes the first row and every change of group" {
+    let slots = grouped_slots(0, 6, 4, 0)
+    assert slots == [slot(0, 0, 20, true), slot(0, 20, 40, false), slot(1, 60, 40, false), slot(2, 100, 20, true),
+                     slot(2, 120, 40, false), slot(3, 160, 40, false)]
+    assert height_of(slots) == 200
+    assert hit_slot(slots, 0) is .None
+    assert hit_slot(slots, 19) is .None
+    assert hit_slot(slots, 20) == .Some(0)
+    assert hit_slot(slots, 59) == .Some(0)
+    assert hit_slot(slots, 60) == .Some(1)
+    assert hit_slot(slots, 100) is .None
+    assert hit_slot(slots, 120) == .Some(2)
+    assert hit_slot(slots, 199) == .Some(3)
+    assert hit_slot(slots, 200) is .None
+}
+
+test "a scrolled window starts with its first visible row's header" {
+    let slots = grouped_slots(2, 6, 4, 10)
+    assert slots.len() == 6
+    assert height_of(slots) == 200
+    assert slots[0] == slot(2, 10, 20, true)
+    assert slots[1] == slot(2, 30, 40, false)
+    assert slots[4] == slot(5, 150, 20, true)
+    assert slots[5] == slot(5, 170, 40, false)
+    assert hit_slot(slots, 10) is .None
+    assert hit_slot(slots, 30) == .Some(2)
+    assert hit_slot(slots, 150) is .None
+    assert hit_slot(slots, 170) == .Some(5)
+    assert hit_slot(slots, 209) == .Some(5)
+    assert hit_slot(slots, 210) is .None
+}
+
+test "empty lists, short pages and rows of different heights" {
+    assert grouped_slots(0, 0, 4, 0).is_empty()
+    let short = grouped_slots(0, 6, 2, 0)
+    assert short.len() == 3 && height_of(short) == 100
+    assert hit_slot(short, 40) == .Some(0)
+    assert hit_slot(short, 99) == .Some(1)
+    let list = Window { scroll: 0, count: 6, page: 4, header_height: 26, top: 0 }
+    let tall = layout(list, { row => if row == 0 { 140 } else { 38 } }, { a, b => GROUPS[a.to_u64()] == GROUPS[b.to_u64()] })
+    assert tall.len() == 6 && height_of(tall) == 26 + 140 + 38 + 26 + 38 + 38
+    assert tall[1] == slot(0, 26, 140, false)
+    assert tall[2] == slot(1, 166, 38, false)
+    assert hit_slot(tall, 165) == .Some(0)
+    assert hit_slot(tall, 166) == .Some(1)
+    assert layout(list, { _ => 0 }, { _, _ => true }).is_empty()
+}
+
+test "grouping keeps first-seen section order and rank order inside a section" {
+    let rows: Vec<i32> = [1, 20, 2, 30, 21, 3]
+    nanocast.fallbacks.group_by_section(mut rows, { a, b => a / 10 == b / 10 })
+    assert rows == [1, 2, 3, 20, 21, 30]
+}

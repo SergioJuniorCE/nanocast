@@ -1,0 +1,415 @@
+// Port of src/notes.h (Tinycast), AGPL-3.0 as Tinycast.
+// Markdown block parsing: lines, fences, headings, lists, quotes, tasks, rules and tables.
+namespace nanocast.notes
+
+priv fn bom_offset(units: [u16], start: i64) -> i64 {
+    if start == 0 && units.len() > 0 && unit_at(units, 0) == 0xFEFF { 1 } else { 0 }
+}
+
+priv fn line_indent_end(units: [u16], start: i64, end: i64) -> i64 {
+    let i = start
+    while i < end {
+        let c = unit_at(units, i)
+        if is_space_or_tab(c) || (i == 0 && c == 0xFEFF) {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn line_indent_columns(units: [u16], start: i64, end: i64) -> i64 {
+    let i = start
+    let cols: i64 = 0
+    while i < end {
+        let c = unit_at(units, i)
+        if i == 0 && c == 0xFEFF {
+            i += 1
+        } else if is_space_or_tab(c) {
+            cols += if c == '\t' { 4 } else { 1 }
+            i += 1
+        } else {
+            break
+        }
+    }
+    cols
+}
+
+priv struct Fence {
+    marker: u16 = '`'
+    length: i64 = 0
+    language: str = ""
+    line_index: i64 = 0
+}
+
+priv fn whole_line(kind: LineKind, start: i64, content_end: i64, line_end: i64, marker_start: i64) -> Line {
+    Line {
+        kind: kind.clone()
+        range: range_of(start, line_end)
+        content_range: Range { location: content_end, length: 0 }
+        marker_range: .Some(range_of(marker_start, content_end))
+    }
+}
+
+priv fn plain_line(kind: LineKind, start: i64, line_end: i64, content_start: i64, content_end: i64) -> Line {
+    Line { kind: kind.clone(), range: range_of(start, line_end), content_range: range_of(content_start, content_end) }
+}
+
+priv fn marked_line(kind: LineKind, start: i64, line_end: i64, marker_end: i64, content_end: i64,
+                    marker_start: i64) -> Line {
+    Line {
+        kind: kind.clone()
+        range: range_of(start, line_end)
+        content_range: range_of(marker_end, content_end)
+        marker_range: .Some(range_of(marker_start, marker_end))
+    }
+}
+
+priv fn separated_after(units: [u16], index: i64, end: i64) -> Option<i64> {
+    if index == end { return .Some(index) }
+    if is_space_or_tab(unit_at(units, index)) { return .Some(index + 1) }
+    .None
+}
+
+priv fn scan_closes(units: [u16], start: i64, end: i64, fence: Fence) -> bool {
+    if line_indent_columns(units, start, end) > 3 { return false }
+    let indent = line_indent_end(units, start, end)
+    let marker_end = run_end(units, fence.marker, indent, range_of(start, end))
+    if marker_end - indent < fence.length { return false }
+    let i = marker_end
+    while i < end {
+        if !is_space_or_tab(unit_at(units, i)) { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn scan_opens_fence(units: [u16], start: i64, end: i64, line_index: i64) -> Option<Fence> {
+    if line_indent_columns(units, start, end) > 3 { return .None }
+    let first = line_indent_end(units, start, end)
+    if first >= end { return .None }
+    let marker = unit_at(units, first)
+    if marker != '`' && marker != '~' { return .None }
+    let marker_end = run_end(units, marker, first, range_of(start, end))
+    if marker_end - first < 3 { return .None }
+    if marker == '`' {
+        let i = marker_end
+        while i < end {
+            if unit_at(units, i) == '`' { return .None }
+            i += 1
+        }
+    }
+    let word_start = marker_end
+    while word_start < end && is_space_or_tab(unit_at(units, word_start)) { word_start += 1 }
+    let word_end = word_start
+    while word_end < end && !is_space_or_tab(unit_at(units, word_end)) { word_end += 1 }
+    .Some(Fence {
+        marker
+        length: marker_end - first
+        language: text_range(units, word_start, word_end)
+        line_index
+    })
+}
+
+priv fn scan_block(units: [u16], start: i64, end: i64, line_end: i64) -> Line {
+    let all_space = true
+    let i = start
+    while i < end {
+        let c = unit_at(units, i)
+        if !is_space_or_tab(c) && !(i == 0 && c == 0xFEFF) {
+            all_space = false
+            break
+        }
+        i += 1
+    }
+    let content_start = start + bom_offset(units, start)
+    if all_space { return plain_line(.Blank, start, line_end, content_start, end) }
+
+    let cols = line_indent_columns(units, start, end)
+    if cols <= 3 {
+        let marks: Vec<u16> = []
+        let j = start
+        while j < end {
+            let c = unit_at(units, j)
+            if is_space_or_tab(c) || (j == 0 && c == 0xFEFF) {
+                j += 1
+                continue
+            }
+            marks.push(c)
+            j += 1
+        }
+        if marks.len() >= 3 && (marks[0] == '-' || marks[0] == '*' || marks[0] == '_') {
+            let all_same = for mark in marks {
+                if mark != marks[0] { break false }
+            } else {
+                true
+            }
+            if all_same { return whole_line(.Rule, start, end, line_end, content_start) }
+        }
+    }
+    let first = line_indent_end(units, start, end)
+    if cols <= 3 {
+        let hashes_end = run_end(units, '#', first, range_of(start, end))
+        let level = hashes_end - first
+        if level >= 1 && level <= 6 {
+            if separated_after(units, hashes_end, end) is .Some(marker_end) {
+                return marked_line(.Heading(level), start, line_end, marker_end, end, content_start)
+            }
+        }
+        if first < end && unit_at(units, first) == '>' {
+            let index = first
+            let depth: i64 = 0
+            while index < end && unit_at(units, index) == '>' {
+                depth += 1
+                index += 1
+                if index < end && unit_at(units, index) == ' ' { index += 1 }
+            }
+            if depth > 0 {
+                return marked_line(.Quote(depth), start, line_end, index, end, content_start)
+            }
+        }
+    }
+    if first < end {
+        let unit = unit_at(units, first)
+        if unit == '-' || unit == '*' || unit == '+' {
+            if first + 1 < end {
+                if separated_after(units, first + 1, end) is .Some(marker_end) {
+                    let open = first + 2
+                    if marker_end == open && open + 2 < end && unit_at(units, open) == '['
+                        && unit_at(units, open + 2) == ']'
+                        && (unit_at(units, open + 1) == ' ' || unit_at(units, open + 1) == 'x'
+                            || unit_at(units, open + 1) == 'X') {
+                        if separated_after(units, open + 3, end) is .Some(task_end) {
+                            let line = marked_line(.Task(unit_at(units, open + 1) != ' '), start, line_end,
+                                                   task_end, end, content_start)
+                            line.checkbox_range = .Some(range_of(open, open + 3))
+                            return line
+                        }
+                    }
+                    return marked_line(.Bullet, start, line_end, marker_end, end, content_start)
+                }
+            }
+        } else {
+            let digits_end = first
+            while digits_end < end && is_digit(unit_at(units, digits_end)) { digits_end += 1 }
+            let digits = digits_end - first
+            if digits >= 1 && digits <= 9 && digits_end < end
+                && (unit_at(units, digits_end) == '.' || unit_at(units, digits_end) == ')') {
+                if digits_end + 1 < end {
+                    if separated_after(units, digits_end + 1, end) is .Some(marker_end) {
+                        let number: i64 = 0
+                        let k = first
+                        while k < digits_end {
+                            number = number * 10 + (unit_at(units, k) - '0').to_i64()
+                            k += 1
+                        }
+                        return marked_line(.Ordered(number), start, line_end, marker_end, end, content_start)
+                    }
+                }
+            }
+        }
+    }
+    plain_line(.Paragraph, start, line_end, content_start, end)
+}
+
+priv fn line_bounds(units: [u16], start: i64) -> (i64, i64) {
+    let index = start
+    let count = units.len().to_i64()
+    while index < count {
+        let c = unit_at(units, index)
+        if c == '\n' || c == 0x85 || c == 0x2028 || c == 0x2029 { return (index, index + 1) }
+        if c == '\r' {
+            let crlf = index + 1 < count && unit_at(units, index + 1) == '\n'
+            return (index, index + if crlf { 2 } else { 1 })
+        }
+        index += 1
+    }
+    (index, index)
+}
+
+priv fn table_cells(line: Line, units: [u16]) -> Option<Vec<Range>> {
+    let row_start = line.content_range.location
+    let row_end = line.content_range.end()
+    while row_start < row_end && is_space_or_tab(unit_at(units, row_start)) { row_start += 1 }
+    while row_end > row_start && is_space_or_tab(unit_at(units, row_end - 1)) { row_end -= 1 }
+    if row_start == row_end { return .None }
+    let cells: Vec<Range> = []
+    let cell_start = row_start
+    let saw_pipe = false
+    let index = row_start
+    while index < row_end {
+        if unit_at(units, index) == '\\' {
+            index += 2
+            continue
+        }
+        if unit_at(units, index) == '|' {
+            saw_pipe = true
+            cells.push(range_of(cell_start, index))
+            cell_start = index + 1
+        }
+        index += 1
+    }
+    if !saw_pipe { return .None }
+    cells.push(range_of(std.num.min(cell_start, row_end), row_end))
+    if unit_at(units, row_start) == '|' { cells.drop_front(1) }
+    if unit_at(units, row_end - 1) == '|' && row_end - row_start > 1 && !cells.is_empty() {
+        cells.truncate(cells.len() - 1)
+    }
+    .Some(cells)
+}
+
+priv fn is_delimiter_cell(cell: Range, units: [u16]) -> bool {
+    let a = cell.location
+    let b = cell.end()
+    while a < b && is_space_or_tab(unit_at(units, a)) { a += 1 }
+    while b > a && is_space_or_tab(unit_at(units, b - 1)) { b -= 1 }
+    if a < b && unit_at(units, a) == ':' { a += 1 }
+    if b > a && unit_at(units, b - 1) == ':' { b -= 1 }
+    if a >= b { return false }
+    let i = a
+    while i < b {
+        if unit_at(units, i) != '-' { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn tabled(lines: Vec<Line>, units: [u16]) -> Vec<Line> {
+    let result = lines.clone()
+    let index: i64 = 0
+    let count = lines.len().to_i64()
+    while index + 1 < count {
+        if !lines[index.to_u64()].kind.is_paragraph()
+            || !lines[(index + 1).to_u64()].kind.is_paragraph() {
+            index += 1
+            continue
+        }
+        let header = table_cells(lines[index.to_u64()], units)
+        let delimiter = table_cells(lines[(index + 1).to_u64()], units)
+        let ok = match (header, delimiter) {
+            (.Some(h), .Some(d)) => {
+                if h.len() != d.len() {
+                    false
+                } else {
+                    for cell in d {
+                        if !is_delimiter_cell(cell, units) { break false }
+                    } else {
+                        true
+                    }
+                }
+            }
+            _ => false,
+        }
+        if !ok {
+            index += 1
+            continue
+        }
+        let end = index + 2
+        while end < count && lines[end.to_u64()].kind.is_paragraph()
+            && table_cells(lines[end.to_u64()], units).is_some() {
+            end += 1
+        }
+        let row = index
+        while row < end {
+            let line = lines[row.to_u64()].clone()
+            line.kind = .Table
+            line.marker_range = .None
+            line.checkbox_range = .None
+            line.level = 0
+            result[row.to_u64()] = line
+            row += 1
+        }
+        index = end
+    }
+    result
+}
+
+priv fn leveled(move lines: Vec<Line>, indents: [i64]) -> Vec<Line> {
+    let stack: Vec<i64> = []
+    let index: i64 = 0
+    while index < lines.len().to_i64() {
+        let iu = index.to_u64()
+        if lines[iu].kind.is_blank() {
+            index += 1
+            continue
+        }
+        if lines[iu].kind.is_list() {
+            let indent: i64 = if iu < indents.len() { indents[iu] } else { 0 }
+            while !stack.is_empty() && stack[stack.len() - 1] > indent {
+                stack.truncate(stack.len() - 1)
+            }
+            if stack.is_empty() || stack[stack.len() - 1] < indent { stack.push(indent) }
+            lines[iu].level = std.num.min(stack.len().to_i64() - 1, 6)
+        } else {
+            stack.clear()
+        }
+        index += 1
+    }
+    lines
+}
+
+priv fn parse_units(move units: Vec<u16>) -> Markdown {
+    let lines: Vec<Line> = []
+    let indents: Vec<i64> = []
+    let fence_blocks: Vec<(i64, i64)> = []
+    let fence: Option<Fence> = .None
+    let start: i64 = 0
+    let count = units.len().to_i64()
+    while start < count {
+        let (content_end, end) = line_bounds(units, start)
+        let old_fence = fence
+        fence = .None
+        match old_fence {
+            .Some(active) => {
+                if scan_closes(units, start, content_end, active) {
+                    lines.push(whole_line(.FenceClose, start, content_end, end,
+                                          start + bom_offset(units, start)))
+                    fence_blocks.push((active.line_index, lines.len().to_i64() - 1))
+                } else {
+                    lines.push(Line {
+                        kind: .Code
+                        range: range_of(start, end)
+                        content_range: range_of(start, content_end)
+                    })
+                    fence = .Some(active)
+                }
+                indents.push(0)
+            }
+            .None => {
+                match scan_opens_fence(units, start, content_end, lines.len().to_i64()) {
+                    .Some(opened) => {
+                        let kind = LineKind.FenceOpen(opened.language.clone())
+                        lines.push(whole_line(kind, start, content_end, end,
+                                              start + bom_offset(units, start)))
+                        indents.push(0)
+                        fence = .Some(opened)
+                    }
+                    .None => {
+                        lines.push(scan_block(units, start, content_end, end))
+                        indents.push(line_indent_columns(units, start, content_end))
+                    }
+                }
+            }
+        }
+        start = end
+    }
+    if fence is .Some(active) {
+        fence_blocks.push((active.line_index, lines.len().to_i64() - 1))
+    }
+    let add_empty = lines.is_empty()
+        || lines[lines.len() - 1].content_range.end() < lines[lines.len() - 1].range.end()
+    if add_empty {
+        lines.push(Line {
+            kind: .Blank
+            range: Range { location: count, length: 0 }
+            content_range: Range { location: count, length: 0 }
+        })
+        indents.push(0)
+    }
+    let with_tables = tabled(lines, units)
+    let with_levels = leveled(move with_tables, indents)
+    Markdown { units, lines: with_levels, fence_blocks }
+}
+
+pub fn parse(source: str) -> Markdown { parse_units(move str_units(source)) }

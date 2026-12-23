@@ -1,0 +1,219 @@
+// Per-command hotkeys and the Windows-key-only hook: [Hotkeys] targets resolved when pressed, like fireTarget and
+// fireBinding in main.cpp, and the low-level keyboard hook of winKeyProc/updateWinHook. AGPL-3.0, as Tinycast.
+namespace nanocast.windows
+
+const KEYEVENTF_EXTENDEDKEY: u32 = 0x1
+const KEYEVENTF_KEYUP: u32 = 0x2
+const UNASSIGNED_KEY: u16 = 0xE8
+
+/// What the Windows-key hook keeps between key events. It lives in a hot box behind a hidden window of this process:
+/// the hook procedure gets no context of its own.
+@derive(Copy)
+pub struct WinHookState {
+    pub tap: nanocast.hotkey.WinTap = nanocast.hotkey.WinTap {}
+    /// The palette window that receives the launcher hotkey.
+    pub window: u64 = 0
+    /// The hotkey field that hears the key instead, or 0.
+    pub capture: u64 = 0
+}
+
+priv fn hook_class() -> str needs { Win } { "NanoCastWinKeyHook${Win.this_process()}" }
+
+priv fn hook_state_handle() -> u64 needs { Win } {
+    let window = Win.find_window(wide(hook_class()), 0)
+    if window == 0 { return 0 }
+    Win.window_long(window, HOOK_USER_DATA)
+}
+
+/// Installs or removes the hook; a false answer means Windows refused to listen for the Windows key.
+pub fn update_win_hook(mut launcher: Launcher, enabled: bool) -> bool needs { Win } {
+    if launcher.hook_state != 0 {
+        let state = std.hot.box_take<WinHookState>(launcher.hook_state)
+        state.tap = nanocast.hotkey.WinTap {}
+        std.hot.box_put(launcher.hook_state, move state)
+    }
+    if enabled {
+        if launcher.hook_state == 0 { create_hook_state(mut launcher) }
+        if launcher.hook_state == 0 { return false }
+        if launcher.win_hook == 0 {
+            launcher.win_hook = Win.set_hook(WH_KEYBOARD_LL, Win.win_key_proc(), Win.module(.None), 0)
+        }
+        return launcher.win_hook != 0
+    }
+    if launcher.win_hook != 0 { let _ = Win.unhook(launcher.win_hook) }
+    launcher.win_hook = 0
+    // A field that listens asks again.
+    launcher.win_capture = 0
+    true
+}
+
+/// Gives the Windows key to the hotkey field `edit`, or back to the launcher when that is 0.
+pub fn Launcher.capture_win_key(mut launcher: Launcher, edit: u64) needs { Win } {
+    if edit == launcher.win_capture { return }
+    let _ = update_win_hook(mut launcher, edit != 0 || nanocast.hotkey.win_only(launcher.hotkey))
+    launcher.win_capture = edit
+    if launcher.hook_state == 0 { return }
+    let state = std.hot.box_take<WinHookState>(launcher.hook_state)
+    state.capture = edit
+    std.hot.box_put(launcher.hook_state, move state)
+}
+
+priv fn create_hook_state(mut launcher: Launcher) needs { Win } {
+    let class_text = wide(hook_class())
+    let instance = Win.module(.None)
+    let _ = Win.register_class(WindowClass {
+        proc: Win.hook_window_proc()
+        instance
+        class_name: Win.address(class_text, 0, 0)
+    })
+    let window = Win.create_window(0, class_text, wide(""), 0, 0, 0, 0, 0, 0, 0, instance, 0)
+    if window == 0 { return }
+    let handle = std.hot.box_new(WinHookState { window: launcher.palette.window })
+    let _ = Win.set_window_long(window, HOOK_USER_DATA, handle)
+    launcher.hook_window = window
+    launcher.hook_state = handle
+}
+
+/// Releases the hook and the window that holds its state.
+pub fn Launcher.close_hook(mut launcher: Launcher) needs { Win } {
+    let _ = update_win_hook(mut launcher, false)
+    if launcher.hook_window != 0 {
+        let _ = Win.destroy_window(launcher.hook_window)
+        launcher.hook_window = 0
+    }
+    if launcher.hook_state != 0 {
+        std.hot.box_drop<WinHookState>(launcher.hook_state)
+        launcher.hook_state = 0
+    }
+}
+
+priv fn is_held(key: i32) -> bool needs { Win } { Win.async_key_state(key) < 0 }
+
+/// The low-level keyboard hook of winKeyProc. On a solo tap of the Windows key, Start is masked with an unassigned
+/// key and the launcher's WM_HOTKEY is posted.
+@c_fn("nanocast_win_key_proc")
+pub fn win_key_proc(code: i32, wparam: u64, lparam: i64) -> i64 needs { Win } {
+    if code == HC_ACTION && win_key_event(wparam.to_u32(), lparam.to_u64()) { return 1 }
+    Win.call_next_hook(0, code, wparam, lparam)
+}
+
+/// Whether the key event at `at` ended a solo tap of the Windows key, which then opened the launcher.
+priv fn win_key_event(message: u32, at: u64) -> bool needs { Win } {
+    let vk = u32_at(at)
+    let is_win = vk == VK_LWIN.to_u32() || vk == VK_RWIN.to_u32()
+    // Keys that programs send, the ones below among them, are not the user's.
+    if (u32_at(at + 8) & LLKHF_INJECTED) != 0 { return false }
+    // Ordinary typing never has the Windows key down: skip the state lookup then.
+    if !is_win && !is_held(VK_LWIN) && !is_held(VK_RWIN) { return false }
+    let handle = hook_state_handle()
+    if handle == 0 { return false }
+    let down = message == WM_KEYDOWN || message == WM_SYSKEYDOWN
+    let other_held = down && (is_held(VK_CONTROL) || is_held(VK_SHIFT) || is_held(VK_MENU))
+    let state = std.hot.box_take<WinHookState>(handle)
+    let fired = state.tap.event(vk, nanocast.hotkey.WinEvent { down, other_held })
+    let target = state.window
+    let capture = state.capture
+    std.hot.box_put(handle, move state)
+    if !fired { return false }
+    // Windows has seen the key go down, for its own shortcuts. An unassigned key before the key up keeps Start closed.
+    let keys = [
+        KeyInput { key: UNASSIGNED_KEY },
+        KeyInput { key: UNASSIGNED_KEY, flags: KEYEVENTF_KEYUP },
+        KeyInput { key: vk.to_u16(), flags: KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP },
+    ]
+    if Win.send_input(3, keys, KEY_INPUT_BYTES) != 3 { return false }
+    if capture != 0 {
+        let _ = Win.post(capture, WM_CAPTURE_WIN, 0, 0)
+    } else {
+        let _ = Win.post(target, WM_HOTKEY, LAUNCHER_HOTKEY.to_u64(), 0)
+    }
+    true
+}
+
+/// What a hotkey or link names.
+@derive(Copy)
+pub enum Target {
+    /// One of `library.items`, where the apps come first.
+    Item(u64)
+    /// One of the user's saved window layouts.
+    Layout(u64)
+}
+
+/// App ID, then command ID, then app name case-blind, as bindings::resolve does.
+pub fn Launcher.resolve_binding(launcher: Launcher, target: str) -> Option<Target> {
+    for i in 0..launcher.apps.len() {
+        if launcher.apps[i].id == target { return .Some(.Item(i)) }
+    }
+    if launcher.resolve_command(target) is .Some(found) { return .Some(found) }
+    if launcher.app_named(target) is .Some(i) { .Some(.Item(i)) } else { .None }
+}
+
+/// The command, quicklink, script, window size, room or layout with the ID `target`.
+pub fn Launcher.resolve_command(launcher: Launcher, target: str) -> Option<Target> {
+    for i in launcher.apps.len()..launcher.library.items.len() {
+        if launcher.library.items[i].id == target { return .Some(.Item(i)) }
+    }
+    for i in 0..launcher.layouts.items.len() {
+        if nanocast.layouts.id(launcher.layouts.items[i].name) == target { return .Some(.Layout(i)) }
+    }
+    .None
+}
+
+/// The app with the ID `target`, or else with that name.
+pub fn Launcher.resolve_app(launcher: Launcher, target: str) -> Option<u64> {
+    for i in 0..launcher.apps.len() {
+        if launcher.apps[i].id == target { return .Some(i) }
+    }
+    launcher.app_named(target)
+}
+
+priv fn Launcher.app_named(launcher: Launcher, name: str) -> Option<u64> {
+    for i in 0..launcher.apps.len() {
+        if std.text.eq_fold(launcher.apps[i].name, name) { return .Some(i) }
+    }
+    .None
+}
+
+/// Runs the binding at `index`. Its target is resolved now, as the list of apps refreshes in the background.
+pub fn Launcher.fire_binding(mut launcher: Launcher, index: u64) needs { App } {
+    if index >= launcher.bound.len() { return }
+    let target = launcher.bound[index].target.clone()
+    launcher.fire(launcher.resolve_binding(target) ?? return)
+}
+
+/// Does what a hotkey or link asks for: unlike a row's Enter, it closes its screen again and teaches no search term.
+pub fn Launcher.fire(mut launcher: Launcher, target: Target) needs { App } {
+    let i = match target {
+        Target.Item(i) => i
+        Target.Layout(i) => {
+            launcher.run_layout(i)
+            return
+        }
+    }
+    launcher.query = ""
+    let item = launcher.library.items[i].clone()
+    match launcher.opens[i].clone() {
+        Open.App => {
+            launcher.remember(item.id)
+            launcher.start_app(item.id)
+        }
+        Open.Command(Does.Show(screen)) => {
+            if launcher.is_shown() && launcher.screen() == screen {
+                launcher.hide()
+            } else {
+                launcher.show(screen)
+                launcher.direct = true
+            }
+        }
+        Open.Command(does) => if !launcher.lacks_ai(does) { launcher.run_item(i, "") }
+        Open.Quicklink(link) => {
+            if nanocast.quicklinks.has_query(link) {
+                launcher.show(Screen.Search)
+                launcher.type_and_find("${item.name} ")
+            } else {
+                launcher.open_quicklink(i, "")
+            }
+        }
+        _ => launcher.run_item(i, "")
+    }
+}

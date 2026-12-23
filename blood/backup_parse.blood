@@ -1,0 +1,577 @@
+// Parsing a backup bundle back into a model patch and import summary. AGPL-3.0, as Tinycast.
+namespace nanocast.backup
+
+priv fn backup_bundle_index(files: [nanocast.backuparchive.BundleFile], path: str) -> Option<u64> {
+    for i in 0..files.len() {
+        if files[i].path == path { return .Some(i) }
+    }
+    .None
+}
+
+priv fn backup_file_json(files: [nanocast.backuparchive.BundleFile], path: str) -> Option<nanocast.json.Json> {
+    let i = backup_bundle_index(files, path) ?? return .None
+    let text = (try std.text.from_utf8_slice(files[i].data)).ok() ?? return .None
+    nanocast.json.parse(text)
+}
+
+priv fn backup_sorted_fields(json: nanocast.json.Json) -> Vec<nanocast.json.Field> {
+    let fields = json.fields()
+    fields.sort_by { a, b => a.name.cmp(b.name) }
+    fields
+}
+
+priv fn backup_object_child(json: nanocast.json.Json, key: str) -> Option<nanocast.json.Json> {
+    if !json.is_object() { return .None }
+    let child = json.get(key) ?? return .None
+    if !child.is_object() { return .None }
+    .Some(child)
+}
+
+priv fn backup_map_fields(json: nanocast.json.Json, key: str) -> Vec<nanocast.json.Field> {
+    let child = backup_object_child(json, key) ?? return []
+    backup_sorted_fields(child)
+}
+
+priv fn backup_sorted_map(m: Map<str, str>) -> Vec<(str, str)> {
+    let keys: Vec<str> = []
+    m.for_each { key, _value => keys.push(key.clone()) }
+    keys.sort()
+    let out: Vec<(str, str)> = []
+    for key in keys {
+        out.push((key.clone(), m.lookup(key) ?? ""))
+    }
+    out
+}
+
+priv fn backup_sorted_indices(files: [nanocast.backuparchive.BundleFile]) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..files.len() { order.push(i) }
+    order.sort_by { a, b => files[a].path.cmp(files[b].path) }
+    order
+}
+
+@derive(Copy, Eq)
+priv enum HotkeyMode { Configuration, Quicklinks, Commands, WindowManagement }
+
+priv struct HotkeyMaps {
+    toggle: Option<str> = .None
+    clipboard: Option<str> = .None
+    lines: Vec<nanocast.userlists.Pair> = []
+    quicklink_keys: Map<str, str> = Map.new()
+    command_keys: Map<str, str> = Map.new()
+}
+
+priv fn backup_decode_binding(binding: nanocast.json.Json, mut summary: ImportSummary) -> Option<str> {
+    let decoded = binding_from_json(binding) ?? {
+        summary.ignored_hotkeys += 1
+        return .None
+    }
+    let text = windows_text_from_binding(decoded) ?? {
+        summary.ignored_hotkeys += 1
+        return .None
+    }
+    .Some(text)
+}
+
+priv fn parse_hotkey_maps(hotkeys: Option<nanocast.json.Json>, mode: HotkeyMode, mut summary: ImportSummary) -> HotkeyMaps {
+    let maps = HotkeyMaps {}
+    let root = hotkeys ?? return maps
+    if !root.is_object() { return maps }
+    match mode {
+        .Configuration => {
+            if root.get("togglePalette") is .Some(binding) {
+                if backup_decode_binding(binding, mut summary) is .Some(text) {
+                    if maps.toggle is .Some(_) {
+                        summary.duplicate_hotkeys += 1
+                    } else {
+                        maps.toggle = .Some(text.clone())
+                    }
+                }
+            }
+            for field in backup_map_fields(root, "commands") {
+                let id = field.name.clone()
+                if id == "command:clipboard-history" {
+                    if backup_decode_binding(field.value, mut summary) is .Some(text) {
+                        if maps.clipboard is .Some(_) {
+                            summary.duplicate_hotkeys += 1
+                        } else {
+                            maps.clipboard = .Some(text.clone())
+                        }
+                    }
+                    continue
+                }
+                let target_opt = windows_target_for_upstream_command(id)
+                if target_opt is .None {
+                    summary.ignored_hotkeys += 1
+                    continue
+                }
+                if backup_decode_binding(field.value, mut summary) is .Some(text) {
+                    maps.lines.push(nanocast.userlists.Pair { first: text.clone(), second: target_opt ?? "" })
+                }
+            }
+            for field in backup_map_fields(root, "apps") {
+                if backup_decode_binding(field.value, mut summary) is .Some(text) {
+                    maps.lines.push(nanocast.userlists.Pair { first: text.clone(), second: field.name.clone() })
+                }
+            }
+            for field in backup_map_fields(root, "systemActions") {
+                let target_opt = windows_system_for_upstream(field.name)
+                if target_opt is .None {
+                    summary.ignored_hotkeys += 1
+                    continue
+                }
+                if backup_decode_binding(field.value, mut summary) is .Some(text) {
+                    maps.lines.push(nanocast.userlists.Pair { first: text.clone(), second: target_opt ?? "" })
+                }
+            }
+            for field in backup_map_fields(root, "windowCommands") {
+                let target_opt = windows_window_for_upstream(field.name)
+                if target_opt is .None {
+                    summary.ignored_hotkeys += 1
+                    continue
+                }
+                if backup_decode_binding(field.value, mut summary) is .Some(text) {
+                    maps.lines.push(nanocast.userlists.Pair { first: text.clone(), second: target_opt ?? "" })
+                }
+            }
+            for _field in backup_map_fields(root, "panes") { summary.ignored_hotkeys += 1 }
+        }
+        .Quicklinks => {
+            for field in backup_map_fields(root, "quicklinks") {
+                if backup_decode_binding(field.value, mut summary) is .Some(text) {
+                    maps.quicklink_keys.insert(field.name.clone(), text.clone())
+                }
+            }
+        }
+        .Commands => {
+            for field in backup_map_fields(root, "customCommands") {
+                if backup_decode_binding(field.value, mut summary) is .Some(text) {
+                    maps.command_keys.insert(field.name.clone(), text.clone())
+                }
+            }
+        }
+        .WindowManagement => {
+            for key in ["windowLayouts", "windowRooms", "customWindowSizes"] {
+                for _field in backup_map_fields(root, key) { summary.ignored_hotkeys += 1 }
+            }
+        }
+    }
+    maps
+}
+
+priv fn parse_configuration(files: [nanocast.backuparchive.BundleFile], mut patch: ModelPatch,
+                            mut summary: ImportSummary) {
+    let json = backup_file_json(files, "settings.json") ?? return
+    if !json.is_object() { return }
+    if json.get("settings") is .Some(settings) {
+        if settings.is_object() {
+            for field in backup_sorted_fields(settings) {
+                let is_null = field.value.is_null()
+                if field.name == "clipboardEnabled" {
+                    if field.value is .Bool(flag) {
+                        patch.clipboard_history = .Some(flag)
+                    } else if !is_null {
+                        summary.ignored_settings += 1
+                    }
+                } else if !is_null {
+                    summary.ignored_settings += 1
+                }
+            }
+        }
+    }
+    if json.get("favoriteApps") is .Some(favorites) {
+        if favorites.is_list() {
+            let list: Vec<str> = []
+            for item in favorites.items() {
+                if item.as_text() is .Some(value) {
+                    if value.is_empty() || backup_has_newline(value) {
+                        summary.ignored_settings += 1
+                    } else {
+                        list.push(value.clone())
+                    }
+                }
+            }
+            patch.favorites = .Some(list)
+        }
+    }
+    if json.get("launcherAliases") is .Some(aliases) {
+        if aliases.is_object() {
+            let list: Vec<nanocast.userlists.Alias> = []
+            for field in backup_sorted_fields(aliases) {
+                if field.value.as_text() is .Some(target) {
+                    let n = field.name.clone()
+                    let t = target.clone()
+                    if n.is_empty() || t.is_empty() || backup_has_newline(n) || backup_has_newline(t)
+                        || n.contains("=") {
+                        summary.ignored_settings += 1
+                    } else {
+                        list.push(nanocast.userlists.Alias { name: n, target: t })
+                    }
+                }
+            }
+            patch.aliases = .Some(list)
+        }
+    }
+    for key in ["hiddenLauncherItems", "hiddenLauncherKinds", "pinnedEmoji"] {
+        if json.get(key) is .Some(list) {
+            if list.is_list() && !list.items().is_empty() {
+                summary.ignored_settings += list.items().len().to_i64()
+            }
+        }
+    }
+    let maps = parse_hotkey_maps(json.get("hotkeys"), .Configuration, mut summary)
+    if maps.toggle is .Some(toggle) { patch.hotkey = .Some(toggle.clone()) }
+    if maps.clipboard is .Some(clipboard) { patch.clipboard_hotkey = .Some(clipboard.clone()) }
+    if !maps.lines.is_empty() { patch.hotkey_lines = .Some(maps.lines.clone()) }
+}
+
+priv fn parse_quicklinks(files: [nanocast.backuparchive.BundleFile], mut patch: ModelPatch,
+                         mut summary: ImportSummary) {
+    let json = backup_file_json(files, "quicklinks.json") ?? return
+    if !json.is_object() { return }
+    let id_to_name: Map<str, str> = Map.new()
+    if json.get("quicklinks") is .Some(list_json) {
+        if list_json.is_list() {
+            let links: Vec<nanocast.userlists.Pair> = []
+            for item in list_json.items() {
+                if !item.is_object() { continue }
+                let name_opt = json_wide(item, "name")
+                let link_opt = json_wide(item, "link")
+                if name_opt is .None || link_opt is .None { continue }
+                let n = name_opt ?? ""
+                let l = link_opt ?? ""
+                if n.is_empty() || l.is_empty() { continue }
+                if backup_has_newline(n) || backup_has_newline(l) || n.contains("=") {
+                    summary.ignored_settings += 1
+                    continue
+                }
+                let id = uuid_for("quicklink:", n)
+                if json_wide(item, "id") is .Some(id_str) {
+                    if !id_str.is_empty() { id = id_str.clone() }
+                }
+                id_to_name.insert(id.clone(), n.clone())
+                if !(json_bool(item, "isEnabled") ?? true) { summary.ignored_settings += 1 }
+                links.push(nanocast.userlists.Pair { first: n.clone(), second: l.clone() })
+            }
+            patch.quicklinks = .Some(links)
+        }
+    }
+    if json.get("hotkeys") is .Some(hotkeys) {
+        let maps = parse_hotkey_maps(.Some(hotkeys.clone()), .Quicklinks, mut summary)
+        let lines: Vec<nanocast.userlists.Pair> = []
+        for pair in backup_sorted_map(maps.quicklink_keys) {
+            if id_to_name.lookup(pair.0) is .Some(name) {
+                if backup_has_newline(name) || name.contains("=") {
+                    summary.ignored_settings += 1
+                } else {
+                    lines.push(nanocast.userlists.Pair { first: pair.1.clone(), second: "quicklink:$name" })
+                }
+            } else {
+                summary.ignored_hotkeys += 1
+            }
+        }
+        if !lines.is_empty() {
+            if patch.hotkey_lines is .Some(existing) {
+                let merged = existing.clone()
+                for line in move lines { merged.push(line) }
+                patch.hotkey_lines = .Some(merged)
+            } else {
+                patch.hotkey_lines = .Some(lines)
+            }
+        }
+    }
+}
+
+priv fn parse_custom_commands(files: [nanocast.backuparchive.BundleFile], mut patch: ModelPatch,
+                              mut summary: ImportSummary) {
+    let json = backup_file_json(files, "custom-commands.json") ?? return
+    if !json.is_object() { return }
+    let id_to_name: Map<str, str> = Map.new()
+    if json.get("customCommands") is .Some(list_json) {
+        if list_json.is_list() {
+            let entries: Vec<nanocast.customcommands.Entry> = []
+            for item in list_json.items() {
+                if !item.is_object() { continue }
+                let name_opt = json_wide(item, "name")
+                let command_opt = json_wide(item, "command")
+                if name_opt is .None || command_opt is .None { continue }
+                let n = nanocast.customcommands.trim(name_opt ?? "")
+                let cmd = nanocast.customcommands.trim(command_opt ?? "")
+                if n.is_empty() || cmd.is_empty() { continue }
+                if backup_has_newline(n) || backup_has_newline(cmd) || n.contains("=") {
+                    summary.ignored_commands += 1
+                    continue
+                }
+                let duplicate = for e in entries {
+                    if std.text.eq_fold(e.name, n) { break true }
+                } else {
+                    false
+                }
+                if duplicate { continue }
+                let id = uuid_for("command:", n)
+                if json_wide(item, "id") is .Some(id_str) {
+                    if !id_str.is_empty() { id = id_str.clone() }
+                }
+                id_to_name.insert(id, n.clone())
+                let shows_output = json_bool(item, "showsOutput") ?? false
+                let line = if shows_output {
+                    let text = "!"
+                    text.push(cmd)
+                    text
+                } else {
+                    cmd.clone()
+                }
+                if item.get("arguments") is .Some(args) {
+                    if args.is_list() && !args.items().is_empty() { summary.ignored_commands += 1 }
+                }
+                if (json_bool(item, "requiresConfirmation") ?? false)
+                    || (json_bool(item, "showsConfirmation") ?? false)
+                    || (json_bool(item, "loadsShellEnvironment") ?? false) {
+                    summary.ignored_commands += 1
+                }
+                if item.get("workingDirectory") is .Some(wd) {
+                    if wd.as_text().is_some() { summary.ignored_commands += 1 }
+                }
+                let entry_id = nanocast.customcommands.id_of(n)
+                entries.push(nanocast.customcommands.Entry { name: n.clone(), line, id: entry_id })
+            }
+            patch.commands = .Some(entries)
+        }
+    }
+    if json.get("hotkeys") is .Some(hotkeys) {
+        let maps = parse_hotkey_maps(.Some(hotkeys.clone()), .Commands, mut summary)
+        let lines: Vec<nanocast.userlists.Pair> = []
+        for pair in backup_sorted_map(maps.command_keys) {
+            if id_to_name.lookup(pair.0) is .Some(name) {
+                lines.push(nanocast.userlists.Pair { first: pair.1.clone(), second: "command:$name" })
+            } else {
+                summary.ignored_hotkeys += 1
+            }
+        }
+        if !lines.is_empty() {
+            if patch.hotkey_lines is .Some(existing) {
+                let merged = existing.clone()
+                for line in move lines { merged.push(line) }
+                patch.hotkey_lines = .Some(merged)
+            } else {
+                patch.hotkey_lines = .Some(lines)
+            }
+        }
+    }
+}
+
+priv fn parse_window_management(files: [nanocast.backuparchive.BundleFile], mut summary: ImportSummary) {
+    let json = backup_file_json(files, "window-management.json") ?? return
+    if !json.is_object() { return }
+    for key in ["windowLayouts", "windowRooms", "customWindowSizes"] {
+        if json.get(key) is .Some(list) {
+            if list.is_list() { summary.ignored_window_items += list.items().len().to_i64() }
+        }
+    }
+    if json.get("hotkeys") is .Some(hotkeys) {
+        let _maps = parse_hotkey_maps(.Some(hotkeys.clone()), .WindowManagement, mut summary)
+    }
+}
+
+priv fn backup_be32(data: [u8], at: u64) -> u32 {
+    data[at].to_u32() << 24 | data[at + 1].to_u32() << 16 | data[at + 2].to_u32() << 8 | data[at + 3].to_u32()
+}
+
+priv fn backup_png_size(data: [u8]) -> Option<(i32, i32)> {
+    if data.len() < 24 { return .None }
+    let sig: [u8; 8] = [0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A]
+    for i in 0..8 {
+        if data[i] != sig[i] { return .None }
+    }
+    if data[12] != 'I' || data[13] != 'H' || data[14] != 'D' || data[15] != 'R' { return .None }
+    if backup_be32(data, 8) != 13 { return .None }
+    let w = backup_be32(data, 16)
+    let h = backup_be32(data, 20)
+    if w == 0 || h == 0 || w > 100000 || h > 100000 { return .None }
+    .Some((w.to_i32(), h.to_i32()))
+}
+
+priv fn parse_clipboard(files: [nanocast.backuparchive.BundleFile], mut patch: ModelPatch,
+                        mut summary: ImportSummary) {
+    let index = backup_bundle_index(files, "clipboard/items.jsonl") ?? return
+    let data_text = (try std.text.from_utf8_slice(files[index].data)).ok() ?? return
+    let at: u64 = 0
+    while at < data_text.len() {
+        let end = data_text.find_from("\n", at) ?? data_text.len()
+        let line = data_text[at..end].clone()
+        at = end + 1
+        if line.is_empty() { continue }
+        let parsed = nanocast.json.parse(line)
+        if parsed is .None {
+            summary.skipped_clips += 1
+            continue
+        }
+        let json = parsed ?? nanocast.json.Json.Null
+        if !json.is_object() {
+            summary.skipped_clips += 1
+            continue
+        }
+        let kind_opt = json_wide(json, "kind")
+        if kind_opt is .None {
+            summary.skipped_clips += 1
+            continue
+        }
+        let kind = kind_opt ?? ""
+        let copied_at = if json_wide(json, "createdAt") is .Some(created) {
+            nanocast.backuparchive.parse_iso_time(created) ?? 0.0
+        } else {
+            0.0
+        }
+        let pinned_at = if json_wide(json, "pinnedAt") is .Some(pinned) {
+            nanocast.backuparchive.parse_iso_time(pinned) ?? 0.0
+        } else {
+            0.0
+        }
+        let imp = ClipImport {}
+        let ok = false
+        if kind == "text" {
+            if json_wide(json, "text") is .Some(text) && !text.is_empty() {
+                imp.entry.kind = .Text
+                imp.entry.text = text.clone()
+                imp.entry.copied_at = copied_at
+                imp.entry.pinned_at = pinned_at
+                ok = true
+            }
+        } else if kind == "image" {
+            let image_name = json_wide(json, "imageName")
+            if image_name is .None { continue }
+            let name = image_name ?? ""
+            if !safe_file_name(name) { continue }
+            let img_index = backup_bundle_index(files, "clipboard/images/$name")
+            if img_index is .None {
+                summary.missing_images += 1
+                continue
+            }
+            let img_i = img_index ?? 0
+            let img_size = files[img_i].data.len()
+            if img_size == 0 || img_size > nanocast.clipboard.MAX_IMAGE_BYTES { continue }
+            let dims = backup_png_size(files[img_i].data)
+            if dims is .None { continue }
+            let dim = dims ?? (0, 0)
+            let hash = nanocast.clipboard.hash_bytes(files[img_i].data)
+            if hash.is_empty() { continue }
+            imp.entry.kind = .Image
+            imp.entry.hash = hash
+            imp.entry.width = dim.0
+            imp.entry.height = dim.1
+            imp.entry.bytes = img_size.to_u32()
+            imp.entry.copied_at = copied_at
+            imp.entry.pinned_at = pinned_at
+            imp.png = files[img_i].data.clone()
+            ok = true
+        } else if kind == "file" {
+            if json_wide(json, "text") is .Some(text) && !text.is_empty() {
+                imp.entry.kind = .Files
+                imp.entry.paths.push(text.clone())
+                imp.entry.copied_at = copied_at
+                imp.entry.pinned_at = pinned_at
+                ok = true
+            }
+        }
+        if !ok {
+            summary.skipped_clips += 1
+            continue
+        }
+        patch.clips.push(imp)
+    }
+}
+
+priv fn parse_snippets(files: [nanocast.backuparchive.BundleFile], mut patch: ModelPatch,
+                       mut summary: ImportSummary) {
+    for idx in backup_sorted_indices(files) {
+        let path = files[idx].path.clone()
+        if !path.starts_with("snippets/") { continue }
+        // The C++ skips ten bytes here, which cuts the first letter off a name taken from the file.
+        let name = path["snippets/".len()..].clone()
+        if name.contains("/") || !safe_file_name(name) || name.len() < 3 || !backup_md_suffix(name) { continue }
+        let content = std.text.from_utf8_lossy(files[idx].data)
+        let parsed = parse_snippet_markdown(content, name)
+        if parsed is .None {
+            summary.ignored_snippets += 1
+            continue
+        }
+        let snippet_doc = parsed ?? ParsedSnippet {}
+        if !snippet_doc.enabled || snippet_doc.shows_confirmation || snippet_doc.pinned {
+            summary.ignored_snippets += 1
+        }
+        let sname = snippet_doc.snippet.name
+        let skeyword = snippet_doc.snippet.keyword
+        if backup_has_newline(sname) || sname.contains("[") || sname.contains("]") || backup_has_newline(skeyword) {
+            summary.ignored_snippets += 1
+            continue
+        }
+        patch.snippets.push(snippet_doc.snippet)
+    }
+}
+
+priv fn parse_notes(files: [nanocast.backuparchive.BundleFile], mut patch: ModelPatch,
+                    mut summary: ImportSummary) {
+    for idx in backup_sorted_indices(files) {
+        let path = files[idx].path.clone()
+        if !path.starts_with("notes/") { continue }
+        let name = path[6..].clone()
+        if name.contains("/") || !safe_file_name(name) || name.len() < 3 || !backup_md_suffix(name) { continue }
+        let note = NoteFile { name, data: files[idx].data.clone(), mtime: files[idx].mtime }
+        if !safe_windows_file_name(note.name) {
+            summary.ignored_notes += 1
+            continue
+        }
+        patch.notes.push(note)
+    }
+}
+
+priv fn parse_learning(files: [nanocast.backuparchive.BundleFile], mut patch: ModelPatch,
+                       mut summary: ImportSummary) {
+    if backup_file_json(files, "learning/ranking.json") is .Some(json) {
+        if json.is_object() {
+            let table: Map<str, nanocast.ranking.Visit> = Map.new()
+            for field in backup_sorted_fields(json) {
+                if !field.value.is_object() { continue }
+                let anchor = json_wide(field.value, "anchor")
+                let opened = json_wide(field.value, "openedAt")
+                if anchor is .None || opened is .None { continue }
+                let a_opt = nanocast.backuparchive.parse_iso_time(anchor ?? "")
+                let o_opt = nanocast.backuparchive.parse_iso_time(opened ?? "")
+                if a_opt is .None || o_opt is .None { continue }
+                let v = nanocast.ranking.Visit { anchor: a_opt ?? 0.0, opened_at: o_opt ?? 0.0 }
+                if field.value.get("searchTerms") is .Some(terms) {
+                    if terms.is_list() {
+                        for term in terms.items() {
+                            if term.as_text() is .Some(t) { v.terms.push(t.clone()) }
+                        }
+                    }
+                }
+                table.insert(field.name.clone(), move v)
+            }
+            patch.ranking = .Some(table)
+        }
+    }
+    for part in ["learning/emoji.json", "learning/calculator.json"] {
+        if backup_file_json(files, part) is .Some(json) {
+            if json.is_list() { summary.ignored_learning += json.items().len().to_i64() }
+        }
+    }
+}
+
+pub fn parse_bundle(files: [nanocast.backuparchive.BundleFile]) -> Result<ParsedBundle, str> {
+    let manifest = match read_manifest(files) {
+        .Ok(value) => value,
+        .Err(message) => return .Err(message)
+    }
+    let patch = ModelPatch {}
+    let summary = ImportSummary {}
+    if manifest.has("configuration") { parse_configuration(files, mut patch, mut summary) }
+    if manifest.has("quicklinks") { parse_quicklinks(files, mut patch, mut summary) }
+    if manifest.has("customCommands") { parse_custom_commands(files, mut patch, mut summary) }
+    if manifest.has("windowManagement") { parse_window_management(files, mut summary) }
+    if manifest.has("clipboard") { parse_clipboard(files, mut patch, mut summary) }
+    if manifest.has("snippets") { parse_snippets(files, mut patch, mut summary) }
+    if manifest.has("notes") { parse_notes(files, mut patch, mut summary) }
+    if manifest.has("learning") { parse_learning(files, mut patch, mut summary) }
+    .Ok(ParsedBundle { manifest, patch, summary })
+}

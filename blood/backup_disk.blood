@@ -1,0 +1,466 @@
+// Reading and writing the Windows data folder: gathering the model, exporting a backup file,
+// preparing a restore, and applying it after copying the current files aside. AGPL-3.0, as Tinycast.
+namespace nanocast.backup
+
+@derive(Copy, Eq)
+pub enum ImageMode { Include, Skip }
+
+const BACKUP_MAX_READ_BYTES: u64 = 2 << 30
+
+priv fn backup_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn ensure_directory(dir: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() { return false }
+    try {
+        std.sys.Fs.create_dir(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => backup_file_exists(dir)
+    }
+}
+
+pub fn read_file_all(path: str, max_size: u64 = BACKUP_MAX_READ_BYTES) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return .None }
+    if st.len > max_size || st.len > 0xFFFF_FFFF { return .None }
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    if bytes.len() > max_size || bytes.len() > 0xFFFF_FFFF { return .None }
+    .Some(bytes)
+}
+
+pub fn write_file_bytes_atomic(path: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    if data.len() > 0xFFFF_FFFF { return false }
+    try {
+        std.sys.Fs.write_atomic(path, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn write_file_text_atomic(path: str, text: str, form: TextForm) -> bool needs { std.sys.Fs } {
+    match form {
+        .Utf8 => write_file_bytes_atomic(path, std.bytes.of_str(text))
+        .Utf16Le => {
+            let units = std.utf16.utf8_to_utf16(text)
+            let bytes = std.bytes.Bytes.with_capacity(2 + units.len() * 2)
+            bytes.push_byte(0xFF)
+            bytes.push_byte(0xFE)
+            for u in units {
+                bytes.push_byte((u & 255).to_u8())
+                bytes.push_byte((u >> 8).to_u8())
+            }
+            write_file_bytes_atomic(path, bytes.view_of())
+        }
+    }
+}
+
+pub fn copy_file_if_exists(source: str, dest: str) -> bool needs { std.sys.Fs } {
+    if !backup_file_exists(source) { return true }
+    try {
+        std.sys.Fs.copy_file(source, dest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn backup_pattern_matches(name: str, pattern: str) -> bool {
+    let n = std.text.ascii_lower_str(name)
+    let p = std.text.ascii_lower_str(pattern)
+    let ni: u64 = 0
+    let pi: u64 = 0
+    let star: Option<u64> = .None
+    let mark: u64 = 0
+    while ni < n.len() {
+        if pi < p.len() && (p.byte(pi) == '?' || p.byte(pi) == n.byte(ni)) {
+            ni += 1
+            pi += 1
+        } else if pi < p.len() && p.byte(pi) == '*' {
+            star = .Some(pi)
+            mark = ni
+            pi += 1
+        } else if star is .Some(saved) {
+            pi = saved + 1
+            mark += 1
+            ni = mark
+        } else {
+            return false
+        }
+    }
+    while pi < p.len() && p.byte(pi) == '*' { pi += 1 }
+    pi == p.len()
+}
+
+pub fn list_directory_files(dir: str, pattern: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return names }
+    for entry in entries {
+        if !(entry.kind is std.sys.FileKind.File) { continue }
+        let name = entry.name.clone()
+        if !backup_pattern_matches(name, pattern) { continue }
+        names.push(name)
+    }
+    names.sort_by { a, b =>
+        let al = std.text.ascii_lower_str(a)
+        let bl = std.text.ascii_lower_str(b)
+        if al != bl { al.cmp(bl) } else { a.cmp(b) }
+    }
+    names
+}
+
+/// Note modification time as Unix seconds, as the C++ file-time conversion reports it.
+pub fn file_time_to_unix(t: std.time.Timestamp) -> i64 {
+    let text = std.time.format_rfc3339(t)
+    let seconds = nanocast.backuparchive.parse_iso_time(text) ?? 0.0
+    if seconds <= 0.0 { 0 } else { seconds.to_i64() }
+}
+
+priv fn backup_timestamp_from_unix(seconds: i64) -> Option<std.time.Timestamp> {
+    let text = nanocast.backuparchive.iso_time(seconds.to_f64())
+    (try std.time.parse_rfc3339(text)).ok()
+}
+
+// Reads the Windows data folder into the export model. Notes and snippets are optional.
+pub fn gather_from_disk(data_dir: str, now: f64, images: ImageMode) -> Result<Model, str>
+    needs { std.sys.Fs, nanocast.clipboard.Protector } {
+    let model = Model {}
+    let settings_path = std.path.join(data_dir, "settings.ini")
+    let snippets_path = std.path.join(data_dir, "snippets.ini")
+    let ranking_path = std.path.join(data_dir, "launcher-ranking.tsv")
+    let clips_path = std.path.join(data_dir, "clipboard.bin")
+    let clips_dir = std.path.join(data_dir, "clips")
+    let notes_dir = std.path.join(data_dir, "notes")
+    let settings_text = ""
+    if backup_file_exists(settings_path) {
+        let bytes = read_file_all(settings_path, 16 << 20) ?? return .Err("Couldn't read settings.ini.")
+        settings_text = nanocast.ini.decode(bytes)
+    }
+    model.hotkey = nanocast.ini.value(settings_text, "General", "hotkey")
+    model.clipboard_hotkey = nanocast.ini.value(settings_text, "General", "clipboardHotkey")
+    let history = nanocast.ini.value(settings_text, "General", "clipboardHistory")
+    model.clipboard_history = !std.text.eq_fold(history, "off")
+    model.hotkeys = nanocast.ini.entries(settings_text, "Hotkeys")
+    model.aliases = nanocast.userlists.parse_aliases(nanocast.ini.section_text(settings_text, "Aliases"))
+    model.favorites = nanocast.userlists.parse_favorites(nanocast.ini.section_text(settings_text, "Favorites"))
+    model.quicklinks = nanocast.quicklinks.parse(nanocast.ini.section_text(settings_text, "Quicklinks"))
+    model.commands = nanocast.customcommands.parse_section(nanocast.ini.section_text(settings_text, "Commands"))
+    if backup_file_exists(snippets_path) {
+        model.snippets = nanocast.snippets.load(snippets_path)
+    }
+    if backup_file_exists(ranking_path) {
+        model.ranking = nanocast.ranking.load(ranking_path, now)
+    }
+    if backup_file_exists(clips_path) {
+        model.clips = nanocast.clipboard.load(clips_path, clips_dir)
+        model.clips.dir = clips_dir.clone()
+        if images == .Include {
+            for entry in model.clips.entries {
+                if entry.kind != .Image { continue }
+                if nanocast.clipboard.read_image(clips_dir, entry.hash) is .Some(png) {
+                    model.images.insert(entry.hash.clone(), png.clone())
+                }
+            }
+        }
+    }
+    if backup_file_exists(notes_dir) {
+        for raw_name in list_directory_files(notes_dir, "*.md") {
+            if !safe_windows_file_name(raw_name) { continue }
+            let full = std.path.join(notes_dir, raw_name)
+            let bytes = read_file_all(full, 32 << 20)
+            if bytes is .None { continue }
+            let mtime = if (try std.sys.Fs.stat(full)).ok() is .Some(st) {
+                file_time_to_unix(st.modified)
+            } else {
+                0
+            }
+            model.notes.push(NoteFile { name: raw_name.clone(), data: bytes ?? [], mtime })
+        }
+    }
+    .Ok(model)
+}
+
+pub fn export_to_file(data_dir: str, out_path: str, now: f64, app_version: str)
+    -> Result<ExportSummary, str> needs { std.sys.Fs, nanocast.clipboard.Protector } {
+    let model = match gather_from_disk(data_dir, now, .Include) {
+        .Ok(value) => value,
+        .Err(message) => return .Err(message)
+    }
+    let build = build_bundle(model, app_version, now)
+    let bytes = nanocast.backuparchive.pack(build.files) ?? return .Err("Couldn't write the backup file.")
+    if !write_file_bytes_atomic(out_path, bytes) {
+        return .Err("Couldn't write the backup file.")
+    }
+    .Ok(build.summary)
+}
+
+pub fn prepare_restore_file(path: str) -> Result<PreparedRestore, str> needs { std.sys.Fs } {
+    let bytes = read_file_all(path) ?? return .Err("Couldn't read the backup file.")
+    let report = nanocast.backuparchive.unpack_report(bytes)
+    if report.result != .Ok {
+        if report.error.is_empty() { return .Err("This file isn't a NanoCast backup, or it's damaged.") }
+        return .Err(report.error.clone())
+    }
+    let files = report.files
+    let parsed = match parse_bundle(files) {
+        .Ok(value) => value,
+        .Err(message) => return .Err(message)
+    }
+    .Ok(PreparedRestore {
+        bundle: files
+        patch: parsed.patch
+        summary: parsed.summary
+        manifest: parsed.manifest
+    })
+}
+
+priv struct BackupDirSpec {
+    sub: str
+    pattern: str
+}
+
+priv fn backup_copy_dir(data_dir: str, backup_dir: str, spec: BackupDirSpec) -> bool needs { std.sys.Fs } {
+    let src_dir = std.path.join(data_dir, spec.sub)
+    if !backup_file_exists(src_dir) { return true }
+    let names = list_directory_files(src_dir, spec.pattern)
+    if names.is_empty() { return true }
+    let dst_dir = std.path.join(backup_dir, spec.sub)
+    if !ensure_directory(dst_dir) { return false }
+    for name in names {
+        let source = std.path.join(src_dir, name)
+        let dest = std.path.join(dst_dir, name)
+        if !copy_file_if_exists(source, dest) { return false }
+    }
+    true
+}
+
+/// Copies the data folder to `backups/<stamp>`; `stamp` is the local time as `yyyymmdd-hhmmss`.
+pub fn copy_current_files(data_dir: str, stamp: str) -> Result<str, str> needs { std.sys.Fs } {
+    let root = std.path.join(data_dir, "backups")
+    if !ensure_directory(root) { return .Err("Couldn't create the backups folder.") }
+    let dir = std.path.join(root, stamp)
+    let n: i64 = 2
+    while backup_file_exists(dir) {
+        let suffixed = "$stamp-$n"
+        dir = std.path.join(root, suffixed)
+        n += 1
+    }
+    if !ensure_directory(dir) { return .Err("Couldn't create the backup folder.") }
+    for name in ["settings.ini", "snippets.ini", "launcher-ranking.tsv", "clipboard.bin"] {
+        let source = std.path.join(data_dir, name)
+        let dest = std.path.join(dir, name)
+        if !copy_file_if_exists(source, dest) {
+            return .Err("Couldn't copy current files into the backup folder.")
+        }
+    }
+    if !backup_copy_dir(data_dir, dir, BackupDirSpec { sub: "clips", pattern: "*" }) {
+        return .Err("Couldn't copy current files into the backup folder.")
+    }
+    if !backup_copy_dir(data_dir, dir, BackupDirSpec { sub: "notes", pattern: "*.md" }) {
+        return .Err("Couldn't copy current files into the backup folder.")
+    }
+    .Ok(dir)
+}
+
+pub fn apply_restore_disk(data_dir: str, prepared: PreparedRestore, now: f64, stamp: str)
+    -> Result<RestoreOutcome, str> needs { std.sys.Fs, nanocast.clipboard.Protector } {
+    let backup_dir = match copy_current_files(data_dir, stamp) {
+        .Ok(value) => value,
+        .Err(message) => return .Err(message)
+    }
+    let current = match gather_from_disk(data_dir, now, .Skip) {
+        .Ok(value) => value,
+        .Err(message) => return .Err(message)
+    }
+    let settings_path = std.path.join(data_dir, "settings.ini")
+    let snippets_path = std.path.join(data_dir, "snippets.ini")
+    let ranking_path = std.path.join(data_dir, "launcher-ranking.tsv")
+    let clips_path = std.path.join(data_dir, "clipboard.bin")
+    let clips_dir = std.path.join(data_dir, "clips")
+    let notes_dir = std.path.join(data_dir, "notes")
+    let original_settings = if read_file_all(settings_path, 16 << 20) is .Some(bytes) {
+        nanocast.ini.decode(bytes)
+    } else {
+        ""
+    }
+    let original_snippets = if read_file_all(snippets_path, 4 << 20) is .Some(bytes) {
+        nanocast.ini.decode(bytes)
+    } else {
+        ""
+    }
+    let original_snippets_count = current.snippets.len()
+    let original_notes_count = current.notes.len()
+    let summary = prepared.summary.clone()
+    apply_patch(mut current, prepared.patch, mut summary, now)
+
+    // Images and long text are new blobs; write them first so a failure leaves the old history intact.
+    if !prepared.patch.clips.is_empty() {
+        ensure_directory(clips_dir)
+        current.clips.dir = clips_dir.clone()
+        for imp in prepared.patch.clips {
+            if imp.entry.kind == .Image && !imp.png.is_empty() {
+                if !nanocast.clipboard.write_image(clips_dir, imp.entry.hash, imp.png) {
+                    return .Err("Couldn't write the restored clipboard images.")
+                }
+            }
+        }
+        for i in 0..current.clips.entries.len() {
+            if current.clips.entries[i].kind != .Text || current.clips.entries[i].on_disk { continue }
+            if current.clips.entries[i].length == 0 {
+                let length = std.utf16.utf8_to_utf16(current.clips.entries[i].text).len().to_u32()
+                current.clips.entries[i].length = length
+            }
+            if current.clips.entries[i].hash.is_empty() {
+                current.clips.entries[i].hash = nanocast.clipboard.text_hash(current.clips.entries[i].text)
+            }
+            let units = std.utf16.utf8_to_utf16(current.clips.entries[i].text)
+            if units.len() > nanocast.clipboard.PREVIEW_CHARS && !clips_dir.is_empty() {
+                let hash = current.clips.entries[i].hash.clone()
+                let text = current.clips.entries[i].text.clone()
+                if !nanocast.clipboard.write_text_blob(clips_dir, hash, text) {
+                    return .Err("Couldn't write the restored clipboard history.")
+                }
+                let preview = std.utf16.utf16_to_utf8_lossy(units[0..nanocast.clipboard.PREVIEW_CHARS])
+                current.clips.entries[i].text = preview
+                current.clips.entries[i].on_disk = true
+            }
+        }
+        if !nanocast.clipboard.save(current.clips, clips_path) {
+            return .Err("Couldn't save the restored clipboard history.")
+        }
+    }
+    if prepared.patch.ranking.is_some() {
+        let saved = try {
+            nanocast.ranking.save(current.ranking, ranking_path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !saved {
+            let tmp = "$ranking_path.tmp"
+            let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+            return .Err("Couldn't save the restored launcher ranking.")
+        }
+    }
+    if patch_has_settings(prepared.patch) {
+        let updated = apply_settings_ini_text(original_settings, prepared.patch)
+        if !write_file_text_atomic(settings_path, updated, .Utf16Le) {
+            return .Err("Couldn't write settings.ini.")
+        }
+    }
+    if summary.snippets > 0 {
+        let append = ""
+        for i in original_snippets_count..current.snippets.len() {
+            let s = current.snippets[i]
+            if !s.name.is_empty() && !s.name.contains("\n") && !s.name.contains("\r")
+                && !s.name.contains("[") && !s.name.contains("]") {
+                append.push("[")
+                append.push(s.name)
+                append.push("]\r\n")
+                if !s.keyword.is_empty() {
+                    append.push("keyword=")
+                    append.push(s.keyword)
+                    append.push("\r\n")
+                }
+                append.push("---\r\n")
+                append.push(s.text)
+                append.push("\r\n===\r\n")
+            }
+        }
+        let body = original_snippets.clone()
+        if !body.is_empty() && !body.ends_with("\n") && !body.ends_with("\r") { body.push("\r\n") }
+        body.push(append)
+        if !write_file_text_atomic(snippets_path, body, .Utf8) {
+            return .Err("Couldn't write snippets.ini.")
+        }
+    }
+    if summary.notes > 0 {
+        ensure_directory(notes_dir)
+        for i in original_notes_count..current.notes.len() {
+            let note = current.notes[i]
+            if !safe_windows_file_name(note.name) { continue }
+            let path = std.path.join(notes_dir, note.name)
+            if !write_file_bytes_atomic(path, note.data) {
+                return .Err("Couldn't write notes.")
+            }
+            if note.mtime > 0 {
+                if backup_timestamp_from_unix(note.mtime) is .Some(modified) {
+                    let _ = try {
+                        std.sys.Fs.set_times(path, std.sys.FileTime.Omit, std.sys.FileTime.At { value: modified })?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false
+                    }
+                }
+            }
+        }
+    }
+    .Ok(RestoreOutcome { summary, backup_dir })
+}
+
+pub fn export_summary_text(s: ExportSummary) -> str {
+    let out = "Saved a NanoCast backup (format 2).\n\nSettings & Shortcuts\nClipboard History: "
+    out.push_i64(s.manifest.count("clipboard"))
+    out.push(" clips\nSnippets: ")
+    out.push_i64(s.manifest.count("snippets"))
+    out.push("\nNotes: ")
+    out.push_i64(s.manifest.count("notes"))
+    out.push("\nQuicklinks: ")
+    out.push_i64(s.manifest.count("quicklinks"))
+    out.push("\nCustom Commands: ")
+    out.push_i64(s.manifest.count("customCommands"))
+    out.push("\nWindow Management: empty (Windows has no layouts or rooms)\nLauncher Learning: ")
+    out.push_i64(s.manifest.count("learning"))
+    out.push(" records\n")
+    if s.missing_images > 0 {
+        out.push("\n")
+        out.push_i64(s.missing_images)
+        out.push(" clipboard images were unavailable and skipped.")
+    }
+    if s.missing_texts > 0 {
+        out.push("\n")
+        out.push_i64(s.missing_texts)
+        out.push(" clipboard text clips were unavailable and skipped.")
+    }
+    if s.skipped_hotkeys > 0 {
+        out.push("\n")
+        out.push_i64(s.skipped_hotkeys)
+        out.push(" shortcuts couldn't be converted and were skipped.")
+    }
+    out
+}
+
+pub fn restore_summary_text(s: ImportSummary) -> str {
+    let lines: Vec<str> = []
+    if s.settings_fields > 0 { lines.push("Applied ${s.settings_fields} settings.") }
+    if s.hotkeys > 0 { lines.push("Applied ${s.hotkeys} shortcuts.") }
+    if s.favorites > 0 { lines.push("Applied ${s.favorites} favorites.") }
+    if s.aliases > 0 { lines.push("Applied ${s.aliases} aliases.") }
+    if s.quicklinks > 0 { lines.push("Applied ${s.quicklinks} quicklinks.") }
+    if s.custom_commands > 0 { lines.push("Applied ${s.custom_commands} custom commands.") }
+    if s.clipboard > 0 { lines.push("Imported ${s.clipboard} clipboard clips.") }
+    if s.snippets > 0 { lines.push("Imported ${s.snippets} snippets.") }
+    if s.notes > 0 { lines.push("Imported ${s.notes} notes.") }
+    if s.learning > 0 { lines.push("Replaced launcher learning with ${s.learning} records.") }
+    let ignored = s.ignored_settings + s.ignored_hotkeys + s.ignored_commands + s.ignored_snippets
+        + s.ignored_notes + s.ignored_window_items + s.ignored_learning
+    if ignored > 0 {
+        let line = "Skipped items Windows doesn't support:"
+        if s.ignored_settings > 0 { line.push(" ${s.ignored_settings} settings/items,") }
+        if s.ignored_hotkeys > 0 { line.push(" ${s.ignored_hotkeys} shortcuts,") }
+        if s.ignored_commands > 0 { line.push(" ${s.ignored_commands} custom-command options,") }
+        if s.ignored_snippets > 0 { line.push(" ${s.ignored_snippets} snippet options,") }
+        if s.ignored_notes > 0 { line.push(" ${s.ignored_notes} notes,") }
+        if s.ignored_window_items > 0 { line.push(" ${s.ignored_window_items} window layouts/rooms/sizes,") }
+        if s.ignored_learning > 0 { line.push(" ${s.ignored_learning} emoji/calculator learning records,") }
+        if line.ends_with(",") { line = line[0..line.len() - 1].clone() }
+        line.push(".")
+        lines.push(line)
+    }
+    if s.duplicate_hotkeys > 0 { lines.push("Skipped ${s.duplicate_hotkeys} duplicate shortcuts.") }
+    if s.missing_images > 0 { lines.push("${s.missing_images} clipboard images were missing from the backup.") }
+    if s.skipped_clips > 0 { lines.push("Skipped ${s.skipped_clips} unreadable or missing clips.") }
+    if lines.is_empty() { return "Nothing to import from this file." }
+    std.text.join(lines, "\n")
+}

@@ -1,0 +1,197 @@
+// tests/aichat_test.cpp, case for case. The Win32 clock/id generator is omitted; ids are literals.
+namespace nanocast.aichat
+
+priv fn chat_test_any_span(spans: [Span], text: str, needle: str, bold: bool, italic: bool, mono: bool,
+                           code_block: bool, heading: i32, list: i32) -> bool {
+    let pos = text.find(needle) ?? return false
+    let a = pos
+    let b = pos + needle.len()
+    for s in spans {
+        if bold && !s.bold { continue }
+        if italic && !s.italic { continue }
+        if mono && !s.mono { continue }
+        if code_block && !s.code_block { continue }
+        if heading != 0 && s.heading != heading { continue }
+        if list != 0 && s.list != list { continue }
+        let start_ok = s.start == a || (list != 0 && s.start <= a)
+        let end_ok = s.end == b || (code_block && s.end == b + 1) || (list != 0 && s.end >= b)
+        if start_ok && end_ok && !s.marker { return true }
+    }
+    false
+}
+
+test "titles and ids" {
+    assert title_from("") == "New Chat"
+    assert title_from("   \n\t ") == "New Chat"
+    assert title_from("  hello\nworld  ") == "hello world"
+    let long_text = std.text.repeat("a", 80)
+    let title = title_from(long_text)
+    assert title.len() == 62 && title.ends_with("\u{2026}") && title.starts_with(std.text.repeat("a", 59))
+    let id = "abc-123_x"
+    assert valid_id(id)
+    assert !valid_id("")
+    assert !valid_id("../escape")
+    assert !valid_id("a/b")
+    assert !valid_id("ABC")
+    assert valid_id("abc-123_x")
+    assert display_title(Conversation {}) == "New Chat"
+    assert display_title(Conversation { title: "Mine" }) == "Mine"
+}
+
+test "storage" {
+    provide { std.sys.MemFs } {
+        let dir = "/nanocast-aichat-test"
+        let c = Conversation {
+            id: "chat-one"
+            title: "Test \"chat\""
+            created: 100
+            updated: 200
+            messages: [
+                Message { role: "user", text: "Hello\nworld \u{263A}", state: "complete" },
+                Message { role: "assistant", text: "**Bold** and `code`\nline 2", state: "complete" },
+            ]
+        }
+        assert save_conversation(dir, c)
+        let raw = read_file_bytes(chat_path(dir, c.id)) ?? []
+        let raw_text = std.text.from_utf8_lossy(raw.view_of())
+        assert raw_text.contains("Hello\\nworld")
+        assert !raw_text.contains("\\u263a")  // written as UTF-8, not escaped
+        let loaded = load_conversation(dir, c.id) ?? Conversation {}
+        assert loaded.id == c.id && loaded.title == c.title && loaded.created == 100 && loaded.updated == 200
+        assert loaded.messages.len() == 2
+        assert loaded.messages[0].text == c.messages[0].text
+        assert loaded.messages[1].text == c.messages[1].text
+        assert loaded.messages[1].role == "assistant" && loaded.messages[1].state == "complete"
+
+        let older = c.clone()
+        older.id = "chat-older"
+        older.title = "Older"
+        older.updated = 50
+        older.messages = [Message { role: "user", text: "first", state: "complete" }]
+        assert save_conversation(dir, older)
+        let all = list_conversations(dir)
+        assert all.len() == 2 && all[0].id == c.id && all[1].id == older.id
+
+        // Text with JSON escapes, tabs, backslashes and a surrogate pair survives the round trip.
+        c.messages.push(Message {
+            role: "assistant"
+            text: "tab\there \"quote\" back\\slash \u{1F600}"
+            state: "complete"
+        })
+        c.updated = 300
+        assert save_conversation(dir, c)
+        let again = load_conversation(dir, c.id) ?? Conversation {}
+        assert again.messages.len() == 3 && again.messages[2].text == c.messages[2].text
+
+        // Tool calls and tool results survive saving and loading.
+        let with_tools = Conversation {
+            id: "chat-tools"
+            title: "Tools"
+            created: 400
+            updated: 400
+            messages: [
+                Message { role: "user", text: "run", state: "complete" },
+                Message {
+                    role: "assistant"
+                    text: "Checking"
+                    state: "complete"
+                    tool_calls: [ToolCall { id: "call_1", name: "echo", arguments: "{\"text\":\"hi\"}" }]
+                },
+                Message {
+                    role: "tool"
+                    text: "echo: hi"
+                    state: "complete"
+                    tool_call_id: "call_1"
+                    tool_name: "echo"
+                    tool_error: true
+                },
+            ]
+        }
+        assert save_conversation(dir, with_tools)
+        let loaded_tools = load_conversation(dir, with_tools.id) ?? Conversation {}
+        assert loaded_tools.messages.len() == 3
+        assert loaded_tools.messages[1].tool_calls.len() == 1
+        assert loaded_tools.messages[1].tool_calls[0].id == "call_1"
+        assert loaded_tools.messages[1].tool_calls[0].name == "echo"
+        assert loaded_tools.messages[1].tool_calls[0].arguments == "{\"text\":\"hi\"}"
+        assert loaded_tools.messages[2].role == "tool" && loaded_tools.messages[2].tool_call_id == "call_1"
+        assert loaded_tools.messages[2].tool_name == "echo" && loaded_tools.messages[2].tool_error
+        assert delete_conversation(dir, with_tools.id)
+
+        assert load_conversation(dir, "../bad").is_none()
+        assert load_conversation(dir, "missing-chat").is_none()
+        assert parse_conversation("{not json}").is_none()
+        assert parse_conversation("{\"id\":\"../x\",\"title\":\"\",\"created\":0,\"updated\":0,\"messages\":[]}").is_none()
+
+        // Files with a UTF-8 byte-order mark and CRLF line endings still load.
+        let bom = ""
+        bom.push("\u{FEFF}")
+        let converted = conversation_json(c).replace("\n", "\r\n")
+        bom.push(converted)
+        let bom_bytes = std.bytes.of_str(bom)
+        std.sys.Fs.write(chat_path(dir, c.id), bom_bytes) ?? ()
+        let from_bom = load_conversation(dir, c.id) ?? Conversation {}
+        assert from_bom.id == c.id && from_bom.messages.len() == 3
+
+        assert delete_conversation(dir, older.id)
+        assert load_conversation(dir, older.id).is_none()
+        assert delete_conversation(dir, c.id)
+        assert list_conversations(dir).is_empty()
+    }
+}
+
+test "compact preview" {
+    assert compact_preview("  a\n\n b\tc  ", 20) == "a b c"
+    assert compact_preview("abcdef", 6) == "abcdef"
+    assert compact_preview("abcdef", 4) == "abc\u{2026}"
+    assert compact_preview("   ", 5).is_empty()
+}
+
+test "markdown spans" {
+    let text =
+        "# Title\nSome **bold** and *italic* and `code`.\n- first\n  - nested\n1. ordered\n```cpp\nint x = 1;\n```\n---\n> quoted\n"
+    let spans = markdown_spans(text)
+    assert chat_test_any_span(spans, text, "# Title", true, false, false, false, 1, 0)
+    assert chat_test_any_span(spans, text, "bold", true, false, false, false, 0, 0)
+    assert chat_test_any_span(spans, text, "italic", false, true, false, false, 0, 0)
+    assert chat_test_any_span(spans, text, "code", false, false, true, false, 0, 0)
+    assert chat_test_any_span(spans, text, "- first", false, false, false, false, 0, 1)
+    assert chat_test_any_span(spans, text, "  - nested", false, false, false, false, 0, 2)
+    assert chat_test_any_span(spans, text, "1. ordered", false, false, false, false, 0, 1)
+    assert chat_test_any_span(spans, text, "int x = 1;", false, false, true, true, 0, 0)
+    assert chat_test_any_span(spans, text, "> quoted", false, true, false, false, 0, 0)
+
+    let markers: u64 = 0
+    let bold_start: i64 = -1
+    let bold_end: i64 = -1
+    let code_fence_markers: u64 = 0
+    let bold_pos = text.find("bold") ?? 0
+    for s in spans {
+        if s.marker {
+            markers += 1
+            if s.mono && s.code_block { code_fence_markers += 1 }
+        }
+        if s.bold && !s.marker && s.start == bold_pos && s.end == bold_pos + 4 {
+            bold_start = s.start.to_i64()
+            bold_end = s.end.to_i64()
+        }
+    }
+    assert markers >= 8 && code_fence_markers == 2
+    assert bold_start >= 0 && bold_end == bold_start + 4
+
+    // Nested emphasis and inline code inside a list item.
+    let nested = "- item with **bold** and `x`\n"
+    let nspans = markdown_spans(nested)
+    assert chat_test_any_span(nspans, nested, "item with **bold** and `x`", false, false, false, false, 0, 1)
+    assert chat_test_any_span(nspans, nested, "bold", true, false, false, false, 0, 0)
+    assert chat_test_any_span(nspans, nested, "x", false, false, true, false, 0, 0)
+
+    // An unclosed fence keeps the rest of the reply monospaced.
+    let unclosed = "```\nline one\nline two"
+    let uspans = markdown_spans(unclosed)
+    assert chat_test_any_span(uspans, unclosed, "line one", false, false, true, true, 0, 0)
+    assert chat_test_any_span(uspans, unclosed, "line two", false, false, true, true, 0, 0)
+
+    assert markdown_spans("").is_empty()
+    assert markdown_spans("plain text").is_empty()
+}

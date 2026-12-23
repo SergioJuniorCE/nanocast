@@ -1,0 +1,35 @@
+// AES-256 block encryption for Raycast imports, through Windows BCrypt. AGPL-3.0, as NanoCast.
+namespace nanocast.windows
+
+/// AES-256 in ECB mode over whole 16-byte blocks, sealed at the service boundary so tests use a pure table.
+pub layer BcryptAes: nanocast.raycastimport.AesBlock needs { Win } {
+    fn encrypt(key: [u8], blocks: [u8]) -> Vec<u8> fails { nanocast.raycastimport.AesBlockError } {
+        if key.len() != 32 || blocks.len() % 16 != 0 || blocks.len() > 0x7fffffff {
+            fail nanocast.raycastimport.AesBlockError {}
+        }
+        if blocks.len() == 0 { return [] }
+        let algorithm: u64 = 0
+        if Win.bcrypt_open_algorithm(mut algorithm, wide("AES"), 0, 0) < 0 {
+            fail nanocast.raycastimport.AesBlockError {}
+        }
+        let mode = wide("ChainingModeECB")
+        let mode_bytes = (mode.len() * 2).to_u32()
+        if Win.bcrypt_set_property(algorithm, wide("ChainingMode"), mode, mode_bytes, 0) < 0 {
+            let _ = Win.bcrypt_close_algorithm(algorithm, 0)
+            fail nanocast.raycastimport.AesBlockError {}
+        }
+        let key_handle: u64 = 0
+        if Win.bcrypt_generate_key(algorithm, mut key_handle, 0, 0, key, key.len().to_u32(), 0) < 0 {
+            let _ = Win.bcrypt_close_algorithm(algorithm, 0)
+            fail nanocast.raycastimport.AesBlockError {}
+        }
+        let out = Vec.zeroed_u8(blocks.len())
+        let done: u32 = 0
+        let status = Win.bcrypt_encrypt(key_handle, blocks, blocks.len().to_u32(), 0, 0, 0, mut out,
+            blocks.len().to_u32(), mut done, 0)
+        let _ = Win.bcrypt_destroy_key(key_handle)
+        let _ = Win.bcrypt_close_algorithm(algorithm, 0)
+        if status < 0 || done != blocks.len().to_u32() { fail nanocast.raycastimport.AesBlockError {} }
+        out
+    }
+}

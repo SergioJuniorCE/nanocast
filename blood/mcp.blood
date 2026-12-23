@@ -1,0 +1,715 @@
+// Port of src/mcp.h: Model Context Protocol client JSON-RPC, configuration and SSE logic.
+// The stdio and WinHTTP transports belong to the Windows port. AGPL-3.0, as Tinycast.
+namespace nanocast.mcp
+
+pub const PROTOCOL_VERSION: str = "2025-06-18"
+pub const OUTPUT_LIMIT: u64 = 8 << 20
+pub const MAX_CONFIG_BYTES: u64 = 1 << 20
+
+@derive(Copy, Eq)
+pub enum Framing {
+    Bare
+    Newline
+}
+
+@derive(Copy, Eq)
+pub enum MessageKind { Invalid, Response, Failure, Notification, Request }
+
+pub struct Message {
+    pub kind: MessageKind = .Invalid
+    pub id: i32 = 0
+    /// Raw JSON of the id, so a server request's id can be echoed verbatim.
+    pub id_json: str = ""
+    pub method: str = ""
+    pub params: nanocast.json.Json = .Null
+    pub result: nanocast.json.Json = .Null
+    pub error: str = ""
+}
+
+pub fn parse_json(text: str) -> Option<nanocast.json.Json> {
+    nanocast.json.parse(text)
+}
+
+priv fn mcp_quote(text: str) -> str {
+    nanocast.json.dump(nanocast.json.Json.Text(text.clone()))
+}
+
+priv fn mcp_append_json(mut out: str, value: nanocast.json.Json) {
+    match value {
+        .Null => out.push("null")
+        .Bool(flag) => out.push(if flag { "true" } else { "false" })
+        .Int(number) => out.push("$number")
+        .Number(number) => out.push("$number")
+        .Text(text) => out.push(mcp_quote(text))
+        .List(items) => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                mcp_append_json(mut out, items[i])
+            }
+            out.push("]")
+        }
+        .Object(fields) => {
+            out.push("{")
+            for i in 0..fields.len() {
+                if i > 0 { out.push(",") }
+                out.push(mcp_quote(fields[i].name))
+                out.push(":")
+                mcp_append_json(mut out, fields[i].value)
+            }
+            out.push("}")
+        }
+    }
+}
+
+/// Serializes in field order, as MCP needs raw JSON-RPC payloads to keep their shape.
+pub fn serialize_json(value: nanocast.json.Json) -> str {
+    let out = ""
+    mcp_append_json(mut out, value)
+    out
+}
+
+pub fn request_json(id: i32, method: str, params_json: str = "", framing: Framing = .Bare) -> str {
+    let out = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":"
+    out.push(mcp_quote(method))
+    if !params_json.is_empty() {
+        out.push(",\"params\":")
+        out.push(params_json)
+    }
+    out.push("}")
+    if framing == .Newline { out.push("\n") }
+    out
+}
+
+pub fn notification_json(method: str, params_json: str = "", framing: Framing = .Bare) -> str {
+    let out = "{\"jsonrpc\":\"2.0\",\"method\":"
+    out.push(mcp_quote(method))
+    if !params_json.is_empty() {
+        out.push(",\"params\":")
+        out.push(params_json)
+    }
+    out.push("}")
+    if framing == .Newline { out.push("\n") }
+    out
+}
+
+/// NanoCast exposes no capabilities, so a server request is always declined the same way.
+pub fn decline_json(id_json: str, framing: Framing = .Bare) -> str {
+    let out = "{\"jsonrpc\":\"2.0\",\"id\":"
+    if id_json.is_empty() { out.push("null") } else { out.push(id_json) }
+    out.push(",\"error\":{\"code\":-32601,\"message\":\"NanoCast exposes no MCP capabilities.\"}}")
+    if framing == .Newline { out.push("\n") }
+    out
+}
+
+priv fn mcp_json_int(value: nanocast.json.Json) -> Option<i64> {
+    match value {
+        .Int(number) => .Some(number)
+        _ => .None
+    }
+}
+
+pub fn parse_message(text: str) -> Message {
+    let msg = Message {}
+    let root = parse_json(text) ?? return msg
+    if !root.is_object() { return msg }
+    let method_text: Option<str> = match root.get("method") {
+        .Some(value) => value.as_text()
+        .None => .None
+    }
+    if method_text is .Some(method) {
+        let absent_or_null = match root.get("id") {
+            .None => true
+            .Some(value) => value.is_null()
+        }
+        if absent_or_null {
+            msg.kind = .Notification
+            msg.method = method.clone()
+            if root.get("params") is .Some(params) { msg.params = params }
+            return msg
+        }
+        msg.kind = .Request
+        msg.method = method.clone()
+        let id_node = root.get("id") ?? return msg
+        msg.id_json = serialize_json(id_node)
+        if mcp_json_int(id_node) is .Some(request_id) { msg.id = request_id.to_i32() }
+        if root.get("params") is .Some(params) { msg.params = params }
+        return msg
+    }
+    let id_node = root.get("id") ?? return msg
+    let numeric_id = mcp_json_int(id_node) ?? return msg
+    msg.id = numeric_id.to_i32()
+    msg.id_json = serialize_json(id_node)
+    if root.get("error") is .Some(error_value) {
+        if !error_value.is_object() { return msg }
+        msg.kind = .Failure
+        if error_value.get("message") is .Some(message_value) {
+            if message_value.as_text() is .Some(message_text) {
+                msg.error = message_text
+                return msg
+            }
+        }
+        msg.error = "The server failed."
+        return msg
+    }
+    if root.get("result") is .Some(result_value) {
+        msg.kind = .Response
+        msg.result = result_value
+        return msg
+    }
+    msg
+}
+
+/// Finds the response matching `id` among parsed messages.
+pub fn find_response(messages: [Message], id: i32) -> Option<Message> {
+    for message in messages {
+        if (message.kind == .Response || message.kind == .Failure) && message.id == id {
+            return .Some(message.clone())
+        }
+    }
+    .None
+}
+
+priv fn mcp_find(text: str, needle: str, from: u64) -> Option<u64> {
+    if from > text.len() { return .None }
+    try { .Some(std.text.find_from(text, needle, from)?) } catch { std.NotFound { .. } => .None }
+}
+
+/// Frames end at a blank line; data: lines join with '\n'; comments are skipped.
+pub struct SseParser {
+    priv buffer: str = ""
+}
+
+pub fn SseParser.new() -> SseParser { SseParser {} }
+
+priv fn mcp_parse_sse_frame(frame: str) -> Option<str> {
+    let text = frame.replace("\r\n", "\n")
+    let data_lines: Vec<str> = []
+    let start: u64 = 0
+    while start <= text.len() {
+        let end = start
+        while end < text.len() && text.byte(end) != '\n' { end += 1 }
+        let line = text[start..end]
+        if !line.is_empty() && line.byte(0) != ':' {
+            if line == "data" {
+                data_lines.push("")
+            } else if line.starts_with("data:") {
+                let value = line[5..line.len()]
+                if !value.is_empty() && value.byte(0) == ' ' {
+                    data_lines.push(value[1..value.len()].clone())
+                } else {
+                    data_lines.push(value.clone())
+                }
+            }
+        }
+        if end == text.len() { break }
+        start = end + 1
+    }
+    if data_lines.is_empty() { return .None }
+    let joined = ""
+    for i in 0..data_lines.len() {
+        if i > 0 { joined.push("\n") }
+        joined.push(data_lines[i])
+    }
+    .Some(joined)
+}
+
+pub fn SseParser.feed(mut p: SseParser, data: str) -> Vec<str> {
+    p.buffer.push(data)
+    let out: Vec<str> = []
+    loop {
+        let lf = mcp_find(p.buffer, "\n\n", 0)
+        let crlf = mcp_find(p.buffer, "\r\n\r\n", 0)
+        let chosen: Option<u64> = .None
+        let skip: u64 = 0
+        if lf is .Some(at) && (crlf.is_none() || (crlf is .Some(c) && at < c)) {
+            chosen = lf
+            skip = 2
+        } else if crlf is .Some(at) {
+            chosen = .Some(at)
+            skip = 4
+        }
+        let at = chosen ?? break
+        let frame = p.buffer[0..at].clone()
+        let rest = p.buffer[at + skip..p.buffer.len()].clone()
+        p.buffer = rest
+        if mcp_parse_sse_frame(frame) is .Some(payload) { out.push(payload) }
+    }
+    out
+}
+
+pub fn SseParser.finish(mut p: SseParser) -> Vec<str> {
+    let out: Vec<str> = []
+    if p.buffer.is_empty() { return out }
+    let frame = p.buffer.clone()
+    p.buffer = ""
+    if mcp_parse_sse_frame(frame) is .Some(payload) { out.push(payload) }
+    out
+}
+
+priv fn mcp_trim(s: str) -> str {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && s.byte(a) <= ' ' { a += 1 }
+    while b > a && s.byte(b - 1) <= ' ' { b -= 1 }
+    s[a..b].clone()
+}
+
+pub fn is_event_stream(content_type: str) -> bool {
+    let value = std.text.ascii_lower_str(mcp_trim(content_type))
+    value.starts_with("text/event-stream")
+}
+
+/// A JSON body is one message; an SSE body is every data frame it carried.
+pub fn messages_from_http(body: str, content_type: str) -> Vec<Message> {
+    let out: Vec<Message> = []
+    if !is_event_stream(content_type) {
+        out.push(parse_message(body))
+        return out
+    }
+    let parser = SseParser.new()
+    for frame in parser.feed(body) { out.push(parse_message(frame)) }
+    for frame in parser.finish() { out.push(parse_message(frame)) }
+    out
+}
+
+pub struct Tool {
+    pub name: str = ""
+    pub description: str = ""
+    pub input_schema: str = "{\"type\":\"object\"}"
+}
+
+pub fn parse_tools(result: nanocast.json.Json) -> Vec<Tool> {
+    let out: Vec<Tool> = []
+    if !result.is_object() { return out }
+    let tools = match result.get("tools") {
+        .Some(value) => value
+        .None => return out
+    }
+    if !tools.is_list() { return out }
+    for entry in tools.items() {
+        if !entry.is_object() { continue }
+        let name: Option<str> = match entry.get("name") {
+            .Some(value) => value.as_text()
+            .None => .None
+        }
+        let tool_name = name ?? continue
+        if tool_name.is_empty() { continue }
+        let tool = Tool { name: tool_name }
+        if entry.get("description") is .Some(value) {
+            if value.as_text() is .Some(text) { tool.description = text }
+        }
+        if entry.get("inputSchema") is .Some(schema) {
+            tool.input_schema = serialize_json(schema)
+        }
+        out.push(tool)
+    }
+    out
+}
+
+pub struct ToolOutput {
+    pub content: str = ""
+    pub is_error: bool = false
+}
+
+pub fn flatten_tool_result(result: nanocast.json.Json) -> ToolOutput {
+    let out = ToolOutput {}
+    if !result.is_object() {
+        out.content = "The tool returned no content."
+        return out
+    }
+    if result.get("isError") is .Some(err) {
+        if err.as_bool() is .Some(flag) { out.is_error = flag }
+    }
+    let blocks: Vec<str> = []
+    if result.get("content") is .Some(content) && content.is_list() {
+        for block in content.items() {
+            if !block.is_object() { continue }
+            let kind: Option<str> = match block.get("type") {
+                .Some(value) => value.as_text()
+                .None => .None
+            }
+            let type_name = kind ?? continue
+            if type_name == "text" {
+                if block.get("text") is .Some(text) && text.as_text() is .Some(value) {
+                    blocks.push(value)
+                }
+            } else if type_name == "resource" {
+                if block.get("resource") is .Some(resource) && resource.is_object() {
+                    if resource.get("text") is .Some(text) && text.as_text() is .Some(value) {
+                        blocks.push(value)
+                    } else if resource.get("uri") is .Some(uri) && uri.as_text() is .Some(value) {
+                        let rendered = "[resource "
+                        rendered.push(value)
+                        rendered.push("]")
+                        blocks.push(rendered)
+                    }
+                }
+            } else if type_name == "resource_link" {
+                if block.get("uri") is .Some(uri) && uri.as_text() is .Some(value) {
+                    let rendered = "[resource "
+                    rendered.push(value)
+                    rendered.push("]")
+                    blocks.push(rendered)
+                }
+            } else if type_name == "image" || type_name == "audio" {
+                let rendered = "["
+                rendered.push(type_name)
+                rendered.push(" content omitted]")
+                blocks.push(rendered)
+            }
+        }
+    }
+    if !blocks.is_empty() {
+        let joined = ""
+        for i in 0..blocks.len() {
+            if i > 0 { joined.push("\n") }
+            joined.push(blocks[i])
+        }
+        out.content = joined
+        return out
+    }
+    if result.get("structuredContent") is .Some(structured) {
+        out.content = serialize_json(structured)
+        return out
+    }
+    out.content = "The tool returned no content."
+    out
+}
+
+@derive(Copy, Eq)
+pub enum Transport { Stdio, Http }
+
+pub struct Server {
+    pub name: str = ""
+    pub slug: str = ""
+    pub enabled: bool = true
+    pub transport: Transport = .Stdio
+    // stdio
+    pub command: str = ""
+    pub args: Vec<str> = []
+    pub env: Vec<nanocast.userlists.Pair> = []
+    // http
+    pub url: str = ""
+    pub header_name: str = "Authorization"
+    pub header_value: str = ""
+}
+
+pub fn Server.summary(server: Server) -> str {
+    if server.transport == .Http { return server.url.clone() }
+    let out = server.command.clone()
+    for arg in server.args {
+        out.push(" ")
+        out.push(arg)
+    }
+    out
+}
+
+pub fn normalize_slug(name: str) -> str {
+    let max_length: u64 = 24
+    let slug = ""
+    let pending_separator = false
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= 'A' && c <= 'Z' { c = c - 'A' + 'a' }
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+            if pending_separator && !slug.is_empty() { slug.push("-") }
+            pending_separator = false
+            slug.push_byte(c)
+        } else {
+            pending_separator = true
+        }
+        if slug.len() > max_length { slug = slug[0..max_length].clone() }
+        if slug.len() >= max_length { break }
+    }
+    if slug.is_empty() { "server" } else { slug }
+}
+
+priv fn mcp_list_contains(values: [str], wanted: str) -> bool {
+    for value in values {
+        if value == wanted { return true }
+    }
+    false
+}
+
+pub fn make_slug(name: str, existing: [str]) -> str {
+    let base = normalize_slug(name)
+    if !mcp_list_contains(existing, base) { return base }
+    for suffix in 2..=99 {
+        let tail = "-$suffix"
+        let prefix = base.clone()
+        if prefix.len() + tail.len() > 24 {
+            prefix = prefix[0..24 - tail.len()].clone()
+        }
+        let candidate = prefix
+        candidate.push(tail)
+        if !mcp_list_contains(existing, candidate) { return candidate }
+    }
+    base
+}
+
+pub fn setting_enabled(value: str) -> bool {
+    let v = std.text.lower(std.text.trim(value))
+    v == "1" || v == "on" || v == "true" || v == "yes"
+}
+
+/// settings.ini section as GetPrivateProfileSection returns it: NUL-separated "key=value" lines.
+pub fn key_enabled_in_section(section: str, wanted: str) -> bool {
+    let at: u64 = 0
+    while at < section.len() {
+        let end = at
+        while end < section.len() && section.byte(end) != 0 { end += 1 }
+        let line = section[at..end]
+        at = end + 1
+        let eq = line.find("=") ?? line.len()
+        if eq == line.len() { continue }
+        let raw_key = line[0..eq]
+        let a: u64 = 0
+        while a < raw_key.len() && (raw_key.byte(a) == ' ' || raw_key.byte(a) == '\t') { a += 1 }
+        if a == raw_key.len() { continue }
+        let b = raw_key.len()
+        while b > a && (raw_key.byte(b - 1) == ' ' || raw_key.byte(b - 1) == '\t') { b -= 1 }
+        if std.text.eq_fold(raw_key[a..b].clone(), wanted) {
+            return setting_enabled(line[eq + 1..line.len()].clone())
+        }
+    }
+    false
+}
+
+/// [MCP] enabled=... section parsing: off unless explicitly on.
+pub fn enabled_from_section(section: str) -> bool {
+    key_enabled_in_section(section, "enabled")
+}
+
+/// Per-server opt-in for offering a server's tools to AI chat: [MCP] tools.<slug>=1 (off by default).
+pub fn tools_setting_key(slug: str) -> str {
+    let out = "tools."
+    out.push(slug)
+    out
+}
+
+pub fn server_tools_enabled(section: str, slug: str) -> bool {
+    key_enabled_in_section(section, tools_setting_key(slug))
+}
+
+priv fn mcp_field_string(obj: nanocast.json.Json, key: str, fallback: str = "") -> str {
+    if obj.get(key) is .Some(value) {
+        if value.as_text() is .Some(text) { return text }
+    }
+    if !fallback.is_empty() {
+        if obj.get(fallback) is .Some(value) {
+            if value.as_text() is .Some(text) { return text }
+        }
+    }
+    ""
+}
+
+priv fn mcp_field_bool(obj: nanocast.json.Json, key: str, fallback: bool) -> bool {
+    if obj.get(key) is .Some(value) {
+        if value.as_bool() is .Some(flag) { return flag }
+    }
+    fallback
+}
+
+priv fn mcp_nonempty_string(obj: nanocast.json.Json, key: str) -> bool {
+    if obj.get(key) is .Some(value) {
+        if value.as_text() is .Some(text) { return !mcp_trim(text).is_empty() }
+    }
+    false
+}
+
+priv fn mcp_read_env(obj: nanocast.json.Json, mut out: Server) {
+    if obj.get("env") is .Some(env) && env.is_object() {
+        for field in env.fields() {
+            if field.value.as_text() is .Some(text) {
+                out.env.push(nanocast.userlists.Pair { first: field.name.clone(), second: text })
+            }
+        }
+    }
+}
+
+priv fn mcp_read_args(obj: nanocast.json.Json, key: str, fallback: str, mut out: Server) {
+    let args: Option<nanocast.json.Json> = match obj.get(key) {
+        .Some(value) => .Some(value)
+        .None => if !fallback.is_empty() { obj.get(fallback) } else { .None }
+    }
+    if args is .Some(value) && value.is_list() {
+        for item in value.items() {
+            if item.as_text() is .Some(text) { out.args.push(text) }
+        }
+    }
+}
+
+priv fn mcp_parse_stdio_fields(obj: nanocast.json.Json, mut out: Server) -> bool {
+    out.transport = .Stdio
+    out.command = mcp_field_string(obj, "command", "_0")
+    mcp_read_args(obj, "args", "_1", mut out)
+    mcp_read_args(obj, "arguments", "", mut out)
+    mcp_read_env(obj, mut out)
+    !mcp_trim(out.command).is_empty()
+}
+
+priv fn mcp_parse_http_fields(obj: nanocast.json.Json, mut out: Server) -> bool {
+    out.transport = .Http
+    out.url = mcp_field_string(obj, "url", "_0")
+    if out.url.is_empty() { return false }
+    out.header_name = mcp_field_string(obj, "headerName")
+    if out.header_name.is_empty() { out.header_name = "Authorization" }
+    out.header_value = mcp_field_string(obj, "headerValue")
+    if out.header_value.is_empty() {
+        if obj.get("headers") is .Some(headers) && headers.is_object() {
+            let fields = headers.fields()
+            if !fields.is_empty() {
+                if headers.get("Authorization") is .Some(auth) {
+                    out.header_name = "Authorization"
+                    if auth.as_text() is .Some(text) { out.header_value = text }
+                } else if fields[0].value.as_text() is .Some(text) {
+                    out.header_name = fields[0].name.clone()
+                    out.header_value = text
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn mcp_parse_claude_server(obj: nanocast.json.Json, mut out: Server) -> bool {
+    if !obj.is_object() { return false }
+    let has_command = mcp_nonempty_string(obj, "command")
+    let has_url = mcp_nonempty_string(obj, "url")
+    if has_command {
+        if !mcp_parse_stdio_fields(obj, mut out) { return false }
+    } else if has_url {
+        if !mcp_parse_http_fields(obj, mut out) { return false }
+    } else {
+        return false
+    }
+    out.enabled = mcp_field_bool(obj, "enabled", true)
+    if mcp_field_bool(obj, "disabled", false) { out.enabled = false }
+    true
+}
+
+priv fn mcp_parse_upstream_server(obj: nanocast.json.Json, mut out: Server) -> bool {
+    if !obj.is_object() { return false }
+    let transport = match obj.get("transport") {
+        .Some(value) => value
+        .None => return false
+    }
+    if !transport.is_object() { return false }
+    if transport.get("stdio") is .Some(stdio) {
+        if !stdio.is_object() || !mcp_parse_stdio_fields(stdio, mut out) { return false }
+    } else if transport.get("http") is .Some(http) {
+        if !http.is_object() || !mcp_parse_http_fields(http, mut out) { return false }
+    } else {
+        return false
+    }
+    out.enabled = mcp_field_bool(obj, "isEnabled", mcp_field_bool(obj, "enabled", true))
+    if mcp_field_bool(obj, "disabled", false) { out.enabled = false }
+    true
+}
+
+priv fn mcp_slug_for(mut slugs: Vec<str>, name: str, explicit_slug: str) -> Option<(str, str)> {
+    let trimmed = mcp_trim(name)
+    if trimmed.is_empty() { return .None }
+    let wanted = if explicit_slug.is_empty() { trimmed.clone() } else { explicit_slug.clone() }
+    let slug = make_slug(wanted, slugs)
+    slugs.push(slug.clone())
+    .Some((trimmed, slug))
+}
+
+pub fn parse_config(text: str) -> Vec<Server> {
+    let servers: Vec<Server> = []
+    let root = parse_json(text) ?? return servers
+    let slugs: Vec<str> = []
+    if root.is_list() {
+        for item in root.items() {
+            let server = Server {}
+            if !mcp_parse_upstream_server(item, mut server) { continue }
+            let mut_name = mcp_field_string(item, "name")
+            server.name = mut_name
+            if server.name.is_empty() { server.name = mcp_field_string(item, "slug") }
+            let explicit_slug = mcp_field_string(item, "slug")
+            match mcp_slug_for(mut slugs, server.name, explicit_slug) {
+                .Some((name, slug)) => {
+                    server.name = name
+                    server.slug = slug
+                    servers.push(server)
+                }
+                .None => {}
+            }
+        }
+        return servers
+    }
+    if !root.is_object() { return servers }
+    let map = match root.get("mcpServers") {
+        .Some(value) => value
+        .None => return servers
+    }
+    if !map.is_object() { return servers }
+    for field in map.fields() {
+        let server = Server {}
+        if !mcp_parse_claude_server(field.value, mut server) { continue }
+        server.name = field.name.clone()
+        match mcp_slug_for(mut slugs, field.name, field.name) {
+            .Some((name, slug)) => {
+                server.name = name
+                server.slug = slug
+                servers.push(server)
+            }
+            .None => {}
+        }
+    }
+    servers
+}
+
+pub fn read_text_file(path: str, max_bytes: u64 = MAX_CONFIG_BYTES) -> Option<str> needs { std.sys.Fs } {
+    let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return .None }
+    if st.len > max_bytes { return .None }
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    if bytes.len() > max_bytes { return .None }
+    let text = (try std.text.from_utf8_slice(bytes.view_of())).ok() ?? return .None
+    .Some(text)
+}
+
+pub fn load_config_file(path: str) -> Vec<Server> needs { std.sys.Fs } {
+    let text = read_text_file(path) ?? return []
+    let body = text.strip_prefix("\u{FEFF}") ?? text.clone()
+    parse_config(body)
+}
+
+pub fn quote_arg(arg: str) -> str {
+    let needs_quote = arg.is_empty()
+    for c in arg.chars() {
+        let unit: u32 = c
+        if unit == ' ' || unit == '\t' || unit == '"' { needs_quote = true }
+    }
+    if !needs_quote { return arg.clone() }
+    let out = "\""
+    let backslashes: u64 = 0
+    for c in arg.chars() {
+        let unit: u32 = c
+        if unit == '\\' {
+            backslashes += 1
+        } else if unit == '"' {
+            for _ in 0..backslashes * 2 + 1 { out.push("\\") }
+            out.push("\"")
+            backslashes = 0
+        } else {
+            for _ in 0..backslashes { out.push("\\") }
+            backslashes = 0
+            out.push_scalar(unit)
+        }
+    }
+    for _ in 0..backslashes * 2 { out.push("\\") }
+    out.push("\"")
+    out
+}
+
+pub fn header_safe(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let unit: u32 = c
+        if unit != '\r' && unit != '\n' { out.push_scalar(unit) }
+    }
+    out
+}

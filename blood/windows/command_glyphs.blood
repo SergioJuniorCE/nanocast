@@ -1,0 +1,70 @@
+// Every command's glyph and hue, by area: system blue, power red, windows green, AI purple. Port of commandGlyph in
+// main.cpp.
+namespace nanocast.windows
+
+/// The glyph of the built-in command `id`; the user's own commands get the plain one.
+pub fn Faces.glyph_of(faces: Faces, id: str) -> Glyph {
+    let name = if id.starts_with("nanocast:") { id[9..id.len()].clone() } else { id.clone() }
+    match name {
+        "clipboard" => Glyph { code: "\u{E77F}", tint: TINT_ORANGE }
+        "lock-screen" => Glyph { code: "\u{E72E}", tint: TINT_BLUE }
+        "sleep" | "hibernate" => Glyph { code: "\u{E708}", tint: TINT_BLUE }
+        "shut-down" => Glyph { code: "\u{E7E8}", tint: TINT_RED }
+        "restart" => Glyph { code: "\u{E777}", tint: TINT_RED }
+        "sign-out" => Glyph { code: "\u{E8D4}", tint: TINT_RED }
+        "empty-recycle-bin" => Glyph { code: "\u{E74D}", tint: TINT_RED }
+        "show-desktop" => Glyph { code: "\u{EC4E}", tint: TINT_BLUE }
+        "toggle-mute" => Glyph { code: "\u{E74F}", tint: TINT_BLUE }
+        "volume-up" => Glyph { code: "\u{E995}", tint: TINT_BLUE }
+        "volume-down" => Glyph { code: "\u{E993}", tint: TINT_BLUE }
+        "toggle-dark-mode" => Glyph { code: "\u{E793}", tint: TINT_BLUE }
+        "open-windows-settings" => Glyph { code: "\u{E713}", tint: TINT_BLUE }
+        "turn-off-display" => Glyph { code: "\u{E7F4}", tint: TINT_BLUE }
+        "window-left-half" => Glyph { code: "\u{E90C}", tint: TINT_GREEN }
+        "window-right-half" => Glyph { code: "\u{E90D}", tint: TINT_GREEN }
+        "window-top-half" => Glyph { code: "\u{E737}", tint: TINT_GREEN }
+        "window-bottom-half" => Glyph { code: "\u{E90E}", tint: TINT_GREEN }
+        "window-top-left-quarter" | "window-top-right-quarter" | "window-bottom-left-quarter" | "window-bottom-right-quarter" => Glyph { code: "\u{E8A9}", tint: TINT_GREEN }
+        "window-first-third" | "window-center-third" | "window-last-third" => Glyph { code: "\u{E80A}", tint: TINT_GREEN }
+        "window-maximize" => Glyph { code: "\u{E740}", tint: TINT_GREEN }
+        "window-almost-maximize" => Glyph { code: "\u{E922}", tint: TINT_GREEN }
+        "window-center" => Glyph { code: "\u{E73F}", tint: TINT_GREEN }
+        "window-reasonable-size" => Glyph { code: "\u{E923}", tint: TINT_GREEN }
+        "window-next-display" | "window-previous-display" => Glyph { code: "\u{E7F4}", tint: TINT_GREEN }
+        "window-restore" => Glyph { code: "\u{E777}", tint: TINT_GREEN }
+        "save-window-layout" => Glyph { code: "\u{E78C}", tint: TINT_GREEN }
+        "restore-layout" | "tidy-current-room" => Glyph { code: "\u{E8A1}", tint: TINT_GREEN }
+        "switch-room" | "window" => Glyph { code: "\u{E7C4}", tint: TINT_GREEN }
+        "create-room" => Glyph { code: "\u{E710}", tint: TINT_GREEN }
+        "previous-room" => Glyph { code: "\u{E72B}", tint: TINT_GREEN }
+        "emoji" => Glyph { code: "\u{E76E}", tint: TINT_PINK }
+        "files" | "set-sync-folder" => Glyph { code: "\u{E8B7}", tint: TINT_TEAL }
+        "menu-search" => Glyph { code: "\u{E700}", tint: TINT_BLUE }
+        "snippets" => Glyph { code: "\u{E943}", tint: TINT_ORANGE }
+        "check-updates" => Glyph { code: "\u{E896}", tint: TINT_BLUE }
+        "raycast-import" => Glyph { code: "\u{E8B5}", tint: TINT_BLUE }
+        "calendar" => Glyph { code: "\u{E787}", tint: TINT_RED }
+        "join-next-meeting" => Glyph { code: "\u{E714}", tint: TINT_RED }
+        "notes" | "search-notes" => Glyph { code: "\u{E70B}", tint: TINT_YELLOW }
+        "new-note" => Glyph { code: "\u{E70F}", tint: TINT_YELLOW }
+        "edit-aliases" => Glyph { code: "\u{E8EC}", tint: TINT_GREY }
+        "edit-quicklinks" => Glyph { code: "\u{E71B}", tint: TINT_GREY }
+        "settings" => Glyph { code: "\u{E713}", tint: TINT_GREY }
+        "quick-ai" => Glyph { code: faces.sparkle.clone(), tint: TINT_PURPLE }
+        "ai-chat" => Glyph { code: "\u{E8BD}", tint: TINT_PURPLE }
+        "set-ai-api-key" => Glyph { code: "\u{E8D7}", tint: TINT_PURPLE }
+        "define-word" => Glyph { code: "\u{E82D}", tint: TINT_TEAL }
+        "mcp" => Glyph { code: "\u{E968}", tint: TINT_TEAL }
+        "dictation" => Glyph { code: "\u{E720}", tint: TINT_PINK }
+        "export-backup" => Glyph { code: "\u{E898}", tint: TINT_GREY }
+        "restore-backup" => Glyph { code: "\u{E896}", tint: TINT_GREY }
+        "fix-grammar" => Glyph { code: "\u{E8FB}", tint: TINT_PURPLE }
+        "rewrite" => Glyph { code: "\u{E70F}", tint: TINT_PURPLE }
+        "translate" => Glyph { code: "\u{E8C1}", tint: TINT_PURPLE }
+        "summarize" => Glyph { code: "\u{E8E4}", tint: TINT_PURPLE }
+        "uppercase" | "lowercase" | "title-case" | "sentence-case" => Glyph { code: "\u{E8D2}", tint: TINT_ORANGE }
+        "camera" => Glyph { code: "\u{E722}", tint: TINT_PINK }
+        "sync-now" | "sync-status" => Glyph { code: "\u{E895}", tint: TINT_TEAL }
+        _ => Glyph { code: "\u{E756}", tint: TINT_GREY }
+    }
+}

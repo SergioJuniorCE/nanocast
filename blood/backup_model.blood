@@ -1,0 +1,208 @@
+// Backup data model, manifest and shared JSON/name helpers. AGPL-3.0, as Tinycast.
+namespace nanocast.backup
+
+pub struct NoteFile {
+    /// File name including .md.
+    pub name: str = ""
+    pub data: Vec<u8> = []
+    pub mtime: i64 = 0
+}
+
+pub struct Model {
+    /// [General] hotkey and clipboardHotkey.
+    pub hotkey: str = ""
+    pub clipboard_hotkey: str = ""
+    pub clipboard_history: bool = true
+    pub aliases: Vec<nanocast.userlists.Alias> = []
+    pub favorites: Vec<str> = []
+    pub quicklinks: Vec<nanocast.userlists.Pair> = []
+    pub commands: Vec<nanocast.customcommands.Entry> = []
+    /// [Hotkeys] raw key=value lines.
+    pub hotkeys: Vec<nanocast.userlists.Pair> = []
+    pub snippets: Vec<nanocast.snippets.Snippet> = []
+    pub ranking: Map<str, nanocast.ranking.Visit> = Map.new()
+    pub clips: nanocast.clipboard.History = nanocast.clipboard.History {}
+    /// Image hash -> PNG bytes.
+    pub images: Map<str, Vec<u8>> = Map.new()
+    pub notes: Vec<NoteFile> = []
+}
+
+pub struct Manifest {
+    pub format: i64 = 0
+    pub app_version: str = ""
+    pub created_at: f64 = 0.0
+    pub counts: Map<str, i64> = Map.new()
+}
+
+pub fn Manifest.has(m: Manifest, category: str) -> bool { m.counts.contains(category) }
+
+pub fn Manifest.count(m: Manifest, category: str) -> i64 { m.counts.lookup(category) ?? 0 }
+
+pub fn json_wide(obj: nanocast.json.Json, key: str) -> Option<str> {
+    if !obj.is_object() { return .None }
+    match obj.get(key) {
+        .Some(value) => value.as_text()
+        .None => .None
+    }
+}
+
+pub fn json_bool(obj: nanocast.json.Json, key: str) -> Option<bool> {
+    if !obj.is_object() { return .None }
+    match obj.get(key) {
+        .Some(value) => value.as_bool()
+        .None => .None
+    }
+}
+
+priv fn backup_json_bytes(data: [u8]) -> Option<nanocast.json.Json> {
+    let text = (try std.text.from_utf8_slice(data)).ok() ?? return .None
+    nanocast.json.parse(text)
+}
+
+pub fn read_manifest(files: [nanocast.backuparchive.BundleFile]) -> Result<Manifest, str> {
+    let manifest = Manifest {}
+    let index: Option<u64> = .None
+    for i in 0..files.len() {
+        if files[i].path == "manifest.json" {
+            index = .Some(i)
+            break
+        }
+    }
+    let i = index ?? return .Err("This file isn't a NanoCast backup, or it's damaged.")
+    let json = backup_json_bytes(files[i].data) ?? return .Err("This file isn't a NanoCast backup, or it's damaged.")
+    if !json.is_object() { return .Err("This file isn't a NanoCast backup, or it's damaged.") }
+    let format_value = json.get("format") ?? return .Err("This file isn't a NanoCast backup, or it's damaged.")
+    manifest.format = format_value.as_int() ?? return .Err("This file isn't a NanoCast backup, or it's damaged.")
+    if manifest.format != FORMAT {
+        return .Err(
+            "This backup was made by a different version of NanoCast (format ${manifest.format}, expected ${FORMAT}). Export again from the Mac that has your setup.",
+        )
+    }
+    if json.get("appVersion") is .Some(v) {
+        if v.as_text() is .Some(s) { manifest.app_version = s }
+    }
+    if json.get("createdAt") is .Some(v) {
+        if v.as_text() is .Some(s) {
+            manifest.created_at = nanocast.backuparchive.parse_iso_time(s) ?? 0.0
+        }
+    }
+    if json.get("counts") is .Some(counts) {
+        if counts.is_object() {
+            for field in counts.fields() {
+                if field.value.as_int() is .Some(n) {
+                    manifest.counts.insert(field.name.clone(), n)
+                }
+            }
+        }
+    }
+    .Ok(manifest)
+}
+
+pub struct ClipImport {
+    pub entry: nanocast.clipboard.Entry = nanocast.clipboard.Entry {}
+    pub png: Vec<u8> = []
+}
+
+pub struct ModelPatch {
+    pub hotkey: Option<str> = .None
+    pub clipboard_hotkey: Option<str> = .None
+    pub clipboard_history: Option<bool> = .None
+    pub aliases: Option<Vec<nanocast.userlists.Alias>> = .None
+    pub favorites: Option<Vec<str>> = .None
+    pub quicklinks: Option<Vec<nanocast.userlists.Pair>> = .None
+    pub commands: Option<Vec<nanocast.customcommands.Entry>> = .None
+    pub hotkey_lines: Option<Vec<nanocast.userlists.Pair>> = .None
+    pub snippets: Vec<nanocast.snippets.Snippet> = []
+    pub clips: Vec<ClipImport> = []
+    pub notes: Vec<NoteFile> = []
+    pub ranking: Option<Map<str, nanocast.ranking.Visit>> = .None
+}
+
+pub struct ImportSummary {
+    pub settings_fields: i64 = 0
+    pub hotkeys: i64 = 0
+    pub favorites: i64 = 0
+    pub aliases: i64 = 0
+    pub pinned_emoji: i64 = 0
+    pub hidden_items: i64 = 0
+    pub quicklinks: i64 = 0
+    pub custom_commands: i64 = 0
+    pub clipboard: i64 = 0
+    pub snippets: i64 = 0
+    pub notes: i64 = 0
+    pub learning: i64 = 0
+    pub ignored_settings: i64 = 0
+    pub ignored_hotkeys: i64 = 0
+    pub ignored_commands: i64 = 0
+    pub ignored_snippets: i64 = 0
+    pub ignored_notes: i64 = 0
+    pub ignored_window_items: i64 = 0
+    pub ignored_learning: i64 = 0
+    pub missing_images: i64 = 0
+    pub skipped_clips: i64 = 0
+    pub duplicate_hotkeys: i64 = 0
+    pub problems: Vec<str> = []
+}
+
+pub struct ExportSummary {
+    pub manifest: Manifest = Manifest {}
+    pub missing_images: i64 = 0
+    pub missing_texts: i64 = 0
+    pub skipped_hotkeys: i64 = 0
+}
+
+pub struct ParsedBundle {
+    pub manifest: Manifest = Manifest {}
+    pub patch: ModelPatch = ModelPatch {}
+    pub summary: ImportSummary = ImportSummary {}
+}
+
+pub struct PreparedRestore {
+    pub bundle: Vec<nanocast.backuparchive.BundleFile> = []
+    pub patch: ModelPatch = ModelPatch {}
+    pub summary: ImportSummary = ImportSummary {}
+    pub manifest: Manifest = Manifest {}
+}
+
+pub struct RestoreOutcome {
+    pub summary: ImportSummary = ImportSummary {}
+    pub backup_dir: str = ""
+}
+
+/// True when `name` is a plain single file name that cannot escape a folder.
+pub fn safe_file_name(name: str) -> bool {
+    if name.is_empty() || name == "." || name == ".." { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '/' || c == '\\' || c == ':' || c == 0 { return false }
+    }
+    true
+}
+
+priv const BACKUP_RESERVED_NAMES: [str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+]
+
+/// Windows file-name rules: reserved device names, trailing spaces or dots, and invalid punctuation.
+pub fn safe_windows_file_name(name: str) -> bool {
+    let units = std.utf16.utf8_to_utf16(name)
+    if units.is_empty() || name == "." || name == ".." || units.len() > 200 { return false }
+    let last = name.byte(name.len() - 1)
+    if last == ' ' || last == '.' { return false }
+    for c in name.chars() {
+        let unit: u32 = c
+        if unit < 32 || unit == '<' || unit == '>' || unit == ':' || unit == '"' || unit == '/' || unit == '\\'
+            || unit == '|' || unit == '?' || unit == '*' {
+            return false
+        }
+    }
+    let dot = name.find(".") ?? name.len()
+    let stem = std.text.upper(name[0..dot].clone())
+    for reserved in BACKUP_RESERVED_NAMES {
+        if stem == reserved { return false }
+    }
+    true
+}
+
+priv fn backup_has_newline(s: str) -> bool { s.contains("\n") || s.contains("\r") }

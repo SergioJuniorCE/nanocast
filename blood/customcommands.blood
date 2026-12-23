@@ -1,0 +1,267 @@
+// Port of src/customcommands.h: [Commands] in settings.ini and scripts under %APPDATA%\NanoCast\scripts.
+// Pure parsing, quoting and placeholder logic, plus the folder scan. AGPL-3.0, as Tinycast.
+namespace nanocast.customcommands
+
+pub struct Entry {
+    pub name: str
+    pub line: str
+    /// Keeps a leading '!' marker.
+    pub id: str
+}
+
+priv fn is_trim_char(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+pub fn trim(s: str) -> str {
+    let a: u64 = 0
+    while a < s.len() && is_trim_char(s.byte(a)) { a += 1 }
+    let b: u64 = s.len()
+    while b > a && is_trim_char(s.byte(b - 1)) { b -= 1 }
+    s[a..b].clone()
+}
+
+pub fn id_of(name: str) -> str { "command:$name" }
+
+/// NUL-separated (GetPrivateProfileSection) or newline text of "Name=command line" entries.
+/// Duplicate names are dropped, case-insensitively, keeping the first.
+pub fn parse_section(section: str) -> Vec<Entry> {
+    let entries: Vec<Entry> = []
+    let start: u64 = 0
+    while start <= section.len() {
+        let end = loop (i: u64 = start) {
+            if i < section.len() && section.byte(i) != 0 && section.byte(i) != '\n' {
+                continue(i + 1)
+            } else {
+                break i
+            }
+        }
+        let line = trim(section[start..end].clone())
+        start = end + 1
+        if line.is_empty() || line.byte(0) == ';' || line.byte(0) == '#' { continue }
+        let eq = line.find("=") ?? line.len()
+        if eq == line.len() { continue }
+        let name = trim(line[0..eq].clone())
+        let value = trim(line[eq + 1..].clone())
+        if name.is_empty() || value.is_empty() { continue }
+        let duplicate = false
+        for i in 0..entries.len() {
+            if std.text.eq_fold(entries[i].name, name) { duplicate = true }
+        }
+        if duplicate { continue }
+        let id = id_of(name)
+        entries.push(Entry { name, line: value, id })
+    }
+    entries
+}
+
+pub fn shows_output(line: str) -> bool {
+    let text = trim(line)
+    !text.is_empty() && text.byte(0) == '!'
+}
+
+/// Script output screen limits: keep the last 64 KB of stdout/stderr and wait at most 15 seconds.
+pub const OUTPUT_BYTES: u64 = 64 * 1024
+pub const OUTPUT_LINES: u64 = 500
+pub const OUTPUT_TIMEOUT_MS: u32 = 15000
+
+/// Keeps the last max_bytes, dropping any partial UTF-8 sequence at the cut.
+pub fn tail_bytes(raw: [u8], max_bytes: u64) -> Vec<u8> {
+    if raw.len() <= max_bytes { return raw.to_vec() }
+    let i = raw.len() - max_bytes
+    while i < raw.len() && (raw[i] & 0xC0) == 0x80 { i += 1 }
+    raw[i..].to_vec()
+}
+
+// shortcut: bytes that are not valid UTF-8 have no OEM/ACP code-page fallback (Windows MultiByteToWideChar).
+priv fn decode_output(raw: [u8]) -> str {
+    if raw.is_empty() || raw.len() > 2147483647 { return "" }
+    let text = std.text.from_utf8_slice(raw) ?? ""
+    if text.is_empty() { return "" }
+    let body = text.strip_prefix("\u{FEFF}") ?? text.clone()
+    let out: str = ""
+    let skip_lf = false
+    for c in body.chars() {
+        let u: u32 = c
+        if skip_lf {
+            skip_lf = false
+            if u == '\n' { continue }
+        }
+        if u == 0 { continue }
+        if u == '\r' {
+            skip_lf = true
+            out.push("\n")
+            continue
+        }
+        out.push_scalar(u)
+    }
+    out
+}
+
+/// Last max_bytes decoded and split into lines; a final line break is not an extra blank line and at most
+/// max_lines newest lines are kept.
+pub fn prepare_output(raw: [u8], max_bytes: u64 = OUTPUT_BYTES, max_lines: u64 = OUTPUT_LINES) -> Vec<str> {
+    let clipped = tail_bytes(raw, max_bytes)
+    let text = decode_output(clipped)
+    let lines: Vec<str> = []
+    let start: u64 = 0
+    while start <= text.len() {
+        let nl = text.find_from("\n", start) ?? text.len()
+        lines.push(text[start..nl].clone())
+        if nl == text.len() { break }
+        start = nl + 1
+    }
+    if !lines.is_empty() && lines[lines.len() - 1].is_empty() {
+        lines = lines.slice(0, lines.len() - 1)
+    }
+    if lines.len() > max_lines {
+        lines = lines.slice(lines.len() - max_lines, lines.len())
+    }
+    lines
+}
+
+pub struct OutputResult {
+    pub started: bool = false
+    pub timed_out: bool = false
+    pub exit_code: u32 = 0
+    pub error: str = ""
+    pub lines: Vec<str>
+}
+
+pub fn command_text(line: str) -> str {
+    let text = trim(line)
+    if !text.is_empty() && text.byte(0) == '!' { return trim(text[1..].clone()) }
+    text
+}
+
+pub fn has_placeholder(line: str) -> bool { line.contains("{query}") }
+
+/// "type name, space, argument": splits `raw` at a case-insensitive prefix `trigger`; the rest is trimmed.
+pub fn take_argument(raw: str, trigger: str) -> Option<(str, str)> {
+    if trigger.is_empty() || raw.len() < trigger.len() { return .None }
+    if !raw.is_char_boundary(trigger.len()) { return .None }
+    if !std.text.eq_fold(raw[0..trigger.len()].clone(), trigger) { return .None }
+    if raw.len() == trigger.len() { return .Some((raw.clone(), "")) }
+    let sep = raw.byte(trigger.len())
+    if sep != ' ' && sep != '\t' { return .None }
+    let head = raw[0..trigger.len()].clone()
+    let arg = trim(raw[trigger.len() + 1..].clone())
+    .Some((head, arg))
+}
+
+priv fn arg_chars(s: str) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(s.len())
+    for c in s.chars() {
+        let unit: u32 = c
+        out.push(unit)
+    }
+    out
+}
+
+/// One argument quoted for CommandLineToArgvW / the C runtime parser: backslashes before a quote are
+/// doubled and the quote escaped, trailing backslashes are doubled before the closing quote.
+pub fn quote_arg(arg: str) -> str {
+    let out: str = "\""
+    let chars = arg_chars(arg)
+    let backslash: u32 = '\\'
+    let quote: u32 = '"'
+    let i: u64 = 0
+    while i < chars.len() {
+        let backslashes: u64 = 0
+        while i < chars.len() && chars[i] == backslash {
+            backslashes += 1
+            i += 1
+        }
+        if i == chars.len() {
+            for _ in 0..backslashes * 2 { out.push_scalar(backslash) }
+            break
+        }
+        if chars[i] == quote {
+            for _ in 0..backslashes * 2 + 1 { out.push_scalar(backslash) }
+            out.push_scalar(quote)
+        } else {
+            for _ in 0..backslashes { out.push_scalar(backslash) }
+            out.push_scalar(chars[i])
+        }
+        i += 1
+    }
+    out.push_scalar(quote)
+    out
+}
+
+/// Replaces every {query} with the quoted argument; an empty argument removes the placeholder.
+pub fn expand(line: str, argument: str) -> str {
+    let out = command_text(line)
+    let replacement = if argument.is_empty() { "" } else { quote_arg(argument) }
+    let at: u64 = 0
+    loop {
+        let found = out.find_from("{query}", at) ?? out.len()
+        if found >= out.len() { break }
+        let next = out[0..found].clone()
+        next.push(replacement)
+        next.push(out[found + 7..].clone())
+        out = next
+        at = found + replacement.len()
+    }
+    out
+}
+
+pub fn lower_extension(filename: str) -> str {
+    let dot = filename.rfind(".") ?? filename.len()
+    if dot == filename.len() { return "" }
+    std.text.ascii_lower_str(filename[dot..].clone())
+}
+
+/// The command line for a script file in the scripts folder, forwarding {query} as its argument.
+pub fn script_line(path: str, extension: str) -> str {
+    let ext = std.text.ascii_lower_str(extension)
+    if ext == ".ps1" {
+        return "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"$path\" {query}"
+    }
+    if ext == ".cmd" || ext == ".bat" { return "cmd.exe /d /c call \"$path\" {query}" }
+    if ext == ".lnk" { return "cmd.exe /d /c start \"\" \"$path\" {query}" }
+    "\"$path\" {query}"  // .exe
+}
+
+pub fn scan_folder(dir: str) -> Vec<Entry> needs { std.sys.Fs } {
+    let entries: Vec<Entry> = []
+    if dir.is_empty() { return entries }
+    let listing: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir) ?? []
+    for item in listing {
+        if item.kind is std.sys.FileKind.Dir { continue }
+        let filename = item.name.clone()
+        let ext = lower_extension(filename)
+        if ext != ".cmd" && ext != ".bat" && ext != ".ps1" && ext != ".exe" && ext != ".lnk" { continue }
+        let stem = filename[0..filename.len() - ext.len()].clone()
+        if stem.is_empty() { continue }
+        let path = "$dir\\$filename"
+        let id = id_of(stem)
+        entries.push(Entry { name: stem, line: script_line(path, ext), id })
+    }
+    entries.sort_by { a, b =>
+        let an = a.name.clone()
+        let bn = b.name.clone()
+        let al = std.text.ascii_lower_str(an)
+        let bl = std.text.ascii_lower_str(bn)
+        if al == bl { an.cmp(bn) } else { al.cmp(bl) }
+    }
+    let unique: Vec<Entry> = []
+    for e in move entries {
+        if unique.is_empty() || !std.text.eq_fold(unique[unique.len() - 1].name, e.name) {
+            unique.push(e)
+        }
+    }
+    unique
+}
+
+/// Scripts join the [Commands] entries; an ini command with the same name wins.
+pub fn append_scripts(mut entries: Vec<Entry>, dir: str) needs { std.sys.Fs } {
+    let scripts = scan_folder(dir)
+    for script in move scripts {
+        let exists = false
+        for i in 0..entries.len() {
+            if std.text.eq_fold(entries[i].name, script.name) { exists = true }
+        }
+        if !exists { entries.push(script) }
+    }
+}

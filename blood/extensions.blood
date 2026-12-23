@@ -1,0 +1,1307 @@
+// Port of src/extensions.h: Raycast manifest scanning, preferences, the @raycast/api render tree mapping and the
+// line-delimited JSON protocol. The helper process pipe and action window code stay with the Windows port.
+// AGPL-3.0, as Tinycast.
+namespace nanocast.extensions
+
+/// C++ raycastimport::parseJson refuses nesting deeper than 64.
+pub const JSON_DEPTH: u64 = 64
+
+// ---- tiny JSON helpers over nanocast.json ----
+
+pub fn json_quote(text: str) -> str {
+    let out = "\""
+    for c in text.chars() {
+        let unit: u32 = c
+        match unit {
+            0x22 => out.push("\\\"")
+            0x5C => out.push("\\\\")
+            0x08 => out.push("\\b")
+            0x0C => out.push("\\f")
+            0x0A => out.push("\\n")
+            0x0D => out.push("\\r")
+            0x09 => out.push("\\t")
+            _ if unit < 0x20 => {
+                out.push("\\u00")
+                out.push_scalar("0123456789abcdef".byte((unit >> 4).to_u64()).to_u32())
+                out.push_scalar("0123456789abcdef".byte((unit & 15).to_u64()).to_u32())
+            }
+            _ => out.push_scalar(unit)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+pub fn append_json(mut out: str, value: nanocast.json.Json) {
+    match value {
+        .Null => out.push("null")
+        .Bool(flag) => out.push(if flag { "true" } else { "false" })
+        .Int(number) => out.push("$number")
+        .Number(number) => out.push("$number")
+        .Text(text) => out.push(json_quote(text))
+        .List(items) => {
+            out.push("[")
+            for i in 0..items.len() {
+                if i > 0 { out.push(",") }
+                append_json(mut out, items[i])
+            }
+            out.push("]")
+        }
+        .Object(fields) => {
+            out.push("{")
+            for i in 0..fields.len() {
+                if i > 0 { out.push(",") }
+                out.push(json_quote(fields[i].name))
+                out.push(":")
+                append_json(mut out, fields[i].value)
+            }
+            out.push("}")
+        }
+    }
+}
+
+pub fn json_stringify(value: nanocast.json.Json) -> str {
+    let out = ""
+    append_json(mut out, value)
+    out
+}
+
+pub fn string_field(object: nanocast.json.Json, key: str) -> str {
+    let value = match object.get(key) {
+        .Some(value) => value
+        .None => return ""
+    }
+    match value {
+        .Text(text) => text
+        _ => ""
+    }
+}
+
+pub fn bool_field(object: nanocast.json.Json, key: str, fallback: bool) -> bool {
+    let value = match object.get(key) {
+        .Some(value) => value
+        .None => return fallback
+    }
+    match value {
+        .Bool(flag) => flag
+        _ => fallback
+    }
+}
+
+pub fn string_array_field(object: nanocast.json.Json, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let value = match object.get(key) {
+        .Some(value) => value
+        .None => return out
+    }
+    if !value.is_list() { return out }
+    for entry in value.items() {
+        if entry is .Text(text) { out.push(text.clone()) }
+    }
+    out
+}
+
+// ---- package.json manifest ----
+
+pub struct Preference {
+    pub name: str = ""
+    pub kind: str = "textfield"
+    pub has_default: bool = false
+    pub default_value: nanocast.json.Json = .Null
+}
+
+pub struct Command {
+    /// Palette label, from commands[].title.
+    pub name: str = ""
+    /// nanocast:ext/<extension>/<command>.
+    pub id: str = ""
+    pub extension_name: str = ""
+    pub extension_title: str = ""
+    pub command_name: str = ""
+    pub mode: str = ""
+    pub description: str = ""
+    pub subtitle: str = ""
+    pub icon: str = ""
+    pub extension_dir: str = ""
+    pub entry_file: str = ""
+    pub disabled_by_default: bool = false
+    pub keywords: Vec<str> = []
+    pub preferences: Vec<Preference> = []
+}
+
+pub struct Manifest {
+    pub name: str = ""
+    pub title: str = ""
+    pub dir: str = ""
+    pub commands: Vec<Command> = []
+    pub preferences: Vec<Preference> = []
+}
+
+pub fn parse_preferences(object: nanocast.json.Json) -> Vec<Preference> {
+    let out: Vec<Preference> = []
+    let list = match object.get("preferences") {
+        .Some(value) if value.is_list() => value.items()
+        _ => return out
+    }
+    for entry in list {
+        if !entry.is_object() { continue }
+        let p = Preference {}
+        p.name = string_field(entry, "name")
+        if p.name.is_empty() { continue }
+        p.kind = string_field(entry, "type")
+        if p.kind.is_empty() { p.kind = "textfield" }
+        if entry.get("default") is .Some(value) {
+            p.has_default = true
+            p.default_value = value.clone()
+        }
+        out.push(p)
+    }
+    out
+}
+
+pub fn parse_manifest(json: str, dir: str) -> Option<Manifest> {
+    let root = nanocast.json.parse_limited(json, JSON_DEPTH) ?? return .None
+    if !root.is_object() { return .None }
+    let name = string_field(root, "name")
+    if name.is_empty() { return .None }
+    let commands = match root.get("commands") {
+        .Some(value) if value.is_list() => value.items()
+        _ => return .None
+    }
+    let manifest = Manifest {}
+    manifest.name = name
+    manifest.title = string_field(root, "title")
+    if manifest.title.is_empty() { manifest.title = manifest.name.clone() }
+    manifest.dir = dir.clone()
+    manifest.preferences = parse_preferences(root)
+    for c in commands {
+        if !c.is_object() { continue }
+        let command_name = string_field(c, "name")
+        let title = string_field(c, "title")
+        if command_name.is_empty() || title.is_empty() { continue }
+        let cmd = Command {}
+        cmd.extension_name = manifest.name.clone()
+        cmd.extension_title = manifest.title.clone()
+        cmd.command_name = command_name.clone()
+        cmd.name = title
+        cmd.mode = string_field(c, "mode")
+        if cmd.mode.is_empty() { cmd.mode = "view" }
+        cmd.description = string_field(c, "description")
+        cmd.subtitle = string_field(c, "subtitle")
+        cmd.icon = string_field(c, "icon")
+        cmd.extension_dir = dir.clone()
+        let entry_file = dir.clone()
+        entry_file.push("\\dist\\")
+        entry_file.push(command_name)
+        entry_file.push(".js")
+        cmd.entry_file = entry_file
+        let id = "nanocast:ext/"
+        id.push(manifest.name)
+        id.push("/")
+        id.push(command_name)
+        cmd.id = id
+        cmd.disabled_by_default = bool_field(c, "disabledByDefault", false)
+        cmd.keywords = string_array_field(c, "keywords")
+        cmd.preferences = parse_preferences(c)
+        manifest.commands.push(cmd)
+    }
+    if manifest.commands.is_empty() { return .None }
+    .Some(manifest)
+}
+
+pub fn read_text_file(path: str, limit: u64 = 1048576) -> Option<str> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_regular_bounded(path, limit)? } catch { std.sys.IoError { .. } => return .None }
+    let bytes = raw.view_of()
+    if bytes.len() > limit { return .None }
+    let decoded = (try std.text.from_utf8_slice(bytes)).ok()
+    match decoded {
+        .Some(text) => .Some(text)
+        .None => .None
+    }
+}
+
+pub fn load_manifest(extension_dir: str) -> Option<Manifest> needs { std.sys.Fs } {
+    let path = extension_dir.clone()
+    path.push("\\package.json")
+    let text = read_text_file(path) ?? return .None
+    parse_manifest(text, extension_dir)
+}
+
+/// Builds the palette command list from %APPDATA%\NanoCast\extensions\<name> folders.
+pub fn scan_extensions(root: str) -> Vec<Command> needs { std.sys.Fs } {
+    let out: Vec<Command> = []
+    let listing: Vec<std.sys.DirEntry> = std.sys.Fs.list(root) ?? []
+    for entry in listing {
+        if entry.kind != std.sys.FileKind.Dir { continue }
+        if entry.name == "." || entry.name == ".." { continue }
+        let dir = root.clone()
+        dir.push("\\")
+        dir.push(entry.name)
+        if load_manifest(dir) is .Some(manifest) {
+            for command in manifest.commands { out.push(command.clone()) }
+        }
+    }
+    out.sort_by { a, b =>
+        let al = std.text.ascii_lower_str(a.name)
+        let bl = std.text.ascii_lower_str(b.name)
+        if al == bl { a.id.cmp(b.id) } else { al.cmp(bl) }
+    }
+    out
+}
+
+pub fn sanitize_name(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        let unit: u32 = c
+        let bad = unit < 0x20 || unit == '\\' || unit == '/' || unit == ':' || unit == '*' || unit == '?'
+            || unit == '"' || unit == '<' || unit == '>' || unit == '|'
+        out.push_scalar(if bad { '_' } else { unit })
+    }
+    if out.is_empty() || out == "." || out == ".." { "extension" } else { out }
+}
+
+pub fn support_dir_for(data_dir: str, extension_name: str) -> str {
+    if data_dir.is_empty() { return "" }
+    let out = data_dir.clone()
+    out.push("\\")
+    out.push(sanitize_name(extension_name))
+    out
+}
+
+/// Picks the preference default for Windows: platform-keyed objects use windows, then macOS.
+pub fn effective_preference_default(p: Preference) -> nanocast.json.Json {
+    if p.has_default {
+        let value = p.default_value.clone()
+        if value.is_object() {
+            if value.get("windows") is .Some(windows) { return windows.clone() }
+            if value.get("macOS") is .Some(macos) { return macos.clone() }
+            return if p.kind == "checkbox" { .Bool(false) } else { .Text("") }
+        }
+        return value
+    }
+    if p.kind == "checkbox" { .Bool(false) } else { .Text("") }
+}
+
+// ---- line-delimited JSON protocol ----
+
+pub fn request_search(text: str) -> str {
+    let out = "{\"type\":\"search\",\"text\":"
+    out.push(json_quote(text))
+    out.push("}")
+    out
+}
+
+pub fn request_action(handler: str, args_json: str = "[]") -> str {
+    let out = "{\"type\":\"action\",\"handler\":"
+    out.push(json_quote(handler))
+    out.push(",\"args\":")
+    out.push(args_json)
+    out.push("}")
+    out
+}
+
+pub fn request_back() -> str { "{\"type\":\"back\"}" }
+
+pub fn request_stop() -> str { "{\"type\":\"stop\"}" }
+
+@derive(Copy, Eq)
+pub enum EventKind { Render, Toast, ClipboardCopy, ClipboardPaste, Open, Close, Error, Done, Log, Unknown }
+
+pub struct Event {
+    pub kind: EventKind = .Unknown
+    pub tree: nanocast.json.Json = .Null
+    pub title: str = ""
+    pub message: str = ""
+    pub url: str = ""
+    pub style: str = ""
+    pub text: str = ""
+}
+
+pub fn parse_event(line: str) -> Option<Event> {
+    let root = nanocast.json.parse_limited(line, JSON_DEPTH) ?? return .None
+    if !root.is_object() { return .None }
+    let kind = string_field(root, "type")
+    let out = Event {}
+    if kind == "render" {
+        let tree = match root.get("tree") {
+            .Some(value) if value.is_object() => value
+            _ => return .None
+        }
+        out.kind = .Render
+        out.tree = tree
+    } else if kind == "toast" {
+        out.kind = .Toast
+        out.style = string_field(root, "style")
+        out.title = string_field(root, "title")
+        out.message = string_field(root, "message")
+    } else if kind == "clipboard" {
+        out.kind = if string_field(root, "action") == "paste" { .ClipboardPaste } else { .ClipboardCopy }
+        out.text = string_field(root, "text")
+    } else if kind == "open" {
+        out.kind = .Open
+        out.url = string_field(root, "url")
+    } else if kind == "close" {
+        out.kind = .Close
+    } else if kind == "error" {
+        out.kind = .Error
+        out.message = string_field(root, "message")
+    } else if kind == "done" {
+        out.kind = .Done
+    } else if kind == "log" {
+        out.kind = .Log
+        out.message = string_field(root, "message")
+    }
+    .Some(out)
+}
+
+// ---- @raycast/api render tree mapping ----
+
+pub struct Action {
+    pub title: str = ""
+    pub handler: str = ""
+    pub auto_focus: bool = false
+}
+
+pub struct TextRun {
+    pub text: str = ""
+    pub bold: bool = false
+    pub code: bool = false
+    pub url: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum MarkdownStyle { Paragraph, Heading1, Heading2, Heading3, Bullet, Code }
+
+pub struct MarkdownLine {
+    pub style: MarkdownStyle = .Paragraph
+    pub text: str = ""
+    pub runs: Vec<TextRun> = []
+}
+
+pub struct MetadataItem {
+    pub separator: bool = false
+    pub title: str = ""
+    pub value: str = ""
+    pub link: str = ""
+}
+
+pub struct RowItem {
+    pub header: bool = false
+    pub title: str = ""
+    pub subtitle: str = ""
+    pub icon_text: str = ""
+    /// Joined accessory text.
+    pub detail: str = ""
+    pub icon_path: str = ""
+    pub link_url: str = ""
+    pub keywords: Vec<str> = []
+    pub actions: Vec<Action> = []
+    pub runs: Vec<TextRun> = []
+    pub md_style: MarkdownStyle = .Paragraph
+    pub form_field: i32 = -1
+}
+
+pub struct FormOption {
+    pub title: str = ""
+    pub value: str = ""
+}
+
+pub struct FormField {
+    pub id: str = ""
+    pub kind: str = ""
+    pub title: str = ""
+    pub placeholder: str = ""
+    pub error: str = ""
+    /// Text value, checkbox as "true"/"false", or dropdown value.
+    pub value: str = ""
+    pub options: Vec<FormOption> = []
+    pub handler: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum GridFit { Contain, Fill }
+
+@derive(Copy, Eq)
+pub enum GridInset { Zero, Small, Medium, Large }
+
+@derive(Copy, Eq)
+pub enum ViewKind { List, Detail, Form, Grid }
+
+pub struct RenderView {
+    pub kind: ViewKind = .List
+    pub valid: bool = false
+    /// List has onSearchTextChange, or filtering is false.
+    pub searchable: bool = false
+    /// Grid columns prop; Raycast's default is 5.
+    pub columns: i32 = 5
+    /// Grid aspectRatio prop ("16/9"); default 1.
+    pub aspect_ratio: f64 = 1.0
+    pub fit: GridFit = .Contain
+    pub inset: GridInset = .Zero
+    pub search_handler: str = ""
+    pub list_actions: Vec<Action> = []
+    pub rows: Vec<RowItem> = []
+    pub markdown: Vec<MarkdownLine> = []
+    pub metadata: Vec<MetadataItem> = []
+    pub detail_actions: Vec<Action> = []
+    pub fields: Vec<FormField> = []
+    pub form_actions: Vec<Action> = []
+    pub can_go_back: bool = false
+}
+
+priv fn ext_clone_actions(actions: [Action]) -> Vec<Action> {
+    let out: Vec<Action> = []
+    for action in actions { out.push(action.clone()) }
+    out
+}
+
+priv fn ext_clone_runs(runs: [TextRun]) -> Vec<TextRun> {
+    let out: Vec<TextRun> = []
+    for run in runs { out.push(run.clone()) }
+    out
+}
+
+pub fn node_text(value: Option<nanocast.json.Json>) -> str {
+    match value {
+        .Some(found) => node_text_of(found),
+        .None => "",
+    }
+}
+
+priv fn node_text_of(value: nanocast.json.Json) -> str {
+    match value {
+        .Text(text) => text.clone()
+        .Int(number) => "$number"
+        .Number(number) => "$number"
+        .Bool(flag) => if flag { "true" } else { "false" }
+        _ => ""
+    }
+}
+
+pub fn node_prop(node: nanocast.json.Json, key: str) -> Option<nanocast.json.Json> {
+    let props = match node.get("props") {
+        .Some(value) if value.is_object() => value
+        _ => return .None,
+    }
+    props.get(key)
+}
+
+priv fn ext_parse_ratio_token(token: str) -> Option<f64> {
+    if token.is_empty() { return .None }
+    let value = std.num.parse_f64(token) ?? return .None
+    .Some(value)
+}
+
+// Upstream ExtensionGridLayout.ratio: split on '/', drop non-numbers, accept one positive number or a
+// positive numerator/denominator; anything else falls back to 1.
+pub fn parse_aspect_ratio(text: str) -> f64 {
+    let parts: Vec<f64> = []
+    let count: u64 = 0
+    let start: u64 = 0
+    while start <= text.len() {
+        let slash = text.find_from("/", start) ?? text.len()
+        let end = slash
+        if end > start {
+            let token = text[start..end]
+            if ext_parse_ratio_token(token) is .Some(value) {
+                if count < 3 { parts.push(value) }
+                count += 1
+            }
+        }
+        if slash == text.len() { break }
+        start = slash + 1
+    }
+    if count == 1 {
+        if std.f64.is_finite(parts[0]) && parts[0] > 0.0 { parts[0] } else { 1.0 }
+    } else if count == 2 && std.f64.is_finite(parts[0]) && std.f64.is_finite(parts[1])
+        && parts[0] > 0.0 && parts[1] > 0.0 {
+        let ratio = parts[0] / parts[1]
+        if std.f64.is_finite(ratio) && ratio > 0.0 { ratio } else { 1.0 }
+    } else {
+        1.0
+    }
+}
+
+pub fn parse_grid_inset(text: str) -> GridInset {
+    if text == "sm" { .Small } else if text == "md" { .Medium } else if text == "lg" { .Large } else { .Zero }
+}
+
+pub fn handler_id(value: Option<nanocast.json.Json>) -> str {
+    match value {
+        .Some(found) if found.is_object() => string_field(found, r"$fn"),
+        _ => "",
+    }
+}
+
+pub fn collect_actions(node: nanocast.json.Json, mut out: Vec<Action>) {
+    if node is .List(entries) {
+        for entry in entries { collect_actions(entry, mut out) }
+        return
+    }
+    if !node.is_object() { return }
+    let type_value = node.get("type") ?? return
+    let kind = type_value.as_text() ?? return
+    if kind == "Action" {
+        let title = node_text(node_prop(node, "title"))
+        if title.is_empty() { title = "Action" }
+        let handler = handler_id(node_prop(node, "onAction"))
+        let auto_focus = match node_prop(node, "autoFocus") {
+            .Some(value) => value.as_bool() ?? false,
+            .None => false,
+        }
+        out.push(Action { title, handler, auto_focus })
+        return
+    }
+    if kind == "ActionPanel" || kind == "ActionPanel.Section" || kind == "ActionPanel.Submenu" || kind == "__slot" {
+        if node.get("children") is .Some(children) {
+            if children is .List(entries) {
+                for child in entries { collect_actions(child, mut out) }
+            }
+        }
+        return
+    }
+}
+
+pub fn accessory_text(accessories: nanocast.json.Json) -> str {
+    let out = ""
+    if accessories is .List(entries) {
+        for entry in entries {
+            let text = ""
+            if entry is .Text(value) {
+                text = value.clone()
+            } else if entry.is_object() {
+                if entry.get("text") is .Some(value) { text = node_text_of(value) }
+                if text.is_empty() {
+                    if entry.get("value") is .Some(value) { text = node_text_of(value) }
+                }
+                if text.is_empty() {
+                    if entry.get("tag") is .Some(tag) {
+                        if tag.is_object() {
+                            if tag.get("value") is .Some(value) { text = node_text_of(value) }
+                        } else {
+                            text = node_text_of(tag)
+                        }
+                    }
+                }
+            }
+            if text.is_empty() { continue }
+            if !out.is_empty() { out.push("  ") }
+            out.push(text)
+        }
+    }
+    out
+}
+
+priv const IMAGE_EXTENSIONS: [str; 7] = [".png", ".jpg", ".jpeg", ".bmp", ".gif", ".ico", ".webp"]
+
+pub fn has_image_extension(name: str) -> bool {
+    let lowered = std.text.ascii_lower_str(name)
+    for ext in IMAGE_EXTENSIONS {
+        if lowered.ends_with(ext) { return true }
+    }
+    false
+}
+
+pub fn resolve_extension_asset(extension_dir: str, name: str) -> str needs { std.sys.Fs } {
+    if extension_dir.is_empty() || name.is_empty() { return "" }
+    let direct = extension_dir.clone()
+    direct.push("\\")
+    direct.push(name)
+    if std.sys.Fs.exists(direct) ?? false { return direct }
+    let nested = extension_dir.clone()
+    nested.push("\\assets\\")
+    nested.push(name)
+    if std.sys.Fs.exists(nested) ?? false { return nested }
+    ""
+}
+
+pub fn is_remote_or_data_url(text: str) -> bool {
+    if text.starts_with("data:") || text.starts_with("//") { return true }
+    let colon = text.find(":") ?? return false
+    if colon == 0 { return false }
+    for i in 0..colon {
+        let c = text.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '+' || c == '-' || c == '.') { return false }
+    }
+    true
+}
+
+pub fn map_icon(icon: Option<nanocast.json.Json>, extension_dir: str, mut item: RowItem) needs { std.sys.Fs } {
+    let found = match icon {
+        .Some(value) => value,
+        .None => return,
+    }
+    if found is .Text(text) {
+        let icon_text = text.clone()
+        if has_image_extension(icon_text) {
+            let path = resolve_extension_asset(extension_dir, icon_text)
+            if !path.is_empty() {
+                item.icon_path = path
+                return
+            }
+        }
+        // Remote SVG/data icons need a network image loader; never render the URL as a glyph.
+        if is_remote_or_data_url(icon_text) { return }
+        item.icon_text = icon_text
+        return
+    }
+    if found.is_object() {
+        if found.get("source") is .Some(source) {
+            if source.as_text() is .Some(text) {
+                if has_image_extension(text) {
+                    let path = resolve_extension_asset(extension_dir, text)
+                    if !path.is_empty() {
+                        item.icon_path = path
+                        return
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn parse_inline_markdown(text: str) -> Vec<TextRun> {
+    let runs: Vec<TextRun> = []
+    let plain_start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '*' && i + 1 < text.len() && text.byte(i + 1) == '*' {
+            let close = text.find_from("**", i + 2) ?? text.len()
+            if close < text.len() {
+                if i > plain_start { runs.push(TextRun { text: text[plain_start..i].clone() }) }
+                runs.push(TextRun { text: text[i + 2..close].clone(), bold: true })
+                i = close + 2
+                plain_start = i
+                continue
+            }
+        }
+        if c == '`' {
+            let close = text.find_from("`", i + 1) ?? text.len()
+            if close < text.len() {
+                if i > plain_start { runs.push(TextRun { text: text[plain_start..i].clone() }) }
+                runs.push(TextRun { text: text[i + 1..close].clone(), code: true })
+                i = close + 1
+                plain_start = i
+                continue
+            }
+        }
+        if c == '[' {
+            let close = text.find_from("]", i + 1) ?? text.len()
+            if close < text.len() && close + 1 < text.len() && text.byte(close + 1) == '(' {
+                let end = text.find_from(")", close + 2) ?? text.len()
+                if end < text.len() {
+                    if i > plain_start { runs.push(TextRun { text: text[plain_start..i].clone() }) }
+                    runs.push(TextRun { text: text[i + 1..close].clone(), url: text[close + 2..end].clone() })
+                    i = end + 1
+                    plain_start = i
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    if text.len() > plain_start { runs.push(TextRun { text: text[plain_start..text.len()].clone() }) }
+    if runs.is_empty() { runs.push(TextRun {}) }
+    runs
+}
+
+pub fn parse_markdown(markdown: str) -> Vec<MarkdownLine> {
+    let lines: Vec<MarkdownLine> = []
+    let in_code = false
+    let start: u64 = 0
+    while start <= markdown.len() {
+        let end = markdown.find_from("\n", start) ?? markdown.len()
+        let raw_start = start
+        let raw_end = if end > start && markdown.byte(end - 1) == '\r' { end - 1 } else { end }
+        start = if end < markdown.len() { end + 1 } else { markdown.len() + 1 }
+        let first: u64 = raw_start
+        while first < raw_end && (markdown.byte(first) == ' ' || markdown.byte(first) == '\t') { first += 1 }
+        let trimmed_len = raw_end - first
+        if trimmed_len >= 3 && markdown.byte(first) == '`' && markdown.byte(first + 1) == '`'
+            && markdown.byte(first + 2) == '`' {
+            in_code = !in_code
+            continue
+        }
+        if in_code {
+            let raw = markdown[raw_start..raw_end].clone()
+            let runs: Vec<TextRun> = [TextRun { text: raw.clone(), code: true }]
+            lines.push(MarkdownLine { style: .Code, text: raw, runs })
+            continue
+        }
+        if first == raw_end { continue }
+        let line = MarkdownLine {}
+        let hashes: u64 = 0
+        while first + hashes < raw_end && markdown.byte(first + hashes) == '#' { hashes += 1 }
+        if hashes >= 1 && hashes <= 3 && first + hashes < raw_end && markdown.byte(first + hashes) == ' ' {
+            let body_start = first + hashes + 1
+            let trimmed_body = body_start
+            while trimmed_body < raw_end && markdown.byte(trimmed_body) == ' ' { trimmed_body += 1 }
+            line.style = if hashes == 1 { .Heading1 } else if hashes == 2 { .Heading2 } else { .Heading3 }
+            line.runs = parse_inline_markdown(markdown[trimmed_body..raw_end])
+        } else if trimmed_len >= 2 && (markdown.byte(first) == '-' || markdown.byte(first) == '*')
+            && markdown.byte(first + 1) == ' ' {
+            line.style = .Bullet
+            let content = "\u{2022} "
+            content.push(markdown[first + 2..raw_end])
+            line.runs = parse_inline_markdown(content)
+        } else {
+            line.runs = parse_inline_markdown(markdown[first..raw_end])
+        }
+        let text = ""
+        for run in line.runs { text.push(run.text) }
+        line.text = text
+        lines.push(line)
+    }
+    lines
+}
+
+pub fn map_list_item(node: nanocast.json.Json, list_actions: [Action], mut out: Vec<RowItem>,
+                     extension_dir: str) needs { std.sys.Fs } {
+    let item = RowItem {}
+    item.title = node_text(node_prop(node, "title"))
+    item.subtitle = node_text(node_prop(node, "subtitle"))
+    map_icon(node_prop(node, "icon"), extension_dir, mut item)
+    if node_prop(node, "accessories") is .Some(accessories) { item.detail = accessory_text(accessories) }
+    if node_prop(node, "keywords") is .Some(keywords) {
+        if keywords is .List(entries) {
+            for entry in entries {
+                if entry is .Text(text) { item.keywords.push(text.clone()) }
+            }
+        }
+    }
+    if node_prop(node, "actions") is .Some(actions) { collect_actions(actions, mut item.actions) }
+    if item.actions.is_empty() { for action in list_actions { item.actions.push(action.clone()) } }
+    out.push(item)
+}
+
+pub fn map_grid_item(node: nanocast.json.Json, list_actions: [Action], mut out: Vec<RowItem>,
+                     extension_dir: str) needs { std.sys.Fs } {
+    let item = RowItem {}
+    item.title = node_text(node_prop(node, "title"))
+    item.subtitle = node_text(node_prop(node, "subtitle"))
+    map_icon(node_prop(node, "content"), extension_dir, mut item)
+    if item.icon_path.is_empty() && item.icon_text.is_empty() {
+        map_icon(node_prop(node, "icon"), extension_dir, mut item)
+    }
+    if node_prop(node, "accessories") is .Some(accessories) { item.detail = accessory_text(accessories) }
+    if node_prop(node, "keywords") is .Some(keywords) {
+        if keywords is .List(entries) {
+            for entry in entries {
+                if entry is .Text(text) { item.keywords.push(text.clone()) }
+            }
+        }
+    }
+    if node_prop(node, "actions") is .Some(actions) { collect_actions(actions, mut item.actions) }
+    if item.actions.is_empty() { for action in list_actions { item.actions.push(action.clone()) } }
+    out.push(item)
+}
+
+pub fn map_grid_child(node: nanocast.json.Json, list_actions: [Action], mut out: Vec<RowItem>,
+                      extension_dir: str) needs { std.sys.Fs } {
+    if !node.is_object() { return }
+    let type_value = node.get("type") ?? return
+    let kind = type_value.as_text() ?? return
+    if kind == "Grid.Section" {
+        let title = node_text(node_prop(node, "title"))
+        if !title.is_empty() {
+            let header = RowItem {}
+            header.header = true
+            header.title = title
+            out.push(header)
+        }
+        if node.get("children") is .Some(children) {
+            if children is .List(entries) {
+                for child in entries { map_grid_child(child, list_actions, mut out, extension_dir) }
+            }
+        }
+        return
+    }
+    if kind == "Grid.Item" {
+        map_grid_item(node, list_actions, mut out, extension_dir)
+        return
+    }
+    if kind == "__fragment" {
+        if node.get("children") is .Some(children) {
+            if children is .List(entries) {
+                for child in entries { map_grid_child(child, list_actions, mut out, extension_dir) }
+            }
+        }
+    }
+}
+
+pub fn find_empty_view(node: nanocast.json.Json) -> Option<nanocast.json.Json> {
+    if !node.is_object() { return .None }
+    let kind = string_field(node, "type")
+    if kind == "List.EmptyView" || kind == "Grid.EmptyView" { return .Some(node.clone()) }
+    if node.get("children") is .Some(children) {
+        if children is .List(entries) {
+            for child in entries {
+                let found = find_empty_view(child)
+                if found is .Some(_) { return found }
+            }
+        }
+    }
+    .None
+}
+
+pub fn has_real_rows(rows: [RowItem]) -> bool {
+    for row in rows { if !row.header { return true } }
+    false
+}
+
+pub fn map_empty_view(empty_view: Option<nanocast.json.Json>, fallback_actions: [Action], extension_dir: str,
+                      mut rows: Vec<RowItem>) needs { std.sys.Fs } {
+    if empty_view is .None { return }
+    if has_real_rows(rows) { return }
+    let view = match empty_view {
+        .Some(found) => found,
+        .None => return,
+    }
+    let item = RowItem {}
+    item.title = node_text(node_prop(view, "title"))
+    item.subtitle = node_text(node_prop(view, "description"))
+    map_icon(node_prop(view, "icon"), extension_dir, mut item)
+    if node_prop(view, "actions") is .Some(actions) { collect_actions(actions, mut item.actions) }
+    if item.actions.is_empty() { for action in fallback_actions { item.actions.push(action.clone()) } }
+    if !item.title.is_empty() || !item.subtitle.is_empty() { rows.push(item) }
+}
+
+pub fn map_list_child(node: nanocast.json.Json, list_actions: [Action], mut out: Vec<RowItem>,
+                      extension_dir: str) needs { std.sys.Fs } {
+    if !node.is_object() { return }
+    let type_value = node.get("type") ?? return
+    let kind = type_value.as_text() ?? return
+    if kind == "List.Section" {
+        let title = node_text(node_prop(node, "title"))
+        if !title.is_empty() {
+            let header = RowItem {}
+            header.header = true
+            header.title = title
+            out.push(header)
+        }
+        if node.get("children") is .Some(children) {
+            if children is .List(entries) {
+                for child in entries { map_list_child(child, list_actions, mut out, extension_dir) }
+            }
+        }
+        return
+    }
+    if kind == "List.Item" {
+        map_list_item(node, list_actions, mut out, extension_dir)
+        return
+    }
+    if kind == "__fragment" {
+        if node.get("children") is .Some(children) {
+            if children is .List(entries) {
+                for child in entries { map_list_child(child, list_actions, mut out, extension_dir) }
+            }
+        }
+    }
+}
+
+pub fn map_metadata_node(node: nanocast.json.Json, mut out: Vec<MetadataItem>) {
+    if node is .List(entries) {
+        for entry in entries { map_metadata_node(entry, mut out) }
+        return
+    }
+    if !node.is_object() { return }
+    let type_value = node.get("type") ?? return
+    let kind = type_value.as_text() ?? return
+    if kind == "Detail.Metadata.Separator" {
+        out.push(MetadataItem { separator: true })
+        return
+    }
+    if kind == "Detail.Metadata.Label" || kind == "Detail.Metadata.Link" {
+        let item = MetadataItem {}
+        item.title = node_text(node_prop(node, "title"))
+        item.value = node_text(node_prop(node, "text"))
+        if item.value.is_empty() { item.value = node_text(node_prop(node, "value")) }
+        if kind == "Detail.Metadata.Link" { item.link = node_text(node_prop(node, "target")) }
+        out.push(item)
+        return
+    }
+    if kind == "Detail.Metadata.TagList.Tag" {
+        let item = MetadataItem {}
+        item.title = "Tag"
+        item.value = node_text(node_prop(node, "value"))
+        if item.value.is_empty() { item.value = node_text(node_prop(node, "text")) }
+        if item.value.is_empty() { item.value = node_text(node_prop(node, "title")) }
+        out.push(item)
+        return
+    }
+    if node.get("children") is .Some(children) {
+        if children is .List(entries) {
+            for child in entries { map_metadata_node(child, mut out) }
+        }
+    }
+}
+
+priv fn form_add_field(node: nanocast.json.Json, kind_name: str, mut fields: Vec<FormField>) {
+    let field = FormField {}
+    field.kind = kind_name.clone()
+    field.id = node_text(node_prop(node, "id"))
+    field.title = node_text(node_prop(node, "title"))
+    if field.title.is_empty() { field.title = node_text(node_prop(node, "label")) }
+    if field.id.is_empty() { field.id = field.title.clone() }
+    if field.title.is_empty() { field.title = field.id.clone() }
+    field.placeholder = node_text(node_prop(node, "placeholder"))
+    field.error = node_text(node_prop(node, "error"))
+    field.handler = handler_id(node_prop(node, "onChange"))
+    let value = node_prop(node, "value")
+    let default_value = node_prop(node, "defaultValue")
+    if kind_name == "checkbox" {
+        let on = false
+        if value is .Some(v) {
+            if v.as_bool() is .Some(flag) {
+                on = flag
+            } else if v.as_text() is .Some(text) {
+                if text == "true" { on = true }
+            } else if default_value is .Some(d) {
+                if d.as_bool() is .Some(flag) { on = flag }
+            }
+        } else if default_value is .Some(d) {
+            if d.as_bool() is .Some(flag) { on = flag }
+        }
+        field.value = if on { "true" } else { "false" }
+    } else {
+        if value is .Some(v) {
+            field.value = node_text_of(v)
+        } else if default_value is .Some(v) {
+            field.value = node_text_of(v)
+        }
+    }
+    if kind_name == "dropdown" {
+        if node.get("children") is .Some(children) {
+            if children is .List(entries) {
+                for child in entries {
+                    if !child.is_object() { continue }
+                    let child_type = child.get("type") ?? continue
+                    if child_type.as_text() is .Some(name) && name == "Form.Dropdown.Item" {
+                        let option = FormOption {}
+                        option.title = node_text(node_prop(child, "title"))
+                        option.value = node_text(node_prop(child, "value"))
+                        if option.value.is_empty() { option.value = option.title.clone() }
+                        if option.title.is_empty() { option.title = option.value.clone() }
+                        field.options.push(option)
+                    }
+                }
+            }
+        }
+        if field.value.is_empty() && !field.options.is_empty() { field.value = field.options[0].value.clone() }
+    }
+    fields.push(field)
+}
+
+priv fn form_walk(node: nanocast.json.Json, mut fields: Vec<FormField>) {
+    if node is .List(entries) {
+        for entry in entries { form_walk(entry, mut fields) }
+        return
+    }
+    if !node.is_object() { return }
+    let type_value = node.get("type") ?? return
+    let kind = type_value.as_text() ?? return
+    if kind == "Form.TextField" { form_add_field(node, "textfield", mut fields) }
+    else if kind == "Form.TextArea" { form_add_field(node, "textarea", mut fields) }
+    else if kind == "Form.Checkbox" { form_add_field(node, "checkbox", mut fields) }
+    else if kind == "Form.Dropdown" { form_add_field(node, "dropdown", mut fields) }
+    else if kind == "Form.Separator" { return }
+    if kind == "Form.Dropdown" { return }
+    if node.get("children") is .Some(children) {
+        if children is .List(entries) {
+            for child in entries { form_walk(child, mut fields) }
+        }
+    }
+}
+
+priv fn ext_apply_filter_props(props: nanocast.json.Json, mut view: RenderView) {
+    if props.get("filtering") is .Some(filter) {
+        if filter.as_bool() is .Some(flag) && !flag { view.searchable = true }
+    }
+    let search = props.get("onSearchTextChange")
+    view.search_handler = handler_id(search)
+    let search_is_text = match search {
+        .Some(value) => value.as_text().is_some(),
+        .None => false,
+    }
+    if !view.search_handler.is_empty() || search_is_text { view.searchable = true }
+}
+
+pub fn map_tree(tree: nanocast.json.Json, extension_dir: str = "") -> RenderView needs { std.sys.Fs } {
+    let view = RenderView {}
+    let children = match tree.get("children") {
+        .Some(value) if value.is_list() => value.items(),
+        _ => return view,
+    }
+    let active: Option<nanocast.json.Json> = .None
+    for screen in children {
+        if string_field(screen, "type") != "__screen" { continue }
+        active = .Some(screen.clone())
+        if screen.get("props") is .Some(props) {
+            if props.is_object() {
+                if props.get("active") is .Some(active_prop) {
+                    if active_prop.as_bool() is .Some(flag) && flag { break }
+                }
+            }
+        }
+    }
+    let screen = match active {
+        .Some(found) => found,
+        .None => return view,
+    }
+    let screen_children = match screen.get("children") {
+        .Some(value) if value.is_list() => value.items(),
+        _ => return view,
+    }
+    let root: Option<nanocast.json.Json> = .None
+    for node in screen_children {
+        let node_type = node.get("type")
+        if node_type is .Some(value) {
+            if value.as_text() is .Some(name) && name != "#text" {
+                root = .Some(node.clone())
+                break
+            }
+        }
+    }
+    let root_node = match root {
+        .Some(found) => found,
+        .None => return view,
+    }
+    let root_type_value = root_node.get("type") ?? return view
+    let root_type = root_type_value.as_text() ?? return view
+    view.valid = true
+    if screen.get("props") is .Some(screen_props) {
+        if screen_props.is_object() {
+            if screen_props.get("canGoBack") is .Some(value) {
+                if value.as_bool() is .Some(flag) && flag { view.can_go_back = true }
+            }
+        }
+    }
+    if root_type == "List" {
+        if root_node.get("props") is .Some(props) {
+            if props.is_object() {
+                ext_apply_filter_props(props, mut view)
+                if props.get("actions") is .Some(actions) { collect_actions(actions, mut view.list_actions) }
+            }
+        }
+        let list_actions = ext_clone_actions(view.list_actions)
+        let rows: Vec<RowItem> = []
+        if root_node.get("children") is .Some(list_children) {
+            if list_children is .List(entries) {
+                for child in entries { map_list_child(child, list_actions, mut rows, extension_dir) }
+            }
+        }
+        map_empty_view(find_empty_view(root_node), list_actions, extension_dir, mut rows)
+        view.rows = rows
+        return view
+    }
+    if root_type == "Grid" {
+        view.kind = .Grid
+        if root_node.get("props") is .Some(props) {
+            if props.is_object() {
+                if props.get("columns") is .Some(columns) {
+                    if columns.as_number() is .Some(number) {
+                        let value = number.to_i32()
+                        if value > 0 { view.columns = value }
+                    }
+                }
+                view.aspect_ratio = parse_aspect_ratio(string_field(props, "aspectRatio"))
+                view.fit = if string_field(props, "fit") == "fill" { .Fill } else { .Contain }
+                view.inset = parse_grid_inset(string_field(props, "inset"))
+                ext_apply_filter_props(props, mut view)
+                if props.get("actions") is .Some(actions) { collect_actions(actions, mut view.list_actions) }
+            }
+        }
+        let list_actions = ext_clone_actions(view.list_actions)
+        let rows: Vec<RowItem> = []
+        if root_node.get("children") is .Some(grid_children) {
+            if grid_children is .List(entries) {
+                for child in entries { map_grid_child(child, list_actions, mut rows, extension_dir) }
+            }
+        }
+        map_empty_view(find_empty_view(root_node), list_actions, extension_dir, mut rows)
+        view.rows = rows
+        return view
+    }
+    if root_type == "Form" {
+        view.kind = .Form
+        if root_node.get("props") is .Some(props) {
+            if props.is_object() {
+                if props.get("actions") is .Some(actions) { collect_actions(actions, mut view.form_actions) }
+            }
+        }
+        let fields: Vec<FormField> = []
+        if root_node.get("children") is .Some(form_children) {
+            if form_children is .List(entries) {
+                for child in entries { form_walk(child, mut fields) }
+            }
+        }
+        let form_actions = ext_clone_actions(view.form_actions)
+        let rows: Vec<RowItem> = []
+        for i in 0..fields.len() {
+            let field = fields[i].clone()
+            let row = RowItem {}
+            row.title = field.title.clone()
+            row.form_field = i.to_i32()
+            row.actions = ext_clone_actions(form_actions)
+            if field.kind == "checkbox" {
+                row.subtitle = if field.value == "true" { "[x]" } else { "[ ]" }
+            } else if field.kind == "dropdown" {
+                for option in field.options {
+                    if option.value == field.value {
+                        row.subtitle = option.title.clone()
+                        break
+                    }
+                }
+                if row.subtitle.is_empty() { row.subtitle = field.value.clone() }
+            } else {
+                row.subtitle = field.value.clone()
+            }
+            if !field.error.is_empty() { row.detail = field.error.clone() }
+            rows.push(row)
+        }
+        for action in form_actions {
+            let row = RowItem {}
+            row.title = action.title.clone()
+            row.detail = "Action"
+            row.actions.push(action.clone())
+            rows.push(row)
+        }
+        view.fields = fields
+        view.rows = rows
+        return view
+    }
+    if root_type == "Detail" {
+        view.kind = .Detail
+        if root_node.get("props") is .Some(props) {
+            if props.is_object() {
+                if props.get("actions") is .Some(actions) { collect_actions(actions, mut view.detail_actions) }
+                if props.get("metadata") is .Some(metadata) { map_metadata_node(metadata, mut view.metadata) }
+                if props.get("markdown") is .Some(md) {
+                    if md.as_text() is .Some(text) { view.markdown = parse_markdown(text) }
+                }
+            }
+        }
+        if root_node.get("children") is .Some(detail_children) {
+            if detail_children is .List(entries) {
+                for child in entries { collect_actions(child, mut view.detail_actions) }
+            }
+        }
+        let detail_actions = ext_clone_actions(view.detail_actions)
+        let metadata = view.metadata.clone()
+        let markdown = view.markdown.clone()
+        let rows: Vec<RowItem> = []
+        if !metadata.is_empty() {
+            let any = false
+            for entry in metadata { if !entry.separator { any = true } }
+            if any {
+                let header = RowItem {}
+                header.header = true
+                header.title = "Details"
+                rows.push(header)
+            }
+            for entry in metadata {
+                if entry.separator { continue }
+                let row = RowItem {}
+                row.title = entry.title.clone()
+                row.subtitle = entry.value.clone()
+                row.link_url = entry.link.clone()
+                row.actions = ext_clone_actions(detail_actions)
+                rows.push(row)
+            }
+        }
+        for line in markdown {
+            let row = RowItem {}
+            row.title = line.text.clone()
+            row.runs = ext_clone_runs(line.runs)
+            row.md_style = line.style
+            row.actions = ext_clone_actions(detail_actions)
+            for run in line.runs {
+                if !run.url.is_empty() {
+                    row.link_url = run.url.clone()
+                    break
+                }
+            }
+            rows.push(row)
+        }
+        view.rows = rows
+        return view
+    }
+    view
+}
+
+pub fn lower_wide(text: str) -> str { std.text.ascii_lower_str(text) }
+
+// Edit controls return CRLF; Raycast strings use bare LF.
+pub fn normalize_newlines(text: str) -> str {
+    let out = ""
+    let skip_lf = false
+    for c in text.chars() {
+        let unit: u32 = c
+        if skip_lf {
+            skip_lf = false
+            if unit == '\n' { continue }
+        }
+        if unit == '\r' {
+            out.push("\n")
+            skip_lf = true
+        } else if unit == '\n' {
+            out.push("\n")
+        } else {
+            out.push_scalar(unit)
+        }
+    }
+    out
+}
+
+pub fn item_matches(item: RowItem, query_lower: str) -> bool {
+    if query_lower.is_empty() { return true }
+    let haystack = lower_wide(item.title)
+    haystack.push(" ")
+    haystack.push(lower_wide(item.subtitle))
+    haystack.push(" ")
+    haystack.push(lower_wide(item.detail))
+    for keyword in item.keywords {
+        haystack.push(" ")
+        haystack.push(lower_wide(keyword))
+    }
+    haystack.contains(query_lower)
+}
+
+// Palette-side filtering: keeps section headers only when one of their items matched.
+pub fn filtered_rows(view: RenderView, query: str) -> Vec<i32> {
+    let out: Vec<i32> = []
+    if view.searchable || view.kind == .Detail || view.kind == .Form {
+        for i in 0..view.rows.len() { out.push(i.to_i32()) }
+        return out
+    }
+    if query.is_empty() {
+        for i in 0..view.rows.len() { out.push(i.to_i32()) }
+        return out
+    }
+    let lower = lower_wide(query)
+    let pending_header: i32 = -1
+    for i in 0..view.rows.len() {
+        let item = view.rows[i].clone()
+        if item.header {
+            pending_header = i.to_i32()
+            continue
+        }
+        if !item_matches(item, lower) { continue }
+        if pending_header >= 0 {
+            out.push(pending_header)
+            pending_header = -1
+        }
+        out.push(i.to_i32())
+    }
+    out
+}
+
+/// Index of the action Enter runs, or none when there are no actions.
+pub fn primary_action(actions: [Action]) -> Option<u64> {
+    for i in 0..actions.len() {
+        if actions[i].auto_focus { return .Some(i) }
+    }
+    if actions.is_empty() { .None } else { .Some(0) }
+}

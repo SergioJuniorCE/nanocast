@@ -1,0 +1,150 @@
+// Custom window sizes and positions from settings.ini [WindowSizes]: pure parsing and placement math.
+// Moving the foreground window lives in windowlayout.h and main.cpp. AGPL-3.0, as Tinycast.
+namespace nanocast.windowsizes
+
+@derive(Copy)
+pub struct Value {
+    pub amount: f64 = 0.0
+    pub percent: bool = false
+}
+
+pub struct Preset {
+    pub name: str
+    pub id: str
+    pub has_position: bool = false
+    pub x: Value = Value {}
+    pub y: Value = Value {}
+    pub width: Value = Value {}
+    pub height: Value = Value {}
+}
+
+priv fn ws_trim_char(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+priv fn ws_trim(s: str) -> str {
+    let a: u64 = 0
+    while a < s.len() && ws_trim_char(s.byte(a)) { a += 1 }
+    if a == s.len() { return "" }
+    let b = s.len()
+    while b > a && ws_trim_char(s.byte(b - 1)) { b -= 1 }
+    s[a..b].clone()
+}
+
+pub fn id_of(name: str) -> str { "windowsize:${name}" }
+
+// Plain non-negative decimal (no sign, exponent or locale punctuation).
+pub fn parse_number(s: str) -> Option<f64> {
+    if s.is_empty() { return .None }
+    let i: u64 = 0
+    let digit = false
+    let value: f64 = 0.0
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        let d: f64 = (s.byte(i) - '0').to_f64()
+        value = value * 10.0 + d
+        digit = true
+        if value > 100000.0 { return .None }
+        i += 1
+    }
+    if i < s.len() && s.byte(i) == '.' {
+        i += 1
+        let place: f64 = 0.1
+        while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+            let d: f64 = (s.byte(i) - '0').to_f64()
+            value += d * place
+            place *= 0.1
+            digit = true
+            i += 1
+        }
+    }
+    if !digit || i != s.len() { return .None }
+    .Some(value)
+}
+
+// "800" is pixels; "50%" (or "33.3%") is a percentage of the work area's matching dimension.
+pub fn parse_value(raw: str) -> Option<Value> {
+    let s = ws_trim(raw)
+    if s.is_empty() { return .None }
+    let percent = s.byte(s.len() - 1) == '%'
+    let body = if percent { s[..s.len() - 1].clone() } else { s.clone() }
+    let .Some(amount) = parse_number(body) else { return .None }
+    if percent && amount > 100.0 { return .None }
+    if !percent && amount > 100000.0 { return .None }
+    .Some(Value { amount, percent })
+}
+
+// NUL-separated (GetPrivateProfileSection) or newline text of "Name=left,top,width,height" or
+// "Name=width,height" (centered). Each value is pixels or a percentage. Duplicate names are dropped,
+// case-insensitively, keeping the first; malformed lines are skipped.
+pub fn parse_section(section: str) -> Vec<Preset> {
+    let out: Vec<Preset> = []
+    let start: u64 = 0
+    while start <= section.len() {
+        let end = start
+        while end < section.len() && section.byte(end) != '\0' && section.byte(end) != '\n' { end += 1 }
+        let line = ws_trim(section[start..end])
+        start = end + 1
+        if line.is_empty() || line.byte(0) == ';' || line.byte(0) == '#' { continue }
+        let eq = line.find("=") ?? line.len()
+        if eq >= line.len() { continue }
+        let name = ws_trim(line[..eq])
+        let value = ws_trim(line[eq + 1..])
+        if name.is_empty() || value.is_empty() { continue }
+        let duplicate = false
+        for p in out {
+            if std.text.eq_fold(p.name, name) { duplicate = true }
+        }
+        if duplicate { continue }
+        let parts: Vec<str> = []
+        let pos: u64 = 0
+        while pos <= value.len() {
+            let end_at = value.find_from(",", pos) ?? value.len()
+            parts.push(value[pos..end_at].clone())
+            pos = end_at + 1
+        }
+        if parts.len() != 2 && parts.len() != 4 { continue }
+        let id = id_of(name)
+        if parts.len() == 4 {
+            let .Some(x) = parse_value(parts[0]) else { continue }
+            let .Some(y) = parse_value(parts[1]) else { continue }
+            let .Some(width) = parse_value(parts[2]) else { continue }
+            let .Some(height) = parse_value(parts[3]) else { continue }
+            if width.amount <= 0.0 || height.amount <= 0.0 { continue }
+            out.push(Preset { name, id, has_position: true, x, y, width, height })
+        } else {
+            let .Some(width) = parse_value(parts[0]) else { continue }
+            let .Some(height) = parse_value(parts[1]) else { continue }
+            if width.amount <= 0.0 || height.amount <= 0.0 { continue }
+            out.push(Preset { name, id, width, height })
+        }
+    }
+    out
+}
+
+priv fn ws_round(x: f64) -> i32 { std.f64.round(x).to_i32() }
+
+priv fn ws_extent(v: Value, base: i32) -> f64 {
+    if v.percent { base.to_f64() * v.amount / 100.0 } else { v.amount }
+}
+
+// Maps a preset onto a work area and keeps it inside it.
+pub fn resolve(p: Preset, work: nanocast.windowlayout.Rect) -> nanocast.windowlayout.Rect {
+    let work_w = nanocast.windowlayout.width(work)
+    let work_h = nanocast.windowlayout.height(work)
+    if work_w <= 0 || work_h <= 0 { return work }
+    let raw_w = ws_round(ws_extent(p.width, work_w))
+    let raw_h = ws_round(ws_extent(p.height, work_h))
+    let w = std.num.min(std.num.max(raw_w, 1), work_w)
+    let h = std.num.min(std.num.max(raw_h, 1), work_h)
+    let raw_x = if p.has_position {
+        work.left + ws_round(ws_extent(p.x, work_w))
+    } else {
+        work.left + (work_w - w) / 2
+    }
+    let raw_y = if p.has_position {
+        work.top + ws_round(ws_extent(p.y, work_h))
+    } else {
+        work.top + (work_h - h) / 2
+    }
+    let x = std.num.min(std.num.max(raw_x, work.left), work.right - w)
+    let y = std.num.min(std.num.max(raw_y, work.top), work.bottom - h)
+    nanocast.windowlayout.Rect { left: x, top: y, right: x + w, bottom: y + h }
+}

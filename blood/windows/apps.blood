@@ -1,0 +1,54 @@
+// Every installed app, Win32 and Store alike, the way Start lists them. Port of indexApps in main.cpp.
+namespace nanocast.windows
+
+/// Where Windows lists its apps. An app's ID is its name in this folder, which is also how it starts.
+pub const APPS_FOLDER: str = "shell:AppsFolder"
+
+const IID_SHELL_ITEM: Guid = Guid { a: 0x43826D1E, b: 0xE718, c: 0x42EE, d: [0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE] }
+const IID_ENUM_SHELL_ITEMS: Guid = Guid { a: 0x70629033, b: 0xE363, c: 0x4A28, d: [0xA5, 0x67, 0x0D, 0xB7, 0x80, 0x06, 0xE6, 0xD7] }
+const BHID_ENUM_ITEMS: Guid = Guid { a: 0x94F60519, b: 0x2850, c: 0x4924, d: [0xAA, 0x5A, 0xD1, 0x5E, 0x84, 0x86, 0x80, 0x39] }
+
+const NAME_NORMAL: u32 = 0
+const NAME_RELATIVE_PARSING: u32 = 0x80018001
+pub const APARTMENT_THREADED: u32 = 2
+
+// Places in the methods' tables: IShellItem and IEnumShellItems.
+const ITEM_BIND: u64 = 3
+const ITEM_NAME: u64 = 5
+const ITEMS_NEXT: u64 = 3
+
+/// Reads the folder. COM must have started on the calling thread. Empty when Windows refuses.
+pub fn index_apps() -> Vec<nanocast.launch.Item> needs { Win, Com } {
+    let apps: Vec<nanocast.launch.Item> = []
+    let folder: u64 = 0
+    if Win.shell_item(wide(APPS_FOLDER), 0, IID_SHELL_ITEM, mut folder) >= 0 {
+        let items: u64 = 0
+        if Com.call_bind(method(folder, ITEM_BIND), folder, 0, BHID_ENUM_ITEMS, IID_ENUM_SHELL_ITEMS, mut items) >= 0 {
+            read_items(items, mut apps)
+            release(items)
+        }
+        release(folder)
+    }
+    Win.com_free_unused(0, 0)
+    apps
+}
+
+priv fn read_items(items: u64, mut apps: Vec<nanocast.launch.Item>) needs { Win, Com } {
+    loop {
+        let item: u64 = 0
+        if Com.call_next(method(items, ITEMS_NEXT), items, 1, mut item, 0) != 0 { return }
+        let name = item_name(item, NAME_NORMAL)
+        let id = item_name(item, NAME_RELATIVE_PARSING)
+        release(item)
+        if name.is_empty() || id.is_empty() { continue }
+        apps.push(nanocast.launch.item(name, id, "Applications"))
+    }
+}
+
+priv fn item_name(item: u64, kind: u32) -> str needs { Win, Com } {
+    let at: u64 = 0
+    if Com.call_get(method(item, ITEM_NAME), item, kind, mut at) < 0 { return "" }
+    let name = text_at(at)
+    Win.com_free(at)
+    name
+}

@@ -1,0 +1,827 @@
+// tests/ai_test.cpp, case for case, with scripted Http replies for streaming and key-storage safety.
+namespace nanocast.ai
+
+// Reversible stand-in for the DPAPI Protector layer.
+priv layer AiTestCipher: nanocast.clipboard.Protector {
+    fn protect(plain: [u8]) -> Vec<u8> fails { nanocast.clipboard.CipherError } {
+        let key: u8 = 0x5A
+        let out: Vec<u8> = Vec.with_capacity(plain.len())
+        for b in plain { out.push(b ^ key) }
+        out
+    }
+    fn unprotect(sealed: [u8]) -> Vec<u8> fails { nanocast.clipboard.CipherError } {
+        let key: u8 = 0x5A
+        let out: Vec<u8> = Vec.with_capacity(sealed.len())
+        for b in sealed { out.push(b ^ key) }
+        out
+    }
+}
+
+priv enum AiTestEvent {
+    Bytes(Vec<u8>)
+    TimedOut
+    Lost
+}
+
+priv enum AiTestReply {
+    Reply { status: u16, headers: Vec<HttpHeader>, events: Vec<AiTestEvent> }
+    TimedOut
+    Unreachable
+    Failed
+}
+
+priv struct AiTestRequestLog {
+    pub url: str = ""
+    pub headers: Vec<HttpHeader> = []
+    pub body: str = ""
+    pub timeout: u32 = 0
+}
+
+priv struct AiTestSession {
+    pub id: u64 = 0
+    pub status: u16 = 200
+    pub headers: Vec<HttpHeader> = []
+    pub events: Vec<AiTestEvent> = []
+    pub at: u64 = 0
+}
+
+priv struct AiTestHttpState {
+    pub replies: Vec<AiTestReply> = []
+    pub reply_at: u64 = 0
+    pub requests: Vec<AiTestRequestLog> = []
+    pub sessions: Vec<AiTestSession> = []
+    pub next_id: u64 = 1
+    pub closes: u64 = 0
+}
+
+priv fn ai_test_http_new() -> std.sync.Shared<std.sync.Mutex<AiTestHttpState>> {
+    std.sync.Shared.new_mutex<AiTestHttpState>(AiTestHttpState {})
+}
+
+priv fn ai_test_http_reply(st: std.sync.Shared<std.sync.Mutex<AiTestHttpState>>, reply: AiTestReply) {
+    std.sync.Shared.with_mutex<AiTestHttpState, ()>(st, |mut s: AiTestHttpState| {
+        s.replies.push(reply.clone())
+    })
+}
+
+priv fn ai_test_http_replies(st: std.sync.Shared<std.sync.Mutex<AiTestHttpState>>) -> Vec<AiTestRequestLog> {
+    std.sync.Shared.with_mutex<AiTestHttpState, Vec<AiTestRequestLog>>(st,
+        |mut s: AiTestHttpState| -> Vec<AiTestRequestLog> { s.requests.clone() })
+}
+
+priv fn ai_test_http_closes(st: std.sync.Shared<std.sync.Mutex<AiTestHttpState>>) -> u64 {
+    std.sync.Shared.with_mutex<AiTestHttpState, u64>(st, |mut s: AiTestHttpState| -> u64 { s.closes })
+}
+
+priv fn ai_test_sink_new() -> std.sync.Shared<std.sync.Mutex<str>> {
+    std.sync.Shared.new_mutex<str>("")
+}
+
+priv fn ai_test_sink_push(st: std.sync.Shared<std.sync.Mutex<str>>, delta: str) {
+    std.sync.Shared.with_mutex<str, ()>(st, |mut s: str| { s.push(delta) })
+}
+
+priv fn ai_test_sink_text(st: std.sync.Shared<std.sync.Mutex<str>>) -> str {
+    std.sync.Shared.with_mutex<str, str>(st, |mut s: str| -> str { s.clone() })
+}
+
+priv layer AiTestHttp(st: std.sync.Shared<std.sync.Mutex<AiTestHttpState>>): Http {
+    fn post(request: HttpRequest) -> HttpOpen {
+        std.sync.Shared.with_mutex<AiTestHttpState, HttpOpen>(st,
+            |mut s: AiTestHttpState| -> HttpOpen {
+            s.requests.push(AiTestRequestLog {
+                url: request.url.clone()
+                headers: request.headers.clone()
+                body: request.body.clone()
+                timeout: request.timeout_seconds
+            })
+            if s.reply_at >= s.replies.len() { return HttpOpen.Failed(.Failed) }
+            let reply = s.replies[s.reply_at].clone()
+            s.reply_at += 1
+            match reply {
+                AiTestReply.Reply { status, headers, events } => {
+                    let id = s.next_id
+                    s.next_id += 1
+                    s.sessions.push(AiTestSession { id, status, headers: headers.clone(), events })
+                    HttpOpen.Opened(HttpSession { id, status, headers })
+                }
+                AiTestReply.TimedOut => HttpOpen.Failed(.TimedOut)
+                AiTestReply.Unreachable => HttpOpen.Failed(.Unreachable)
+                AiTestReply.Failed => HttpOpen.Failed(.Failed)
+            }
+        })
+    }
+    fn read(session: u64) -> HttpChunk {
+        std.sync.Shared.with_mutex<AiTestHttpState, HttpChunk>(st,
+            |mut s: AiTestHttpState| -> HttpChunk {
+            for i in 0..s.sessions.len() {
+                if s.sessions[i].id != session { continue }
+                if s.sessions[i].at >= s.sessions[i].events.len() { return HttpChunk.End }
+                let event = s.sessions[i].events[s.sessions[i].at].clone()
+                s.sessions[i].at += 1
+                match event {
+                    AiTestEvent.Bytes(data) => return HttpChunk.Data(data)
+                    AiTestEvent.TimedOut => return HttpChunk.TimedOut
+                    AiTestEvent.Lost => return HttpChunk.Lost
+                }
+            }
+            HttpChunk.End
+        })
+    }
+    fn close(session: u64) {
+        let _ = session
+        std.sync.Shared.with_mutex<AiTestHttpState, ()>(st, |mut s: AiTestHttpState| {
+            s.closes += 1
+        })
+    }
+}
+
+priv fn ai_test_field(json: nanocast.json.Json, key: str) -> nanocast.json.Json {
+    json.get(key) ?? nanocast.json.Json.Null
+}
+
+priv fn ai_test_text(json: nanocast.json.Json, key: str) -> Option<str> {
+    ai_test_field(json, key).as_text()
+}
+
+priv fn ai_test_items(json: nanocast.json.Json, key: str) -> Vec<nanocast.json.Json> {
+    ai_test_field(json, key).items()
+}
+
+priv fn ai_test_texts(payloads: [Vec<u8>]) -> Vec<str> {
+    let out: Vec<str> = []
+    for payload in payloads {
+        out.push(std.text.from_utf8_lossy(payload.view_of()))
+    }
+    out
+}
+
+priv fn ai_test_feed(mut parser: SseParser, text: str) -> Vec<str> {
+    let bytes = std.bytes.of_str(text)
+    ai_test_texts(parser.feed(bytes.view_of()))
+}
+
+priv fn ai_test_has_bytes(hay: [u8], needle: str) -> bool {
+    let wanted = std.bytes.of_str(needle)
+    if wanted.is_empty() || hay.len() < wanted.len() { return false }
+    for i in 0..hay.len() - wanted.len() + 1 {
+        let same = for k in 0..wanted.len() {
+            if hay[i + k] != wanted[k] { break false }
+        } else {
+            true
+        }
+        if same { return true }
+    }
+    false
+}
+
+priv fn ai_test_key(keys: [StoredKey], name: str) -> str {
+    for entry in keys { if entry.name == name { return entry.key.clone() } }
+    ""
+}
+
+priv fn ai_test_join(deltas: [str]) -> str {
+    let out = ""
+    for d in deltas { out.push(d) }
+    out
+}
+
+test "request bodies" {
+    let openai = Request {
+        system: "Be brief"
+        model: "gpt-4o-mini"
+        messages: [
+            Message { role: "user", text: "Hi \"there\"\n" },
+            Message { role: "assistant", text: "Hello" },
+        ]
+    }
+    assert request_body(.OpenAICompatible, openai) ==
+        "{\"model\":\"gpt-4o-mini\",\"stream\":true,\"messages\":[{\"role\":\"system\",\"content\":\"Be brief\"},{\"role\":\"user\",\"content\":\"Hi \\\"there\\\"\\n\"},{\"role\":\"assistant\",\"content\":\"Hello\"}]}"
+
+    let no_system = Request {
+        model: "local"
+        messages: [Message { role: "user", text: "hi" }]
+    }
+    assert request_body(.OpenAICompatible, no_system) ==
+        "{\"model\":\"local\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+
+    let anthropic = Request {
+        system: "Reply in French"
+        model: "claude-sonnet-4-5"
+        messages: [
+            Message { role: "user", text: "Hello" },
+            Message { role: "system", text: "Also be polite" },
+            Message { role: "assistant", text: "Bonjour" },
+        ]
+    }
+    let abody = request_body(.Anthropic, anthropic)
+    assert abody.contains("\"model\":\"claude-sonnet-4-5\"")
+    assert abody.contains("\"max_tokens\":32000")
+    assert abody.contains("\"stream\":true")
+    assert abody.contains("\"system\":\"Reply in French\\n\\nAlso be polite\"")
+    assert abody.contains("{\"role\":\"user\",\"content\":\"Hello\"},{\"role\":\"assistant\",\"content\":\"Bonjour\"}")
+    assert !abody.contains("Also be polite\",\"content")
+
+    let blank = Request {
+        model: "m"
+        messages: [Message { role: "user", text: "  " }, Message { role: "user", text: "real" }]
+    }
+    assert request_body(.Anthropic, blank).contains("\"content\":\"real\"")
+    assert request_body(.OpenAICompatible, blank).contains("\"content\":\"real\"")
+
+    // A leading tool result opens the Anthropic user turn instead of indexing past the end.
+    let tool_first = Request {
+        model: "m"
+        messages: [Message { role: "tool", text: "done", tool_call_id: "c1" }]
+    }
+    let tool_body = request_body(.Anthropic, tool_first)
+    assert tool_body.contains("\"role\":\"user\"") && tool_body.contains("\"type\":\"tool_result\"")
+}
+
+test "tool request bodies" {
+    let echo = Tool {
+        name: "echo"
+        description: "Echo text"
+        parameters_json: "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}}}"
+    }
+    let bare = Tool { name: "bare", description: "", parameters_json: "not json" }
+    let openai = Request {
+        model: "gpt-4o-mini"
+        tools: [echo.clone(), bare.clone()]
+        messages: [
+            Message { role: "user", text: "Use echo" },
+            Message {
+                role: "assistant"
+                text: "Checking"
+                tool_calls: [ToolCall { id: "call_1", name: "echo", arguments_json: "{\"text\":\"hi\"}" }]
+            },
+            Message { role: "tool", text: "echo: hi", tool_call_id: "call_1" },
+            Message { role: "tool", text: "boom", tool_call_id: "call_2", tool_error: true },
+            Message {
+                role: "assistant"
+                tool_calls: [ToolCall { id: "call_3", name: "bare", arguments_json: "{}" }]
+            },
+        ]
+    }
+    let body = request_body(.OpenAICompatible, openai)
+    let parsed = nanocast.json.parse(body) ?? nanocast.json.Json.Null
+    assert parsed.is_object()
+    let tools = ai_test_items(parsed, "tools")
+    assert tools.len() == 2
+    let fn0 = ai_test_field(ai_test_field(tools[0], "function"), "name")
+    assert ai_test_text(tools[0], "type") == .Some("function")
+    assert fn0.as_text() == .Some("echo")
+    assert ai_test_text(ai_test_field(tools[0], "function"), "description") == .Some("Echo text")
+    let params0 = ai_test_field(ai_test_field(tools[0], "function"), "parameters")
+    assert params0.get("properties").is_some()
+    let fn1 = ai_test_field(tools[1], "function")
+    assert fn1.get("description").is_none()
+    let params1 = ai_test_field(fn1, "parameters")
+    assert params1.is_object() && params1.fields().len() == 1 && ai_test_text(params1, "type") == .Some("object")
+    let msgs = ai_test_items(parsed, "messages")
+    assert msgs.len() == 5
+    let assistant = ai_test_items(msgs[1], "tool_calls")
+    assert assistant.len() == 1
+    assert ai_test_text(assistant[0], "id") == .Some("call_1")
+    assert ai_test_text(ai_test_field(assistant[0], "function"), "name") == .Some("echo")
+    assert ai_test_text(ai_test_field(assistant[0], "function"), "arguments") == .Some("{\"text\":\"hi\"}")
+    assert ai_test_text(msgs[2], "role") == .Some("tool")
+    assert ai_test_text(msgs[2], "tool_call_id") == .Some("call_1")
+    assert ai_test_text(msgs[2], "content") == .Some("echo: hi")
+    assert ai_test_text(msgs[1], "content") == .Some("Checking")
+    assert ai_test_field(msgs[4], "content") is nanocast.json.Json.Null
+    assert ai_test_items(msgs[4], "tool_calls").len() == 1
+
+    let anthropic = Request {
+        model: "claude-sonnet-4-5"
+        tools: [echo.clone(), bare.clone()]
+        messages: [
+            Message { role: "user", text: "Use echo" },
+            Message {
+                role: "assistant"
+                text: "Checking"
+                tool_calls: [ToolCall { id: "call_1", name: "echo", arguments_json: "{\"text\":\"hi\"}" }]
+            },
+            Message { role: "tool", text: "echo: hi", tool_call_id: "call_1" },
+            Message { role: "tool", text: "boom", tool_call_id: "call_2", tool_error: true },
+        ]
+    }
+    let abody = request_body(.Anthropic, anthropic)
+    let a = nanocast.json.parse(abody) ?? nanocast.json.Json.Null
+    assert a.is_object()
+    let atools = ai_test_items(a, "tools")
+    assert atools.len() == 2
+    assert ai_test_text(atools[0], "name") == .Some("echo")
+    assert ai_test_field(atools[0], "input_schema").get("properties").is_some()
+    assert ai_test_field(atools[1], "input_schema").get("type").is_some()
+    let am = ai_test_items(a, "messages")
+    assert am.len() == 3
+    assert ai_test_text(am[0], "role") == .Some("user")
+    assert ai_test_text(am[0], "content") == .Some("Use echo")
+    assert ai_test_text(am[1], "role") == .Some("assistant")
+    let blocks = ai_test_items(am[1], "content")
+    assert blocks.len() == 2
+    assert ai_test_text(blocks[0], "type") == .Some("text")
+    assert ai_test_text(blocks[0], "text") == .Some("Checking")
+    assert ai_test_text(blocks[1], "type") == .Some("tool_use")
+    assert ai_test_text(blocks[1], "id") == .Some("call_1")
+    assert ai_test_text(blocks[1], "name") == .Some("echo")
+    assert ai_test_text(ai_test_field(blocks[1], "input"), "text") == .Some("hi")
+    let results = ai_test_items(am[2], "content")
+    assert results.len() == 2
+    assert ai_test_text(results[0], "type") == .Some("tool_result")
+    assert ai_test_text(results[0], "tool_use_id") == .Some("call_1")
+    assert ai_test_text(results[0], "content") == .Some("echo: hi")
+    assert results[0].get("is_error").is_none()
+    assert ai_test_text(results[1], "tool_use_id") == .Some("call_2")
+    assert ai_test_field(results[1], "is_error").as_bool() == .Some(true)
+
+    let fallback = Request {
+        model: "m"
+        messages: [
+            Message {
+                role: "assistant"
+                tool_calls: [ToolCall { id: "c", name: "t", arguments_json: "oops" }]
+            }
+        ]
+    }
+    let fb = nanocast.json.parse(request_body(.Anthropic, fallback)) ?? nanocast.json.Json.Null
+    let content0 = ai_test_items(ai_test_items(fb, "messages")[0], "content")
+    assert ai_test_field(content0[0], "input").is_object()
+    assert !request_body(.Anthropic, fallback).contains("\"tools\"")
+}
+
+test "endpoints" {
+    assert endpoint_url(.OpenAICompatible, "") == "https://api.openai.com/v1/chat/completions"
+    assert endpoint_url(.OpenAICompatible, "https://api.openai.com/v1/") ==
+        "https://api.openai.com/v1/chat/completions"
+    assert endpoint_url(.OpenAICompatible, "http://localhost:11434/v1") ==
+        "http://localhost:11434/v1/chat/completions"
+    assert endpoint_url(.OpenAICompatible, "https://x/v1/chat/completions") ==
+        "https://x/v1/chat/completions"
+    assert endpoint_url(.Anthropic, "") == "https://api.anthropic.com/v1/messages"
+    assert endpoint_url(.Anthropic, "https://api.anthropic.com/") == "https://api.anthropic.com/v1/messages"
+    assert endpoint_url(.Anthropic, "https://proxy/v1/messages") == "https://proxy/v1/messages"
+
+    match crack_endpoint("http://localhost:11434/v1/chat/completions") {
+        .Ok(endpoint) => assert endpoint.host == "localhost" && endpoint.target == "/v1/chat/completions"
+        .Err(_) => assert false
+    }
+    match crack_endpoint("http://example.com/v1") {
+        .Err(message) => assert message == "Remote AI providers require an HTTPS base URL."
+        .Ok(_) => assert false
+    }
+    assert crack_endpoint("ftp://localhost/v1").is_err()
+    assert crack_endpoint("").is_err()
+    assert crack_endpoint("http://127.0.0.1:8080/x").is_ok()
+    assert crack_endpoint("http://[::1]:8080/x").is_ok()
+}
+
+test "settings" {
+    let section = ""
+    for line in ["enabled=0", "provider=anthropic", "model=claude-x", "base URL=bad",
+                 "baseUrl= https://proxy ", "apiKey=secret"] {
+        section.push(line)
+        section.push_scalar(0)
+    }
+    section.push_scalar(0)
+    let c = Config { enabled: true, provider: .Anthropic }
+    parse_settings(section, mut c)
+    assert !c.enabled
+    assert c.provider == .Anthropic
+    assert c.model == "claude-x"
+    assert c.base_url == "https://proxy"
+    assert c.api_key.is_empty()  // apiKey is never read from settings.ini
+    parse_settings("enabled=yes\n", mut c)
+    assert c.enabled && c.provider == .OpenAICompatible
+    assert c.base_url == "https://api.openai.com/v1"
+    assert parse_provider("OpenAI-Compatible") == .OpenAICompatible
+    assert parse_provider(" Anthropic ") == .Anthropic
+    let local = ""
+    for line in ["provider=openai", "model=local", "baseUrl=http://localhost:11434/v1"] {
+        local.push(line)
+        local.push_scalar(0)
+    }
+    parse_settings(local, mut c)
+    assert c.base_url == "http://localhost:11434/v1" && c.model == "local"
+}
+
+test "sse parser" {
+    let parser = SseParser.new()
+    let first = ai_test_feed(mut parser, "data: hel")
+    assert first.is_empty()
+    let second = ai_test_texts(parser.feed(std.bytes.of_str("lo\n\n").view_of()))
+    assert second.len() == 1 && second[0] == "hello"
+    let third = ai_test_texts(parser.feed(std.bytes.of_str(": keepalive\r\n\r\ndata:one\ndata: two\r\n\r\n").view_of()))
+    assert third.len() == 1 && third[0] == "one\ntwo"
+    let fourth = ai_test_feed(mut parser, "event: x\ndata: tail")
+    assert fourth.is_empty()
+    let last = ai_test_texts(parser.finish())
+    assert last.len() == 1 && last[0] == "tail"
+    let no_space = ai_test_texts(parser.feed(std.bytes.of_str("data:no-space\n\n").view_of()))
+    assert no_space.len() == 1 && no_space[0] == "no-space"
+    let bare = ai_test_texts(parser.feed(std.bytes.of_str("data\n\n").view_of()))
+    assert bare.len() == 1 && bare[0] == ""
+    assert ai_test_texts(parser.feed(std.bytes.of_str(": only comment\n\n").view_of())).is_empty()
+
+    // Chunks may split a line and a UTF-8 character; frames assemble before decoding.
+    let splitter = SseParser.new()
+    let raw = std.bytes.of_str("data: \"\u{00E9}\u{1F600}\"\n\n")
+    let payloads: Vec<Vec<u8>> = []
+    for i in 0..raw.len() {
+        let chunk = raw[i..i + 1].to_vec()
+        let got = splitter.feed(chunk.view_of())
+        for payload in move got { payloads.push(payload) }
+    }
+    let texts = ai_test_texts(payloads)
+    assert texts.len() == 1 && texts[0] == "\"\u{00E9}\u{1F600}\""
+}
+
+test "openai decoder" {
+    let fixture =
+        "data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"}}]}\n\ndata: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hel\"}}]}\n\ndata: {\"id\":\"chatcmpl-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo \\u263a\"}}]}\n\ndata: {\"id\":\"chatcmpl-1\",\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\ndata: [DONE]\n\n"
+    let decoder = Decoder.new(.OpenAICompatible)
+    let deltas: Vec<str> = []
+    let bytes = std.bytes.of_str(fixture)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let end = std.num.min(i + 7, bytes.len())
+        let chunk = bytes[i..end].to_vec()
+        assert decoder.feed(chunk.view_of(), mut deltas).is_ok()
+        i = end
+    }
+    assert decoder.is_terminal()
+    assert ai_test_join(deltas) == "Hello \u{263A}"
+    let more: Vec<str> = []
+    let extra = std.bytes.of_str("data: {\"choices\":[{\"delta\":{\"content\":\"ignored\"}}]}\n\n")
+    assert decoder.feed(extra.view_of(), mut more).is_ok()
+    assert more.is_empty()
+
+    // A 200 response can carry an error payload; the provider message is kept.
+    let err_fixture = "data: {\"error\":{\"message\":\"upstream rate limit\"}}\n\n"
+    let err_decoder = Decoder.new(.OpenAICompatible)
+    let ed: Vec<str> = []
+    let err = ""
+    let err_bytes = std.bytes.of_str(err_fixture)
+    let k: u64 = 0
+    while k < err_bytes.len() {
+        let chunk = err_bytes[k..k + 1].to_vec()
+        match err_decoder.feed(chunk.view_of(), mut ed) {
+            .Ok(()) => {}
+            .Err(message) => {
+                err = message
+                break
+            }
+        }
+        k += 1
+    }
+    assert err_decoder.is_terminal()
+    assert err == "upstream rate limit"
+
+    let malformed = Decoder.new(.OpenAICompatible)
+    let result = malformed.feed(std.bytes.of_str("data: not json\n\n").view_of(), mut ed)
+    assert result.is_err()
+    let message = match result { .Ok(()) => "", .Err(text) => text }
+    assert malformed.is_terminal() && message == "The provider returned malformed streaming data."
+}
+
+test "anthropic decoder" {
+    let fixture =
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"usage\":{\"input_tokens\":4}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: ping\ndata: {\"type\":\"ping\"}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" there\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    let decoder = Decoder.new(.Anthropic)
+    let deltas: Vec<str> = []
+    let bytes = std.bytes.of_str(fixture)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let end = std.num.min(i + 11, bytes.len())
+        let chunk = bytes[i..end].to_vec()
+        assert decoder.feed(chunk.view_of(), mut deltas).is_ok()
+        i = end
+    }
+    assert decoder.is_terminal()
+    assert ai_test_join(deltas) == "Hi there"
+
+    let err_decoder = Decoder.new(.Anthropic)
+    let ed: Vec<str> = []
+    let err_fixture = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}\n\n"
+    let result = err_decoder.feed(std.bytes.of_str(err_fixture).view_of(), mut ed)
+    assert result.is_err()
+    let message = match result { .Ok(()) => "", .Err(text) => text }
+    assert err_decoder.is_terminal() && message == "invalid x-api-key"
+
+    // Raw UTF-8 split across chunk boundaries decodes once the frame is complete.
+    let split = Decoder.new(.Anthropic)
+    let sd: Vec<str> = []
+    let utf8_fixture = "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"\u{00E9}\u{1F600}\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n"
+    let raw = std.bytes.of_str(utf8_fixture)
+    let j: u64 = 0
+    while j < raw.len() {
+        let chunk = raw[j..j + 1].to_vec()
+        assert split.feed(chunk.view_of(), mut sd).is_ok()
+        j += 1
+    }
+    assert split.is_terminal() && ai_test_join(sd) == "\u{00E9}\u{1F600}"
+
+    let malformed = Decoder.new(.Anthropic)
+    let bad = malformed.feed(std.bytes.of_str("data: {\"type\":\"content_block_delta\"\n\n").view_of(), mut ed)
+    assert bad.is_err()
+    let bad_message = match bad { .Ok(()) => "", .Err(text) => text }
+    assert malformed.is_terminal() && bad_message == "The provider returned malformed streaming data."
+}
+
+test "tool decoders" {
+    let openai_fixture =
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Checking \"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"echo\",\"arguments\":\"{\\\"te\"}}]}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"xt\\\":\\\"hi\\\"}\"}}]}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_2\",\"type\":\"function\",\"function\":{\"name\":\"fail\",\"arguments\":\"{\"}}]}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"}\"}}]}}]}\n\ndata: [DONE]\n\n"
+    let openai = Decoder.new(.OpenAICompatible)
+    let deltas: Vec<str> = []
+    let bytes = std.bytes.of_str(openai_fixture)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let end = std.num.min(i + 5, bytes.len())
+        let chunk = bytes[i..end].to_vec()
+        assert openai.feed(chunk.view_of(), mut deltas).is_ok()
+        i = end
+    }
+    assert openai.is_terminal()
+    assert ai_test_join(deltas) == "Checking "
+    let calls = openai.tool_calls()
+    assert calls.len() == 2
+    assert calls[0].id == "call_1" && calls[0].name == "echo" && calls[0].arguments_json == "{\"text\":\"hi\"}"
+    assert calls[1].id == "call_2" && calls[1].name == "fail" && calls[1].arguments_json == "{}"
+
+    let anthropic_fixture =
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Let me \"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"echo\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"text\\\":\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"\\\"hi\\\"}\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_2\",\"name\":\"bare\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"}\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    let anthropic = Decoder.new(.Anthropic)
+    let adeltas: Vec<str> = []
+    let abytes = std.bytes.of_str(anthropic_fixture)
+    let j: u64 = 0
+    while j < abytes.len() {
+        let end = std.num.min(j + 9, abytes.len())
+        let chunk = abytes[j..end].to_vec()
+        assert anthropic.feed(chunk.view_of(), mut adeltas).is_ok()
+        j = end
+    }
+    assert anthropic.is_terminal()
+    assert ai_test_join(adeltas) == "Let me "
+    let acalls = anthropic.tool_calls()
+    assert acalls.len() == 2
+    assert acalls[0].id == "toolu_1" && acalls[0].name == "echo" && acalls[0].arguments_json == "{\"text\":\"hi\"}"
+    assert acalls[1].id == "toolu_2" && acalls[1].name == "bare" && acalls[1].arguments_json == "{}"
+}
+
+test "status descriptions" {
+    assert status_description(401, "", "{\"error\":{\"message\":\"bad key sk-1234567890\"}}", "sk-1234567890") ==
+        "API key rejected - check it in Settings.\n\nbad key [redacted]"
+    assert status_description(429, "12", "", "") == "Rate limit reached - retry after 12 seconds."
+    assert status_description(429, "", "", "") == "Rate limit reached - try again later."
+    assert status_description(503, "", "", "") == "The provider is temporarily unavailable (HTTP 503)."
+    assert status_description(400, "", "{\"error\":\"bad request\"}", "") ==
+        "The provider rejected the model or request (HTTP 400).\n\nbad request"
+}
+
+test "key storage" {
+    provide { std.sys.MemFs, AiTestCipher } {
+        let path = "/nanocast-ai-test-keys.bin"
+        let keys: Vec<StoredKey> = [
+            StoredKey { name: "openai-compatible", key: "sk-test-secret-value-123456" },
+            StoredKey { name: "anthropic", key: "sk-ant-test-987654" },
+        ]
+        assert store_keys(path, keys)
+        let raw = std.sys.Fs.read(path) ?? []
+        assert raw.len() > 8 && raw[0] == 'T' && raw[1] == 'C' && raw[2] == 'K' && raw[3] == '1'
+        assert !ai_test_has_bytes(raw.view_of(), "sk-test-secret-value-123456")
+        assert !ai_test_has_bytes(raw.view_of(), "sk-ant-test-987654")
+        let loaded = load_keys(path)
+        assert loaded.len() == 2
+        assert ai_test_key(loaded, "openai-compatible") == "sk-test-secret-value-123456"
+        assert ai_test_key(loaded, "anthropic") == "sk-ant-test-987654"
+        assert stored_key(path, "anthropic") == "sk-ant-test-987654"
+        assert stored_key(path, "missing").is_empty()
+        assert set_stored_key(path, "openai-compatible", "sk-new-key-abcdef")
+        assert stored_key(path, "openai-compatible") == "sk-new-key-abcdef"
+        assert stored_key(path, "anthropic") == "sk-ant-test-987654"
+        assert set_stored_key(path, "anthropic", "")
+        assert stored_key(path, "anthropic").is_empty()
+        // A corrupt file fails closed instead of returning garbage.
+        let bad: Vec<u8> = std.bytes.of_str("TCK1garbage")
+        std.sys.Fs.write(path, bad) ?? ()
+        assert load_keys(path).is_empty()
+        std.sys.Fs.remove(path) ?? ()
+        assert load_keys(path).is_empty()
+
+        let config = Config { provider: .Anthropic }
+        assert save_api_key(mut config, path, "  sk-ant-saved-secret-999  ")
+        assert config.api_key == "sk-ant-saved-secret-999"
+        assert stored_key(path, "anthropic") == "sk-ant-saved-secret-999"
+        let saved_raw = std.sys.Fs.read(path) ?? []
+        assert !ai_test_has_bytes(saved_raw.view_of(), "sk-ant-saved-secret-999")
+        assert !save_api_key(mut config, "", "sk-ignored")
+    }
+}
+
+test "stream success, key headers, split chunks and tool calls" {
+    let st = ai_test_http_new()
+    let body = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi \u{00E9}\u{1F600}\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"echo\",\"arguments\":\"{\\\"text\\\":\\\"hi\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n"
+    let raw = std.bytes.of_str(body)
+    let events: Vec<AiTestEvent> = []
+    let at: u64 = 0
+    while at < raw.len() {
+        events.push(AiTestEvent.Bytes(raw[at..at + 1].to_vec()))
+        at += 1
+    }
+    ai_test_http_reply(st, AiTestReply.Reply { status: 200, headers: [], events })
+    let sink = ai_test_sink_new()
+    provide { AiTestHttp(st) } {
+        let config = Config {
+            enabled: true
+            provider: .OpenAICompatible
+            model: "gpt-test"
+            api_key: "sk-test-secret-123456"
+        }
+        let request = Request { messages: [Message { role: "user", text: "hi" }] }
+        let result = stream(config, request, { delta => ai_test_sink_push(sink, delta) })
+        assert result.error.is_empty()
+        assert result.tool_calls.len() == 1 && result.tool_calls[0].id == "call_1"
+        assert result.tool_calls[0].arguments_json == "{\"text\":\"hi\"}"
+        assert ai_test_sink_text(sink) == "Hi \u{00E9}\u{1F600}"
+        assert ai_test_http_closes(st) == 1
+        let requests = ai_test_http_replies(st)
+        assert requests.len() == 1
+        assert requests[0].url == "https://api.openai.com/v1/chat/completions"
+        assert header_value(requests[0].headers, "Authorization") == .Some("Bearer sk-test-secret-123456")
+        assert requests[0].body.contains("\"model\":\"gpt-test\"")
+        assert !requests[0].body.contains("sk-test-secret-123456")
+    }
+    std.sync.Shared.release_mutex<AiTestHttpState>(move st)
+    std.sync.Shared.release_mutex<str>(move sink)
+
+    let ast = ai_test_http_new()
+    ai_test_http_reply(ast, AiTestReply.Reply {
+        status: 200
+        headers: []
+        events: [
+            AiTestEvent.Bytes(std.bytes.of_str("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n")),
+            AiTestEvent.Bytes(std.bytes.of_str("data: {\"type\":\"message_stop\"}\n\n")),
+        ]
+    })
+    let asink = ai_test_sink_new()
+    provide { AiTestHttp(ast) } {
+        let config = Config {
+            enabled: true
+            provider: .Anthropic
+            model: "claude-test"
+            api_key: "sk-ant-secret-123456"
+        }
+        let request = Request { messages: [Message { role: "user", text: "hi" }] }
+        let result = stream(config, request, { delta => ai_test_sink_push(asink, delta) })
+        assert result.error.is_empty() && ai_test_sink_text(asink) == "ok"
+        let requests = ai_test_http_replies(ast)
+        assert requests.len() == 1
+        assert requests[0].url == "https://api.anthropic.com/v1/messages"
+        assert header_value(requests[0].headers, "x-api-key") == .Some("sk-ant-secret-123456")
+        assert header_value(requests[0].headers, "anthropic-version") == .Some("2023-06-01")
+    }
+    std.sync.Shared.release_mutex<AiTestHttpState>(move ast)
+    std.sync.Shared.release_mutex<str>(move asink)
+}
+
+test "stream refuses unsafe endpoints and keeps keys out of bodies" {
+    let st = ai_test_http_new()
+    provide { AiTestHttp(st) } {
+        let key = "sk-very-secret-key-123"
+        let config = Config {
+            enabled: true
+            provider: .OpenAICompatible
+            model: "m"
+            base_url: "http://example.com/v1"
+            api_key: key.clone()
+        }
+        let request = Request { messages: [Message { role: "user", text: "hi" }] }
+        let result = stream(config, request, { _ => () })
+        assert result.error == "Remote AI providers require an HTTPS base URL."
+        assert ai_test_http_replies(st).is_empty()
+
+        let invalid = Config {
+            enabled: true
+            provider: .OpenAICompatible
+            model: "m"
+            base_url: "ftp://localhost/v1"
+            api_key: key
+        }
+        let second = stream(invalid, Request { messages: [Message { role: "user", text: "hi" }] }, { _ => () })
+        assert second.error == "Enter a valid provider base URL."
+        assert ai_test_http_replies(st).is_empty()
+    }
+    std.sync.Shared.release_mutex<AiTestHttpState>(move st)
+
+    let dst = ai_test_http_new()
+    provide { AiTestHttp(dst) } {
+        let off = Config { enabled: false, model: "m", api_key: "sk-secret-key-123" }
+        let answer = stream(off, Request { messages: [Message { role: "user", text: "hi" }] }, { _ => () })
+        assert answer.error == "AI is turned off. Set enabled=1 under [AI] in settings.ini."
+        let no_model = Config { enabled: true, model: "", api_key: "sk-secret-key-123" }
+        let answer2 = stream(no_model, Request { messages: [Message { role: "user", text: "hi" }] }, { _ => () })
+        assert answer2.error == "No AI model is set. Add model= under [AI] in settings.ini."
+        let huge = Config { enabled: true, model: "m", api_key: "sk-secret-key-123" }
+        let big = std.text.repeat("a", MAX_REQUEST_BYTES + 1)
+        let answer3 = stream(huge, Request { messages: [Message { role: "user", text: big }] }, { _ => () })
+        assert answer3.error == "The AI request is too large."
+        assert ai_test_http_replies(dst).is_empty()
+    }
+    std.sync.Shared.release_mutex<AiTestHttpState>(move dst)
+}
+
+test "stream error texts and redaction" {
+    let st = ai_test_http_new()
+    ai_test_http_reply(st, AiTestReply.Reply {
+        status: 401
+        headers: []
+        events: [AiTestEvent.Bytes(std.bytes.of_str("{\"error\":{\"message\":\"bad key sk-1234567890\"}}"))]
+    })
+    provide { AiTestHttp(st) } {
+        let config = Config {
+            enabled: true
+            provider: .OpenAICompatible
+            model: "m"
+            api_key: "sk-1234567890"
+        }
+        let result = stream(config, Request { messages: [Message { role: "user", text: "hi" }] }, { _ => () })
+        assert result.error == "API key rejected - check it in Settings.\n\nbad key [redacted]"
+        assert !result.error.contains("sk-1234567890")
+        assert ai_test_http_closes(st) == 1
+    }
+    std.sync.Shared.release_mutex<AiTestHttpState>(move st)
+
+    let rst = ai_test_http_new()
+    ai_test_http_reply(rst, AiTestReply.Reply {
+        status: 429
+        headers: [HttpHeader { name: "Retry-After", value: "12" }]
+        events: []
+    })
+    provide { AiTestHttp(rst) } {
+        let config = Config { enabled: true, model: "m" }
+        let result = stream(config, Request { messages: [Message { role: "user", text: "hi" }] }, { _ => () })
+        assert result.error == "Rate limit reached - retry after 12 seconds."
+    }
+    std.sync.Shared.release_mutex<AiTestHttpState>(move rst)
+
+    let tst = ai_test_http_new()
+    ai_test_http_reply(tst, AiTestReply.TimedOut)
+    provide { AiTestHttp(tst) } {
+        let config = Config { enabled: true, model: "m" }
+        let result = stream(config, Request { messages: [Message { role: "user", text: "hi" }] }, { _ => () })
+        assert result.error == "The provider could not be reached."
+        assert ai_test_http_closes(tst) == 0
+    }
+    std.sync.Shared.release_mutex<AiTestHttpState>(move tst)
+
+    let mst = ai_test_http_new()
+    ai_test_http_reply(mst, AiTestReply.Reply {
+        status: 200
+        headers: []
+        events: [
+            AiTestEvent.Bytes(std.bytes.of_str("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")),
+            AiTestEvent.TimedOut,
+        ]
+    })
+    provide { AiTestHttp(mst) } {
+        let config = Config { enabled: true, model: "m" }
+        let result = stream(config, Request { messages: [Message { role: "user", text: "hi" }] }, { _ => () })
+        assert result.error == "The network connection was lost."
+        assert ai_test_http_closes(mst) == 1
+    }
+    std.sync.Shared.release_mutex<AiTestHttpState>(move mst)
+
+    let cst = ai_test_http_new()
+    ai_test_http_reply(cst, AiTestReply.Reply {
+        status: 200
+        headers: []
+        events: [AiTestEvent.Bytes(std.bytes.of_str("data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n"))]
+    })
+    provide { AiTestHttp(cst) } {
+        let config = Config { enabled: true, model: "m" }
+        let result = stream(config, Request { messages: [Message { role: "user", text: "hi" }] }, { _ => () })
+        assert result.error == "The connection closed before the response completed."
+    }
+    std.sync.Shared.release_mutex<AiTestHttpState>(move cst)
+
+    let badst = ai_test_http_new()
+    ai_test_http_reply(badst, AiTestReply.Reply {
+        status: 200
+        headers: []
+        events: [AiTestEvent.Bytes(std.bytes.of_str("data: not json\n\n"))]
+    })
+    provide { AiTestHttp(badst) } {
+        let config = Config { enabled: true, model: "m" }
+        let result = stream(config, Request { messages: [Message { role: "user", text: "hi" }] }, { _ => () })
+        assert result.error == "The provider returned malformed streaming data."
+    }
+    std.sync.Shared.release_mutex<AiTestHttpState>(move badst)
+}
+
+test "a backslash cannot make a remote host look local" {
+    let tricks: [str; 2] = ["http://evil.com\\@127.0.0.1/v1", "http://127.0.0.1\\@evil.com/v1"]
+    for url in tricks { assert crack_endpoint(url) is .Err(_) }
+    assert crack_endpoint("http://127.0.0.1:11434/v1") is .Ok(_)
+    assert crack_endpoint("http://evil.com/v1") is .Err(_)
+}

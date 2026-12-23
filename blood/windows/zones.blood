@@ -1,0 +1,53 @@
+// Windows' time zones, for the date answers. Port of WindowsTimeZones in dates.h.
+namespace nanocast.windows
+
+const ZONE_INVALID: u32 = 0xFFFF_FFFF
+const TICKS_PER_SECOND: i64 = 10_000_000
+/// From 1601, where Windows starts counting, to 1970, in seconds.
+const EPOCH: i64 = 11_644_473_600
+
+// shortcut: walks the registry's list for each zone other than the PC's own; cache the records if it ever shows.
+pub layer WindowsZones: nanocast.dates.ZoneRules needs { Win } {
+    fn offset(key: str, utc_seconds: f64) -> Option<i32> {
+        let zone = find_zone(key)?
+        let ticks = (std.f64.floor(utc_seconds).to_i64() + EPOCH) * TICKS_PER_SECOND
+        if ticks < 0 { return .None }
+        let utc = SystemTime {}
+        let local = SystemTime {}
+        let moved: u64 = 0
+        if Win.to_system_time([ticks.to_u64()], mut utc) == 0 || Win.zone_time(zone, utc, mut local) == 0
+            || Win.to_ticks(local, mut moved) == 0 {
+            return .None
+        }
+        .Some(((moved.to_i64() - ticks) / TICKS_PER_SECOND).to_i32())
+    }
+}
+
+priv fn find_zone(key: str) -> Option<TimeZone> needs { Win } {
+    let zone = TimeZone {}
+    if Win.time_zone(mut zone) != ZONE_INVALID && std.text.eq_fold(until_nul(zone.key), key) { return .Some(zone) }
+    let i: u32 = 0
+    while Win.time_zone_at(i, mut zone) == 0 {
+        if std.text.eq_fold(until_nul(zone.key), key) { return .Some(zone) }
+        i += 1
+    }
+    .None
+}
+
+/// What the date answers need to know about now and here.
+pub fn date_context(now: f64) -> nanocast.dates.Context needs { Win } {
+    let zone = TimeZone {}
+    let state = Win.time_zone(mut zone)
+    let name: Vec<u16> = Vec.filled(86, 0)
+    let length = Win.locale_name(mut name, 86)
+    let locale = if length > 1 { until_nul(name) } else { "en-US" }
+    nanocast.dates.Context { now, home: nanocast.dates.home_zone_from(state == ZONE_INVALID, until_nul(zone.key)), locale }
+}
+
+/// The text of a fixed-size buffer, up to its NUL.
+pub fn until_nul(units: [u16]) -> str {
+    for i in 0..units.len() {
+        if units[i] == 0 { return std.utf16.utf16_to_utf8_lossy(units[0..i]) }
+    }
+    std.utf16.utf16_to_utf8_lossy(units)
+}

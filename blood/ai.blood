@@ -1,0 +1,1119 @@
+// Port of src/ai.h: provider settings, request bodies, SSE decoding, tool calls, error texts and
+// API-key storage. Network sending is the Http service; DPAPI key protection is clipboard.Protector.
+// AGPL-3.0, as Tinycast.
+namespace nanocast.ai
+
+pub const USER_AGENT: str = "NanoCast-Windows"
+pub const CANCELLED: str = "Cancelled"
+pub const MAX_OUTPUT_TOKENS: u64 = 32000
+pub const MAX_REQUEST_BYTES: u64 = 8 << 20
+
+const MAX_KEY_BYTES: u64 = 1 << 20
+const MAX_KEYS: u32 = 256
+const MAX_KEY_FIELD: u64 = 0xFFFF
+
+@derive(Copy, Eq)
+pub enum Provider {
+    OpenAICompatible
+    Anthropic
+}
+
+pub struct Config {
+    pub enabled: bool = false
+    pub provider: Provider = .OpenAICompatible
+    pub model: str = ""
+    pub base_url: str = ""
+    /// Loaded from the protected key file, never from settings.ini.
+    pub api_key: str = ""
+}
+
+pub fn default_base_url(p: Provider) -> str {
+    if p == .Anthropic { "https://api.anthropic.com" } else { "https://api.openai.com/v1" }
+}
+
+pub fn provider_id(p: Provider) -> str {
+    if p == .Anthropic { "anthropic" } else { "openai-compatible" }
+}
+
+pub fn parse_provider(value: str) -> Provider {
+    let v = std.text.lower(nanocast.userlists.trim(value))
+    if v == "anthropic" || v == "claude" { .Anthropic } else { .OpenAICompatible }
+}
+
+pub fn parse_bool(value: str) -> bool {
+    let v = std.text.lower(nanocast.userlists.trim(value))
+    v == "1" || v == "on" || v == "true" || v == "yes"
+}
+
+priv fn ai_blank(s: str) -> bool { nanocast.userlists.trim(s).is_empty() }
+
+/// Reads the NUL-separated section GetPrivateProfileSectionW returns. Unknown keys and apiKey are
+/// ignored: keys never belong in settings.ini.
+pub fn parse_settings(section: str, mut config: Config) {
+    config.enabled = false
+    config.provider = .OpenAICompatible
+    config.model = ""
+    config.base_url = ""
+    config.api_key = ""
+    let i: u64 = 0
+    while i < section.len() {
+        let end = i
+        while end < section.len() && section.byte(end) != 0 { end += 1 }
+        let line = nanocast.userlists.trim(section[i..end])
+        i = end + 1
+        if line.is_empty() || line.byte(0) == ';' || line.byte(0) == '#' { continue }
+        let eq = line.find("=") ?? continue
+        let key = std.text.lower(nanocast.userlists.trim(line[0..eq]))
+        let value = nanocast.userlists.trim(line[eq + 1..line.len()])
+        if key == "enabled" {
+            config.enabled = parse_bool(value)
+        } else if key == "provider" {
+            config.provider = parse_provider(value)
+        } else if key == "model" {
+            config.model = value
+        } else if key == "baseurl" || key == "base_url" {
+            config.base_url = value
+        }
+    }
+    if config.base_url.is_empty() { config.base_url = default_base_url(config.provider) }
+}
+
+// ---- Http service ---------------------------------------------------------
+
+pub struct HttpHeader {
+    pub name: str = ""
+    pub value: str = ""
+}
+
+pub struct HttpRequest {
+    pub url: str = ""
+    pub headers: Vec<HttpHeader> = []
+    pub body: str = ""
+    pub timeout_seconds: u32 = 60
+}
+
+pub struct HttpSession {
+    pub id: u64 = 0
+    pub status: u16 = 200
+    pub headers: Vec<HttpHeader> = []
+}
+
+@derive(Copy, Eq)
+pub enum HttpFailure {
+    TimedOut
+    Unreachable
+    Failed
+}
+
+pub enum HttpOpen {
+    Opened(HttpSession)
+    Failed(HttpFailure)
+}
+
+pub enum HttpChunk {
+    Data(Vec<u8>)
+    End
+    TimedOut
+    Lost
+}
+
+/// The platform network layer. A layer opens one request, reads response chunks until End and closes
+/// the session; tests supply canned status, headers and chunks.
+pub service Http {
+    fn post(request: HttpRequest) -> HttpOpen;
+    fn read(session: u64) -> HttpChunk;
+    fn close(session: u64);
+}
+
+pub fn header_value(headers: [HttpHeader], name: str) -> Option<str> {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) { return .Some(h.value.clone()) }
+    }
+    .None
+}
+
+// ---- API key storage ------------------------------------------------------
+
+pub struct StoredKey {
+    pub name: str = ""
+    pub key: str = ""
+}
+
+// File layout: "TCK1" then a protected blob of count + length-prefixed UTF-8 name/key pairs.
+pub fn store_keys(path: str, keys: [StoredKey]) -> bool needs { std.sys.Fs, nanocast.clipboard.Protector } {
+    if path.is_empty() { return false }
+    let sorted = keys.to_vec()
+    sorted.sort_by { a, b => a.name.cmp(b.name) }
+    let payload = std.bytes.Bytes.new()
+    payload.push_u32_le(sorted.len().to_u32())
+    for entry in sorted {
+        let value = std.bytes.of_str(entry.key)
+        if entry.name.len() > MAX_KEY_FIELD || value.len() > MAX_KEY_FIELD { return false }
+        payload.push_u32_le(entry.name.len().to_u32())
+        payload.push_str(entry.name)
+        payload.push_u32_le(value.len().to_u32())
+        payload.push_bytes(value.view_of())
+    }
+    let sealed = try {
+        nanocast.clipboard.Protector.protect(payload.view_of())?
+    } catch {
+        nanocast.clipboard.CipherError { .. } => return false,
+    }
+    let file = std.bytes.Bytes.new()
+    file.push_bytes(b"TCK1")
+    file.push_bytes(sealed.view_of())
+    try {
+        std.sys.Fs.write_atomic(path, file.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn read_u32_at(bytes: [u8], at: u64) -> Option<u32> {
+    if at + 4 > bytes.len() { return .None }
+    .Some(std.bytes.load_u32_le(bytes, at))
+}
+
+pub fn load_keys(path: str) -> Vec<StoredKey> needs { std.sys.Fs, nanocast.clipboard.Protector } {
+    let empty: Vec<StoredKey> = []
+    if path.is_empty() { return empty }
+    let maybe = nanocast.clipboard.read_file_bytes(path, MAX_KEY_BYTES)
+    let .Some(file) = maybe else { return empty }
+    if file.len() < 8 { return empty }
+    if file[0] != 'T' || file[1] != 'C' || file[2] != 'K' || file[3] != '1' { return empty }
+    let sealed = file[4..file.len()].to_vec()
+    let payload = try {
+        nanocast.clipboard.Protector.unprotect(sealed)?
+    } catch {
+        nanocast.clipboard.CipherError { .. } => return empty,
+    }
+    let at: u64 = 0
+    let count = read_u32_at(payload.view_of(), at) ?? return empty
+    at += 4
+    if count > MAX_KEYS { return empty }
+    let keys: Vec<StoredKey> = []
+    let k: u32 = 0
+    while k < count {
+        let nlen = read_u32_at(payload.view_of(), at) ?? return empty
+        at += 4
+        if at + nlen.to_u64() > payload.len() { return empty }
+        let name = std.text.from_utf8_lossy(payload.view_of()[at..at + nlen.to_u64()])
+        at += nlen.to_u64()
+        let klen = read_u32_at(payload.view_of(), at) ?? return empty
+        at += 4
+        if at + klen.to_u64() > payload.len() { return empty }
+        let key = std.text.from_utf8_lossy(payload.view_of()[at..at + klen.to_u64()])
+        at += klen.to_u64()
+        keys.push(StoredKey { name, key })
+        k += 1
+    }
+    keys
+}
+
+pub fn stored_key(path: str, name: str) -> str needs { std.sys.Fs, nanocast.clipboard.Protector } {
+    for entry in load_keys(path) {
+        if entry.name == name { return entry.key.clone() }
+    }
+    ""
+}
+
+pub fn set_stored_key(path: str, name: str, key: str) -> bool needs { std.sys.Fs, nanocast.clipboard.Protector } {
+    let kept: Vec<StoredKey> = []
+    for entry in load_keys(path) {
+        if entry.name != name { kept.push(entry.clone()) }
+    }
+    if !key.is_empty() { kept.push(StoredKey { name: name.clone(), key: key.clone() }) }
+    store_keys(path, kept)
+}
+
+pub fn load_stored_key(mut config: Config, path: str) needs { std.sys.Fs, nanocast.clipboard.Protector } {
+    config.api_key = stored_key(path, provider_id(config.provider))
+}
+
+pub fn save_api_key(mut config: Config, path: str, key: str) -> bool needs { std.sys.Fs, nanocast.clipboard.Protector } {
+    if !set_stored_key(path, provider_id(config.provider), nanocast.userlists.trim(key)) { return false }
+    load_stored_key(mut config, path)
+    true
+}
+
+// ---- Request bodies -------------------------------------------------------
+
+pub struct Tool {
+    pub name: str = ""
+    pub description: str = ""
+    /// JSON Schema object.
+    pub parameters_json: str = ""
+}
+
+pub struct ToolCall {
+    pub id: str = ""
+    pub name: str = ""
+    pub arguments_json: str = ""
+}
+
+pub struct Message {
+    /// "user", "assistant", "system" or "tool".
+    pub role: str = ""
+    pub text: str = ""
+    pub tool_calls: Vec<ToolCall> = []
+    /// Tool result: id of the call it answers.
+    pub tool_call_id: str = ""
+    /// Tool result: MCP isError.
+    pub tool_error: bool = false
+}
+
+pub struct Request {
+    pub system: str = ""
+    pub messages: Vec<Message> = []
+    /// Empty uses the configured model.
+    pub model: str = ""
+    pub tools: Vec<Tool> = []
+}
+
+priv fn ai_quote(s: str) -> str { nanocast.json.dump(nanocast.json.Json.Text(s.clone())) }
+
+priv fn trimmed_ascii(s: str) -> str {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && s.byte(a) <= ' ' { a += 1 }
+    while b > a && s.byte(b - 1) <= ' ' { b -= 1 }
+    s[a..b].clone()
+}
+
+// Embeds untrusted JSON (schemas, tool arguments) only after checking it is an object.
+priv fn json_object_or(raw: str, fallback: str) -> str {
+    let trimmed = trimmed_ascii(raw)
+    if trimmed.is_empty() { return fallback.clone() }
+    let parsed = nanocast.json.parse(trimmed) ?? return fallback.clone()
+    if parsed.is_object() { trimmed } else { fallback.clone() }
+}
+
+priv fn append_tools(mut out: str, provider: Provider, tools: [Tool]) {
+    out.push(",\"tools\":[")
+    for i in 0..tools.len() {
+        if i > 0 { out.push(",") }
+        let tool = tools[i]
+        if provider == .Anthropic {
+            out.push("{\"name\":")
+            out.push(ai_quote(tool.name))
+            if !ai_blank(tool.description) {
+                out.push(",\"description\":")
+                out.push(ai_quote(tool.description))
+            }
+            out.push(",\"input_schema\":")
+            out.push(json_object_or(tool.parameters_json, "{\"type\":\"object\"}"))
+            out.push("}")
+        } else {
+            out.push("{\"type\":\"function\",\"function\":{\"name\":")
+            out.push(ai_quote(tool.name))
+            if !ai_blank(tool.description) {
+                out.push(",\"description\":")
+                out.push(ai_quote(tool.description))
+            }
+            out.push(",\"parameters\":")
+            out.push(json_object_or(tool.parameters_json, "{\"type\":\"object\"}"))
+            out.push("}}")
+        }
+    }
+    out.push("]")
+}
+
+priv struct AnthropicTurn {
+    role: str = ""
+    text: str = ""
+    blocks: bool = false
+    tool_results: bool = false
+    parts: Vec<str> = []
+}
+
+pub fn request_body(provider: Provider, request: Request) -> str {
+    let out: str = ""
+    let model = nanocast.userlists.trim(request.model)
+    if provider == .Anthropic {
+        let system_parts: Vec<str> = []
+        if !ai_blank(request.system) { system_parts.push(nanocast.userlists.trim(request.system)) }
+        for m in request.messages {
+            if std.text.lower(m.role) == "system" && !ai_blank(m.text) {
+                system_parts.push(nanocast.userlists.trim(m.text))
+            }
+        }
+        let system = ""
+        for i in 0..system_parts.len() {
+            if i > 0 { system.push("\n\n") }
+            system.push(system_parts[i])
+        }
+        out.push("{\"model\":")
+        out.push(ai_quote(model))
+        out.push(",\"max_tokens\":32000,\"stream\":true")
+        if !system.is_empty() {
+            out.push(",\"system\":")
+            out.push(ai_quote(system))
+        }
+        if !request.tools.is_empty() { append_tools(mut out, provider, request.tools) }
+        let turns: Vec<AnthropicTurn> = []
+        for m in request.messages {
+            let role = std.text.lower(m.role)
+            if role == "system" { continue }
+            if role == "tool" {
+                let continue_group = if turns.is_empty() {
+                    true
+                } else {
+                    let last_index = turns.len() - 1
+                    turns[last_index].role != "user" || !turns[last_index].blocks
+                        || !turns[last_index].tool_results
+                }
+                if continue_group {
+                    turns.push(AnthropicTurn { role: "user", blocks: true, tool_results: true })
+                }
+                let block = "{\"type\":\"tool_result\",\"tool_use_id\":"
+                block.push(ai_quote(m.tool_call_id))
+                block.push(",\"content\":")
+                block.push(ai_quote(m.text))
+                if m.tool_error { block.push(",\"is_error\":true") }
+                block.push("}")
+                turns[turns.len() - 1].parts.push(block)
+                continue
+            }
+            if role == "assistant" && !m.tool_calls.is_empty() {
+                let entry = AnthropicTurn { role: "assistant", blocks: true }
+                if !ai_blank(m.text) {
+                    let part = "{\"type\":\"text\",\"text\":"
+                    part.push(ai_quote(m.text))
+                    part.push("}")
+                    entry.parts.push(part)
+                }
+                for call in m.tool_calls {
+                    let part = "{\"type\":\"tool_use\",\"id\":"
+                    part.push(ai_quote(call.id))
+                    part.push(",\"name\":")
+                    part.push(ai_quote(call.name))
+                    part.push(",\"input\":")
+                    part.push(json_object_or(call.arguments_json, "{}"))
+                    part.push("}")
+                    entry.parts.push(part)
+                }
+                turns.push(entry)
+                continue
+            }
+            if ai_blank(m.text) { continue }
+            let turn_role = if role == "assistant" { "assistant" } else { "user" }
+            turns.push(AnthropicTurn { role: turn_role, text: m.text.clone() })
+        }
+        out.push(",\"messages\":[")
+        for i in 0..turns.len() {
+            if i > 0 { out.push(",") }
+            out.push("{\"role\":")
+            out.push(ai_quote(turns[i].role))
+            out.push(",\"content\":")
+            if turns[i].blocks {
+                out.push("[")
+                for k in 0..turns[i].parts.len() {
+                    if k > 0 { out.push(",") }
+                    out.push(turns[i].parts[k])
+                }
+                out.push("]")
+            } else {
+                out.push(ai_quote(turns[i].text))
+            }
+            out.push("}")
+        }
+        out.push("]}")
+        return out
+    }
+    out.push("{\"model\":")
+    out.push(ai_quote(model))
+    out.push(",\"stream\":true")
+    if !request.tools.is_empty() { append_tools(mut out, provider, request.tools) }
+    out.push(",\"messages\":[")
+    let first = true
+    if !ai_blank(request.system) {
+        out.push("{\"role\":\"system\",\"content\":")
+        out.push(ai_quote(request.system))
+        out.push("}")
+        first = false
+    }
+    for m in request.messages {
+        let role = std.text.lower(m.role)
+        if role == "tool" {
+            if !first { out.push(",") }
+            first = false
+            out.push("{\"role\":\"tool\",\"tool_call_id\":")
+            out.push(ai_quote(m.tool_call_id))
+            out.push(",\"content\":")
+            out.push(ai_quote(m.text))
+            out.push("}")
+            continue
+        }
+        if role == "assistant" {
+            let has_text = !ai_blank(m.text)
+            let has_calls = !m.tool_calls.is_empty()
+            if !has_text && !has_calls { continue }
+            if !first { out.push(",") }
+            first = false
+            out.push("{\"role\":\"assistant\"")
+            if has_text {
+                out.push(",\"content\":")
+                out.push(ai_quote(m.text))
+            } else {
+                out.push(",\"content\":null")
+            }
+            if has_calls {
+                out.push(",\"tool_calls\":[")
+                for k in 0..m.tool_calls.len() {
+                    if k > 0 { out.push(",") }
+                    let call = m.tool_calls[k]
+                    out.push("{\"id\":")
+                    out.push(ai_quote(call.id))
+                    out.push(",\"type\":\"function\",\"function\":{\"name\":")
+                    out.push(ai_quote(call.name))
+                    out.push(",\"arguments\":")
+                    out.push(ai_quote(call.arguments_json))
+                    out.push("}}")
+                }
+                out.push("]")
+            }
+            out.push("}")
+            continue
+        }
+        let turn_role = if role == "system" || role == "user" { role } else { "user" }
+        if ai_blank(m.text) { continue }
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"role\":")
+        out.push(ai_quote(turn_role))
+        out.push(",\"content\":")
+        out.push(ai_quote(m.text))
+        out.push("}")
+    }
+    out.push("]}")
+    out
+}
+
+// ---- Endpoint URLs --------------------------------------------------------
+
+priv fn ends_with_fold(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    std.text.eq_fold(s[s.len() - suffix.len()..s.len()].clone(), suffix)
+}
+
+/// Strips a trailing slash, then appends the provider's path unless it is already there, as upstream does.
+pub fn endpoint_url(provider: Provider, configured_base: str) -> str {
+    let base = nanocast.userlists.trim(configured_base)
+    if base.is_empty() { base = default_base_url(provider) }
+    let keep: u64 = base.len()
+    while keep > 0 && base.byte(keep - 1) == '/' { keep -= 1 }
+    let trimmed = base[0..keep].clone()
+    if provider == .Anthropic {
+        if ends_with_fold(trimmed, "/messages") { return trimmed }
+        let out = trimmed
+        out.push("/v1/messages")
+        return out
+    }
+    if ends_with_fold(trimmed, "/chat/completions") { return trimmed }
+    let out = trimmed
+    out.push("/chat/completions")
+    out
+}
+
+priv fn ai_is_loopback_host(host: str) -> bool {
+    std.text.eq_fold(host, "localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+pub fn is_loopback_host(host: str) -> bool { ai_is_loopback_host(host) }
+
+pub struct Endpoint {
+    pub host: str = ""
+    pub target: str = "/"
+}
+
+priv fn find_sub(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if needle.is_empty() || hay.len() < needle.len() || from > hay.len() - needle.len() { return .None }
+    let last = hay.len() - needle.len()
+    let i = from
+    while i <= last {
+        let same = for k in 0..needle.len() {
+            if hay[i + k] != needle[k] { break false }
+        } else {
+            true
+        }
+        if same { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn valid_port(text: str) -> bool {
+    if text.is_empty() { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    let value = try { std.text.parse_u64(text)? } catch {
+        std.Malformed { .. } => return false,
+        std.Overflow { .. } => return false,
+    }
+    value >= 1 && value <= 65535
+}
+
+/// Validates the endpoint. Remote plain HTTP is refused, as upstream does.
+pub fn crack_endpoint(url: str) -> Result<Endpoint, str> {
+    if url.is_empty() || url.len() >= 4096 { return .Err("Enter a valid provider base URL.") }
+    let scheme_at = find_sub(std.bytes.of_str(url).view_of(), b"://", 0) ?? return .Err("Enter a valid provider base URL.")
+    let scheme = std.text.lower(url[0..scheme_at].clone())
+    if scheme != "http" && scheme != "https" { return .Err("Enter a valid provider base URL.") }
+    let after = scheme_at + 3
+    let authority_end = after
+    while authority_end < url.len() {
+        let c = url.byte(authority_end)
+        if c == '/' || c == '?' || c == '#' { break }
+        authority_end += 1
+    }
+    if authority_end == after { return .Err("Enter a valid provider base URL.") }
+    let authority = url[after..authority_end]
+    // WinHTTP may end the host at a backslash, so `evil.com\\@127.0.0.1` would pass here as loopback.
+    if authority.contains("\\") { return .Err("Enter a valid provider base URL.") }
+    let host_start: u64 = 0
+    let at = authority.len()
+    while at > 0 {
+        at -= 1
+        if authority.byte(at) == '@' {
+            host_start = at + 1
+            break
+        }
+    }
+    let hostport = authority[host_start..authority.len()]
+    if hostport.is_empty() { return .Err("Enter a valid provider base URL.") }
+    let host: str = ""
+    if hostport.byte(0) == '[' {
+        let close = hostport.find("]") ?? return .Err("Enter a valid provider base URL.")
+        if close <= 1 { return .Err("Enter a valid provider base URL.") }
+        host = hostport[1..close].clone()
+        let rest = hostport[close + 1..hostport.len()]
+        if !rest.is_empty() {
+            if rest.byte(0) != ':' || !valid_port(rest[1..rest.len()].clone()) {
+                return .Err("Enter a valid provider base URL.")
+            }
+        }
+    } else {
+        let colon = hostport.rfind(":") ?? hostport.len()
+        let has_port = colon < hostport.len()
+        if has_port && !valid_port(hostport[colon + 1..hostport.len()].clone()) {
+            return .Err("Enter a valid provider base URL.")
+        }
+        host = hostport[0..colon].clone()
+    }
+    if host.is_empty() { return .Err("Enter a valid provider base URL.") }
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if c <= ' ' || c == '/' || c == '?' || c == '#' { return .Err("Enter a valid provider base URL.") }
+    }
+    let target_raw = url[authority_end..url.len()]
+    let target = ""
+    if target_raw.is_empty() { target.push("/") } else { target.push(target_raw) }
+    if scheme != "https" && !ai_is_loopback_host(host) {
+        return .Err("Remote AI providers require an HTTPS base URL.")
+    }
+    .Ok(Endpoint { host, target })
+}
+
+// ---- SSE parsing ----------------------------------------------------------
+
+pub struct SseParser {
+    priv buffer: Vec<u8> = []
+}
+
+pub fn SseParser.new() -> SseParser { SseParser {} }
+
+priv fn sse_payload(frame: [u8]) -> Option<Vec<u8>> {
+    let text: Vec<u8> = Vec.with_capacity(frame.len())
+    let i: u64 = 0
+    while i < frame.len() {
+        if frame[i] == '\r' && i + 1 < frame.len() && frame[i + 1] == '\n' {
+            text.push('\n')
+            i += 2
+        } else {
+            text.push(frame[i])
+            i += 1
+        }
+    }
+    let data_lines: Vec<Vec<u8>> = []
+    let start: u64 = 0
+    while start <= text.len() {
+        let end = start
+        while end < text.len() && text[end] != '\n' { end += 1 }
+        let line = text.view_of()[start..end]
+        if line.len() >= 4 && line[0] == 'd' && line[1] == 'a' && line[2] == 't' && line[3] == 'a' {
+            if line.len() == 4 {
+                data_lines.push([])
+            } else if line[4] == ':' {
+                let value = if line.len() > 5 && line[5] == ' ' { line[6..line.len()] } else { line[5..line.len()] }
+                data_lines.push(value.to_vec())
+            }
+        }
+        if end == text.len() { break }
+        start = end + 1
+    }
+    if data_lines.is_empty() { return .None }
+    let joined: Vec<u8> = Vec.with_capacity(text.len())
+    for k in 0..data_lines.len() {
+        if k > 0 { joined.push('\n') }
+        joined.push_bytes(data_lines[k].view_of())
+    }
+    .Some(joined)
+}
+
+priv fn sse_take_frame(mut p: SseParser) -> Option<Vec<u8>> {
+    let lf = find_sub(p.buffer.view_of(), b"\n\n", 0)
+    let crlf = find_sub(p.buffer.view_of(), b"\r\n\r\n", 0)
+    let pos: u64 = 0
+    let skip: u64 = 0
+    let found = false
+    if lf is .Some(l) && (crlf is .None || (crlf is .Some(c) && l < c)) {
+        pos = l
+        skip = 2
+        found = true
+    } else if crlf is .Some(c) {
+        pos = c
+        skip = 4
+        found = true
+    }
+    if !found { return .None }
+    let frame = p.buffer[0..pos].to_vec()
+    let rest = p.buffer[pos + skip..p.buffer.len()].to_vec()
+    p.buffer = rest
+    .Some(frame)
+}
+
+pub fn SseParser.feed(mut p: SseParser, data: [u8]) -> Vec<Vec<u8>> {
+    if !data.is_empty() { p.buffer.push_bytes(data) }
+    let payloads: Vec<Vec<u8>> = []
+    while sse_take_frame(mut p) is .Some(frame) {
+        if sse_payload(frame) is .Some(payload) { payloads.push(payload) }
+    }
+    payloads
+}
+
+pub fn SseParser.finish(mut p: SseParser) -> Vec<Vec<u8>> {
+    let payloads: Vec<Vec<u8>> = []
+    if p.buffer.is_empty() { return payloads }
+    let frame: Vec<u8> = std.mem.replace(mut p.buffer, [])
+    if sse_payload(frame) is .Some(payload) { payloads.push(payload) }
+    payloads
+}
+
+// ---- Streaming decoders ---------------------------------------------------
+
+priv fn find_message_in(json: nanocast.json.Json, depth: u64) -> str {
+    if depth >= 8 { return "" }
+    match move json.clone() {
+        nanocast.json.Json.List(items) => {
+            for item in move items {
+                let found = find_message_in(item, depth + 1)
+                if !found.is_empty() { return found }
+            }
+            ""
+        }
+        nanocast.json.Json.Text(value) => {
+            let text = nanocast.userlists.trim(value)
+            if text.is_empty() || text.byte(0) == '<' { "" } else { text }
+        }
+        nanocast.json.Json.Object(fields) => {
+            for key in ["message", "detail", "msg", "error_message"] {
+                for i in 0..fields.len() {
+                    if fields[i].name == key {
+                        let found = find_message_in(fields[i].value.clone(), depth + 1)
+                        if !found.is_empty() { return found }
+                    }
+                }
+            }
+            for i in 0..fields.len() {
+                if fields[i].name == "error" {
+                    let value = fields[i].value.clone()
+                    if value.is_object() || value.as_text() is .Some(_) {
+                        let found = find_message_in(value, depth + 1)
+                        if !found.is_empty() { return found }
+                    }
+                }
+            }
+            ""
+        }
+        _ => ""
+    }
+}
+
+pub fn provider_message(body: str) -> str {
+    let parsed = nanocast.json.parse(body) ?? return ""
+    find_message_in(parsed, 0)
+}
+
+priv fn ai_find_from(s: str, needle: str, from: u64) -> Option<u64> {
+    if from > s.len() { return .None }
+    return try { .Some(std.text.find_from(s, needle, from)?) } catch { std.NotFound {} => .None }
+}
+
+pub fn redact(text: str, secret: str) -> str {
+    if secret.len() < 8 { return text.clone() }
+    let out = ""
+    let from: u64 = 0
+    loop {
+        let found = ai_find_from(text, secret, from) ?? break
+        out.push(text[from..found].clone())
+        out.push("[redacted]")
+        from = found + secret.len()
+    }
+    out.push(text[from..text.len()].clone())
+    out
+}
+
+pub fn kept_message(text: str, secret: str) -> str {
+    let clean = redact(text, secret)
+    let count: u64 = 0
+    for _ in clean.chars() { count += 1 }
+    if count <= 600 { return clean }
+    let out = ""
+    let n: u64 = 0
+    for c in clean.chars() {
+        if n >= 600 { break }
+        let unit: u32 = c
+        out.push_scalar(unit)
+        n += 1
+    }
+    out.push("...")
+    out
+}
+
+pub fn status_description(status: i32, retry_after: str, body: str, secret: str) -> str {
+    let line: str = ""
+    if status == 401 || status == 403 {
+        line = "API key rejected - check it in Settings."
+    } else if status == 429 {
+        let digits = !retry_after.is_empty()
+        for i in 0..retry_after.len() {
+            let c = retry_after.byte(i)
+            if c < '0' || c > '9' { digits = false }
+        }
+        if digits {
+            line = "Rate limit reached - retry after $retry_after seconds."
+        } else {
+            line = "Rate limit reached - try again later."
+        }
+    } else if status >= 500 && status <= 599 {
+        line = "The provider is temporarily unavailable (HTTP $status)."
+    } else {
+        line = "The provider rejected the model or request (HTTP $status)."
+    }
+    let said = kept_message(provider_message(body), secret)
+    if said.is_empty() { return line }
+    line.push("\n\n")
+    line.push(said)
+    line
+}
+
+priv struct ToolSlot {
+    index: i64 = 0
+    call: ToolCall = ToolCall {}
+}
+
+pub struct Decoder {
+    priv provider: Provider = .OpenAICompatible
+    priv secret: str = ""
+    priv parser: SseParser = SseParser {}
+    priv terminal: bool = false
+    priv calls: Vec<ToolSlot> = []
+}
+
+pub fn Decoder.new(provider: Provider, secret: str = "") -> Decoder {
+    Decoder { provider, secret: secret.clone() }
+}
+
+pub fn Decoder.is_terminal(d: Decoder) -> bool { d.terminal }
+
+pub fn Decoder.tool_calls(d: Decoder) -> Vec<ToolCall> {
+    let slots = d.calls.clone()
+    slots.sort_by { a, b => a.index.cmp(b.index) }
+    let out: Vec<ToolCall> = Vec.with_capacity(slots.len())
+    for slot in move slots { out.push(slot.call) }
+    out
+}
+
+priv fn Decoder.slot(mut d: Decoder, index: i64) -> u64 {
+    for i in 0..d.calls.len() {
+        if d.calls[i].index == index { return i }
+    }
+    d.calls.push(ToolSlot { index })
+    d.calls.len() - 1
+}
+
+priv fn decoder_fail(mut d: Decoder, message: str) -> Result<(), str> {
+    d.terminal = true
+    .Err(message.clone())
+}
+
+pub fn Decoder.feed(mut d: Decoder, bytes: [u8], mut deltas: Vec<str>) -> Result<(), str> {
+    if d.terminal { return .Ok(()) }
+    let payloads = d.parser.feed(bytes)
+    for payload in payloads {
+        match d.decode(payload, mut deltas) {
+            .Ok(()) => {}
+            .Err(message) => return .Err(message)
+        }
+        if d.terminal { break }
+    }
+    .Ok(())
+}
+
+pub fn Decoder.finish(mut d: Decoder, mut deltas: Vec<str>) -> Result<(), str> {
+    if d.terminal { return .Ok(()) }
+    let payloads = d.parser.finish()
+    for payload in payloads {
+        match d.decode(payload, mut deltas) {
+            .Ok(()) => {}
+            .Err(message) => return .Err(message)
+        }
+        if d.terminal { break }
+    }
+    .Ok(())
+}
+
+priv fn Decoder.decode(mut d: Decoder, payload: Vec<u8>, mut deltas: Vec<str>) -> Result<(), str> {
+    let text = try {
+        std.text.from_utf8(payload)?
+    } catch {
+        std.Malformed { .. } => return decoder_fail(mut d, "The provider returned malformed streaming data."),
+    }
+    if d.provider == .OpenAICompatible { d.decode_openai(text, mut deltas) } else { d.decode_anthropic(text, mut deltas) }
+}
+
+priv fn json_index(node: nanocast.json.Json, fallback: i64) -> i64 {
+    if node.as_int() is .Some(value) { value } else { fallback }
+}
+
+priv fn Decoder.decode_openai(mut d: Decoder, payload: str, mut deltas: Vec<str>) -> Result<(), str> {
+    if payload == "[DONE]" {
+        d.terminal = true
+        return .Ok(())
+    }
+    let parsed = nanocast.json.parse(payload) ?? return decoder_fail(mut d, "The provider returned malformed streaming data.")
+    if !parsed.is_object() { return decoder_fail(mut d, "The provider returned malformed streaming data.") }
+    if parsed.get("error") is .Some(error_node) && !error_node.is_null() {
+        let said = kept_message(find_message_in(error_node, 0), d.secret)
+        let fallback = if said.is_empty() { kept_message(provider_message(payload), d.secret) } else { said }
+        let message = if fallback.is_empty() { "The provider stopped the response with an error." } else { fallback }
+        return decoder_fail(mut d, message)
+    }
+    if parsed.get("choices") is .Some(choices) && choices.is_list() {
+        let items = choices.items()
+        if !items.is_empty() {
+            let first_choice = items[0].clone()
+            if first_choice.get("delta") is .Some(delta) && delta.is_object() {
+                if delta.get("content") is .Some(content) && content.as_text() is .Some(text) && !text.is_empty() {
+                    deltas.push(text)
+                }
+                if delta.get("tool_calls") is .Some(calls) && calls.is_list() {
+                    for entry in calls.items() {
+                        if !entry.is_object() { continue }
+                        let index = json_index(entry.get("index") ?? nanocast.json.Json.Null, d.calls.len().to_i64())
+                        let at = d.slot(index)
+                        if entry.get("id") is .Some(id_node) && id_node.as_text() is .Some(id) && !id.is_empty() {
+                            d.calls[at].call.id = id
+                        }
+                        if entry.get("function") is .Some(fn_node) && fn_node.is_object() {
+                            if fn_node.get("name") is .Some(name_node) && name_node.as_text() is .Some(name) {
+                                let joined = d.calls[at].call.name.clone()
+                                joined.push(name)
+                                d.calls[at].call.name = joined
+                            }
+                            if fn_node.get("arguments") is .Some(args_node) && args_node.as_text() is .Some(args) {
+                                let joined = d.calls[at].call.arguments_json.clone()
+                                joined.push(args)
+                                d.calls[at].call.arguments_json = joined
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn Decoder.decode_anthropic(mut d: Decoder, payload: str, mut deltas: Vec<str>) -> Result<(), str> {
+    let parsed = nanocast.json.parse(payload) ?? return decoder_fail(mut d, "The provider returned malformed streaming data.")
+    if !parsed.is_object() { return decoder_fail(mut d, "The provider returned malformed streaming data.") }
+    let kind = if parsed.get("type") is .Some(t) && t.as_text() is .Some(s) { s } else { "" }
+    if kind == "message_stop" {
+        d.terminal = true
+        return .Ok(())
+    }
+    if kind == "error" {
+        let said = ""
+        if parsed.get("error") is .Some(err_node) {
+            said = kept_message(find_message_in(err_node, 0), d.secret)
+            if said.is_empty() {
+                let error_type = if err_node.get("type") is .Some(t) && t.as_text() is .Some(s) { s } else { "" }
+                if error_type == "authentication_error" {
+                    said = "API key rejected - check it in Settings."
+                } else if error_type == "rate_limit_error" {
+                    said = "Rate limit reached - try again later."
+                }
+            }
+        }
+        if said.is_empty() { said = "The provider stopped the response with an error." }
+        return decoder_fail(mut d, said)
+    }
+    if kind == "content_block_start" {
+        if parsed.get("content_block") is .Some(block) && block.is_object() {
+            if block.get("type") is .Some(t) && t.as_text() is .Some(type_text) && type_text == "tool_use" {
+                let index = json_index(parsed.get("index") ?? nanocast.json.Json.Null, d.calls.len().to_i64())
+                let at = d.slot(index)
+                if block.get("id") is .Some(id_node) && id_node.as_text() is .Some(id) {
+                    d.calls[at].call.id = id
+                }
+                if block.get("name") is .Some(name_node) && name_node.as_text() is .Some(name) {
+                    d.calls[at].call.name = name
+                }
+                if block.get("input") is .Some(input) && input.is_object() && !input.fields().is_empty() {
+                    d.calls[at].call.arguments_json = nanocast.json.dump(input)
+                }
+            }
+        }
+    }
+    if kind == "content_block_delta" {
+        if parsed.get("delta") is .Some(delta) && delta.is_object() {
+            let delta_type = if delta.get("type") is .Some(t) && t.as_text() is .Some(s) { s } else { "" }
+            if delta_type == "input_json_delta" {
+                if delta.get("partial_json") is .Some(partial) && partial.as_text() is .Some(part) && !part.is_empty() {
+                    let index = json_index(parsed.get("index") ?? nanocast.json.Json.Null, 0)
+                    let at = d.slot(index)
+                    let joined = d.calls[at].call.arguments_json.clone()
+                    joined.push(part)
+                    d.calls[at].call.arguments_json = joined
+                }
+                return .Ok(())
+            }
+            if delta_type == "text_delta" {
+                if delta.get("text") is .Some(text) && text.as_text() is .Some(part) && !part.is_empty() {
+                    deltas.push(part)
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+// ---- Streaming ------------------------------------------------------------
+
+pub struct StreamResult {
+    pub error: str = ""
+    pub tool_calls: Vec<ToolCall> = []
+}
+
+priv fn header(name: str, value: str) -> HttpHeader { HttpHeader { name: name.clone(), value: value.clone() } }
+
+/// Runs one streaming request against the configured provider. Text deltas go to `on_delta` as they are
+/// decoded; the returned error is empty on success.
+pub fn stream(config: Config, request: Request, on_delta: str -> ()) -> StreamResult needs { Http } {
+    let req = request.clone()
+    if ai_blank(req.model) { req.model = config.model.clone() }
+    if !config.enabled {
+        return StreamResult { error: "AI is turned off. Set enabled=1 under [AI] in settings.ini." }
+    }
+    if ai_blank(req.model) {
+        return StreamResult { error: "No AI model is set. Add model= under [AI] in settings.ini." }
+    }
+    let url = endpoint_url(config.provider, config.base_url)
+    match crack_endpoint(url) {
+        .Ok(_) => {}
+        .Err(message) => return StreamResult { error: message }
+    }
+    let body = request_body(config.provider, req)
+    if body.len() > MAX_REQUEST_BYTES { return StreamResult { error: "The AI request is too large." } }
+    let headers: Vec<HttpHeader> = [
+        header("Content-Type", "application/json"),
+        header("Accept", "text/event-stream"),
+    ]
+    if config.provider == .Anthropic {
+        if !config.api_key.is_empty() { headers.push(header("x-api-key", config.api_key)) }
+        headers.push(header("anthropic-version", "2023-06-01"))
+    } else if !config.api_key.is_empty() {
+        headers.push(header("Authorization", "Bearer ${config.api_key}"))
+    }
+    let request_http = HttpRequest { url: url.clone(), headers, body, timeout_seconds: 60 }
+    let session = match Http.post(request_http) {
+        .Opened(value) => value
+        .Failed(_) => return StreamResult { error: "The provider could not be reached." }
+    }
+    if session.status != 200 {
+        let error_body = std.bytes.Bytes.new()
+        while error_body.len() < 8000 {
+            match move Http.read(session.id) {
+                .Data(chunk) => {
+                    if chunk.is_empty() { break }
+                    let room = 8000 - error_body.len()
+                    let take = std.num.min(chunk.len(), room)
+                    error_body.push_bytes(chunk.view_of()[0..take])
+                    if take < chunk.len() { break }
+                }
+                .End => break
+                .TimedOut => break
+                .Lost => break
+            }
+        }
+        let retry = header_value(session.headers, "Retry-After") ?? ""
+        Http.close(session.id)
+        let error_text = std.text.from_utf8_lossy(error_body.view_of())
+        return StreamResult { error: status_description(session.status.to_i32(), retry, error_text, config.api_key) }
+    }
+    let decoder = Decoder.new(config.provider, config.api_key)
+    let failed = false
+    let error_text = ""
+    while !failed && !decoder.is_terminal() {
+        match move Http.read(session.id) {
+            .Data(chunk) => {
+                if chunk.is_empty() { break }
+                let deltas: Vec<str> = []
+                match decoder.feed(chunk.view_of(), mut deltas) {
+                    .Ok(()) => {
+                        for delta in move deltas { on_delta(delta) }
+                    }
+                    .Err(message) => {
+                        failed = true
+                        error_text = message
+                    }
+                }
+                if failed || decoder.is_terminal() { break }
+            }
+            .End => break
+            .TimedOut => {
+                failed = true
+                error_text = "The network connection was lost."
+                break
+            }
+            .Lost => {
+                failed = true
+                error_text = "The network connection was lost."
+                break
+            }
+        }
+    }
+    if !failed && !decoder.is_terminal() {
+        let deltas: Vec<str> = []
+        match decoder.finish(mut deltas) {
+            .Ok(()) => {
+                for delta in move deltas { on_delta(delta) }
+                if !decoder.is_terminal() {
+                    failed = true
+                    error_text = "The connection closed before the response completed."
+                }
+            }
+            .Err(message) => {
+                failed = true
+                error_text = message
+            }
+        }
+    }
+    let calls: Vec<ToolCall> = if failed { [] } else { decoder.tool_calls() }
+    Http.close(session.id)
+    StreamResult { error: error_text, tool_calls: calls }
+}

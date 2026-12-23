@@ -1,0 +1,242 @@
+// Late-bound COM automation through IDispatch, shared by the calendar's Outlook fallback and the
+// Shell zip extraction used by updates.
+namespace nanocast.windows
+
+const AUTO_IID_DISPATCH: Guid = Guid { a: 0x00020400, b: 0, c: 0, d: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] }
+const AUTO_IID_NULL: Guid = Guid { a: 0, b: 0, c: 0, d: [0, 0, 0, 0, 0, 0, 0, 0] }
+const AUTO_CLSCTX_LOCAL_SERVER: u32 = 4
+const AUTO_CLSCTX_INPROC_SERVER: u32 = 1
+const AUTO_SLOT_GET_IDS: u64 = 5
+const AUTO_SLOT_INVOKE: u64 = 6
+const AUTO_SLOT_ADD_REF: u64 = 1
+const AUTO_LOCALE_USER_DEFAULT: u32 = 0x0400
+const AUTO_METHOD_PROPERTYGET: u32 = 3
+const AUTO_PROPERTYPUT: u32 = 4
+const AUTO_VARIANT_I4: u16 = 3
+const AUTO_VARIANT_BSTR: u16 = 8
+const AUTO_VARIANT_DISPATCH: u16 = 9
+
+/// One argument to an IDispatch call, or the named boolean property put.
+pub enum AutoArg {
+    Empty
+    Text(str)
+    Long(i32)
+    NamedBool(bool)
+    Dispatch(u64)
+}
+
+pub fn auto_create(program_id: str) -> u64 needs { Win, Com } {
+    let clsid = Guid { a: 0, b: 0, c: 0, d: [0; 8] }
+    if Win.clsid_from_prog_id(wide(program_id), mut clsid) < 0 { return 0 }
+    let object: u64 = 0
+    if Win.create_com(clsid, 0, AUTO_CLSCTX_LOCAL_SERVER, AUTO_IID_DISPATCH, mut object) >= 0 && object != 0 {
+        return object
+    }
+    if Win.create_com(clsid, 0, AUTO_CLSCTX_INPROC_SERVER, AUTO_IID_DISPATCH, mut object) >= 0 && object != 0 {
+        return object
+    }
+    0
+}
+
+pub fn auto_method(object: u64, name: str, arg: AutoArg) -> u64 needs { Win, Com } {
+    let .Some(result) = auto_invoke(object, name, AUTO_METHOD_PROPERTYGET, arg) else { return 0 }
+    if result.kind == AUTO_VARIANT_DISPATCH && result.low != 0 {
+        let found = result.low
+        let _ = Com.call(method(found, AUTO_SLOT_ADD_REF), found)
+        let value = result
+        let _ = Win.variant_clear(mut value)
+        return found
+    }
+    let value = result
+    let _ = Win.variant_clear(mut value)
+    0
+}
+
+pub fn auto_do(object: u64, name: str, arg: AutoArg) -> bool needs { Win, Com } {
+    if auto_invoke(object, name, AUTO_METHOD_PROPERTYGET, arg) is .Some(result) {
+        let value = result
+        let _ = Win.variant_clear(mut value)
+        true
+    } else {
+        false
+    }
+}
+
+pub fn auto_string(object: u64, name: str) -> Option<str> needs { Win, Com } {
+    let .Some(result) = auto_invoke(object, name, AUTO_METHOD_PROPERTYGET, AutoArg.Empty) else { return .None }
+    if result.kind != AUTO_VARIANT_BSTR || result.low == 0 {
+        let value = result
+        let _ = Win.variant_clear(mut value)
+        return .None
+    }
+    let text = bstr_text(result.low)
+    let value = result
+    let _ = Win.variant_clear(mut value)
+    .Some(text)
+}
+
+pub fn auto_long(object: u64, name: str) -> Option<i32> needs { Win, Com } {
+    let .Some(result) = auto_invoke(object, name, AUTO_METHOD_PROPERTYGET, AutoArg.Empty) else { return .None }
+    let value: Option<i32> = if result.kind == 3 || result.kind == 19 {
+        .Some((result.low & 0xFFFF_FFFF).to_u32().to_i32())
+    } else if result.kind == 2 {
+        .Some((result.low & 0xFFFF).to_u16().to_i16().to_i32())
+    } else if result.kind == 5 {
+        .Some(std.f64.from_bits(result.low).to_i32())
+    } else {
+        .None
+    }
+    let result = result
+    let _ = Win.variant_clear(mut result)
+    value
+}
+
+pub fn auto_bool(object: u64, name: str) -> Option<bool> needs { Win, Com } {
+    let .Some(result) = auto_invoke(object, name, AUTO_METHOD_PROPERTYGET, AutoArg.Empty) else { return .None }
+    let value: Option<bool> = if result.kind == 11 {
+        .Some((result.low & 0xFFFF) != 0)
+    } else if result.kind == 3 {
+        .Some((result.low & 0xFFFF_FFFF) != 0)
+    } else {
+        .None
+    }
+    let result = result
+    let _ = Win.variant_clear(mut result)
+    value
+}
+
+pub fn auto_date(object: u64, name: str) -> Option<f64> needs { Win, Com } {
+    let .Some(result) = auto_invoke(object, name, AUTO_METHOD_PROPERTYGET, AutoArg.Empty) else { return .None }
+    let value: Option<f64> = if result.kind == 7 || result.kind == 5 {
+        .Some(std.f64.from_bits(result.low))
+    } else {
+        .None
+    }
+    let result = result
+    let _ = Win.variant_clear(mut result)
+    value
+}
+
+pub fn auto_put_bool(object: u64, name: str, value: bool) -> bool needs { Win, Com } {
+    if object == 0 { return false }
+    if auto_invoke(object, name, AUTO_PROPERTYPUT, AutoArg.NamedBool(value)) is .Some(result) {
+        let result = result
+        let _ = Win.variant_clear(mut result)
+        true
+    } else {
+        false
+    }
+}
+
+/// Shell Folder.CopyHere(items, options): two arguments, passed in reverse order on the stack.
+pub fn auto_copy_here(folder: u64, items: u64, options: i32) -> bool needs { Win, Com } {
+    if folder == 0 || items == 0 { return false }
+    let .Some(id) = auto_name_id(folder, "CopyHere") else { return false }
+    let params: Vec<u8> = Vec.filled(72, 0)
+    let base = Win.copy(mut params, 0, 0)
+    auto_put_u64(mut params, 0, base + 24)
+    auto_put_u32(mut params, 16, 2)
+    // rgvarg[0] is the last argument (options), rgvarg[1] the first (items).
+    auto_put_u16(mut params, 24, AUTO_VARIANT_I4)
+    auto_put_u32(mut params, 32, options.to_u32())
+    auto_put_u16(mut params, 48, AUTO_VARIANT_DISPATCH)
+    auto_put_u64(mut params, 56, items)
+    let result = Variant {}
+    let hr = Com.call_dispatch(method(folder, AUTO_SLOT_INVOKE), folder, id, AUTO_IID_NULL, AUTO_LOCALE_USER_DEFAULT,
+        AUTO_METHOD_PROPERTYGET, params, mut result, 0, 0)
+    let result = result
+    let _ = Win.variant_clear(mut result)
+    hr >= 0
+}
+
+priv fn auto_invoke(object: u64, name: str, flags: u32, arg: AutoArg) -> Option<Variant> needs { Win, Com } {
+    if object == 0 { return .None }
+    let .Some(id) = auto_name_id(object, name) else { return .None }
+    let params: Vec<u8> = Vec.filled(64, 0)
+    let base = Win.copy(mut params, 0, 0)
+    let arg_bstr: u64 = 0
+    let has_bstr = false
+    match arg {
+        .Empty => ()
+        .Text(text) => {
+            arg_bstr = Win.bstr_alloc(wide(text))
+            has_bstr = true
+            auto_put_u64(mut params, 0, base + 24)
+            auto_put_u32(mut params, 16, 1)
+            auto_put_u16(mut params, 24, AUTO_VARIANT_BSTR)
+            auto_put_u64(mut params, 32, arg_bstr)
+        }
+        .Long(value) => {
+            auto_put_u64(mut params, 0, base + 24)
+            auto_put_u32(mut params, 16, 1)
+            auto_put_u16(mut params, 24, AUTO_VARIANT_I4)
+            auto_put_u32(mut params, 32, value.to_u32())
+        }
+        .NamedBool(value) => {
+            auto_put_u64(mut params, 0, base + 24)
+            auto_put_u64(mut params, 8, base + 48)
+            auto_put_u32(mut params, 16, 1)
+            auto_put_u32(mut params, 20, 1)
+            auto_put_u16(mut params, 24, 11)
+            auto_put_u16(mut params, 32, if value { 0xFFFF } else { 0 })
+            auto_put_i32(mut params, 48, -3)
+        }
+        .Dispatch(target) => {
+            auto_put_u64(mut params, 0, base + 24)
+            auto_put_u32(mut params, 16, 1)
+            auto_put_u16(mut params, 24, AUTO_VARIANT_DISPATCH)
+            auto_put_u64(mut params, 32, target)
+        }
+    }
+    let result = Variant {}
+    let hr = Com.call_dispatch(method(object, AUTO_SLOT_INVOKE), object, id, AUTO_IID_NULL, AUTO_LOCALE_USER_DEFAULT, flags,
+        params, mut result, 0, 0)
+    if has_bstr { Win.bstr_free(arg_bstr) }
+    if hr < 0 {
+        let result = result
+        let _ = Win.variant_clear(mut result)
+        return .None
+    }
+    .Some(result)
+}
+
+priv fn auto_name_id(object: u64, name: str) -> Option<i32> needs { Win, Com } { auto_id_of(object, wide(name)) }
+
+/// `name` is a parameter so that it outlives the call, which reads it through its address.
+priv fn auto_id_of(object: u64, name: [u16]) -> Option<i32> needs { Win, Com } {
+    let id: i32 = 0
+    if Com.call_names(method(object, AUTO_SLOT_GET_IDS), object, AUTO_IID_NULL, [Win.address(name, 0, 0)], 1,
+        AUTO_LOCALE_USER_DEFAULT, mut id) < 0 {
+        return .None
+    }
+    .Some(id)
+}
+
+/// The text of a BSTR, which stays the caller's.
+pub fn bstr_text(value: u64) -> str needs { Win } {
+    if value == 0 { return "" }
+    let length = Win.bstr_len(value)
+    let units: Vec<u16> = Vec.with_capacity(length.to_u64())
+    for i in 0..length.to_u64() { units.push(half_at(value + i * 2)) }
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+priv fn auto_put_u16(mut bytes: Vec<u8>, at: u64, value: u16) {
+    bytes[at] = (value & 0xFF).to_u8()
+    bytes[at + 1] = (value >> 8).to_u8()
+}
+
+priv fn auto_put_u32(mut bytes: Vec<u8>, at: u64, value: u32) {
+    bytes[at] = (value & 0xFF).to_u8()
+    bytes[at + 1] = (value >> 8 & 0xFF).to_u8()
+    bytes[at + 2] = (value >> 16 & 0xFF).to_u8()
+    bytes[at + 3] = (value >> 24 & 0xFF).to_u8()
+}
+
+priv fn auto_put_i32(mut bytes: Vec<u8>, at: u64, value: i32) {
+    auto_put_u32(mut bytes, at, value.to_u32())
+}
+
+priv fn auto_put_u64(mut bytes: Vec<u8>, at: u64, value: u64) {
+    for i in 0..8u64 { bytes[at + i] = (value >> (i * 8) & 0xFF).to_u8() }
+}

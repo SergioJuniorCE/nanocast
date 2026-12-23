@@ -1,0 +1,146 @@
+// Slow work, off the thread that owns the window. Quick jobs and slow ones have a queue and workers each, so that a
+// download or a script never holds up the icons.
+namespace nanocast.windows
+
+/// What a worker may use: only services that several threads can share.
+pub bundle WorkerApp = { Win, Com, ClipSaver, nanocast.clipboard.Protector, nanocast.raycastimport.AesBlock, std.sys.Clock, std.sys.Fs }
+
+/// Posted to the palette when an answer is waiting.
+pub const WM_DONE: u32 = 0x8002
+
+pub enum Job {
+    IndexApps
+    /// The shell's name for a file or app, and how wide its icon should be.
+    Icon(str, i32)
+    /// Serialized clipboard history, its file and its save serial.
+    SaveClips(Vec<u8>, str, u64)
+    Script(ScriptJob)
+    Currency
+    Weather(WeatherJob)
+    Calendar(CalendarJob)
+    UpdateCheck(UpdateCheckJob)
+    UpdateInstall(UpdateInstallJob)
+    /// A Raycast export, its passphrase and the number of its request.
+    RaycastImport(Vec<u8>, str, u64)
+    /// The generation, query and profile folder of a Windows Search query.
+    Files(u64, str, str)
+    /// The generation, and the window whose menu is read.
+    MenuWalk(u64, u64)
+    /// The window, the submenus on the way and the item to press, for menus only UI Automation can reach.
+    MenuInvoke(u64, Vec<str>, str)
+    SyncPass(SyncJob)
+    AiStream(AiJob)
+    /// The number of a quick action, and what it asks.
+    QuickAi(u64, AiQuickJob)
+    McpTools(McpToolsJob)
+    McpTool(McpToolJob)
+    McpConnect(McpConnectJob)
+    /// The pipe from the dictation helper: a generation and the read end.
+    Dictation(u64, u64)
+    /// Opens and streams the camera until stop.
+    Camera(CameraSignals)
+}
+
+pub enum Done {
+    Apps(Vec<nanocast.launch.Item>)
+    /// The name asked for, and a bitmap or 0.
+    Icon(str, u64)
+    Script(ScriptDone)
+    Currency(CurrencyFetchDone)
+    Weather(WeatherDone)
+    Calendar(CalendarDone)
+    UpdateChecked(UpdateCheckDone)
+    UpdateInstalled(UpdateInstallDone)
+    /// The number of the request, and the decoded export or why it failed.
+    RaycastImport(u64, RaycastDecoded)
+    /// The generation it answers, and the indexed hits.
+    Files(u64, Vec<nanocast.filesearch.Hit>)
+    /// The generation, the menu's items, and whether the app has a menu bar.
+    MenuWalk(u64, Vec<nanocast.menusearch.Item>, bool)
+    Sync(SyncDone)
+    McpConnect(McpConnectDone)
+    QuickAi(u64, AiTransformResult)
+    /// Nothing to tell: it only wakes the loop, to let go of what the job was using.
+    Woken
+    /// A frame from the dictation helper: its generation, type code and payload.
+    DictationFrame(u64, u8, Vec<u8>)
+    /// The dictation helper's pipe closed: its generation.
+    DictationEnd(u64)
+    /// The camera worker's state and device count.
+    CameraStatus(u64, nanocast.camera.Status, u32, bool)
+    CameraFrame(u64, nanocast.camera.Frame)
+    /// A captured still, or none when the capture failed.
+    CameraPhoto(u64, Option<nanocast.camera.Frame>)
+}
+
+/// Whether `job` waits for the network, another program or the user's calendar, for seconds or more.
+pub fn is_slow(job: Job) -> bool {
+    match job {
+        Job.IndexApps | Job.Icon(_, _) | Job.SaveClips(_, _, _) => false
+        _ => true
+    }
+}
+
+/// Answers quick jobs until the channel closes.
+pub fn work(jobs: std.sync.Channel<Job>, answers: std.sync.Channel<Done>, window: u64) needs { WorkerApp } {
+    let started = Win.com_start(0, APARTMENT_THREADED) >= 0
+    work_slowly(jobs, answers, window)
+    if started { Win.com_stop() }
+}
+
+/// Answers slow jobs until the channel closes. Each starts COM itself, in the way it needs.
+pub fn work_slowly(jobs: std.sync.Channel<Job>, answers: std.sync.Channel<Done>, window: u64) needs { WorkerApp } {
+    loop {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        if answer(move job, answers, window) is .Some(done) {
+            let _ = answers.try_send(move done)
+            let _ = Win.post(window, WM_DONE, 0, 0)
+        }
+    }
+}
+
+priv fn answer(move job: Job, answers: std.sync.Channel<Done>, window: u64) -> Option<Done> needs { WorkerApp } {
+    match move job {
+        Job.IndexApps => .Some(Done.Apps(index_apps()))
+        Job.Icon(name, side) => .Some(Done.Icon(name.clone(), fetch_icon(name, side)))
+        Job.SaveClips(plain, path, serial) => {
+            let _ = ClipSaver.commit(serial, path, mut plain)
+            .None
+        }
+        Job.SyncPass(pass) => .Some(Done.Sync(run_sync_pass(move pass)))
+        Job.Script(script) => .Some(Done.Script(run_script_job(script)))
+        Job.Currency => .Some(Done.Currency(run_currency_job()))
+        Job.Weather(weather) => .Some(Done.Weather(run_weather_job(weather)))
+        Job.Calendar(calendar) => .Some(Done.Calendar(run_calendar_job(calendar)))
+        Job.UpdateCheck(check) => .Some(Done.UpdateChecked(run_update_check_job(check)))
+        Job.UpdateInstall(install) => .Some(Done.UpdateInstalled(run_update_install_job(install)))
+        Job.RaycastImport(raw, passphrase, request) => {
+            .Some(Done.RaycastImport(request, raycast_decode(move raw, move passphrase)))
+        }
+        Job.AiStream(stream) => {
+            run_ai_stream(stream)
+            .None
+        }
+        Job.QuickAi(generation, ask) => .Some(Done.QuickAi(generation, ai_transform(ask.config, ask.instructions, ask.text, ask.cancel)))
+        Job.McpTools(wanted) => run_mcp_tools(wanted)
+        Job.McpTool(wanted) => run_mcp_tool(wanted)
+        Job.Dictation(gen, out_read) => {
+            dictation_read(gen, out_read, window, answers)
+            .None
+        }
+        Job.Camera(signals) => {
+            camera_job(signals, window, answers)
+            .None
+        }
+        Job.McpConnect(wanted) => .Some(Done.McpConnect(run_mcp_connect(wanted)))
+        Job.Files(generation, query, profile) => .Some(Done.Files(generation, query_index(query, profile)))
+        Job.MenuWalk(generation, target) => {
+            let found = run_menu_walk(target)
+            .Some(Done.MenuWalk(generation, found.items, found.bar))
+        }
+        Job.MenuInvoke(target, parents, title) => {
+            let _ = invoke_uia(target, parents, title)
+            .None
+        }
+    }
+}

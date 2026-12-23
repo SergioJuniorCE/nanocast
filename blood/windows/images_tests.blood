@@ -1,0 +1,23 @@
+namespace nanocast.windows
+
+test "straight alpha is premultiplied, and premultiplied pixels are left alone" {
+    let straight: [u8; 8] = [255, 0, 0, 128, 10, 10, 10, 255]
+    premultiply(mut straight)
+    assert straight == [128, 0, 0, 128, 10, 10, 10, 255]
+    let already: [u8; 8] = [100, 0, 0, 128, 10, 10, 10, 255]
+    premultiply(mut already)
+    assert already == [100, 0, 0, 128, 10, 10, 10, 255]
+}
+
+test "shrinking averages the area each pixel covers" {
+    // Two by two into one: the plain average.
+    let four: Vec<u8> = [0, 0, 0, 0, 100, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, 0]
+    assert shrink(four, 2, 2, 1) == [50, 0, 0, 0]
+    // Three into two: each new pixel covers one and a half old ones.
+    let nine: Vec<u8> = []
+    for _ in 0..3 { for value in [0u8, 90, 180] { for _ in 0..4 { nine.push(value) } } }
+    let small = shrink(nine, 3, 3, 2)
+    assert small[0] == 30 && small[4] == 150
+    // The same size is the same picture.
+    assert shrink(nine, 3, 3, 3) == nine
+}

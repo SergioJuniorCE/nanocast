@@ -1,0 +1,358 @@
+// Port of src/dates.h time zone table and resolution from Tinycast.
+// AGPL-3.0, as Tinycast. City names use the generated zone_cities table; kZones' curated
+// aliases and common country/airport names take precedence. Pure except the ZoneRules service.
+// shortcut: the OS time zone database is an injected service (key + UTC moment -> offset);
+// the real Windows layer (GetDynamicTimeZoneInformation, EnumDynamicTimeZoneInformation,
+// SystemTimeToTzSpecificLocalTimeEx, TzSpecificLocalTimeToSystemTimeEx) lives outside this module.
+namespace nanocast.dates
+
+@derive(Eq)
+pub struct ZoneRef {
+    /// Windows time zone key, "UTC" or a canonical "UTC+HH:MM" offset.
+    pub key: str
+    /// City name as Tinycast shows it, e.g. "New York", "UTC+5:30".
+    pub label: str
+}
+
+pub struct Context {
+    pub now: f64 = 0.0
+    pub home: ZoneRef = ZoneRef { key: "UTC", label: "UTC" }
+    /// Locale tag such as "en-US"; null in C++ means the user's locale, which the caller supplies.
+    pub locale: str = "en-US"
+}
+
+/// The injected time zone database. Keys are Windows dynamic time zone names or UTC offsets.
+/// One operation keeps the calculator pure: an unknown key answers None.
+pub service ZoneRules {
+    fn offset(key: str, utc_seconds: f64) -> Option<i32>;
+}
+
+@derive(Eq)
+priv struct ZoneGroup {
+    pub key: str
+    pub label: str
+    /// '|' separated, lower case without diacritics.
+    pub aliases: str
+}
+
+priv const D_ZONES: [ZoneGroup; 132] = [
+    ZoneGroup { key: "UTC", label: "UTC", aliases: "utc|zulu|gmt" },
+    ZoneGroup { key: "Eastern Standard Time", label: "New York", aliases: "new york|new york city|nyc|usa|us|united states|america|est|edt|et|boston|washington|dc|miami|atlanta|philadelphia|jfk|atl|bos|mia|ewr|iad|charlotte|nashville|orlando|tampa|pittsburgh|cleveland|cincinnati|columbus|baltimore|raleigh|indianapolis|louisville|detroit|buffalo|hartford" },
+    ZoneGroup { key: "Eastern Standard Time", label: "Toronto", aliases: "toronto|yyz|yul|ottawa|quebec|montreal" },
+    ZoneGroup { key: "Central Standard Time", label: "Chicago", aliases: "chicago|ord|cst|cdt|ct|austin|dallas|houston|dfw|iah|minneapolis|st louis|kansas city|milwaukee|new orleans|memphis|oklahoma city|san antonio|nashville|texas" },
+    ZoneGroup { key: "Mountain Standard Time", label: "Denver", aliases: "denver|den|mst|mdt|mt|salt lake city|albuquerque|boise|colorado springs" },
+    ZoneGroup { key: "Pacific Standard Time", label: "Los Angeles", aliases: "los angeles|la|sf|san francisco|silicon valley|seattle|las vegas|sfo|lax|sea|san diego|san jose|portland|sacramento|fresno|oakland|pst|pdt|pt|california" },
+    ZoneGroup { key: "Pacific Standard Time", label: "Vancouver", aliases: "vancouver|yvr|victoria" },
+    ZoneGroup { key: "US Mountain Standard Time", label: "Phoenix", aliases: "phoenix|phx|arizona|tucson" },
+    ZoneGroup { key: "Alaskan Standard Time", label: "Anchorage", aliases: "anchorage|alaska|akst|akdt" },
+    ZoneGroup { key: "Hawaiian Standard Time", label: "Honolulu", aliases: "honolulu|hawaii|hst" },
+    ZoneGroup { key: "Mountain Standard Time", label: "Edmonton", aliases: "edmonton|calgary" },
+    ZoneGroup { key: "Central Standard Time", label: "Winnipeg", aliases: "winnipeg" },
+    ZoneGroup { key: "Atlantic Standard Time", label: "Halifax", aliases: "halifax" },
+    ZoneGroup { key: "Newfoundland Standard Time", label: "St Johns", aliases: "st johns|newfoundland" },
+    ZoneGroup { key: "Central Standard Time (Mexico)", label: "Mexico City", aliases: "mexico city|cdmx|mex|guadalajara|puebla|mexico" },
+    ZoneGroup { key: "SA Pacific Standard Time", label: "Bogota", aliases: "bogota|bog|medellin|cali|cartagena|colombia" },
+    ZoneGroup { key: "SA Pacific Standard Time", label: "Lima", aliases: "lima|lim|arequipa|peru" },
+    ZoneGroup { key: "Pacific SA Standard Time", label: "Santiago", aliases: "santiago|scl|valparaiso|chile" },
+    ZoneGroup { key: "Argentina Standard Time", label: "Buenos Aires", aliases: "buenos aires|eze|rosario|mendoza|argentina" },
+    ZoneGroup { key: "E. South America Standard Time", label: "Sao Paulo", aliases: "sao paulo|são paulo|rio|rio de janeiro|gru|brasilia|salvador|curitiba|porto alegre|belo horizonte|recife|brazil|brasil" },
+    ZoneGroup { key: "Venezuela Standard Time", label: "Caracas", aliases: "caracas|venezuela" },
+    ZoneGroup { key: "Central America Standard Time", label: "Panama", aliases: "panama|guatemala|san salvador|tegucigalpa|managua|san jose" },
+    ZoneGroup { key: "Cuba Standard Time", label: "Havana", aliases: "havana|cuba" },
+    ZoneGroup { key: "GMT Standard Time", label: "London", aliases: "london|uk|united kingdom|england|britain|great britain|gmt standard|ldn|lhr|lgw|manchester|birmingham|liverpool|leeds|glasgow|edinburgh|bristol|cardiff|cambridge|oxford|belfast|bst" },
+    ZoneGroup { key: "GMT Standard Time", label: "Dublin", aliases: "dublin|ireland|dub|cork|galway" },
+    ZoneGroup { key: "GMT Standard Time", label: "Lisbon", aliases: "lisbon|portugal|lis|porto" },
+    ZoneGroup { key: "Romance Standard Time", label: "Paris", aliases: "paris|france|cdg|ory|lyon|marseille|toulouse|nice|bordeaux|nantes|lille|strasbourg|cet|cest" },
+    ZoneGroup { key: "Romance Standard Time", label: "Madrid", aliases: "madrid|spain|barcelona|bcn|valencia|seville|malaga|bilbao|zaragoza" },
+    ZoneGroup { key: "Romance Standard Time", label: "Brussels", aliases: "brussels|belgium|bru|antwerp|ghent|bruges" },
+    ZoneGroup { key: "Romance Standard Time", label: "Copenhagen", aliases: "copenhagen|denmark|cph|aarhus|odense" },
+    ZoneGroup { key: "W. Europe Standard Time", label: "Berlin", aliases: "berlin|germany|munich|frankfurt|hamburg|cologne|fra|muc|txl|ber|hannover|hanover|stuttgart|dusseldorf|dortmund|essen|leipzig|dresden|bremen|nuremberg|nurnberg|bonn|mannheim|karlsruhe|freiburg|munster|augsburg|kiel|koln|munchen" },
+    ZoneGroup { key: "W. Europe Standard Time", label: "Amsterdam", aliases: "amsterdam|netherlands|holland|ams|rotterdam|the hague|den haag|eindhoven|utrecht" },
+    ZoneGroup { key: "W. Europe Standard Time", label: "Zurich", aliases: "zurich|zürich|switzerland|geneva|zrh|gva|basel|bern|lausanne|lucerne|luzern|winterthur|st gallen|lugano" },
+    ZoneGroup { key: "W. Europe Standard Time", label: "Rome", aliases: "rome|italy|milan|fco|mxp|naples|turin|florence|venice|bologna|genoa|palermo|verona" },
+    ZoneGroup { key: "W. Europe Standard Time", label: "Vienna", aliases: "vienna|austria|vie|graz|salzburg|linz|innsbruck|klagenfurt|villach|wels|st polten|dornbirn|bregenz|wien" },
+    ZoneGroup { key: "W. Europe Standard Time", label: "Stockholm", aliases: "stockholm|sweden|arn|gothenburg|malmo|malmö" },
+    ZoneGroup { key: "W. Europe Standard Time", label: "Oslo", aliases: "oslo|norway|osl|bergen|trondheim" },
+    ZoneGroup { key: "Central Europe Standard Time", label: "Prague", aliases: "prague|czechia|czech|prg|brno|ostrava" },
+    ZoneGroup { key: "Central Europe Standard Time", label: "Budapest", aliases: "budapest|hungary|bud" },
+    ZoneGroup { key: "Central European Standard Time", label: "Warsaw", aliases: "warsaw|poland|waw|krakow|kraków|gdansk|wroclaw|poznan|lodz" },
+    ZoneGroup { key: "FLE Standard Time", label: "Helsinki", aliases: "helsinki|finland|hel|tampere|turku" },
+    ZoneGroup { key: "FLE Standard Time", label: "Kyiv", aliases: "kyiv|kiev|ukraine|lviv|odesa|odessa" },
+    ZoneGroup { key: "GTB Standard Time", label: "Athens", aliases: "athens|greece|ath|thessaloniki" },
+    ZoneGroup { key: "GTB Standard Time", label: "Bucharest", aliases: "bucharest|romania" },
+    ZoneGroup { key: "Turkey Standard Time", label: "Istanbul", aliases: "istanbul|turkey|turkiye|ankara|izmir" },
+    ZoneGroup { key: "Russian Standard Time", label: "Moscow", aliases: "moscow|russia|st petersburg|svo|led|saint petersburg" },
+    ZoneGroup { key: "Belarus Standard Time", label: "Minsk", aliases: "minsk|belarus" },
+    ZoneGroup { key: "India Standard Time", label: "Kolkata", aliases: "kolkata|india|ist|calcutta|bengaluru|bangalore|mumbai|delhi|new delhi|chennai|hyderabad|bom|del|blr|pune|ahmedabad|jaipur|surat|lucknow|kanpur|nagpur|goa|kochi|indore|thane|bhopal|visakhapatnam|vizag|patna|vadodara|ghaziabad|ludhiana|agra|nashik|faridabad|meerut|rajkot|varanasi|srinagar|aurangabad|amritsar|navi mumbai|allahabad|prayagraj|ranchi|howrah|coimbatore|jabalpur|gwalior|vijayawada|jodhpur|madurai|raipur|chandigarh|guwahati|mysore|mysuru|gurgaon|gurugram|noida|cochin|trivandrum|thiruvananthapuram|panaji|dehradun|udaipur|pondicherry|puducherry|jamshedpur|bhubaneswar|cuttack|siliguri|dhanbad|kota|shimla|tirupati" },
+    ZoneGroup { key: "Pakistan Standard Time", label: "Karachi", aliases: "karachi|pakistan|lahore|islamabad|faisalabad|rawalpindi|multan|peshawar" },
+    ZoneGroup { key: "Bangladesh Standard Time", label: "Dhaka", aliases: "dhaka|bangladesh|chittagong|chattogram" },
+    ZoneGroup { key: "Nepal Standard Time", label: "Kathmandu", aliases: "kathmandu|nepal" },
+    ZoneGroup { key: "Sri Lanka Standard Time", label: "Sri Jayawardenepura", aliases: "colombo|sri lanka" },
+    ZoneGroup { key: "Myanmar Standard Time", label: "Yangon", aliases: "yangon|myanmar|burma" },
+    ZoneGroup { key: "SE Asia Standard Time", label: "Bangkok", aliases: "bangkok|thailand|bkk|phuket|chiang mai|vietnam|hanoi|ho chi minh|saigon|hcmc|haiphong|hue|da nang" },
+    ZoneGroup { key: "SE Asia Standard Time", label: "Jakarta", aliases: "jakarta|indonesia|cgk|surabaya|medan|bandung|denpasar|bali" },
+    ZoneGroup { key: "China Standard Time", label: "Shanghai", aliases: "shanghai|china|beijing|shenzhen|guangzhou|pvg|pek|chengdu|tianjin|wuhan|xian|hangzhou|nanjing|qingdao|suzhou|shenyang|kunming|xiamen" },
+    ZoneGroup { key: "China Standard Time", label: "Hong Kong", aliases: "hong kong|hkg" },
+    ZoneGroup { key: "Taipei Standard Time", label: "Taipei", aliases: "taipei|taiwan|kaohsiung|taichung" },
+    ZoneGroup { key: "Singapore Standard Time", label: "Singapore", aliases: "singapore|sgp|sin" },
+    ZoneGroup { key: "Singapore Standard Time", label: "Kuala Lumpur", aliases: "kuala lumpur|malaysia|kul|penang|johor bahru" },
+    ZoneGroup { key: "Singapore Standard Time", label: "Manila", aliases: "manila|philippines|mnl|cebu|davao" },
+    ZoneGroup { key: "Tokyo Standard Time", label: "Tokyo", aliases: "tokyo|japan|jst|osaka|kyoto|nrt|hnd|kix|yokohama|nagoya|sapporo|fukuoka|kobe|hiroshima|sendai|okinawa|nara" },
+    ZoneGroup { key: "Korea Standard Time", label: "Seoul", aliases: "seoul|korea|south korea|kst|icn|busan|incheon|daegu" },
+    ZoneGroup { key: "Arabian Standard Time", label: "Dubai", aliases: "dubai|uae|emirates|dxb|auh|sharjah" },
+    ZoneGroup { key: "Arab Standard Time", label: "Qatar", aliases: "qatar|doh|doha" },
+    ZoneGroup { key: "Arab Standard Time", label: "Riyadh", aliases: "riyadh|saudi arabia|jeddah|mecca|medina|dammam" },
+    ZoneGroup { key: "Arab Standard Time", label: "Kuwait", aliases: "kuwait|kuwait city" },
+    ZoneGroup { key: "Arab Standard Time", label: "Bahrain", aliases: "bahrain|manama" },
+    ZoneGroup { key: "Iran Standard Time", label: "Tehran", aliases: "tehran|iran" },
+    ZoneGroup { key: "Israel Standard Time", label: "Jerusalem", aliases: "jerusalem|israel|haifa" },
+    ZoneGroup { key: "Israel Standard Time", label: "Tel Aviv", aliases: "tel aviv|tlv" },
+    ZoneGroup { key: "Middle East Standard Time", label: "Beirut", aliases: "beirut|lebanon" },
+    ZoneGroup { key: "Jordan Standard Time", label: "Amman", aliases: "amman|jordan" },
+    ZoneGroup { key: "Arabic Standard Time", label: "Baghdad", aliases: "baghdad|iraq" },
+    ZoneGroup { key: "Afghanistan Standard Time", label: "Kabul", aliases: "kabul|afghanistan" },
+    ZoneGroup { key: "West Asia Standard Time", label: "Tashkent", aliases: "tashkent|uzbekistan" },
+    ZoneGroup { key: "Central Asia Standard Time", label: "Almaty", aliases: "almaty|kazakhstan|astana" },
+    ZoneGroup { key: "AUS Eastern Standard Time", label: "Sydney", aliases: "sydney|australia|aest|aedt|syd|canberra|newcastle|melbourne|mel" },
+    ZoneGroup { key: "E. Australia Standard Time", label: "Brisbane", aliases: "brisbane|bne|gold coast" },
+    ZoneGroup { key: "Cen. Australia Standard Time", label: "Adelaide", aliases: "adelaide" },
+    ZoneGroup { key: "W. Australia Standard Time", label: "Perth", aliases: "perth|per" },
+    ZoneGroup { key: "AUS Central Standard Time", label: "Darwin", aliases: "darwin" },
+    ZoneGroup { key: "Tasmania Standard Time", label: "Hobart", aliases: "hobart|tasmania" },
+    ZoneGroup { key: "New Zealand Standard Time", label: "Auckland", aliases: "auckland|new zealand|nz|akl|wellington|christchurch|nzst|nzdt" },
+    ZoneGroup { key: "Fiji Standard Time", label: "Fiji", aliases: "fiji|suva" },
+    ZoneGroup { key: "Samoa Standard Time", label: "Apia", aliases: "apia|samoa" },
+    ZoneGroup { key: "Tonga Standard Time", label: "Nuku'alofa", aliases: "tonga|nukualofa" },
+    ZoneGroup { key: "UTC-11", label: "Pago Pago", aliases: "pago pago|american samoa" },
+    ZoneGroup { key: "Line Islands Standard Time", label: "Kiritimati", aliases: "kiritimati|kiribati" },
+    ZoneGroup { key: "Chatham Islands Standard Time", label: "Chatham", aliases: "chatham" },
+    ZoneGroup { key: "Marquesas Standard Time", label: "Marquesas", aliases: "marquesas" },
+    ZoneGroup { key: "Norfolk Standard Time", label: "Norfolk", aliases: "norfolk island" },
+    ZoneGroup { key: "West Pacific Standard Time", label: "Guam", aliases: "guam|saipan" },
+    ZoneGroup { key: "West Pacific Standard Time", label: "Port Moresby", aliases: "port moresby|papua new guinea" },
+    ZoneGroup { key: "Egypt Standard Time", label: "Cairo", aliases: "cairo|egypt|cai|alexandria|giza" },
+    ZoneGroup { key: "South Africa Standard Time", label: "Johannesburg", aliases: "johannesburg|south africa|jnb|cpt|durban|pretoria|soweto" },
+    ZoneGroup { key: "W. Central Africa Standard Time", label: "Lagos", aliases: "lagos|nigeria|los|abuja|kano|ibadan" },
+    ZoneGroup { key: "W. Central Africa Standard Time", label: "Algiers", aliases: "algiers|algeria|tunis|tunisia" },
+    ZoneGroup { key: "E. Africa Standard Time", label: "Nairobi", aliases: "nairobi|kenya|nbo|mombasa|addis ababa|ethiopia" },
+    ZoneGroup { key: "Morocco Standard Time", label: "Casablanca", aliases: "casablanca|morocco|cmn|marrakech|rabat|fes|tangier" },
+    ZoneGroup { key: "Greenwich Standard Time", label: "Accra", aliases: "accra|ghana|reykjavik|iceland|ivory coast|cote d ivoire|abidjan" },
+    ZoneGroup { key: "Libya Standard Time", label: "Tripoli", aliases: "tripoli|libya" },
+    ZoneGroup { key: "Sudan Standard Time", label: "Khartoum", aliases: "khartoum|sudan" },
+    ZoneGroup { key: "Mauritius Standard Time", label: "Mauritius", aliases: "mauritius|port louis" },
+    ZoneGroup { key: "Azores Standard Time", label: "Azores", aliases: "azores|ponta delgada" },
+    ZoneGroup { key: "Atlantic Standard Time", label: "Bermuda", aliases: "bermuda" },
+    ZoneGroup { key: "Atlantic Standard Time", label: "Puerto Rico", aliases: "puerto rico|san juan" },
+    ZoneGroup { key: "SA Western Standard Time", label: "La Paz", aliases: "la paz|bolivia|caracas" },
+    ZoneGroup { key: "SA Eastern Standard Time", label: "Cayenne", aliases: "cayenne|french guiana" },
+    ZoneGroup { key: "Paraguay Standard Time", label: "Asuncion", aliases: "asuncion|paraguay" },
+    ZoneGroup { key: "Montevideo Standard Time", label: "Montevideo", aliases: "montevideo|uruguay" },
+    ZoneGroup { key: "Greenland Standard Time", label: "Nuuk", aliases: "nuuk|greenland" },
+    ZoneGroup { key: "FLE Standard Time", label: "Sofia", aliases: "sofia|bulgaria" },
+    ZoneGroup { key: "FLE Standard Time", label: "Riga", aliases: "riga|latvia" },
+    ZoneGroup { key: "FLE Standard Time", label: "Tallinn", aliases: "tallinn|estonia" },
+    ZoneGroup { key: "FLE Standard Time", label: "Vilnius", aliases: "vilnius|lithuania" },
+    ZoneGroup { key: "GTB Standard Time", label: "Zagreb", aliases: "ljubljana|slovenia" },
+    ZoneGroup { key: "Central European Standard Time", label: "Sarajevo", aliases: "sarajevo|skopje" },
+    ZoneGroup { key: "W. Europe Standard Time", label: "Luxembourg", aliases: "luxembourg" },
+    ZoneGroup { key: "Central Europe Standard Time", label: "Belgrade", aliases: "belgrade|serbia|podgorica" },
+    ZoneGroup { key: "Russian Standard Time", label: "Simferopol", aliases: "simferopol|sevastopol" },
+    ZoneGroup { key: "Ekaterinburg Standard Time", label: "Yekaterinburg", aliases: "yekaterinburg|ekaterinburg|svx" },
+    ZoneGroup { key: "N. Central Asia Standard Time", label: "Novosibirsk", aliases: "novosibirsk|omsk" },
+    ZoneGroup { key: "North Asia Standard Time", label: "Krasnoyarsk", aliases: "krasnoyarsk" },
+    ZoneGroup { key: "North Asia East Standard Time", label: "Irkutsk", aliases: "irkutsk" },
+    ZoneGroup { key: "Yakutsk Standard Time", label: "Yakutsk", aliases: "yakutsk" },
+    ZoneGroup { key: "Vladivostok Standard Time", label: "Vladivostok", aliases: "vladivostok" },
+    ZoneGroup { key: "Magadan Standard Time", label: "Magadan", aliases: "magadan" },
+    ZoneGroup { key: "Kamchatka Standard Time", label: "Kamchatka", aliases: "kamchatka|petropavlovsk" },
+    ZoneGroup { key: "West Asia Standard Time", label: "Astana", aliases: "ashgabat|dushanbe" },
+    ZoneGroup { key: "SE Asia Standard Time", label: "Hanoi", aliases: "hanoi" },
+    ZoneGroup { key: "North Korea Standard Time", label: "Pyongyang", aliases: "pyongyang|north korea" },
+];
+
+priv fn d_alias_contains(aliases: str, p: str) -> bool {
+    let start: u64 = 0
+    while start <= aliases.len() {
+        let end = aliases.find_from("|", start) ?? aliases.len()
+        if aliases[start..end] == p { return true }
+        if end >= aliases.len() { break }
+        start = end + 1
+    }
+    false
+}
+
+priv fn d_zone_alias_ends_with(folded_word: str) -> bool {
+    let suffix = " $folded_word"
+    for g in D_ZONES {
+        let start: u64 = 0
+        while start <= g.aliases.len() {
+            let end = g.aliases.find_from("|", start) ?? g.aliases.len()
+            let alias = g.aliases[start..end]
+            if alias.len() > suffix.len() && alias.ends_with(suffix) { return true }
+            if end >= g.aliases.len() { break }
+            start = end + 1
+        }
+    }
+    false
+}
+
+priv fn d_parse_offset_zone(phrase: str) -> Option<ZoneRef> {
+    if phrase.len() <= 4 { return .None }
+    if !(phrase.starts_with("utc") || phrase.starts_with("gmt")) { return .None }
+    let sign = phrase.byte(3)
+    if sign != '+' && sign != '-' { return .None }
+    let body = phrase[4..].clone()
+    let colon_at = body.find(":") ?? body.len()
+    let hs = if colon_at == body.len() { body.clone() } else { body[..colon_at].clone() }
+    let ms = if colon_at == body.len() { "" } else { body[colon_at + 1..].clone() }
+    if hs.is_empty() || hs.len() > 2 { return .None }
+    for i in 0..hs.len() {
+        let c = hs.byte(i)
+        if c < '0' || c > '9' { return .None }
+    }
+    let hours = if hs.len() == 1 {
+        (hs.byte(0) - '0').to_i32()
+    } else {
+        ((hs.byte(0) - '0') * 10 + (hs.byte(1) - '0')).to_i32()
+    }
+    if hours > 14 { return .None }
+    let minutes: i32 = 0
+    if colon_at != body.len() {
+        if ms.len() != 2 { return .None }
+        for i in 0..ms.len() {
+            let c = ms.byte(i)
+            if c < '0' || c > '9' { return .None }
+        }
+        minutes = ((ms.byte(0) - '0') * 10 + (ms.byte(1) - '0')).to_i32()
+        if minutes >= 60 { return .None }
+    }
+    let sign_text = if sign == '-' { "-" } else { "+" }
+    let key = "UTC${sign_text}${d_pad2(hours)}:${d_pad2(minutes)}"
+    let label = if minutes == 0 {
+        "UTC${sign_text}${hours}"
+    } else {
+        "UTC${sign_text}${hours}:${d_pad2(minutes)}"
+    }
+    .Some(ZoneRef { key, label })
+}
+
+priv fn d_parse_canonical_offset_key(key: str) -> Option<i32> {
+    if key.len() < 7 || !key.starts_with("UTC") { return .None }
+    let sign = key.byte(3)
+    if sign != '+' && sign != '-' { return .None }
+    let rest = key[4..]
+    let colon_at = rest.find(":") ?? rest.len()
+    if colon_at == rest.len() { return .None }
+    let hours = d_parse_int_full(rest[..colon_at].clone())?
+    let minutes = d_parse_int_full(rest[colon_at + 1..].clone())?
+    if hours < 0 || minutes < 0 { return .None }
+    let total = hours.to_i64() * 3600 + minutes.to_i64() * 60
+    let signed = if sign == '-' { -total } else { total }
+    .Some(signed.to_i32())
+}
+
+priv fn d_resolve_city_zone(folded: str) -> Option<ZoneRef> {
+    let key: str = ""
+    for c in folded.chars() {
+        let u: u32 = c
+        if u > 0x7f { return .None }
+        key.push_scalar(if u >= 'A' && u <= 'Z' { u + 32 } else { u })
+    }
+    if key.is_empty() { return .None }
+    let zone_key = d_city_zone_key(key)?
+    let label: str = ""
+    let capital = true
+    for c in key.chars() {
+        let u: u32 = c
+        if capital && u >= 'a' && u <= 'z' { label.push_scalar(u - 32) } else { label.push_scalar(u) }
+        capital = u == ' ' || u == '-'
+    }
+    .Some(ZoneRef { key: zone_key, label })
+}
+
+priv fn d_resolve_zone(phrase: str) -> Option<ZoneRef> {
+    let p = d_fold_lower(d_trim(phrase))
+    if p.is_empty() { return .None }
+    let offset = d_parse_offset_zone(p)
+    if offset is .Some(z) { return offset }
+    if p == "utc" || p == "gmt" || p == "zulu" || p == "coordinated universal time" {
+        return .Some(ZoneRef { key: "UTC", label: "UTC" })
+    }
+    for g in D_ZONES {
+        if d_alias_contains(g.aliases, p) { return .Some(ZoneRef { key: g.key.clone(), label: g.label.clone() }) }
+    }
+    d_resolve_city_zone(p)
+}
+
+priv fn d_label_for_key(key: str) -> str {
+    if std.text.eq_fold(key, "UTC") { return "UTC" }
+    for g in D_ZONES {
+        if std.text.eq_fold(g.key, key) { return g.label.clone() }
+    }
+    let p = d_fold_lower(key)
+    let offset = d_parse_offset_zone(p)
+    if offset is .Some(z) { return z.label }
+    let label = key.clone()
+    let suffixes: [str; 2] = [" Standard Time", " Time"]
+    for suffix in suffixes {
+        let n = suffix.len()
+        if label.len() > n && std.text.eq_fold(label[label.len() - n..].clone(), suffix) {
+            label = label[..label.len() - n].clone()
+        }
+    }
+    label
+}
+
+pub fn home_zone_from(invalid: bool, key: str) -> ZoneRef {
+    // TIME_ZONE_ID_UNKNOWN (0) is valid for zones without DST; only INVALID means failure.
+    if invalid || key.is_empty() { return ZoneRef { key: "UTC", label: "UTC" } }
+    ZoneRef { key: key.clone(), label: d_label_for_key(key) }
+}
+
+// --- Conversions through the injected ZoneRules service ------------------------------------------------------
+
+priv fn d_offset_at(key: str, utc_seconds: f64) -> Option<i32> needs { ZoneRules } {
+    if std.text.eq_fold(key, "UTC") { return .Some(0) }
+    let canonical = d_parse_canonical_offset_key(key)
+    if canonical is .Some(off) { return canonical }
+    ZoneRules.offset(key, utc_seconds)
+}
+
+priv fn d_to_local(utc_seconds: f64, zone: ZoneRef) -> Option<Civil> needs { ZoneRules } {
+    let off = d_offset_at(zone.key, utc_seconds)?
+    d_civil_from_epoch(std.f64.floor(utc_seconds) + off.to_f64())
+}
+
+priv fn d_from_local(local: Civil, zone: ZoneRef) -> Option<f64> needs { ZoneRules } {
+    let date = Date { y: local.year, m: local.month, d: local.day }
+    if !d_valid_date(date) || local.hour < 0 || local.hour > 23 || local.minute < 0 || local.minute > 59
+        || local.second < 0 || local.second > 59 {
+        return .None
+    }
+    if std.text.eq_fold(zone.key, "UTC") { return .Some(d_epoch_from_civil(local)) }
+    let canonical = d_parse_canonical_offset_key(zone.key)
+    if canonical is .Some(off) { return .Some(d_epoch_from_civil(local) - off.to_f64()) }
+    let naive = d_epoch_from_civil(local)
+    let guess = naive
+    let step: u64 = 0
+    while step < 4 {
+        let off = d_offset_at(zone.key, guess)?
+        let next = naive - off.to_f64()
+        if next == guess { break }
+        guess = next
+        step += 1
+    }
+    let back = d_to_local(guess, zone)?
+    if back != local { return .None }
+    .Some(guess)
+}
+
+priv fn d_offset_seconds(utc_seconds: f64, zone: ZoneRef) -> i32 needs { ZoneRules } {
+    if std.text.eq_fold(zone.key, "UTC") { return 0 }
+    let canonical = d_parse_canonical_offset_key(zone.key)
+    if canonical is .Some(off) { return off }
+    let local = d_to_local(utc_seconds, zone)
+    if local is .None { return 0 }
+    let .Some(c) = local else { return 0 }
+    (d_epoch_from_civil(c) - std.f64.floor(utc_seconds)).to_i32()
+}

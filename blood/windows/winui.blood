@@ -1,0 +1,1201 @@
+// Shared pieces for the three configuration windows: dark controls, framed fields, keycap and combo fields, owner-drawn
+// buttons and list items, the folder picker, the Run key, and keyboard help for the main loop.
+// Port of slate/ui.h and the small parts of main.cpp the windows share. AGPL-3.0, as NanoCast.
+namespace nanocast.windows
+
+// Slate colours (slate/theme.h and slate/ui.h).
+pub const UI_BG: u32 = COLOR_BACK
+pub const UI_TEXT: u32 = COLOR_TEXT
+pub const UI_SUB: u32 = COLOR_DIM
+pub const UI_SEL: u32 = COLOR_SELECTED
+pub const UI_DIVIDER: u32 = COLOR_DIVIDER
+pub const UI_BORDER: u32 = COLOR_BORDER
+pub const UI_KEY_BG: u32 = COLOR_KEY
+pub const UI_KEY_EDGE: u32 = COLOR_KEY_EDGE
+pub const UI_SIDEBAR: u32 = 0x161313
+pub const UI_CARD: u32 = 0x231F1F
+pub const UI_CARD_EDGE: u32 = 0x2E2929
+pub const UI_FIELD: u32 = 0x2D2828
+pub const UI_FIELD_EDGE: u32 = 0x433C3C
+pub const UI_ACCENT: u32 = 0xFF8262
+pub const UI_ON_ACCENT: u32 = 0xFFFFFF
+pub const UI_ERROR: u32 = 0x788CFF
+pub const UI_WARNING: u32 = 0x6EBEF0
+pub const UI_RADIO_ON: u32 = 0x413A3A
+pub const UI_KNOB_OFF: u32 = 0xCCC4C4
+pub const UI_DOT_OFF: u32 = 0x564E4E
+
+// Window and control styles.
+pub const UI_CHILD: u32 = 0x4000_0000
+pub const UI_VISIBLE: u32 = 0x1000_0000
+pub const UI_TABSTOP: u32 = 0x0001_0000
+pub const UI_GROUP: u32 = 0x0002_0000
+pub const UI_CLIP_CHILDREN: u32 = 0x0200_0000
+pub const UI_OVERLAPPED_WINDOW: u32 = 0x00CF_0000
+pub const UI_OVERLAPPED: u32 = 0x0000_0000
+pub const UI_CAPTION: u32 = 0x00C0_0000
+pub const UI_SYSMENU: u32 = 0x0008_0000
+pub const UI_EX_APPWINDOW: u32 = 0x0004_0000
+pub const UI_EX_CONTROLPARENT: u32 = 0x0001_0000
+pub const UI_ES_AUTOHSCROLL: u32 = 0x80
+pub const UI_BS_OWNERDRAW: u32 = 0xB
+pub const UI_CBS_DROPDOWN: u32 = 0x2
+pub const UI_CBS_DROPDOWNLIST: u32 = 0x3
+pub const UI_CBS_OWNERDRAWFIXED: u32 = 0x10
+pub const UI_CBS_HASSTRINGS: u32 = 0x200
+pub const UI_CBS_AUTOHSCROLL: u32 = 0x40
+pub const UI_WS_VSCROLL: u32 = 0x0020_0000
+pub const UI_LBS_NOTIFY: u32 = 0x1
+pub const UI_LBS_OWNERDRAWFIXED: u32 = 0x10
+pub const UI_LBS_HASSTRINGS: u32 = 0x40
+pub const UI_LBS_NOINTEGRALHEIGHT: u32 = 0x100
+pub const UI_LVS_REPORT: u32 = 0x1
+pub const UI_LVS_SINGLESEL: u32 = 0x4
+pub const UI_LVS_SHOWSELALWAYS: u32 = 0x8
+pub const UI_SS_CENTER: u32 = 0x1
+pub const UI_SS_NOPREFIX: u32 = 0x80
+pub const UI_SS_ENDELLIPSIS: u32 = 0x4000
+
+// Common control messages not in win32.blood's first group.
+pub const UI_CB_GETDROPPEDSTATE: u32 = 0x0157
+
+// Window handles and user data.
+pub const UI_USER_DATA: i32 = -21
+pub const UI_STYLE: i32 = -16
+pub const UI_CONTROL_ID: i32 = -12
+pub const UI_GW_CHILD: u32 = 5
+pub const UI_GW_NEXT: u32 = 2
+pub const UI_SW_HIDE: i32 = 0
+pub const UI_SW_SHOWNORMAL: i32 = 1
+pub const UI_SW_SHOW: i32 = 5
+pub const UI_SW_RESTORE: i32 = 9
+pub const UI_MSG_ICONERROR: u32 = 0x10
+pub const UI_MSG_ICONINFO: u32 = 0x40
+
+pub const UI_KEYCAP_ID: u64 = 0x746B
+pub const UI_COMBO_ID: u64 = 0x7463
+pub const UI_LISTVIEW_ID: u64 = 0x746C
+
+pub fn ui_inflate(area: Rect, by: i32) -> Rect {
+    Rect { left: area.left - by, top: area.top - by, right: area.right + by, bottom: area.bottom + by }
+}
+
+pub fn ui_mix(a: u32, b: u32, a_percent: i32) -> u32 {
+    let p = std.num.clamp(a_percent, 0, 100).to_u32()
+    let inverse = 100 - p
+    let red = ((a & 0xFF) * p + (b & 0xFF) * inverse) / 100
+    let green = ((a >> 8 & 0xFF) * p + (b >> 8 & 0xFF) * inverse) / 100
+    let blue = ((a >> 16 & 0xFF) * p + (b >> 16 & 0xFF) * inverse) / 100
+    red | green << 8 | blue << 16
+}
+
+/// `value * numerator / denominator`, rounded halfway away from zero, as lround does.
+pub fn ui_round_ratio(value: i32, numerator: i32, denominator: i32) -> i32 {
+    if denominator <= 0 { return value }
+    let product = value.to_i64() * numerator.to_i64()
+    let divisor = denominator.to_i64()
+    let half = divisor / 2
+    if product >= 0 { ((product + half) / divisor).to_i32() } else { -((-product + half) / divisor).to_i32() }
+}
+
+/// The step a dialog's Tab takes through `count` stops from `current` (-1 when nothing is focused).
+pub fn ui_step_position(count: u64, current: i64, back: bool) -> u64 {
+    if count == 0 { return 0 }
+    if current < 0 || current.to_u64() >= count {
+        return if back { count - 1 } else { 0 }
+    }
+    let at = current.to_u64()
+    if back { (at + count - 1) % count } else { (at + 1) % count }
+}
+
+/// The letter after the first unescaped '&' in a label, upper-cased, or 0 when there is none.
+pub fn ui_mnemonic(text: str) -> u32 {
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '&' && i + 1 < text.len() {
+            let next = text.byte(i + 1)
+            if next == '&' {
+                i += 2
+                continue
+            }
+            if next >= 'a' && next <= 'z' { return (next - 32).to_u32() }
+            if next >= 'A' && next <= 'Z' { return next.to_u32() }
+            if next >= '0' && next <= '9' { return next.to_u32() }
+            return 0
+        }
+        i += 1
+    }
+    0
+}
+
+// ---- Fonts ----
+
+@derive(Default)
+pub struct UiFonts {
+    pub body: u64 = 0
+    pub small: u64 = 0
+    pub title: u64 = 0
+    pub header: u64 = 0
+    pub icon: u64 = 0
+    pub display: u64 = 0
+    pub subtitle: u64 = 0
+    pub feature: u64 = 0
+    pub glyph: u64 = 0
+}
+
+const UI_FACE_CHARSET: u32 = 1
+const UI_CLEARTYPE: u32 = 5
+
+pub fn ui_font(px: i32, weight: i32, face: str) -> u64 needs { Win } {
+    Win.create_font(-px, 0, 0, 0, weight, 0, 0, 0, UI_FACE_CHARSET, 0, 0, UI_CLEARTYPE, 0, wide(face))
+}
+
+pub fn make_settings_fonts(dpi: i32, faces: Faces) -> UiFonts needs { Win } {
+    UiFonts {
+        body: ui_font(scaled(14, dpi), 400, faces.text)
+        small: ui_font(scaled(12, dpi), 400, faces.text)
+        title: ui_font(scaled(22, dpi), 600, faces.display)
+        header: ui_font(scaled(12, dpi), 600, faces.text)
+        icon: ui_font(scaled(16, dpi), 400, "Segoe MDL2 Assets")
+    }
+}
+
+pub fn make_list_fonts(dpi: i32, faces: Faces) -> UiFonts needs { Win } {
+    UiFonts {
+        body: ui_font(scaled(14, dpi), 400, faces.text)
+        small: ui_font(scaled(12, dpi), 400, faces.text)
+    }
+}
+
+pub fn make_onboarding_fonts(dpi: i32, faces: Faces) -> UiFonts needs { Win } {
+    UiFonts {
+        body: ui_font(scaled(14, dpi), 400, faces.text)
+        small: ui_font(scaled(12, dpi), 400, faces.text)
+        display: ui_font(scaled(26, dpi), 600, faces.display)
+        subtitle: ui_font(scaled(14, dpi), 400, faces.text)
+        feature: ui_font(scaled(13, dpi), 600, faces.text)
+        glyph: ui_font(scaled(18, dpi), 400, faces.icons)
+    }
+}
+
+pub fn free_ui_fonts(fonts: UiFonts) needs { Win } {
+    for font in [fonts.body, fonts.small, fonts.title, fonts.header, fonts.icon, fonts.display, fonts.subtitle,
+                 fonts.feature, fonts.glyph] {
+        if font != 0 { let _ = Win.delete_object(font) }
+    }
+}
+
+// ---- Windows and control text ----
+
+pub fn window_text(hwnd: u64) -> str needs { Win } {
+    if hwnd == 0 { return "" }
+    let length = Win.window_text_length(hwnd)
+    if length <= 0 { return "" }
+    let room = length + 1
+    let units: Vec<u16> = Vec.filled(room.to_u64(), 0)
+    let got = Win.window_text(hwnd, mut units, room)
+    if got <= 0 { return "" }
+    std.utf16.utf16_to_utf8_lossy(units[0..got.to_u64()])
+}
+
+pub fn set_text(hwnd: u64, text: str) needs { Win } {
+    if hwnd != 0 { let _ = Win.set_window_text(hwnd, wide(text)) }
+}
+
+pub fn set_cue(hwnd: u64, text: str) needs { Win } {
+    if hwnd != 0 { let _ = Win.send_text(hwnd, EM_SETCUEBANNER, 1, wide(text)) }
+}
+
+pub fn class_name(hwnd: u64) -> str needs { Win } {
+    if hwnd == 0 { return "" }
+    let units: Vec<u16> = Vec.filled(64, 0)
+    let length = Win.class_name(hwnd, mut units, 64)
+    if length <= 0 { return "" }
+    std.utf16.utf16_to_utf8_lossy(units[0..length.to_u64()])
+}
+
+pub fn add_child(parent: u64, class: str, text: str, style: u32, id: u64) -> u64 needs { Win } {
+    Win.create_window(0, wide(class), wide(text), style | UI_CHILD, 0, 0, 10, 10, parent, id, Win.module(.None), 0)
+}
+
+/// Events a window procedure leaves for the main loop. Kept in a box of its own so a procedure can always post while
+/// the main loop holds the window's state.
+pub struct WindowEvents {
+    pub events: Vec<Event> = []
+}
+
+const UI_INBOX_PROP: str = "NanoCastInbox"
+
+pub fn window_events_new() -> u64 {
+    std.hot.box_new<WindowEvents>(WindowEvents {})
+}
+
+pub fn window_events_attach(hwnd: u64, handle: u64) needs { Win } {
+    let _ = Win.set_prop(hwnd, wide(UI_INBOX_PROP), handle)
+}
+
+pub fn window_events_leave(hwnd: u64, event: Event) needs { Win } {
+    let handle = Win.get_prop(hwnd, wide(UI_INBOX_PROP))
+    if handle == 0 { return }
+    let inbox = std.hot.box_take<WindowEvents>(handle)
+    inbox.events.push(event.clone())
+    std.hot.box_put(handle, move inbox)
+    let _ = Win.post(hwnd, WM_INBOX, 0, 0)
+}
+
+pub fn window_events_take(handle: u64) -> Vec<Event> {
+    if handle == 0 { return [] }
+    let inbox = std.hot.box_take<WindowEvents>(handle)
+    let events = inbox.events
+    inbox.events = []
+    std.hot.box_put(handle, move inbox)
+    events
+}
+
+pub fn window_events_drop(hwnd: u64) needs { Win } {
+    let handle = Win.get_prop(hwnd, wide(UI_INBOX_PROP))
+    if handle != 0 { std.hot.box_drop<WindowEvents>(handle) }
+}
+
+pub fn set_control_font(hwnd: u64, font: u64) needs { Win } {
+    if hwnd != 0 { let _ = Win.send(hwnd, WM_SETFONT, font, 0) }
+}
+
+pub fn show_control(hwnd: u64, on: bool) needs { Win } {
+    if hwnd != 0 { let _ = Win.show_window(hwnd, if on { UI_SW_SHOW } else { UI_SW_HIDE }) }
+}
+
+pub fn enable_control(hwnd: u64, on: bool) needs { Win } {
+    if hwnd != 0 { let _ = Win.enable_window(hwnd, if on { 1 } else { 0 }) }
+}
+
+pub fn set_tone(label: u64, tone: i64) needs { Win } {
+    if label == 0 { return }
+    let _ = Win.set_window_long(label, UI_USER_DATA, tone.to_u64())
+    let _ = Win.invalidate(label, 0, 1)
+}
+
+pub fn tone_color(tone: u64) -> u32 {
+    match tone & 0xFFFF {
+        1 => UI_SUB
+        2 => UI_ERROR
+        3 => UI_WARNING
+        _ => UI_TEXT
+    }
+}
+
+pub fn keyboard_cues(hwnd: u64, focus_cue: bool) -> bool needs { Win } {
+    let state = Win.send(hwnd, WM_QUERYUISTATE, 0, 0)
+    let bit = if focus_cue { 1 } else { 2 }
+    (state & bit) == 0
+}
+
+pub fn control_font(hwnd: u64) -> u64 needs { Win } {
+    if hwnd == 0 { return 0 }
+    Win.send(hwnd, WM_GETFONT, 0, 0).to_u64()
+}
+
+pub fn control_line_height(hwnd: u64) -> i32 needs { Win } {
+    let dc = Win.window_dc(hwnd)
+    if dc == 0 { return 16 }
+    let font = control_font(hwnd)
+    let old = if font != 0 { Win.select(dc, font) } else { 0 }
+    let metrics = TextMetrics {}
+    let _ = Win.text_metrics(dc, mut metrics)
+    if old != 0 { let _ = Win.select(dc, old) }
+    let _ = Win.release_dc(hwnd, dc)
+    metrics.height
+}
+
+pub fn window_line_height(hwnd: u64, font: u64) -> i32 needs { Win } {
+    let dc = Win.window_dc(hwnd)
+    if dc == 0 { return 16 }
+    let old = if font != 0 { Win.select(dc, font) } else { 0 }
+    let metrics = TextMetrics {}
+    let _ = Win.text_metrics(dc, mut metrics)
+    if old != 0 { let _ = Win.select(dc, old) }
+    let _ = Win.release_dc(hwnd, dc)
+    metrics.height
+}
+
+pub fn register_window_class(class_text: Vec<u16>, proc: std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>) needs { Win } {
+    let instance = Win.module(.None)
+    let cursor = Win.load_cursor(0, 32512)
+    let icon = Win.load_image(instance, 1, UI_IMAGE_ICON, 0, 0, UI_DEFAULT_SIZE | UI_SHARED)
+    let _ = Win.register_class(WindowClass {
+        proc
+        instance
+        icon
+        cursor
+        class_name: Win.address(class_text, 0, 0)
+    })
+}
+
+/// The monitor the pointer is on, its effective DPI and work area.
+pub fn cursor_monitor() -> (u64, i32, Rect) needs { Win } {
+    let cursor = Point {}
+    let _ = Win.cursor_position(mut cursor)
+    let monitor = Win.monitor_at(cursor, 2)
+    let dpi_x: u32 = 96
+    let dpi_y: u32 = 96
+    if Win.monitor_dpi(monitor, 0, mut dpi_x, mut dpi_y) < 0 { dpi_x = 96 }
+    let info = MonitorInfo {}
+    let _ = Win.monitor_info(monitor, mut info)
+    (monitor, dpi_x.to_i32(), info.work)
+}
+
+pub fn center_rect(area: Rect, width: i32, height: i32) -> (i32, i32) {
+    (area.left + (area.right - area.left - width) / 2, area.top + (area.bottom - area.top - height) / 2)
+}
+
+// ---- Drawing ----
+
+const UI_IMAGE_ICON: u32 = 1
+const UI_DEFAULT_SIZE: u32 = 0x40
+const UI_SHARED: u32 = 0x8000
+const UI_SOURCE_COPY: u32 = 0x00CC_0020
+
+/// A picture to draw on out of sight, so a half-drawn window never shows. `dc` is the screen's own if Windows has no memory left.
+@derive(Copy)
+pub struct BackBuffer {
+    pub dc: u64
+    screen: u64
+    bitmap: u64 = 0
+    old: u64 = 0
+}
+
+/// Covers `area` of `screen`, with the same coordinates.
+pub fn back_buffer(screen: u64, area: Rect) -> BackBuffer needs { Win } {
+    let bitmap = Win.create_bitmap(screen, std.num.max(1, area.right), std.num.max(1, area.bottom))
+    if bitmap == 0 { return BackBuffer { dc: screen, screen } }
+    let dc = Win.memory_dc(screen)
+    if dc == 0 {
+        let _ = Win.delete_object(bitmap)
+        return BackBuffer { dc: screen, screen }
+    }
+    BackBuffer { dc, screen, bitmap, old: Win.select(dc, bitmap) }
+}
+
+/// Shows `area` of the picture and frees it.
+pub fn show_buffer(buffer: BackBuffer, area: Rect) needs { Win } {
+    if buffer.bitmap == 0 { return }
+    let _ = Win.blit(buffer.screen, area.left, area.top, area.right - area.left, area.bottom - area.top, buffer.dc,
+        area.left, area.top, UI_SOURCE_COPY)
+    let _ = Win.select(buffer.dc, buffer.old)
+    let _ = Win.delete_dc(buffer.dc)
+    let _ = Win.delete_object(buffer.bitmap)
+}
+
+pub fn ui_text(canvas: Canvas, text: str, area: Rect, color: u32, font: u64, format: u32) needs { Win } {
+    let rect = area
+    let units = wide(text)
+    if font != 0 { let _ = Win.select(canvas.dc, font) }
+    let _ = Win.back_mode(canvas.dc, 1)
+    let _ = Win.text_color(canvas.dc, color)
+    let _ = Win.draw_text(canvas.dc, units, units.len().to_i32() - 1, mut rect, format)
+}
+
+pub fn ui_shape(canvas: Canvas, area: Rect, radius: i32, fill: u32, edge: u32, edge_width: i32) needs { Win } {
+    if area.right <= area.left || area.bottom <= area.top { return }
+    let dc = canvas.dc
+    let half = std.num.min((area.right - area.left) / 2, (area.bottom - area.top) / 2)
+    let r = std.num.min(std.num.max(0, radius), half)
+    let _ = Win.select(dc, Win.stock(STOCK_DC_BRUSH))
+    let _ = Win.select(dc, Win.stock(STOCK_DC_PEN))
+    let _ = Win.brush_color(dc, fill)
+    let _ = Win.pen_color(dc, if edge_width > 0 && edge != fill { edge } else { fill })
+    let _ = Win.round_rect(dc, area.left, area.top, area.right, area.bottom, r * 2, r * 2)
+}
+
+pub fn ui_line(canvas: Canvas, x0: i32, y0: i32, x1: i32, y1: i32, width: i32, color: u32) needs { Win } {
+    let pen = Win.pen(0, std.num.max(1, width), color)
+    let old = Win.select(canvas.dc, pen)
+    let _ = Win.move_to(canvas.dc, x0, y0, 0)
+    let _ = Win.line_to(canvas.dc, x1, y1)
+    let _ = Win.select(canvas.dc, old)
+    let _ = Win.delete_object(pen)
+}
+
+priv fn paint_field(canvas: Canvas, area: Rect, focused: bool, enabled: bool, dpi: i32) needs { Win } {
+    let radius = scaled(6, dpi)
+    let ring = scaled(2, dpi)
+    if focused {
+        ui_shape(canvas, ui_inflate(area, ring), radius + ring, ui_mix(UI_CARD, UI_ACCENT, 55), 0, 0)
+    }
+    let fill = if enabled { UI_FIELD } else { ui_mix(UI_FIELD, UI_CARD, 40) }
+    let edge = if focused { UI_ACCENT } else if enabled { UI_FIELD_EDGE } else { ui_mix(UI_FIELD_EDGE, UI_CARD, 50) }
+    ui_shape(canvas, area, radius, fill, edge, std.num.max(1, scaled(1, dpi)))
+}
+
+@derive(Copy)
+pub struct UiField {
+    pub ctl: u64 = 0
+    pub pad_x: i32 = 0
+    pub pad_y: i32 = 0
+}
+
+pub fn field_record(mut fields: Vec<UiField>, ctl: u64, pad_x: i32, pad_y: i32) {
+    for i in 0..fields.len() {
+        if fields[i].ctl == ctl {
+            fields[i].pad_x = pad_x
+            fields[i].pad_y = pad_y
+            return
+        }
+    }
+    fields.push(UiField { ctl, pad_x, pad_y })
+}
+
+/// Sizes a framed field so its frame fills `area`; negative `pad_y` centres one line of text.
+pub fn place_field(mut fields: Vec<UiField>, ctl: u64, area: Rect, pad_x: i32, pad_y: i32) needs { Win } {
+    if ctl == 0 { return }
+    let actual = if pad_y < 0 {
+        std.num.max(0, (area.bottom - area.top - control_line_height(ctl)) / 2)
+    } else {
+        pad_y
+    }
+    field_record(mut fields, ctl, pad_x, actual)
+    let _ = Win.move_window(ctl, area.left + pad_x, area.top + actual,
+        std.num.max(0, area.right - area.left - pad_x * 2), std.num.max(0, area.bottom - area.top - actual * 2), 1)
+}
+
+pub fn field_frame(ctl: u64, pad_x: i32, pad_y: i32) -> Rect needs { Win } {
+    let area = Rect {}
+    let _ = Win.window_rect(ctl, mut area)
+    let parent = Win.get_parent(ctl)
+    let _ = Win.map_rect(0, parent, mut area, 2)
+    Rect { left: area.left - pad_x, top: area.top - pad_y, right: area.right + pad_x, bottom: area.bottom + pad_y }
+}
+
+pub fn paint_fields(canvas: Canvas, fields: [UiField], dpi: i32) needs { Win } {
+    let focus = Win.get_focus()
+    for field in fields {
+        if field.ctl == 0 || Win.is_visible(field.ctl) == 0 { continue }
+        let area = field_frame(field.ctl, field.pad_x, field.pad_y)
+        let active = focus == field.ctl || (focus != 0 && Win.is_child(field.ctl, focus) != 0)
+        paint_field(canvas, area, active, Win.is_window_enabled(field.ctl) != 0, dpi)
+    }
+}
+
+// ---- Owner-drawn buttons ----
+
+@derive(Copy, Eq)
+pub enum UiKind { Push, Primary, Toggle, Radio }
+
+pub struct UiButton {
+    pub hwnd: u64 = 0
+    pub kind: UiKind = .Push
+    pub checked: bool = false
+    pub desc: str = ""
+}
+
+pub fn add_button(mut buttons: Vec<UiButton>, hwnd: u64, kind: UiKind, desc: str) {
+    if hwnd == 0 { return }
+    buttons.push(UiButton { hwnd, kind, checked: false, desc: desc.clone() })
+}
+
+pub fn button_index(buttons: [UiButton], hwnd: u64) -> i64 {
+    for i in 0..buttons.len() {
+        if buttons[i].hwnd == hwnd { return i.to_i64() }
+    }
+    -1
+}
+
+pub fn button_checked(buttons: [UiButton], hwnd: u64) -> bool {
+    let at = button_index(buttons, hwnd)
+    at >= 0 && buttons[at.to_u64()].checked
+}
+
+pub fn set_button_checked(mut buttons: Vec<UiButton>, hwnd: u64, on: bool) needs { Win } {
+    let at = button_index(buttons, hwnd)
+    if at < 0 { return }
+    let index = at.to_u64()
+    if buttons[index].checked != on {
+        buttons[index].checked = on
+        let _ = Win.invalidate(hwnd, 0, 0)
+    }
+}
+
+pub fn flip_button(mut buttons: Vec<UiButton>, hwnd: u64) -> bool needs { Win } {
+    let at = button_index(buttons, hwnd)
+    if at < 0 { return false }
+    let index = at.to_u64()
+    buttons[index].checked = !buttons[index].checked
+    let _ = Win.invalidate(hwnd, 0, 0)
+    buttons[index].checked
+}
+
+pub fn button_kind(buttons: [UiButton], hwnd: u64) -> UiKind {
+    let at = button_index(buttons, hwnd)
+    if at >= 0 { buttons[at.to_u64()].kind } else { .Push }
+}
+
+pub fn default_button(buttons: [UiButton]) -> u64 {
+    for button in buttons {
+        if button.kind == .Primary { return button.hwnd }
+    }
+    0
+}
+
+pub fn dashes(font: u64, dc: u64) -> i32 needs { Win } {
+    let old = if font != 0 { Win.select(dc, font) } else { 0 }
+    let metrics = TextMetrics {}
+    let _ = Win.text_metrics(dc, mut metrics)
+    if old != 0 { let _ = Win.select(dc, old) }
+    metrics.height
+}
+
+pub fn paint_button(canvas: Canvas, area: Rect, hwnd: u64, kind: UiKind, checked: bool, desc: str,
+                    item_state: u32, surface: u32, dpi: i32) needs { Win } {
+    let buffer = back_buffer(canvas.dc, area)
+    draw_button(Canvas { dc: buffer.dc, dpi, fonts: Fonts {} }, area, hwnd, kind, checked, desc, item_state, surface, dpi)
+    show_buffer(buffer, area)
+}
+
+priv fn draw_button(canvas: Canvas, area: Rect, hwnd: u64, kind: UiKind, checked: bool, desc: str,
+                    item_state: u32, surface: u32, dpi: i32) needs { Win } {
+    canvas.fill(area, surface)
+    let label = window_text(hwnd)
+    let font = control_font(hwnd)
+    let focus = (item_state & ODS_FOCUS) != 0 && keyboard_cues(hwnd, true)
+    let down = (item_state & ODS_SELECTED) != 0
+    let enabled = (item_state & ODS_DISABLED) == 0 && Win.is_window_enabled(hwnd) != 0
+    let prefix: u32 = if keyboard_cues(hwnd, false) { 0 } else { DT_HIDEPREFIX }
+    match kind {
+        UiKind.Toggle => {
+            let tw = scaled(36, dpi)
+            let th = scaled(20, dpi)
+            let ring = scaled(2, dpi)
+            let cy = (area.top + area.bottom) / 2
+            let track = Rect { left: area.right - tw - ring - scaled(1, dpi), top: cy - th / 2,
+                right: area.right - ring - scaled(1, dpi), bottom: cy - th / 2 + th }
+            if focus {
+                ui_shape(canvas, ui_inflate(track, ring + scaled(1, dpi)), th / 2 + ring + scaled(1, dpi), UI_ACCENT, 0, 0)
+                ui_shape(canvas, ui_inflate(track, scaled(1, dpi)), th / 2 + scaled(1, dpi), surface, 0, 0)
+            }
+            let track_fill = if checked { UI_ACCENT } else { UI_FIELD }
+            let fill = if enabled { track_fill } else { ui_mix(track_fill, surface, 50) }
+            ui_shape(canvas, track, th / 2, fill, if checked { fill } else { UI_FIELD_EDGE },
+                if checked { 0 } else { std.num.max(1, scaled(1, dpi)) })
+            let knob = th - scaled(6, dpi)
+            let kx = if checked { track.right - scaled(3, dpi) - knob } else { track.left + scaled(3, dpi) }
+            let k = Rect { left: kx, top: cy - knob / 2, right: kx + knob, bottom: cy - knob / 2 + knob }
+            ui_shape(canvas, k, knob / 2, if checked { UI_ON_ACCENT } else { UI_KNOB_OFF }, 0, 0)
+            let text_area = Rect { left: area.left, top: area.top, right: track.left - scaled(16, dpi), bottom: area.bottom }
+            let title_color = if enabled { UI_TEXT } else { UI_SUB }
+            if !desc.is_empty() {
+                let minor = smaller_control_font(font, 86, 100)
+                let tm = dashes(font, canvas.dc)
+                let sm = dashes(minor, canvas.dc)
+                let gap = scaled(3, dpi)
+                let total = tm + gap + sm
+                let t = Rect { left: text_area.left, top: cy - total / 2, right: text_area.right, bottom: cy - total / 2 + tm }
+                ui_text(canvas, label, t, title_color, font, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | prefix)
+                let d = Rect { left: text_area.left, top: t.bottom + gap, right: text_area.right, bottom: t.bottom + gap + sm }
+                ui_text(canvas, desc, d, UI_SUB, if minor != 0 { minor } else { font },
+                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX)
+                if minor != 0 { let _ = Win.delete_object(minor) }
+            } else {
+                ui_text(canvas, label, text_area, title_color, font,
+                    DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | prefix)
+            }
+        }
+        UiKind.Radio => {
+            let radius = scaled(6, dpi)
+            let r = ui_inflate(area, -scaled(2, dpi))
+            if checked {
+                ui_shape(canvas, r, radius, UI_RADIO_ON, 0, 0)
+            }
+            if focus {
+                ui_shape(canvas, r, radius, if checked { UI_RADIO_ON } else { surface }, UI_ACCENT, 1)
+            }
+            ui_text(canvas, label, r, if checked { UI_TEXT } else { UI_SUB }, font,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | prefix)
+        }
+        _ => {
+            let primary = kind == .Primary
+            let base_fill = if primary { UI_ACCENT } else { UI_FIELD }
+            let fill = if !enabled {
+                ui_mix(base_fill, surface, 45)
+            } else if down {
+                ui_mix(base_fill, 0, 85)
+            } else {
+                base_fill
+            }
+            let edge = if primary { fill } else if enabled { UI_FIELD_EDGE } else { ui_mix(UI_FIELD_EDGE, surface, 50) }
+            let edge_color = if focus { if primary { UI_ON_ACCENT } else { UI_ACCENT } } else { edge }
+            let edge_width = if focus { std.num.max(1, scaled(2, dpi)) } else { std.num.max(1, scaled(1, dpi)) }
+            ui_shape(canvas, area, scaled(6, dpi), fill, edge_color, edge_width)
+            let text_color = if !enabled { UI_SUB } else if primary { UI_ON_ACCENT } else { UI_TEXT }
+            ui_text(canvas, label, area, text_color, font, DT_CENTER | DT_VCENTER | DT_SINGLELINE | prefix)
+        }
+    }
+}
+
+/// A smaller sibling of a control's font; the caller deletes it.
+pub fn smaller_control_font(font: u64, numerator: i32, denominator: i32) -> u64 needs { Win } {
+    if font == 0 { return 0 }
+    let log = LogFont {}
+    let bytes = std.mem.size_of<LogFont>().to_i32()
+    if Win.get_log_font(font, bytes, mut log) == 0 { return 0 }
+    let old_height = log.height
+    log.height = ui_round_ratio(old_height, numerator, denominator)
+    Win.create_font_indirect(log)
+}
+
+// ---- Keycap fields ----
+
+pub fn pack_surface(surface: u32, dpi: i32) -> u64 { surface.to_u64() | dpi.to_u32().to_u64() << 32 }
+pub fn surface_of(data: u64) -> u32 { (data & 0xFFFF_FFFF).to_u32() }
+pub fn dpi_of(data: u64) -> i32 { if data >> 32 == 0 { 96 } else { (data >> 32).to_i32() } }
+
+pub fn keycap_field(edit: u64, surface: u32) needs { Win } {
+    if edit != 0 { let _ = Win.set_window_subclass(edit, Win.keycap_proc(), UI_KEYCAP_ID, pack_surface(surface, 96)) }
+}
+
+pub fn place_keycap(hwnd: u64, area: Rect, dpi: i32) needs { Win } {
+    if hwnd == 0 { return }
+    let data: u64 = 0
+    if Win.get_window_subclass(hwnd, Win.keycap_proc(), UI_KEYCAP_ID, mut data) == 0 { return }
+    let surface = surface_of(data)
+    let _ = Win.set_window_subclass(hwnd, Win.keycap_proc(), UI_KEYCAP_ID, pack_surface(surface, dpi))
+    let ring = scaled(2, dpi)
+    let _ = Win.move_window(hwnd, area.left - ring, area.top - ring, area.right - area.left + ring * 2,
+        area.bottom - area.top + ring * 2, 1)
+}
+
+pub fn paint_keycaps(hwnd: u64, dc: u64, data: u64) needs { Win } {
+    let area = Rect {}
+    let _ = Win.client_rect(hwnd, mut area)
+    let dpi = dpi_of(data)
+    let ring = scaled(2, dpi)
+    let canvas = Canvas { dc, dpi, fonts: Fonts {} }
+    canvas.fill(area, surface_of(data))
+    let frame = ui_inflate(area, -ring)
+    paint_field(canvas, frame, Win.get_focus() == hwnd, Win.is_window_enabled(hwnd) != 0, dpi)
+    let font = control_font(hwnd)
+    let text = window_text(hwnd)
+    let pad = scaled(6, dpi)
+    if text.is_empty() {
+        let cue: Vec<u16> = Vec.filled(128, 0)
+        let _ = Win.send_get_cue(hwnd, EM_GETCUEBANNER, mut cue, 128)
+        let shown = until_nul(cue)
+        let t = Rect { left: frame.left + scaled(10, dpi), top: frame.top, right: frame.right - pad, bottom: frame.bottom }
+        ui_text(canvas, shown, t, UI_SUB, font, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX)
+        return
+    }
+    let minor = smaller_control_font(font, 90, 100)
+    let shown_font = if minor != 0 { minor } else { font }
+    let old = if shown_font != 0 { Win.select(dc, shown_font) } else { 0 }
+    let x = frame.left + pad
+    let cap_height = (frame.bottom - frame.top) - pad * 2 + scaled(2, dpi)
+    let top = (frame.top + frame.bottom - cap_height) / 2
+    for key in split_keys(text) {
+        let units = wide(key)
+        let size = Size {}
+        let _ = Win.text_size(dc, units, units.len().to_i32() - 1, mut size)
+        let cap_width = std.num.max(size.cx + scaled(14, dpi), cap_height)
+        if x + cap_width > frame.right - pad { break }
+        let cap = Rect { left: x, top, right: x + cap_width, bottom: top + cap_height }
+        ui_shape(canvas, cap, scaled(5, dpi), UI_KEY_BG, UI_KEY_EDGE, std.num.max(1, scaled(1, dpi)))
+        ui_text(canvas, key, cap, UI_TEXT, shown_font, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+        x += cap_width + scaled(4, dpi)
+    }
+    if old != 0 { let _ = Win.select(dc, old) }
+    if minor != 0 { let _ = Win.delete_object(minor) }
+}
+
+@c_fn("nanocast_keycap_proc")
+pub fn keycap_proc(hwnd: u64, message: u32, wparam: u64, lparam: i64, sub_id: u64, data: u64) -> i64 needs { Win } {
+    match message {
+        WM_PAINT => {
+            let info = PaintInfo {}
+            let dc = Win.begin_paint(hwnd, mut info)
+            let client = Rect {}
+            let _ = Win.client_rect(hwnd, mut client)
+            let buffer = back_buffer(dc, client)
+            paint_keycaps(hwnd, buffer.dc, data)
+            show_buffer(buffer, client)
+            let _ = Win.end_paint(hwnd, info)
+            0
+        }
+        WM_ERASEBKGND => 1
+        WM_SETFOCUS => {
+            let result = Win.def_subclass_proc(hwnd, message, wparam, lparam)
+            Win.destroy_caret()
+            let _ = Win.invalidate(hwnd, 0, 0)
+            result
+        }
+        WM_KILLFOCUS | WM_ENABLE | WM_SETTEXT | EM_SETSEL => {
+            let result = Win.def_subclass_proc(hwnd, message, wparam, lparam)
+            let _ = Win.invalidate(hwnd, 0, 0)
+            result
+        }
+        WM_GETDLGCODE => Win.def_subclass_proc(hwnd, message, wparam, lparam) & ~8
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN => {
+            let _ = Win.set_focus(hwnd)
+            0
+        }
+        WM_MOUSEMOVE | WM_LBUTTONUP | WM_CONTEXTMENU | WM_CHAR | WM_PASTE | WM_CUT | WM_CLEAR => 0
+        WM_NCDESTROY => {
+            let _ = Win.remove_window_subclass(hwnd, Win.keycap_proc(), UI_KEYCAP_ID)
+            Win.def_subclass_proc(hwnd, message, wparam, lparam)
+        }
+        _ => Win.def_subclass_proc(hwnd, message, wparam, lparam)
+    }
+}
+
+// ---- Combo boxes ----
+
+pub fn combo_text(combo: u64, index: u64) -> str needs { Win } {
+    let length = Win.send(combo, CB_GETLBTEXTLEN, index, 0)
+    if length <= 0 { return "" }
+    let room = length + 1
+    let units: Vec<u16> = Vec.filled(room.to_u64(), 0)
+    let _ = Win.send_combo_text(combo, CB_GETLBTEXT, index, mut units)
+    std.utf16.utf16_to_utf8_lossy(units[0..length.to_u64()])
+}
+
+pub fn combo_field(combo: u64, surface: u32) needs { Win } {
+    if combo != 0 { let _ = Win.set_window_subclass(combo, Win.combo_proc(), UI_COMBO_ID, pack_surface(surface, 96)) }
+}
+
+pub fn place_combo_edit(combo: u64, data: u64) needs { Win } {
+    let info = ComboBoxInfo {}
+    if Win.get_combo_info(combo, mut info) == 0 || info.edit == 0 || info.edit == combo { return }
+    let area = Rect {}
+    let _ = Win.client_rect(combo, mut area)
+    let dpi = dpi_of(data)
+    let lh = control_line_height(info.edit)
+    let x = scaled(12, dpi)
+    let _ = Win.move_window(info.edit, x, (area.bottom - lh) / 2, std.num.max(0, area.right - x - scaled(32, dpi)), lh, 1)
+}
+
+pub fn paint_combo(combo: u64, dc: u64, data: u64) needs { Win } {
+    let area = Rect {}
+    let _ = Win.client_rect(combo, mut area)
+    let dpi = dpi_of(data)
+    let surface = surface_of(data)
+    let ring = scaled(2, dpi)
+    let canvas = Canvas { dc, dpi, fonts: Fonts {} }
+    canvas.fill(area, surface)
+    let frame = ui_inflate(area, -ring)
+    let focus = Win.get_focus()
+    let enabled = Win.is_window_enabled(combo) != 0
+    paint_field(canvas, frame, focus == combo || (focus != 0 && Win.is_child(combo, focus) != 0), enabled, dpi)
+    let info = ComboBoxInfo {}
+    let _ = Win.get_combo_info(combo, mut info)
+    if info.edit == 0 || info.edit == combo {
+        let selected = Win.send(combo, CB_GETCURSEL, 0, 0)
+        let shown = if selected >= 0 { combo_text(combo, selected.to_u64()) } else { "" }
+        let t = Rect { left: frame.left + scaled(10, dpi), top: frame.top, right: frame.right - scaled(30, dpi), bottom: frame.bottom }
+        ui_text(canvas, shown, t, if enabled { UI_TEXT } else { UI_SUB }, control_font(combo),
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX)
+    }
+    let cx = frame.right - scaled(16, dpi)
+    let cy = (frame.top + frame.bottom) / 2
+    let s = scaled(4, dpi)
+    let width = std.num.max(1, scaled(1, dpi))
+    ui_line(canvas, cx - s, cy - s / 2, cx, cy + s / 2, width, UI_SUB)
+    ui_line(canvas, cx, cy + s / 2, cx + s, cy - s / 2, width, UI_SUB)
+}
+
+@c_fn("nanocast_combo_proc")
+pub fn combo_proc(hwnd: u64, message: u32, wparam: u64, lparam: i64, sub_id: u64, data: u64) -> i64 needs { Win } {
+    match message {
+        WM_PAINT => {
+            let info = PaintInfo {}
+            let dc = Win.begin_paint(hwnd, mut info)
+            let client = Rect {}
+            let _ = Win.client_rect(hwnd, mut client)
+            let buffer = back_buffer(dc, client)
+            paint_combo(hwnd, buffer.dc, data)
+            show_buffer(buffer, client)
+            let _ = Win.end_paint(hwnd, info)
+            0
+        }
+        WM_ERASEBKGND => 1
+        WM_SETFOCUS | WM_KILLFOCUS | WM_ENABLE | CB_SETCURSEL => {
+            let result = Win.def_subclass_proc(hwnd, message, wparam, lparam)
+            let _ = Win.invalidate(hwnd, 0, 0)
+            result
+        }
+        WM_SIZE | CB_SETITEMHEIGHT | WM_SETFONT => {
+            let result = Win.def_subclass_proc(hwnd, message, wparam, lparam)
+            place_combo_edit(hwnd, data)
+            let _ = Win.invalidate(hwnd, 0, 0)
+            result
+        }
+        WM_COMMAND => {
+            let code = (wparam >> 16).to_u32()
+            if code == EN_SETFOCUS || code == EN_KILLFOCUS { let _ = Win.invalidate(hwnd, 0, 0) }
+            Win.def_subclass_proc(hwnd, message, wparam, lparam)
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            let _ = Win.text_color(wparam, UI_TEXT)
+            let _ = Win.back_color(wparam, UI_FIELD)
+            let _ = Win.brush_color(wparam, UI_FIELD)
+            Win.stock(STOCK_DC_BRUSH).to_i64()
+        }
+        WM_NCDESTROY => {
+            let _ = Win.remove_window_subclass(hwnd, Win.combo_proc(), UI_COMBO_ID)
+            Win.def_subclass_proc(hwnd, message, wparam, lparam)
+        }
+        _ => Win.def_subclass_proc(hwnd, message, wparam, lparam)
+    }
+}
+
+/// Sizes a combo so its whole window is `area` plus its focus ring; its dropped list gets `list_height` below.
+pub fn place_combo(combo: u64, area: Rect, dpi: i32, list_height: i32) needs { Win } {
+    if combo == 0 { return }
+    let data: u64 = 0
+    if Win.get_window_subclass(combo, Win.combo_proc(), UI_COMBO_ID, mut data) == 0 { return }
+    let surface = surface_of(data)
+    let _ = Win.set_window_subclass(combo, Win.combo_proc(), UI_COMBO_ID, pack_surface(surface, dpi))
+    let ring = scaled(2, dpi)
+    let want = area.bottom - area.top + ring * 2
+    let pass: i32 = 0
+    while pass < 2 {
+        let wr = Rect {}
+        let _ = Win.window_rect(combo, mut wr)
+        let item = Win.send(combo, CB_GETITEMHEIGHT, 0xFFFF_FFFF_FFFF_FFFF, 0)
+        let delta = want - (wr.bottom - wr.top)
+        if delta == 0 { break }
+        let _ = Win.send(combo, CB_SETITEMHEIGHT, 0xFFFF_FFFF_FFFF_FFFF, item + delta.to_i64())
+        pass += 1
+    }
+    let _ = Win.send(combo, CB_SETITEMHEIGHT, 0, scaled(30, dpi).to_i64())
+    let _ = Win.move_window(combo, area.left - ring, area.top - ring, area.right - area.left + ring * 2,
+        want + list_height, 1)
+}
+
+// ---- Report list views ----
+
+/// Sends `item` with `text`, which as a parameter outlives the call that reads its address.
+pub fn send_column_text(list: u64, message: u32, column: u64, item: LvColumn, text: [u16]) needs { Win } {
+    let shown = item
+    shown.text = Win.address(text, 0, 0)
+    let _ = Win.send_column(list, message, column, mut shown)
+}
+
+pub fn send_item_text(list: u64, message: u32, row: u64, item: LvItem, text: [u16]) needs { Win } {
+    let shown = item.clone()
+    shown.text = Win.address(text, 0, 0)
+    let _ = Win.send_item(list, message, row, mut shown)
+}
+
+pub fn list_column_text(list: u64, column: i32, text: str) needs { Win } {
+    send_column_text(list, LVM_SETCOLUMNW, column.to_u64(), LvColumn { mask: LVCF_TEXT }, wide(text))
+}
+
+pub fn invalidate_list_header(list: u64) needs { Win } {
+    let header = Win.send(list, LVM_GETHEADER, 0, 0).to_u64()
+    if header != 0 { let _ = Win.invalidate(header, 0, 0) }
+}
+
+pub fn list_column_width(list: u64, column: i32, width: i32) needs { Win } {
+    let _ = Win.send(list, LVM_SETCOLUMNWIDTH, column.to_u64(), width.to_i64())
+}
+
+pub struct ListHeader {
+    pub dpi: i32 = 96
+    pub font: u64 = 0
+    pub first: str = ""
+    pub second: str = ""
+}
+
+pub fn list_header_new(dpi: i32, font: u64, first: str, second: str) -> u64 {
+    std.hot.box_new<ListHeader>(ListHeader { dpi, font, first: first.clone(), second: second.clone() })
+}
+
+pub fn set_list_header(handle: u64, dpi: i32, font: u64, first: str, second: str) {
+    if handle == 0 { return }
+    let header = std.hot.box_take<ListHeader>(handle)
+    header.dpi = dpi
+    header.font = font
+    header.first = first.clone()
+    header.second = second.clone()
+    std.hot.box_put(handle, move header)
+}
+
+pub fn Launcher.sync_window_focus(mut launcher: Launcher) needs { Win } {
+    let focus = Win.get_focus()
+    if launcher.settings_window.box != 0 {
+        let box = launcher.settings_window.box
+        let state = std.hot.box_take<SettingsState>(box)
+        let changed = state.focus != focus
+        if changed { state.focus = focus }
+        let hwnd = state.hwnd
+        std.hot.box_put(box, move state)
+        if changed { let _ = Win.invalidate(hwnd, 0, 0) }
+    }
+    if launcher.listeditors_window.box != 0 {
+        let box = launcher.listeditors_window.box
+        let state = std.hot.box_take<ListEditorsState>(box)
+        let changed = state.focus != focus
+        if changed { state.focus = focus }
+        let hwnd = state.hwnd
+        std.hot.box_put(box, move state)
+        if changed { let _ = Win.invalidate(hwnd, 0, 0) }
+    }
+    if launcher.onboarding_window.box != 0 {
+        let box = launcher.onboarding_window.box
+        let state = std.hot.box_take<OnboardingState>(box)
+        let changed = state.focus != focus
+        if changed { state.focus = focus }
+        let hwnd = state.hwnd
+        std.hot.box_put(box, move state)
+        if changed { let _ = Win.invalidate(hwnd, 0, 0) }
+    }
+}
+
+pub fn dark_list_view(list: u64, header_data: u64) needs { Win } {
+    if list == 0 { return }
+    let _ = Win.send(list, LVM_SETBKCOLOR, 0, UI_FIELD.to_i64())
+    let _ = Win.send(list, LVM_SETTEXTBKCOLOR, 0, UI_FIELD.to_i64())
+    let _ = Win.send(list, LVM_SETTEXTCOLOR, 0, UI_TEXT.to_i64())
+    let _ = Win.set_window_theme(list, wide("DarkMode_ItemsView"), .None)
+    let header = Win.send(list, LVM_GETHEADER, 0, 0).to_u64()
+    if header != 0 { let _ = Win.set_window_theme(header, wide("DarkMode_ItemsView"), .None) }
+    let _ = Win.set_window_subclass(list, Win.listview_proc(), UI_LISTVIEW_ID, header_data)
+}
+
+@c_fn("nanocast_listview_proc")
+pub fn listview_proc(hwnd: u64, message: u32, wparam: u64, lparam: i64, sub_id: u64, data: u64) -> i64 needs { Win } {
+    if message == WM_NOTIFY {
+        let at = lparam.to_u64()
+        let from = word_at(at)
+        let code = u32_at(at + 16).to_i32()
+        let header = Win.send(hwnd, LVM_GETHEADER, 0, 0).to_u64()
+        if from == hwnd && code == NM_CUSTOMDRAW {
+            let stage = u32_at(at + 24)
+            if stage == CDDS_PREPAINT { return CDRF_NOTIFYITEMDRAW }
+            if stage == CDDS_ITEMPREPAINT {
+                let hdc = word_at(at + 32)
+                let left = i32_at(at + 40)
+                let top = i32_at(at + 44)
+                let right = i32_at(at + 48)
+                let bottom = i32_at(at + 52)
+                let row = word_at(at + 56)
+                let item_state = u32_at(at + 64)
+                let selected = (item_state & 1) != 0
+                let header_state = if data != 0 { std.hot.box_take<ListHeader>(data) } else { ListHeader {} }
+                let dpi = header_state.dpi
+                let font = header_state.font
+                if data != 0 { std.hot.box_put(data, move header_state) }
+                let bg = if selected { UI_SEL } else { UI_FIELD }
+                let canvas = Canvas { dc: hdc, dpi, fonts: Fonts {} }
+                canvas.fill(Rect { left, top, right: right - 1, bottom }, bg)
+                let column = Win.send(hwnd, LVM_GETCOLUMNWIDTH, 0, 0).to_i32()
+                let room = 256
+                let first_units: Vec<u16> = Vec.filled(room, 0)
+                let first = LvItem { mask: LVIF_TEXT, sub_item: 0, text: Win.address(first_units, 0, 0), text_max: room.to_i32() }
+                let _ = Win.send_item(hwnd, LVM_GETITEMTEXTW, row, mut first)
+                let shown_first = until_nul(first_units)
+                let second_units: Vec<u16> = Vec.filled(room, 0)
+                let second = LvItem { mask: LVIF_TEXT, sub_item: 1, text: Win.address(second_units, 0, 0), text_max: room.to_i32() }
+                let _ = Win.send_item(hwnd, LVM_GETITEMTEXTW, row, mut second)
+                let shown_second = until_nul(second_units)
+                let pad = scaled(6, dpi)
+                ui_text(canvas, shown_first, Rect { left: left + pad, top, right: left + column - pad, bottom },
+                    UI_TEXT, font, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX)
+                ui_text(canvas, shown_second, Rect { left: left + column + pad, top, right: right - pad, bottom },
+                    UI_TEXT, font, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX)
+                return CDRF_SKIPDEFAULT
+            }
+        }
+        if from == header && code == NM_CUSTOMDRAW {
+            let stage = u32_at(at + 24)
+            if stage == CDDS_PREPAINT { return CDRF_NOTIFYITEMDRAW }
+            if stage == CDDS_ITEMPREPAINT {
+                let hdc = word_at(at + 32)
+                let left = i32_at(at + 40)
+                let top = i32_at(at + 44)
+                let right = i32_at(at + 48)
+                let bottom = i32_at(at + 52)
+                let item = word_at(at + 56)
+                let canvas = Canvas { dc: hdc, dpi: 96, fonts: Fonts {} }
+                canvas.fill(Rect { left, top, right, bottom }, UI_FIELD)
+                canvas.fill(Rect { left, top: bottom - 1, right, bottom }, UI_FIELD_EDGE)
+                let header_state = if data != 0 { std.hot.box_take<ListHeader>(data) } else { ListHeader {} }
+                let shown = if item == 0 { header_state.first.clone() } else { header_state.second.clone() }
+                let header_font = header_state.font
+                if data != 0 { std.hot.box_put(data, move header_state) }
+                let shift = Win.send_text(hwnd, LVM_GETSTRINGWIDTHW, 0, wide("  ")) / 2 + 4
+                let text_area = Rect { left: left + shift.to_i32(), top, right: right - 4, bottom }
+                ui_text(canvas, shown, text_area, UI_SUB, header_font,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX)
+                return CDRF_SKIPDEFAULT
+            }
+        }
+    } else if message == WM_NCDESTROY {
+        let _ = Win.remove_window_subclass(hwnd, Win.listview_proc(), UI_LISTVIEW_ID)
+        if data != 0 { std.hot.box_drop<ListHeader>(data) }
+    }
+    Win.def_subclass_proc(hwnd, message, wparam, lparam)
+}
+
+// ---- List boxes and combo lists, owner drawn ----
+
+pub fn list_item_text(control: u64, index: u64, combo: bool) -> str needs { Win } {
+    let msg = if combo { CB_GETLBTEXTLEN } else { LB_GETTEXTLEN }
+    let length = Win.send(control, msg, index, 0)
+    if length <= 0 { return "" }
+    let room = length + 1
+    let units: Vec<u16> = Vec.filled(room.to_u64(), 0)
+    if combo {
+        let _ = Win.send_combo_text(control, CB_GETLBTEXT, index, mut units)
+    } else {
+        let _ = Win.send_list_text(control, LB_GETTEXT, index, mut units)
+    }
+    std.utf16.utf16_to_utf8_lossy(units[0..length.to_u64()])
+}
+
+pub fn paint_list_item(item: DrawItem, surface: u32, dpi: i32, icon_font: u64, icon: str) needs { Win } {
+    if item.kind == ODT_COMBOBOX && (item.state & ODS_COMBOBOXEDIT) != 0 {
+        let _ = Win.invalidate(item.item, 0, 0)
+        return
+    }
+    let buffer = back_buffer(item.dc, item.area)
+    draw_list_item(DrawItem { dc: buffer.dc, ..item }, surface, dpi, icon_font, icon)
+    show_buffer(buffer, item.area)
+}
+
+priv fn draw_list_item(item: DrawItem, surface: u32, dpi: i32, icon_font: u64, icon: str) needs { Win } {
+    let combo = item.kind == ODT_COMBOBOX
+    let canvas = Canvas { dc: item.dc, dpi, fonts: Fonts {} }
+    canvas.fill(item.area, surface)
+    if item.item_id == 0xFFFF_FFFF { return }
+    let selected = (item.state & ODS_SELECTED) != 0
+    let focus = (item.state & ODS_FOCUS) != 0 && (item.state & 0x200) == 0 && Win.get_focus() == item.item
+    let area = ui_inflate(item.area, 0)
+    let r = Rect { left: area.left + scaled(6, dpi), top: area.top + scaled(1, dpi),
+        right: area.right - scaled(6, dpi), bottom: area.bottom - scaled(1, dpi) }
+    if selected {
+        ui_shape(canvas, r, scaled(6, dpi), UI_SEL, if focus { UI_ACCENT } else { UI_SEL }, if focus { 1 } else { 0 })
+    } else if focus {
+        ui_shape(canvas, r, scaled(6, dpi), surface, UI_ACCENT, 1)
+    }
+    let shown = list_item_text(item.item, item.item_id.to_u64(), combo)
+    let font = control_font(item.item)
+    let t = Rect { left: r.left + scaled(10, dpi), top: r.top, right: r.right - scaled(8, dpi), bottom: r.bottom }
+    let text_left = t.left
+    if !icon.is_empty() && icon_font != 0 {
+        let ir = Rect { left: t.left, top: r.top, right: t.left + scaled(18, dpi), bottom: r.bottom }
+        ui_text(canvas, icon, ir, if selected { UI_TEXT } else { UI_SUB }, icon_font,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+        text_left = ir.right + scaled(10, dpi)
+    }
+    let text_area = Rect { left: text_left, top: t.top, right: t.right, bottom: t.bottom }
+    let color = if selected { UI_TEXT } else { ui_mix(UI_TEXT, UI_SUB, 65) }
+    ui_text(canvas, shown, text_area, color, font,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX)
+}
+
+// ---- Reading integer fields of structures Windows passes by pointer ----
+
+pub fn i32_at(at: u64) -> i32 needs { Win } { u32_at(at).to_i32() }
+
+pub fn write_i32(at: u64, value: i32) needs { Win } {
+    let word: [u16; 2] = [(value & 0xFFFF).to_u16(), ((value >> 16) & 0xFFFF).to_u16()]
+    let _ = Win.copy_out(at, word, 4)
+}
+
+// ---- Keyboard help for the main loop ----
+
+pub fn child_tab_stops(window: u64) -> Vec<u64> needs { Win } {
+    let stops: Vec<u64> = []
+    let child = Win.related(window, UI_GW_CHILD)
+    let at = child
+    while at != 0 {
+        if Win.is_visible(at) != 0 && Win.is_window_enabled(at) != 0
+            && (Win.window_long(at, UI_STYLE) & UI_TABSTOP.to_u64()) != 0 {
+            stops.push(at)
+        }
+        at = Win.related(at, UI_GW_NEXT)
+    }
+    stops
+}
+
+pub fn focus_step(window: u64, back: bool) needs { Win } {
+    let stops = child_tab_stops(window)
+    if stops.is_empty() { return }
+    let focus = Win.get_focus()
+    let current: i64 = match stops.find_index({ x => x == focus }) {
+        .Some(index) => index.to_i64()
+        .None => -1
+    }
+    let next = ui_step_position(stops.len(), current, back)
+    let _ = Win.set_focus(stops[next])
+}
+
+pub fn focused_class(window: u64) -> str needs { Win } {
+    let focus = Win.get_focus()
+    if focus == 0 || (focus != window && Win.is_child(window, focus) == 0) { return "" }
+    class_name(focus)
+}
+
+/// Presses the focused push button, if it is one of `buttons`; otherwise presses the default button.
+pub fn press_enter(buttons: [UiButton], window: u64) -> bool needs { Win } {
+    let focus = Win.get_focus()
+    let at = button_index(buttons, focus)
+    if at >= 0 {
+        let kind = buttons[at.to_u64()].kind
+        if kind == .Push || kind == .Primary {
+            let _ = Win.send(focus, BM_CLICK, 0, 0)
+            return true
+        }
+    }
+    let fallback = default_button(buttons)
+    if fallback != 0 {
+        let _ = Win.send(fallback, BM_CLICK, 0, 0)
+        return true
+    }
+    let _ = window
+    false
+}
+
+/// Activates a button's mnemonic under the window: clicks a button or focuses the control after a label.
+pub fn press_mnemonic(window: u64, letter: u32) -> bool needs { Win } {
+    if letter == 0 { return false }
+    let at = Win.related(window, UI_GW_CHILD)
+    while at != 0 {
+        let text = window_text(at)
+        if ui_mnemonic(text) == letter {
+            let class = class_name(at)
+            if std.text.eq_fold(class, "Button") {
+                let _ = Win.send(at, BM_CLICK, 0, 0)
+                return true
+            }
+            if std.text.eq_fold(class, "Static") {
+                let after = false
+                let target: u64 = 0
+                let first: u64 = 0
+                let w = Win.related(window, UI_GW_CHILD)
+                while w != 0 {
+                    let stop = Win.is_visible(w) != 0 && Win.is_window_enabled(w) != 0
+                        && (Win.window_long(w, UI_STYLE) & UI_TABSTOP.to_u64()) != 0
+                    if stop && first == 0 { first = w }
+                    if stop && after && target == 0 { target = w }
+                    if w == at { after = true }
+                    w = Win.related(w, UI_GW_NEXT)
+                }
+                let chosen = if target != 0 { target } else { first }
+                if chosen != 0 { let _ = Win.set_focus(chosen) }
+                return true
+            }
+        }
+        at = Win.related(at, UI_GW_NEXT)
+    }
+    false
+}
+
+// ---- Keys ----
+
+pub const UI_KEY_CONTROL: i32 = 0x11
+pub const UI_KEY_MENU: i32 = 0x12
+pub const UI_KEY_SHIFT: i32 = 0x10
+pub const UI_KEY_LWIN: i32 = 0x5B
+pub const UI_KEY_RWIN: i32 = 0x5C
+/// Tells a hotkey field that the Windows key was tapped.
+pub const WM_CAPTURE_WIN: u32 = 0x8004

@@ -1,0 +1,76 @@
+// tests/filesearch_test.cpp, pure cases for case.
+namespace nanocast.filesearch
+
+test "wants search and terms" {
+    // Minimum length is two non-blank characters, and a query needs at least one term.
+    assert !wants_search("")
+    assert !wants_search(" a ")
+    assert wants_search("ab")
+    assert wants_search("  ab  ")
+    assert !wants_search("//")
+
+    // Terms split on whitespace and path separators, as upstream's FileSearchQuery.terms.
+    let parts = terms("  some/report\\final  ")
+    assert parts.len() == 3 && parts[0] == "some" && parts[1] == "report" && parts[2] == "final"
+    assert terms("   ").is_empty()
+}
+
+test "quotes are doubled and LIKE wildcards become bracket literals" {
+    assert sql_literal("O'Brien") == "'O''Brien'"
+    assert sql_literal("plain") == "'plain'"
+    assert escape_like("100%_a[b]") == "100[%][_]a[[]b]"
+    assert escape_like("%_[]") == "[%][_][[]]"
+    assert escape_like("a\0b%") == "ab[%]"
+    assert sql_quote("O\0'Brien") == "O''Brien"
+    assert sql_literal("it's %_[]") == "'it''s %_[]'"
+    assert like_contains("O'Brien 50%") == "'%O''Brien 50[%]%'"
+    assert like_prefix("C:\\Users\\O'Brien") == "'C:\\Users\\O''Brien%'"
+}
+
+test "build query" {
+    // The generated query selects the three columns, matches every term on the file name and scopes to the profile.
+    let sql = build_query(" report 2024 ", "C:\\Users\\alice")
+    assert sql == "SELECT TOP 50 System.ItemPathDisplay, System.ItemNameDisplay, System.DateModified FROM SystemIndex WHERE System.FileName LIKE '%report%' AND System.FileName LIKE '%2024%' AND System.ItemPathDisplay LIKE 'C:\\Users\\alice%' ORDER BY System.DateModified DESC"
+    // A trailing separator on the profile does not double up.
+    assert build_query("ab", "C:\\Users\\alice\\").contains("LIKE 'C:\\Users\\alice%'")
+    // A single quote in the query and wildcard characters are escaped in the SQL.
+    let tricky = build_query("it's 100%", "C:\\Users\\a'b")
+    assert tricky.contains("LIKE '%it''s%'")
+    assert tricky.contains("LIKE '%100[%]%'")
+    assert tricky.contains("LIKE 'C:\\Users\\a''b%'")
+    let wildcards = build_query("a_b [x] it's 100%", "C:\\Users\\a'b")
+    assert wildcards.contains("LIKE '%a[_]b%'")
+    assert wildcards.contains("LIKE '%[[]x]%'")
+    assert wildcards.contains("LIKE '%it''s%'")
+    assert wildcards.contains("LIKE '%100[%]%'")
+    // No terms or no profile means no query.
+    assert build_query("a", "C:\\Users\\alice").is_empty()
+    assert build_query("ab", "").is_empty()
+    assert build_query("//", "C:\\Users\\alice").is_empty()
+}
+
+test "folder display" {
+    // Folder display: the parent folder, abbreviated under home like upstream's parentPath.
+    assert parent_folder("C:\\Users\\alice\\Docs\\report.pdf") == "C:\\Users\\alice\\Docs"
+    assert parent_folder("C:\\file.txt") == "C:\\"
+    assert parent_folder("plain.txt") == ""
+    assert parent_folder("\\file.txt") == "\\"
+    assert abbreviate_home("C:\\Users\\alice\\Docs", "C:\\Users\\alice") == "~\\Docs"
+    assert abbreviate_home("C:\\Users\\alice", "C:\\Users\\alice\\") == "~"
+    assert abbreviate_home("C:\\Users\\alice2\\Docs", "C:\\Users\\alice") == "C:\\Users\\alice2\\Docs"
+    assert abbreviate_home("D:\\Other", "C:\\Users\\alice") == "D:\\Other"
+    assert abbreviate_home("C:\\Users\\alice\\Docs", "") == "C:\\Users\\alice\\Docs"
+}
+
+test "hit filtering and display" {
+    // An empty path is dropped; a missing name comes from the path; the parent is shown under the profile.
+    assert hit_from("", "", "C:\\Users\\alice") is .None
+    let hit = hit_from("C:\\Users\\alice\\Docs\\report.pdf", "", "C:\\Users\\alice") ?? Hit {}
+    assert hit.path == "C:\\Users\\alice\\Docs\\report.pdf"
+    assert hit.name == "report.pdf"
+    assert hit.parent == "~\\Docs"
+    let named = hit_from("C:\\Users\\alice\\Docs\\report.pdf", "Report", "C:\\Users\\alice") ?? Hit {}
+    assert named.name == "Report" && named.parent == "~\\Docs"
+    let bare = hit_from("plain.txt", "", "") ?? Hit {}
+    assert bare.name == "plain.txt" && bare.parent == ""
+}

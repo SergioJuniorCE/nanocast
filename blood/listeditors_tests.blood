@@ -1,0 +1,146 @@
+// tests/listeditors_test.cpp, case for case.
+namespace nanocast.listeditors
+
+priv fn listeditors_test_pair(first: str, second: str) -> nanocast.userlists.Pair {
+    nanocast.userlists.Pair { first: first.clone(), second: second.clone() }
+}
+
+test "reading a section keeps order and skips comments, blanks and malformed lines" {
+    let ini = "; top comment\r\n[General]\r\nhotkey=Alt+Space\r\n\r\n[Aliases]\r\n; alias comment\r\nvs = Visual Studio Code\r\ncode=nanocast:clipboard\r\nbroken\r\n; trailing\r\n\r\n[Quicklinks]\r\nGoogle=https://example.com/?q={query}\r\n"
+    let aliases = read_section(ini, "Aliases")
+    assert aliases.len() == 2
+    assert aliases[0].first == "vs" && aliases[0].second == "Visual Studio Code"
+    assert aliases[1].first == "code" && aliases[1].second == "nanocast:clipboard"
+    assert read_section(ini, "Missing").is_empty()
+}
+
+test "replacing one section keeps comments, other sections, unknown keys and their order" {
+    let ini = "; top comment\r\n[General]\r\nunknownKey=keep me\r\nhotkey=Alt+Space\r\n\r\n[Aliases]\r\n; alias comment\r\naa=old\r\nbb=old2\r\n\r\n[Other]\r\nz=last\r\nx=first\r\n\r\n[Quicklinks]\r\n; quicklink comment\r\nOld=https://old.example/?a=b&c=d\r\nKeep=C:\\My Docs\\file.txt\r\n"
+    let aliases = [
+        listeditors_test_pair("bb", "new2"),
+        listeditors_test_pair("aa", "new1"),
+        listeditors_test_pair("café", "Notepad"),
+    ]
+    let updated = replace_section(ini, "Aliases", aliases)
+    assert updated.starts_with("; top comment\r\n")
+    assert updated.contains("; alias comment\r\n")
+    assert updated.contains("[General]\r\nunknownKey=keep me\r\nhotkey=Alt+Space\r\n")
+    assert updated.contains("[Other]\r\nz=last\r\nx=first\r\n")
+    // Untouched Quicklinks section is byte-for-byte identical, including '=' in the URL.
+    assert updated.contains("[Quicklinks]\r\n; quicklink comment\r\nOld=https://old.example/?a=b&c=d\r\nKeep=C:\\My Docs\\file.txt\r\n")
+    let read_back = read_section(updated, "Aliases")
+    assert read_back == aliases
+    let alias_section = "bb=new2"
+    alias_section.push_scalar(0)
+    alias_section.push("aa=new1")
+    alias_section.push_scalar(0)
+    assert nanocast.userlists.parse_aliases(alias_section).len() == 2
+    assert updated.contains("café=Notepad\r\n")
+
+    // Empty list removes the section's entries but keeps its comment and other keys.
+    let cleared = replace_section(ini, "Aliases", [])
+    assert read_section(cleared, "Aliases").is_empty()
+    assert cleared.contains("; alias comment\r\n")
+    assert cleared.contains("unknownKey=keep me\r\n")
+
+    // A missing section is appended without touching the rest.
+    let added = replace_section("[General]\r\nx=y\r\n", "Quicklinks",
+        [listeditors_test_pair("Café", "https://example.com/?x=1&y={query}")])
+    let q = read_section(added, "Quicklinks")
+    assert q.len() == 1 && q[0].first == "Café"
+    assert q[0].second == "https://example.com/?x=1&y={query}"
+    assert added.contains("[General]\r\nx=y\r\n")
+    let qsection = "Café=https://example.com/?x=1&y={query}"
+    qsection.push_scalar(0)
+    assert nanocast.quicklinks.parse(qsection)[0].second == "https://example.com/?x=1&y={query}"
+}
+
+test "name validation" {
+    let entries = [
+        listeditors_test_pair("Google", "https://google.com"),
+        listeditors_test_pair("café", "Notepad"),
+    ]
+    assert validate_name("", entries) == "Enter a name."
+    assert validate_name("   \t ", entries) == "Enter a name."
+    assert !validate_name("bad=name", entries).is_empty()
+    assert !validate_name("line\nbreak", entries).is_empty()
+    assert !validate_name("line\rbreak", entries).is_empty()
+    assert !validate_name(";comment", entries).is_empty()
+    assert !validate_name("#hashed", entries).is_empty()
+    assert !validate_name("google", entries).is_empty()
+    assert !validate_name("GOOGLE", entries).is_empty()
+    assert validate_name("new name", entries).is_empty()
+    assert validate_name("Über", entries).is_empty()
+    // Editing a row may change only its case.
+    assert validate_name("google", entries, 0).is_empty()
+    assert !validate_name("google", entries, 1).is_empty()
+    assert validate_name("  Google  ", entries, 0).is_empty()
+}
+
+test "target validation" {
+    assert validate_alias_target("") == "Enter an app name, app ID, or command ID."
+    assert validate_alias_target("   ").len() > 0
+    assert validate_alias_target("Notepad").is_empty()
+    assert validate_alias_target("nanocast:clipboard").is_empty()
+    assert !validate_alias_target("a\nb").is_empty()
+    assert validate_quicklink_target("https://example.com/?q=a=b&x={query}").is_empty()
+    assert validate_quicklink_target("C:\\My Docs\\a=b.txt").is_empty()
+    assert validate_quicklink_target("").len() > 0
+    assert !validate_quicklink_target("line\r\nbreak").is_empty()
+    assert target_known("notepad", ["Notepad", "nanocast:clipboard"])
+    assert target_known("NANOCAST:CLIPBOARD", ["Notepad", "nanocast:clipboard"])
+    assert !target_known("Unknown", ["Notepad"])
+    assert !target_known("", ["Notepad"])
+}
+
+test "shape warning for quicklink targets" {
+    assert looks_like_quicklink_target("https://example.com/?q={query}")
+    assert looks_like_quicklink_target("http://localhost:8080/x")
+    assert looks_like_quicklink_target("mailto:someone@example.com")
+    assert looks_like_quicklink_target("example.com")
+    assert looks_like_quicklink_target("example.com/path?q=1")
+    assert looks_like_quicklink_target("C:\\Users\\me\\Notes")
+    assert looks_like_quicklink_target("C:/Users/me/Notes")
+    assert looks_like_quicklink_target("\\\\server\\share\\file.txt")
+    assert looks_like_quicklink_target("file:///C:/Docs/x")
+    assert looks_like_quicklink_target("{query}")
+    assert !looks_like_quicklink_target("not a link")
+    assert !looks_like_quicklink_target("justwords")
+    assert !looks_like_quicklink_target("")
+    assert validate_quicklink_target("not a link").is_empty()  // still allowed, only warned about
+}
+
+test "file round trip through a temp settings.ini" {
+    provide { std.sys.MemFs } {
+        let path = "/listeditors_test.ini"
+        let original = "; nanocast test file\r\n[General]\r\ncomment=kept\r\nhotkey=Alt+Space\r\n\r\n[Aliases]\r\n; aliases comment\r\nvs=Visual Studio Code\r\n\r\n[Quicklinks]\r\n; quicklinks comment\r\nSearch=https://example.com/search?q={query}&lang=en\r\n"
+        assert write_settings_text(path, original)
+        assert save_section(path, "Aliases", [
+            listeditors_test_pair("vs", "Notepad"),
+            listeditors_test_pair("café", "nanocast:clipboard"),
+        ])
+        assert save_section(path, "Quicklinks", [
+            listeditors_test_pair("Search", "https://example.com/search?q={query}&lang=en"),
+            listeditors_test_pair("日本", "C:\\Users\\me\\Docs"),
+        ])
+        let saved = read_settings_text(path) ?? ""
+        assert saved.contains("; nanocast test file\r\n")
+        assert saved.contains("comment=kept\r\n")
+        assert saved.contains("; quicklinks comment\r\n")
+        assert read_section(saved, "Aliases").len() == 2
+        assert read_section(saved, "Aliases")[1].first == "café"
+        assert read_section(saved, "Quicklinks")[0].second == "https://example.com/search?q={query}&lang=en"
+        assert read_section(saved, "Quicklinks")[1].first == "日本"
+        // The saved file is UTF-16LE with BOM, as the Win32 profile API reads.
+        let raw = std.sys.Fs.read(path) ?? []
+        assert raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE
+        // Reading a missing file yields empty text so save can create it.
+        let missing = "/listeditors_test.ini.missing"
+        let empty_opt = read_settings_text(missing)
+        assert empty_opt == .Some("")
+        let empty = empty_opt ?? ""
+        assert empty.is_empty()
+        assert save_section(missing, "Aliases", [listeditors_test_pair("vs", "Notepad")])
+        assert read_section(read_settings_text(missing) ?? "", "Aliases").len() == 1
+    }
+}

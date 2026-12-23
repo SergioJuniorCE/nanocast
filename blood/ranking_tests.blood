@@ -1,0 +1,127 @@
+// tests/ranking_test.cpp, case for case.
+namespace nanocast.ranking
+
+const T0: f64 = 1700000000.0
+
+priv fn approx(a: f64, b: f64) -> bool { (a - b).abs() < 0.000001 * std.f64.max(1.0, b) }
+
+priv fn cand(title: i64, name: str, frecency: f64, term: TermHit) -> Candidate {
+    Candidate { title, name: name.clone(), frecency, term }
+}
+
+priv fn plain(title: i64, name: str) -> Candidate { cand(title, name, 1.0, TermHit {}) }
+
+priv fn aliased(move c: Candidate, hit: AliasHit) -> Candidate { Candidate { alias: hit, has_alias: true, ..c } }
+
+priv fn hit(kind: HitKind, length: u64) -> TermHit { TermHit { kind, length } }
+
+priv fn anchor_of(table: Map<str, Visit>, key: str) -> f64 {
+    if table.get_view(key) is .Some(v) { v.anchor } else { 0.0 }
+}
+
+priv fn terms_of(table: Map<str, Visit>, key: str) -> Vec<str> {
+    if table.get_view(key) is .Some(v) { v.terms.clone() } else { [] }
+}
+
+test "one visit scores 101, halves every ten days and never drops below 1" {
+    let table: Map<str, Visit> = Map.new()
+    visit(mut table, "app", "co", T0)
+    let anchor = anchor_of(table, "app")
+    assert approx(frecency(anchor, T0), 101.0)
+    assert approx(frecency(anchor, T0 + HALF_LIFE), 50.5)
+    assert frecency(anchor, T0 + 1000.0 * HALF_LIFE) == 1.0
+    visit(mut table, "app", "co", T0)
+    assert approx(frecency(anchor_of(table, "app"), T0), 201.0)
+}
+
+test "terms are distinct, most recent last, at most three, and expire" {
+    let table: Map<str, Visit> = Map.new()
+    visit(mut table, "app", "co", T0)
+    for t in ["a", "b", "c", "a"] { visit(mut table, "app", t, T0) }
+    let want: Vec<str> = ["b", "c", "a"]
+    assert terms_of(table, "app") == want
+    visit(mut table, "app", std.text.repeat("x", 65), T0)
+    assert terms_of(table, "app") == want
+    assert table.get_view("app") is .Some(v) && terms_count(v, T0 + 1.0)
+    assert table.get_view("app") is .Some(v) && !terms_count(v, T0 + TERM_WINDOW)
+}
+
+test "a round trip drops expired entries" {
+    let table: Map<str, Visit> = Map.new()
+    for t in ["a", "b"] { visit(mut table, "app", t, T0) }
+    visit(mut table, "old", "", T0 - 10000.0 * HALF_LIFE)
+    provide { std.sys.MemFs } {
+        save(table, "ranking.tsv")?
+        let loaded = load("ranking.tsv", T0)
+        assert loaded.len() == 1
+        assert terms_of(loaded, "app") == terms_of(table, "app")
+        assert approx(anchor_of(loaded, "app"), anchor_of(table, "app"))
+        assert load("missing.tsv", T0).len() == 0
+    }
+}
+
+test "the C++ app's file loads: byte-order mark, CRLF and junk lines" {
+    let table = parse("\u{FEFF}1800000000.000\t1699999999.000\tC:\\app.exe\tco\tcode\r\njunk\r\n5\t5\tpassed\r\n", T0)
+    let want: Vec<str> = ["co", "code"]
+    assert table.len() == 1 && terms_of(table, "C:\\app.exe") == want
+}
+
+test "term hits against the query" {
+    let terms: Vec<str> = ["vis", "code"]
+    assert term_hit(terms, "code").kind == .Exact
+    assert term_hit(terms, "co").kind == .Prefix
+    assert term_hit(terms, "visual").kind == .Overbounds
+    // ran too far past "vis"
+    assert term_hit(terms, "visualstudio").kind == .None
+    assert term_hit([], "code").kind == .None
+}
+
+test "title, usage, then name order" {
+    let none = TermHit {}
+    assert compare(plain(9, "Alpha"), cand(6, "Beta", 500.0, none), 2) == .Less
+    assert compare(plain(6, "Alpha"), cand(6, "Beta", 500.0, none), 2) == .Greater
+    // the app last opened by exactly this query comes first
+    assert compare(cand(6, "Alpha", 101.0, hit(.Exact, 2)), plain(9, "Beta"), 2) == .Less
+    assert compare(plain(6, "Item 2"), plain(6, "Item 10"), 2) == .Less
+}
+
+test "alias hits" {
+    assert alias_hit("vs", "vs") == .Exact
+    assert alias_hit("vs", "v") == .Prefix
+    assert alias_hit("vs", "vscode") == .None
+    assert alias_hit("visual studio code", "visual") == .Prefix
+}
+
+test "an exact alias outranks an exact title and an exact past term" {
+    let strong = Candidate { title_exact: true, ..cand(std.i64.MAX, "Beta", 1000.0, hit(.Exact, 2)) }
+    let alias = aliased(plain(6, "Alpha"), .Exact)
+    assert compare(alias, strong, 5) == .Less
+    assert compare(strong, alias, 5) == .Greater
+}
+
+test "an alias prefix sits after exact hits and before past-term prefixes and scores" {
+    let prefix = aliased(plain(1, "Alpha"), .Prefix)
+    assert compare(prefix, cand(9, "Beta", 500.0, TermHit {}), 2) == .Less
+    assert compare(prefix, cand(9, "Beta", 500.0, hit(.Prefix, 4)), 2) == .Less
+    assert compare(prefix, cand(9, "Beta", 1.0, hit(.Exact, 2)), 2) == .Greater
+    let exact_title = Candidate { title_exact: true, ..plain(std.i64.MAX, "Beta") }
+    assert compare(prefix, exact_title, 4) == .Greater
+    // the exact-title rule only applies past three characters
+    assert compare(prefix, exact_title, 3) == .Less
+}
+
+test "an alias wins a full tie, after frecency" {
+    let tied = aliased(plain(6, "Alpha"), .None)
+    assert compare(tied, plain(6, "Beta"), 2) == .Less
+    assert compare(tied, cand(6, "Beta", 2.0, TermHit {}), 2) == .Greater
+}
+
+test "recent keys, newest first, never-opened ones left out" {
+    let recent: Map<str, Visit> = Map.new()
+    recent.insert("a", Visit { opened_at: 10.0 })
+    recent.insert("b", Visit { opened_at: 30.0 })
+    recent.insert("c", Visit { opened_at: 20.0 })
+    recent.insert("never", Visit { anchor: 5.0 })
+    let want: Vec<str> = ["b", "c", "a"]
+    assert most_recent(recent) == want
+}

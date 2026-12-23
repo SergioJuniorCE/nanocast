@@ -1,0 +1,42 @@
+// Sync Status: the sync state as rows, and the launcher's refresh of them. Port of syncCompute,
+// syncDescribe and syncActivate in main.cpp.
+namespace nanocast.windows
+
+pub struct SyncScreen {
+    pub rows: Vec<nanocast.sync.StatusRow> = []
+}
+
+pub fn SyncScreen.forget(mut screen: SyncScreen) {
+    screen.rows = []
+}
+
+pub fn SyncScreen.list(screen: SyncScreen, _query: str) -> Vec<Row> {
+    let places: Vec<u64> = []
+    for i in 0..screen.rows.len() { places.push(i) }
+    place_rows(places, "Sync")
+}
+
+pub fn SyncScreen.describe(screen: SyncScreen, place: u64) -> View {
+    if place >= screen.rows.len() { return View { enter: "Run" } }
+    let row = screen.rows[place]
+    View {
+        title: row.title.clone()
+        detail: row.detail.clone()
+        glyph: Glyph { code: "\u{E895}", tint: TINT_GREY }
+        enter: "Run"
+    }
+}
+
+pub fn SyncScreen.open(_screen: SyncScreen, _place: u64) -> Next { .Stay }
+
+/// Reloads the identity and state when the screen opens, then lists the current status rows.
+pub fn Launcher.refresh_sync_rows(mut launcher: Launcher) needs { App } {
+    if launcher.sync.identity.id.is_empty() && !launcher.paths.folder.is_empty() {
+        launcher.sync.identity = nanocast.sync.load_or_create_identity(launcher.paths.folder)
+        if nanocast.sync.load_state(launcher.paths.folder) is .Some(loaded) {
+            launcher.sync.state = loaded
+        }
+    }
+    launcher.sync_screen.rows = nanocast.sync.status_rows(
+        launcher.sync.state, launcher.sync.identity, launcher.sync.folder, launcher.sync.on)
+}

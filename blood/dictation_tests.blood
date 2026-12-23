@@ -1,0 +1,334 @@
+// tests/dictation_test.cpp, case for case.
+namespace nanocast.dictation
+
+priv fn dictation_ctx(before: str, after: str) -> Context { Context.from(before, after) }
+
+priv fn dictation_section(a: str, b: str) -> str {
+    let out = a.clone()
+    out.push_scalar(0)
+    if !b.is_empty() {
+        out.push(b)
+        out.push_scalar(0)
+    }
+    out
+}
+
+priv fn dictation_ready(step: Pull) -> Frame {
+    match step {
+        .Ready(frame) => frame.clone()
+        _ => {
+            assert false
+            Frame {}
+        }
+    }
+}
+
+priv fn dictation_payload_text(frame: Frame) -> str {
+    std.text.from_utf8_slice(frame.payload) ?? ""
+}
+
+test "formatting" {
+    assert format_text("  hello world  ", .None, true) == "hello world"
+
+    let empty = dictation_ctx("", "")
+    assert format_text("  hello  ", .Some(empty), true) == "Hello"
+    assert format_text("hello", .Some(empty), true) == "Hello"
+    assert format_text("hello", .Some(empty), false) == "hello"
+    assert format_text("", .Some(empty), true).is_empty()
+    assert format_text("   ", .Some(empty), true).is_empty()
+    assert format_text("H\u{00E9}llo", .Some(empty), true) == "H\u{00E9}llo"
+
+    let mid = dictation_ctx("hello ", "")
+    assert format_text("World", .Some(mid), true) == "world"
+    assert format_text("WORLD", .Some(mid), true) == "wORLD"
+    assert format_text("WORLD", .Some(mid), false) == "WORLD"
+
+    let touching = dictation_ctx("hello", "")
+    assert format_text("world", .Some(touching), true) == " world"
+
+    let sentence = dictation_ctx("Hi!", "")
+    assert format_text("there", .Some(sentence), true) == " There"
+    let question = dictation_ctx("Really?", "")
+    assert format_text("yes", .Some(question), true) == " Yes"
+    let periodic = dictation_ctx("Done.", "")
+    assert format_text("next", .Some(periodic), true) == " Next"
+
+    let paragraph = dictation_ctx("line\n", "")
+    assert format_text("next", .Some(paragraph), true) == "Next"
+    let paragraph_mid = dictation_ctx("line\n  ", "")
+    assert format_text("next", .Some(paragraph_mid), true) == "Next"
+    let later_paragraph = dictation_ctx("old line\nnew ", "")
+    assert format_text("next", .Some(later_paragraph), true) == "next"
+
+    let open = dictation_ctx("(", "")
+    assert format_text("word", .Some(open), true) == "word"
+    let open_quote = dictation_ctx("\"", "")
+    assert format_text("word", .Some(open_quote), true) == "word"
+    let open_dash = dictation_ctx("-", "")
+    assert format_text("word", .Some(open_dash), true) == "word"
+
+    let before_punct = dictation_ctx("hello", "")
+    assert format_text(", there", .Some(before_punct), true) == ", there"
+    assert format_text(". there", .Some(before_punct), true) == ". there"
+    assert format_text("; there", .Some(before_punct), true) == "; there"
+
+    let following_word = dictation_ctx("", "next")
+    assert format_text("hello", .Some(following_word), true) == "Hello "
+    let following_punct = dictation_ctx("", ",")
+    assert format_text("hello", .Some(following_punct), true) == "Hello"
+    let following_space = dictation_ctx("", " next")
+    assert format_text("hello", .Some(following_space), true) == "Hello"
+
+    let both = dictation_ctx("say", "please")
+    assert format_text("hello", .Some(both), true) == " hello "
+}
+
+test "echo" {
+    assert strip_echo("", "hello") == ""
+    assert strip_echo("hello", "") == "hello"
+    assert strip_echo("world", "hello world") == ""
+    assert strip_echo("world again", "hello world") == " again"
+    assert strip_echo("World, again", "hello world") == " again"
+    assert strip_echo("one two three", "zero one two three") == ""
+    assert strip_echo("x one two three", "zero one two three") == ""
+    assert strip_echo("a b c", "a b c") == ""
+    assert strip_echo("brand new", "hello world") == "brand new"
+    assert strip_echo("first", "first 2 3 4 5 6 7 8 9") == "first"
+    assert strip_echo("9", "first 2 3 4 5 6 7 8 9") == ""
+}
+
+test "settings parsing" {
+    let defaults = parse_settings("")
+    assert !defaults.enabled && defaults.language.is_empty()
+
+    let off = parse_settings(dictation_section("enabled=0", ""))
+    assert !off.enabled && off.language.is_empty()
+    let on = parse_settings(dictation_section("enabled=1", "language=fr-FR"))
+    assert on.enabled && on.language == "fr-FR"
+    assert parse_settings(dictation_section("Enabled = YES", "")).enabled
+    assert parse_settings(dictation_section("enabled=on", "")).enabled
+    assert parse_settings(dictation_section("enabled=true", "")).enabled
+    assert !parse_settings(dictation_section("enabled=0", "")).enabled
+    assert parse_settings(dictation_section("language= de-DE ", "")).language == "de-DE"
+    assert parse_settings(dictation_section("other=1", "language=")).language.is_empty()
+}
+
+test "transcript" {
+    let s = Session {}
+    assert s.start()
+    assert s.phase == Phase.Starting
+    assert !s.start()
+    s.started()
+    assert s.phase == Phase.Listening
+
+    s.hypothesis("  hel  ")
+    assert s.partial_text == "hel"
+    assert s.display_text() == "hel"
+    assert s.result("hello")
+    assert s.final_text == "hello"
+    assert s.partial_text.is_empty()
+
+    s.hypothesis("wor")
+    assert s.display_text() == "hello wor"
+    assert s.result("world")
+    assert s.final_text == "hello world"
+    assert s.partial_text.is_empty()
+
+    assert s.result("Again.")
+    assert s.final_text == "hello world again."
+    assert s.finish()
+    assert s.phase == Phase.Stopping
+    assert !s.finish()
+    assert s.result("Done")
+    assert s.final_text == "hello world again. Done"
+    assert s.complete_status(0)
+    assert s.phase == Phase.Finished && s.error == Error.None
+    assert s.display_text() == "hello world again. Done"
+    assert !s.result("late")
+    assert !s.complete_status(0)
+}
+
+test "finish during start and cancel" {
+    let early = Session {}
+    assert early.start()
+    assert early.finish()
+    assert early.phase == Phase.Stopping
+    early.started()
+    assert early.phase == Phase.Stopping
+    assert early.result("hi")
+    assert early.complete_status(0)
+    assert early.phase == Phase.Finished && early.final_text == "hi"
+
+    let cancelled = Session {}
+    assert cancelled.start()
+    cancelled.started()
+    assert cancelled.result("hello")
+    cancelled.hypothesis("part")
+    assert cancelled.cancel()
+    assert cancelled.phase == Phase.Cancelled && cancelled.error == Error.Cancelled
+    assert cancelled.final_text.is_empty() && cancelled.display_text().is_empty()
+    assert !cancelled.result("late")
+    assert !cancelled.complete_status(0)
+    assert !cancelled.cancel()
+
+    let failed = Session {}
+    assert failed.start()
+    failed.started()
+    assert failed.result("hello")
+    assert failed.complete_status(10)
+    assert failed.phase == Phase.Error && failed.error == Error.NoMicrophone
+    assert failed.final_text == "hello"
+
+    let hresult = Session {}
+    assert hresult.start()
+    assert hresult.fail_hresult(0x80045509)
+    assert hresult.phase == Phase.Error && hresult.error == Error.OnlineSpeechOff
+
+    let user_canceled = Session {}
+    assert user_canceled.start()
+    user_canceled.started()
+    assert user_canceled.complete_status(5)
+    assert user_canceled.phase == Phase.Cancelled && user_canceled.error == Error.Cancelled
+}
+
+test "error mapping" {
+    assert error_from_hresult(0x80045509) == Error.OnlineSpeechOff
+    assert error_from_hresult(0x80070005) == Error.MicrophoneDenied
+    assert error_from_hresult(0xC00DABE0) == Error.NoMicrophone
+    assert error_from_hresult(0x80045078) == Error.NoMicrophone
+    assert error_from_hresult(0x8004503A) == Error.LanguageNotInstalled
+    assert error_from_hresult(0x80045059) == Error.LanguageNotInstalled
+    assert error_from_hresult(0x80045077) == Error.LanguageNotInstalled
+    assert error_from_hresult(0x80072EE7) == Error.Network
+    assert error_from_hresult(0x80072F8F) == Error.Network
+    assert error_from_hresult(0x80004005) == Error.Generic
+
+    assert error_from_status(0) == Error.None
+    assert error_from_status(1) == Error.LanguageNotInstalled
+    assert error_from_status(2) == Error.LanguageNotInstalled
+    assert error_from_status(5) == Error.Cancelled
+    assert error_from_status(6) == Error.Generic
+    assert error_from_status(9) == Error.Network
+    assert error_from_status(10) == Error.NoMicrophone
+
+    assert message(Error.None).is_empty()
+    assert message(Error.Cancelled).is_empty()
+    let cases: [Error; 6] = [Error.OnlineSpeechOff, Error.MicrophoneDenied, Error.NoMicrophone,
+                             Error.LanguageNotInstalled, Error.Network, Error.Generic]
+    for i in 0..cases.len() {
+        assert !message(cases[i]).is_empty()
+        for j in i + 1..cases.len() { assert message(cases[i]) != message(cases[j]) }
+    }
+    assert message(Error.OnlineSpeechOff).contains("Online speech recognition")
+    assert message(Error.MicrophoneDenied).contains("Microphone")
+    assert message(Error.NoMicrophone).contains("microphone")
+    assert message(Error.LanguageNotInstalled).contains("language")
+}
+
+test "framing parsing" {
+    let spoken = "Hello \u{2014} world\nsecond line"
+    let text_frame = encode_text(Type.Hypothesis, spoken)
+    let p = Parser {}
+    p.append(text_frame)
+    let frame = dictation_ready(p.next())
+    assert frame.kind == Type.Hypothesis && dictation_payload_text(frame) == spoken
+    assert p.next() is .NeedMore
+
+    let empty_frame = encode(Type.Started, [])
+    let pe = Parser {}
+    pe.append(empty_frame)
+    let empty_pulled = dictation_ready(pe.next())
+    assert empty_pulled.kind == Type.Started && empty_pulled.payload.is_empty()
+
+    let int_frame = encode_int(Type.Completed, 0xC00DABE0)
+    let pi = Parser {}
+    pi.append(int_frame)
+    let int_pulled = dictation_ready(pi.next())
+    assert int_pulled.kind == Type.Completed
+    assert payload_int(int_pulled) == .Some(0xC00DABE0)
+    let wrong_size = Frame { payload: std.bytes.of_str("abc") }
+    assert payload_int(wrong_size) == .None
+
+    // Concatenated frames fed one byte at a time must decode in order.
+    let stream: Vec<u8> = []
+    stream.push_bytes(encode(Type.Start, []))
+    stream.push_bytes(encode_text(Type.Hypothesis, "a\nb"))
+    stream.push_bytes(encode_int(Type.Result, 123))
+    stream.push_bytes(encode_text(Type.Result, "done"))
+    let ps = Parser {}
+    let decoded: u64 = 0
+    for i in 0..stream.len() {
+        ps.append(stream[i..i + 1])
+        while ps.next() is .Ready(_) { decoded += 1 }
+    }
+    assert decoded == 4
+    let ps2 = Parser {}
+    ps2.append(stream)
+    let start_frame = dictation_ready(ps2.next())
+    assert start_frame.kind == Type.Start
+    let hyphen_frame = dictation_ready(ps2.next())
+    assert hyphen_frame.kind == Type.Hypothesis && dictation_payload_text(hyphen_frame) == "a\nb"
+    let result_frame = dictation_ready(ps2.next())
+    assert result_frame.kind == Type.Result
+    assert payload_int(result_frame) == .Some(123)
+    let done_frame = dictation_ready(ps2.next())
+    assert done_frame.kind == Type.Result && dictation_payload_text(done_frame) == "done"
+    assert ps2.next() is .NeedMore
+
+    // Unknown type and oversized length are protocol errors and stay failed.
+    let unknown = encode(Type.Started, [])
+    unknown[0] = 0
+    let pu = Parser {}
+    pu.append(unknown)
+    assert pu.next() is .Failed && pu.failed() && pu.next() is .Failed
+    let oversized = encode(Type.Started, [])
+    oversized[1] = 0x01
+    oversized[2] = 0x00
+    oversized[3] = 0x40
+    oversized[4] = 0x00
+    let po = Parser {}
+    po.append(oversized)
+    assert po.next() is .Failed && po.failed()
+
+    // Partial frames left at EOF are distinguishable from an empty stream.
+    let pp = Parser {}
+    assert !pp.pending()
+    pp.append(stream[0..3])
+    assert pp.pending()
+    assert pp.next() is .NeedMore
+    let pp_header = Parser {}
+    pp_header.append(stream)
+    while pp_header.next() is .Ready(_) {}
+    assert !pp_header.pending()
+    let partial_payload = encode_text(Type.Hypothesis, "abc")
+    let pp_payload = Parser {}
+    pp_payload.append(partial_payload[0..6])
+    assert pp_payload.pending() && pp_payload.next() is .NeedMore
+    pp_payload.append(partial_payload[6..partial_payload.len()])
+    let payload_frame = dictation_ready(pp_payload.next())
+    assert payload_frame.kind == Type.Hypothesis && dictation_payload_text(payload_frame) == "abc"
+    assert !pp_payload.pending()
+}
+
+test "speech locale capability names" {
+    assert speech_capability("es-MX") == "Language.Speech~~~es-MX~0.0.1.0"
+    assert speech_capability("ES-es") == "Language.Speech~~~es-ES~0.0.1.0"
+    assert speech_capability("zh-Hans-CN") == "Language.Speech~~~zh-CN~0.0.1.0"
+    assert speech_capability("").is_empty()
+    assert speech_capability("es-MX /Restart").is_empty()
+    assert speech_capability("nl-NL").is_empty()
+}
+
+test "speech locale choices and matching" {
+    let languages = choices("nl-NL")
+    assert languages[0].tag.is_empty()
+    assert languages[languages.len() - 1].tag == "nl-NL"
+    let queries: [str; 3] = ["espa\u{00F1}ol", "ESPANOL", "spanish"]
+    for query in queries {
+        let tags: Vec<str> = []
+        for language in languages {
+            if language.matches(query) { tags.push(language.tag.clone()) }
+        }
+        assert tags == ["es-ES", "es-MX"]
+    }
+}

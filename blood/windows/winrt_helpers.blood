@@ -1,0 +1,78 @@
+// WinRT strings and factories, and the interface ids that dictation and speech packs use, as in Microsoft's metadata
+// (windows-rs 0.58).
+namespace nanocast.windows
+
+pub const E_INVALIDARG_HR: i32 = -2147024809
+pub const E_OUTOFMEMORY_HR: i32 = -2147024882
+pub const E_FAIL_HR: i32 = -2147467259
+pub const E_ABORT_HR: i32 = -2147467260
+pub const E_POINTER_HR: i32 = -2147467261
+pub const E_NOINTERFACE_HR: i32 = -2147467262
+pub const E_TIMEOUT_HR: i32 = -2147023436
+
+pub const IID_IUNKNOWN: Guid = Guid { a: 0x00000000, b: 0x0000, c: 0x0000, d: [0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46] }
+pub const IID_IASYNC_INFO: Guid = Guid { a: 0x00000036, b: 0x0000, c: 0x0000, d: [0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46] }
+pub const IID_ICLOSABLE: Guid = Guid { a: 0x30d5a829, b: 0x7fa4, c: 0x4026, d: [0x83, 0xbb, 0xd7, 0x5b, 0xae, 0x4e, 0xa9, 0x9e] }
+pub const IID_ILANGUAGE_FACTORY: Guid = Guid { a: 0x9b0252ac, b: 0x0c27, c: 0x44f8, d: [0xb7, 0x92, 0x97, 0x93, 0xfb, 0x66, 0xc6, 0x3e] }
+
+pub const IID_SPEECH_RECOGNIZER: Guid = Guid { a: 0x0bc3c9cb, b: 0xc26a, c: 0x40f2, d: [0xae, 0xb5, 0x80, 0x96, 0xb2, 0xe4, 0x80, 0x73] }
+pub const IID_SPEECH_RECOGNIZER2: Guid = Guid { a: 0x63c9baf1, b: 0x91e3, c: 0x4ea4, d: [0x86, 0xa1, 0x7c, 0x38, 0x67, 0xd0, 0x84, 0xa6] }
+pub const IID_SPEECH_RECOGNIZER_FACTORY: Guid = Guid { a: 0x60c488dd, b: 0x7fb8, c: 0x4033, d: [0xac, 0x70, 0xd0, 0x46, 0xf6, 0x48, 0x18, 0xe1] }
+pub const IID_SPEECH_RECOGNIZER_STATICS: Guid = Guid { a: 0x87a35eac, b: 0xa7dc, c: 0x4b0b, d: [0xbc, 0xc9, 0x24, 0xf4, 0x7c, 0x0b, 0x7e, 0xbf] }
+pub const IID_SPEECH_CONSTRAINT: Guid = Guid { a: 0x79ac1628, b: 0x4d68, c: 0x43c4, d: [0x89, 0x11, 0x40, 0xdc, 0x41, 0x01, 0xb5, 0x5b] }
+pub const IID_TOPIC_CONSTRAINT_FACTORY: Guid = Guid { a: 0x6e6863df, b: 0xec05, c: 0x47d7, d: [0xa5, 0xdf, 0x56, 0xa3, 0x43, 0x1e, 0x58, 0xd2] }
+pub const IID_SPEECH_RESULT_HANDLER: Guid = Guid { a: 0x26192073, b: 0xa2c9, c: 0x527d, d: [0x9b, 0xd3, 0x91, 0x1c, 0x05, 0xe0, 0x01, 0x1e] }
+pub const IID_SPEECH_COMPLETED_HANDLER: Guid = Guid { a: 0x8103c018, b: 0x7952, c: 0x59f9, d: [0x9f, 0x41, 0x23, 0xb1, 0x7d, 0x6e, 0x45, 0x2d] }
+pub const IID_SPEECH_HYPOTHESIS_HANDLER: Guid = Guid { a: 0x4cb45aba, b: 0x7573, c: 0x545a, d: [0xb2, 0x9a, 0xe9, 0xbe, 0x35, 0xbd, 0x46, 0x82] }
+
+pub const CLASS_SPEECH_RECOGNIZER: str = "Windows.Media.SpeechRecognition.SpeechRecognizer"
+pub const CLASS_LANGUAGE: str = "Windows.Globalization.Language"
+pub const CLASS_TOPIC_CONSTRAINT: str = "Windows.Media.SpeechRecognition.SpeechRecognitionTopicConstraint"
+
+pub fn guid_lo(g: Guid) -> u64 {
+    g.a.to_u64() | g.b.to_u64() << 32 | g.c.to_u64() << 48
+}
+
+pub fn guid_hi(g: Guid) -> u64 {
+    g.d[0].to_u64() | g.d[1].to_u64() << 8 | g.d[2].to_u64() << 16 | g.d[3].to_u64() << 24
+        | g.d[4].to_u64() << 32 | g.d[5].to_u64() << 40 | g.d[6].to_u64() << 48 | g.d[7].to_u64() << 56
+}
+
+pub fn guid_at_eq(at: u64, g: Guid) -> bool needs { Win } {
+    word_at(at) == guid_lo(g) && word_at(at + 8) == guid_hi(g)
+}
+
+pub fn make_hstring(text: str) -> u64 needs { Win } {
+    let units = wide(text)
+    let value: u64 = 0
+    if Win.create_string(units, units.len().to_u32() - 1, mut value) < 0 { return 0 }
+    value
+}
+
+pub fn take_hstring(value: u64) -> str needs { Win } {
+    if value == 0 { return "" }
+    let length: u32 = 0
+    let raw = Win.string_raw(value, mut length)
+    let units: Vec<u16> = if raw == 0 { [] } else {
+        [half_at(raw + i * 2) for i in 0..length.to_u64()]
+    }
+    let out = std.utf16.utf16_to_utf8_lossy(units)
+    let _ = Win.delete_string(value)
+    out
+}
+
+pub fn activate_factory(class_name: str, wanted: Guid, mut out: u64) -> i32 needs { Win } {
+    let name = make_hstring(class_name)
+    if name == 0 { return E_OUTOFMEMORY_HR }
+    let hr = Win.ro_factory(name, wanted, mut out)
+    let _ = Win.delete_string(name)
+    hr
+}
+
+pub fn activate_instance(class_name: str, mut out: u64) -> i32 needs { Win } {
+    let name = make_hstring(class_name)
+    if name == 0 { return E_OUTOFMEMORY_HR }
+    let hr = Win.ro_activate_instance(name, mut out)
+    let _ = Win.delete_string(name)
+    hr
+}

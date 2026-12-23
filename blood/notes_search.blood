@@ -1,0 +1,363 @@
+// Port of src/notes.h (Tinycast), AGPL-3.0 as Tinycast.
+// Note search: query terms, scoring, cached session search and find in note.
+namespace nanocast.notes
+
+priv fn empty_search_text() -> nanocast.matching.SearchText {
+    nanocast.matching.SearchText { units: [], humps: [] }
+}
+
+priv fn contains_u32(haystack: [u32], needle: [u32]) -> bool {
+    if needle.len() == 0 { return true }
+    if needle.len() > haystack.len() { return false }
+    let i: u64 = 0
+    while i + needle.len() <= haystack.len() {
+        let same = true
+        let j: u64 = 0
+        while j < needle.len() {
+            if haystack[i + j] != needle[j] {
+                same = false
+                break
+            }
+            j += 1
+        }
+        if same { return true }
+        i += 1
+    }
+    false
+}
+
+pub struct Query {
+    pub terms: Vec<str> = []
+}
+
+pub fn Query.empty(q: Query) -> bool { q.terms.is_empty() }
+
+pub fn make_query(raw: str) -> Query {
+    let q = Query {}
+    let units = str_units(raw)
+    let current: Vec<u16> = []
+    for unit in units {
+        if is_space(unit) {
+            if !current.is_empty() {
+                q.terms.push(units_text(current))
+                current.clear()
+            }
+        } else {
+            current.push(unit)
+        }
+    }
+    if !current.is_empty() { q.terms.push(units_text(current)) }
+    q
+}
+
+pub fn score_note(query: Query, summary: Summary, source: Option<str>) -> Option<i64> {
+    if query.empty() { return .None }
+    let title_score: i64 = 0
+    let title_matches: i64 = 0
+    let title_text = nanocast.matching.text(summary.display_title())
+    let body_text = empty_search_text()
+    let body_ready = false
+    for term in query.terms {
+        let term_text = nanocast.matching.text(term)
+        let q_len = term_text.units.len()
+        let q_letters = nanocast.matching.count_letters(term_text.units)
+        let outcome = nanocast.matching.find_units(term_text.units, q_letters, title_text.units,
+                                                    title_text.humps)
+        if outcome is .Some(hit) && nanocast.matching.accepts(hit, q_len) {
+            title_matches += 1
+            title_score += if hit.exact { 100000 } else { std.num.min(hit.score * 100, 500000) }
+            continue
+        }
+        match source {
+            .Some(text) => {
+                if !body_ready {
+                    body_text = nanocast.matching.text(text)
+                    body_ready = true
+                }
+                // Upstream scans the body for a substring; a fuzzy hit on the body still counts as a body match.
+                if term_text.units.len() == 0 || !contains_u32(body_text.units, term_text.units) {
+                    let body_match = nanocast.matching.find_units(term_text.units, q_letters, body_text.units,
+                                                                  body_text.humps)
+                    if !(body_match is .Some(hit) && nanocast.matching.accepts(hit, q_len)) {
+                        return .None
+                    }
+                }
+            }
+            .None => return .None,
+        }
+    }
+    let band: i64 = if title_matches == query.terms.len().to_i64() {
+        2000000
+    } else if title_matches > 0 {
+        1000000
+    } else {
+        0
+    }
+    .Some(band + title_score)
+}
+
+pub struct SearchResult {
+    pub summary: Summary
+    pub score: i64 = 0
+}
+
+/// Session-scoped cache kept only while the Notes screen is open, so typing does not re-read every note from disk.
+pub struct CachedNote {
+    pub summary: Summary
+    pub title_text: nanocast.matching.SearchText
+    pub folded_title: str
+    pub body_loaded: bool = false
+    pub body_ok: bool = false
+    pub body_text: nanocast.matching.SearchText
+}
+
+pub struct SearchCache {
+    pub loaded: bool = false
+    pub notes: Vec<CachedNote> = []
+}
+
+pub fn SearchCache.clear(mut cache: SearchCache) {
+    cache.loaded = false
+    cache.notes = []
+}
+
+pub fn SearchCache.ensure_loaded(mut cache: SearchCache, dir: str) needs { std.sys.Fs } {
+    if cache.loaded { return }
+    cache.loaded = true
+    let summaries = list(dir)
+    cache.notes.reserve(summaries.len())
+    for s in move summaries {
+        let display = s.display_title()
+        let title_text = nanocast.matching.text(display)
+        let folded_title = nanocast.fold.show(title_text.units)
+        cache.notes.push(CachedNote {
+            summary: s
+            title_text
+            folded_title
+            body_text: empty_search_text()
+        })
+    }
+}
+
+priv struct PreparedTerm {
+    text: nanocast.matching.SearchText
+    len: u64 = 0
+    letters: u64 = 0
+}
+
+priv struct SearchHit {
+    index: u64 = 0
+    score: i64 = 0
+    modified: std.time.Timestamp
+    folded_title: str
+}
+
+pub fn search_cached(dir: str, mut cache: SearchCache, raw_query: str, limit: u64 = 200) -> Vec<Summary>
+    needs { std.sys.Fs } {
+    cache.ensure_loaded(dir)
+    let query = make_query(raw_query)
+    let out: Vec<Summary> = []
+    if query.empty() {
+        out.reserve(cache.notes.len())
+        for cn in cache.notes { out.push(cn.summary.clone()) }
+        return out
+    }
+    if limit == 0 { return out }
+    let terms: Vec<PreparedTerm> = []
+    terms.reserve(query.terms.len())
+    for term in query.terms {
+        let t = nanocast.matching.text(term)
+        let len = t.units.len()
+        let letters = nanocast.matching.count_letters(t.units)
+        terms.push(PreparedTerm { text: t, len, letters })
+    }
+    let hits: Vec<SearchHit> = []
+    let index: u64 = 0
+    for cn in mut cache.notes {
+        let i = index
+        index += 1
+        let title_score: i64 = 0
+        let title_matches: i64 = 0
+        let matched = for term in terms {
+            let outcome = nanocast.matching.find_units(term.text.units, term.letters, cn.title_text.units,
+                                                       cn.title_text.humps)
+            if outcome is .Some(hit) && nanocast.matching.accepts(hit, term.len) {
+                title_matches += 1
+                title_score += if hit.exact { 100000 } else { std.num.min(hit.score * 100, 500000) }
+                continue
+            }
+            if !cn.body_loaded {
+                cn.body_loaded = true
+                match read_note(dir, cn.summary.id) {
+                    .Some(text) => {
+                        cn.body_text = nanocast.matching.text(text)
+                        cn.body_ok = true
+                    }
+                    .None => {}
+                }
+            }
+            if !cn.body_ok { break false }
+            if term.text.units.len() == 0 || !contains_u32(cn.body_text.units, term.text.units) {
+                let body_match = nanocast.matching.find_units(term.text.units, term.letters, cn.body_text.units,
+                                                              cn.body_text.humps)
+                if !(body_match is .Some(hit) && nanocast.matching.accepts(hit, term.len)) {
+                    break false
+                }
+            }
+        } else {
+            true
+        }
+        if !matched { continue }
+        let band: i64 = if title_matches == terms.len().to_i64() {
+            2000000
+        } else if title_matches > 0 {
+            1000000
+        } else {
+            0
+        }
+        hits.push(SearchHit {
+            index: i
+            score: band + title_score
+            modified: cn.summary.modified
+            folded_title: cn.folded_title.clone()
+        })
+    }
+    hits.sort_by { a, b =>
+        if a.score != b.score {
+            b.score.cmp(a.score)
+        } else if a.modified != b.modified {
+            b.modified.cmp(a.modified)
+        } else {
+            a.folded_title.cmp(b.folded_title)
+        }
+    }
+    if hits.len() > limit { hits.truncate(limit) }
+    out.reserve(hits.len())
+    for h in hits { out.push(cache.notes[h.index].summary.clone()) }
+    out
+}
+
+pub fn search(dir: str, raw_query: str, limit: u64 = 200) -> Vec<SearchResult> needs { std.sys.Fs } {
+    let results: Vec<SearchResult> = []
+    let query = make_query(raw_query)
+    if query.empty() || limit == 0 { return results }
+    let summaries = list(dir)
+    for summary in move summaries {
+        let text = read_note(dir, summary.id)
+        let score = score_note(query, summary, text)
+        if score is .Some(s) { results.push(SearchResult { summary, score: s }) }
+    }
+    results.sort_by { a, b =>
+        if a.score != b.score {
+            b.score.cmp(a.score)
+        } else if a.summary.modified != b.summary.modified {
+            b.summary.modified.cmp(a.summary.modified)
+        } else {
+            let at = fold_name(a.summary.display_title())
+            let bt = fold_name(b.summary.display_title())
+            at.cmp(bt)
+        }
+    }
+    if results.len() > limit { results.truncate(limit) }
+    results
+}
+
+// ---- Find in note --------------------------------------------------------
+
+priv fn fold_units_for_find(units: [u16]) -> Vec<u16> {
+    let out = Vec.with_capacity<u16>(units.len())
+    let i: u64 = 0
+    while i < units.len() {
+        let u = units[i]
+        if u < 0x80 {
+            out.push(if u >= 'A' && u <= 'Z' { u + 32 } else { u })
+            i += 1
+        } else if std.utf16.is_high_surrogate(u) && i + 1 < units.len()
+            && std.utf16.is_low_surrogate(units[i + 1]) {
+            let cp = std.utf16.surrogate_scalar(u, units[i + 1])
+            let lowered = std.text.lower_char(std.text.Char(cp))
+            let lowered32: u32 = lowered
+            if lowered32 <= 0xFFFF {
+                out.push(u)
+                out.push(units[i + 1])
+            } else {
+                let v = lowered32 - 0x10000
+                out.push((0xD800 + (v >> 10)).to_u16())
+                out.push((0xDC00 + (v & 0x3FF)).to_u16())
+            }
+            i += 2
+        } else if std.utf16.is_high_surrogate(u) || std.utf16.is_low_surrogate(u) {
+            out.push(u)
+            i += 1
+        } else {
+            let lowered = std.text.lower_char(std.text.Char(u.to_u32()))
+            let lowered32: u32 = lowered
+            if lowered32 <= 0xFFFF {
+                out.push(lowered32.to_u16())
+            } else {
+                out.push(u)
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn find_units_from(haystack: [u16], needle: [u16], from: u64) -> Option<u64> {
+    if needle.len() == 0 || from + needle.len() > haystack.len() { return .None }
+    let i = from
+    while i + needle.len() <= haystack.len() {
+        let same = true
+        let j: u64 = 0
+        while j < needle.len() {
+            if haystack[i + j] != needle[j] {
+                same = false
+                break
+            }
+            j += 1
+        }
+        if same { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn find_matches(source: str, query: str) -> Vec<Range> {
+    let out: Vec<Range> = []
+    let query_units = str_units(query)
+    if query_units.len() == 0 { return out }
+    let source_units = str_units(source)
+    if query_units.len() > source_units.len() { return out }
+    let folded_query = fold_units_for_find(query_units)
+    let folded_source = fold_units_for_find(source_units)
+    let from: u64 = 0
+    while from + folded_query.len() <= folded_source.len() {
+        match find_units_from(folded_source, folded_query, from) {
+            .Some(at) => {
+                out.push(range_of(at.to_i64(), (at + folded_query.len()).to_i64()))
+                from = at + folded_query.len()
+            }
+            .None => break,
+        }
+    }
+    out
+}
+
+/// Index of the first match starting at or after `from`; earlier matches are accepted when `backward`.
+pub fn find_next_index(matches: [Range], from: i64, backward: bool) -> i64 {
+    if matches.len() == 0 { return -1 }
+    if !backward {
+        let i: i64 = 0
+        while i < matches.len().to_i64() {
+            if matches[i.to_u64()].location >= from { return i }
+            i += 1
+        }
+        return 0
+    }
+    let i = matches.len().to_i64() - 1
+    while i >= 0 {
+        if matches[i.to_u64()].location <= from { return i }
+        i -= 1
+    }
+    matches.len().to_i64() - 1
+}

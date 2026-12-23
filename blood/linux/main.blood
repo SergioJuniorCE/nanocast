@@ -1,0 +1,319 @@
+// Port of src/linux/main.cpp, src/linux/appearance.h and slate/gtk/palette.h: a palette that searches installed
+// applications, opens one and exits.
+namespace nanocast.linux
+
+const FALSE: i32 = 0
+const TRUE: i32 = 1
+const HORIZONTAL: i32 = 0
+const VERTICAL: i32 = 1
+const ALIGN_CENTER: i32 = 3
+const ELLIPSIZE_END: i32 = 3
+const POLICY_AUTOMATIC: i32 = 1
+const POLICY_NEVER: i32 = 2
+const SELECTION_BROWSE: i32 = 2
+const PHASE_CAPTURE: i32 = 1
+const STYLE_PRIORITY_APPLICATION: u32 = 600
+const KEY_ESCAPE: u32 = 0xFF1B
+const KEY_UP: u32 = 0xFF52
+const KEY_DOWN: u32 = 0xFF54
+const ICON_SIZE: i32 = 20
+
+/// What the signal handlers share. GTK carries its box handle as their user data.
+///
+/// A handler takes this out, changes it and puts it back before it calls a GTK function that can emit another
+/// signal: the next handler takes the same box.
+pub struct Launcher {
+    app: u64 = 0
+    apps: Vec<App> = []
+    /// Positions in `apps`, one per row on screen.
+    results: Vec<u64> = []
+    view: View = View {}
+    /// Why the chosen application did not open, for `main` to report.
+    failure: str = ""
+}
+
+@derive(Copy)
+pub struct View {
+    window: u64 = 0
+    entry: u64 = 0
+    list: u64 = 0
+    /// The "Open Application" hint, hidden while there is nothing to open.
+    open: u64 = 0
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let state = std.hot.box_new(Launcher {})
+    let status = provide { Gtk } { run(state) }
+    let launcher = std.hot.box_take<Launcher>(state)
+    if launcher.failure.is_empty() { return status }
+    std.sys.Stdio.eprintln(launcher.failure)
+    1
+}
+
+/// GTK's own loop, until the launcher closes.
+priv fn run(state: u64) -> u8 needs { Gtk } {
+    Gtk.set_program_name(c"nanocast")
+    let app = Gtk.app_new(c"io.github.SergioJuniorCE.NanoCast", 0)
+    let _ = Gtk.connect(app, c"activate", Gtk.on_start(), state, 0, 0)
+    let status = Gtk.app_run(app, 0, 0)
+    let launcher = std.hot.box_take<Launcher>(state)
+    if launcher.view.window != 0 { Gtk.window_destroy(launcher.view.window) }
+    for installed in launcher.apps { Gtk.object_unref(installed.info) }
+    launcher.apps = []
+    std.hot.box_put(state, move launcher)
+    Gtk.object_unref(app)
+    if status == 0 { 0 } else { 1 }
+}
+
+priv fn view_of(state: u64) -> View {
+    let launcher = std.hot.box_take<Launcher>(state)
+    let view = launcher.view
+    std.hot.box_put(state, move launcher)
+    view
+}
+
+/// Starting NanoCast again while it is open lands here too, and shows the same window.
+@c_fn("nanocast_on_start")
+pub fn on_start(app: u64, state: u64) needs { Gtk } {
+    let view = view_of(state)
+    if view.window == 0 {
+        view = build(app, state)
+        let launcher = std.hot.box_take<Launcher>(state)
+        launcher.app = app
+        launcher.view = view
+        launcher.apps = discover()
+        std.hot.box_put(state, move launcher)
+    }
+    Gtk.editable_set_text(view.entry, c"")
+    Gtk.window_present(view.window)
+    let _ = Gtk.widget_grab_focus(view.entry)
+    show_results(state, "")
+}
+
+@c_fn("nanocast_on_changed")
+pub fn on_changed(entry: u64, state: u64) needs { Gtk } {
+    show_results(state, Gtk.editable_text(entry).to_str() ?? "")
+}
+
+@c_fn("nanocast_on_enter")
+pub fn on_enter(_entry: u64, state: u64) needs { Gtk } {
+    open_row(state, Gtk.list_selected(view_of(state).list))
+}
+
+@c_fn("nanocast_on_row")
+pub fn on_row(_list: u64, row: u64, state: u64) needs { Gtk } { open_row(state, row) }
+
+@c_fn("nanocast_on_key")
+pub fn on_key(_controller: u64, key: u32, _code: u32, _modifiers: u32, state: u64) -> i32 needs { Gtk } {
+    match key {
+        KEY_ESCAPE => dismiss(state)
+        KEY_UP => move_selection(view_of(state), -1)
+        KEY_DOWN => move_selection(view_of(state), 1)
+        _ => return FALSE
+    }
+    TRUE
+}
+
+@c_fn("nanocast_on_close")
+pub fn on_close(_window: u64, state: u64) -> i32 needs { Gtk } {
+    dismiss(state)
+    TRUE
+}
+
+@c_fn("nanocast_draw_logo")
+pub fn draw_logo(_area: u64, cr: u64, width: i32, height: i32, _data: u64) needs { Gtk } {
+    Gtk.cairo_translate(cr, width.to_f64() / 2.0, height.to_f64() / 2.0)
+    Gtk.cairo_rotate(cr, 0.7853981633974483)
+    Gtk.cairo_rgb(cr, 0.93, 0.93, 0.94)
+    Gtk.cairo_line_width(cr, 3.0)
+    Gtk.cairo_rectangle(cr, -3.4, -3.4, 6.8, 6.8)
+    Gtk.cairo_stroke(cr)
+}
+
+priv fn dismiss(state: u64) needs { Gtk } {
+    let launcher = std.hot.box_take<Launcher>(state)
+    let app = launcher.app
+    let window = launcher.view.window
+    std.hot.box_put(state, move launcher)
+    if Gtk.widget_get_visible(window) == FALSE { return }
+    Gtk.widget_set_visible(window, FALSE)
+    Gtk.app_quit(app)
+}
+
+priv fn show_results(state: u64, input: str) needs { Gtk } {
+    let launcher = std.hot.box_take<Launcher>(state)
+    launcher.results = search(launcher.apps, input)
+    let view = launcher.view
+    let rows: Vec<(str, u64)> = []
+    for i in launcher.results { rows.push((launcher.apps[i].label.clone(), launcher.apps[i].info)) }
+    std.hot.box_put(state, move launcher)
+
+    loop {
+        let old = Gtk.list_row_at(view.list, 0)
+        if old == 0 { break }
+        Gtk.list_remove(view.list, old)
+    }
+    for row in rows { Gtk.list_append(view.list, row_widget(row.0, Gtk.app_info_icon(row.1))) }
+    let first = Gtk.list_row_at(view.list, 0)
+    if first != 0 { Gtk.list_select(view.list, first) }
+    Gtk.adjustment_set_value(Gtk.list_adjustment(view.list), 0.0)
+    Gtk.widget_set_visible(view.open, if rows.is_empty() { FALSE } else { TRUE })
+}
+
+priv fn move_selection(view: View, delta: i32) needs { Gtk } {
+    let current = Gtk.list_selected(view.list)
+    let index = if current == 0 { 0 } else { Gtk.row_index(current) + delta }
+    // A negative index would mean the last row to GTK.
+    if index < 0 { return }
+    let row = Gtk.list_row_at(view.list, index)
+    if row == 0 { return }
+    Gtk.list_select(view.list, row)
+    // Let GTK reveal the row, then keep typing at the existing cursor.
+    let _ = Gtk.widget_grab_focus(row)
+    let _ = Gtk.entry_grab_focus_without_selecting(view.entry)
+}
+
+priv fn open_row(state: u64, row: u64) needs { Gtk } {
+    let launcher = std.hot.box_take<Launcher>(state)
+    defer std.hot.box_put(state, move launcher)
+    if row == 0 || Gtk.widget_get_visible(launcher.view.window) == FALSE { return }
+    let index = Gtk.row_index(row).to_u64()
+    if index >= launcher.results.len() { return }
+    let chosen = launcher.results[index]
+    Gtk.widget_set_visible(launcher.view.window, FALSE)
+    let context = Gtk.launch_context(Gtk.display_default())
+    let error: u64 = 0
+    if Gtk.app_info_launch(launcher.apps[chosen].info, 0, context, mut error) == FALSE {
+        launcher.failure = "NanoCast could not open ${launcher.apps[chosen].label}: ${error_text(error)}"
+    }
+    Gtk.object_unref(context)
+    Gtk.app_quit(launcher.app)
+}
+
+/// The message of an error GLib handed over, which this frees.
+priv fn error_text(error: u64) -> str needs { Gtk } {
+    if error == 0 { return "unknown error" }
+    let raised = GError {}
+    let _ = Gtk.error_read(mut raised, error, 16)
+    let text = Gtk.intern(raised.message).to_str() ?? "unknown error"
+    Gtk.error_free(error)
+    text.clone()
+}
+
+priv fn label(text: str) -> u64 needs { Gtk } {
+    provide { std.mem.Arena } {
+        try { Gtk.label_new(std.ffi.CStr.from_str(text)?) } catch { std.Malformed { .. } => Gtk.label_new(c"") }
+    }
+}
+
+priv fn row_widget(name: str, icon: u64) -> u64 needs { Gtk } {
+    let row = Gtk.box_new(HORIZONTAL, 10)
+    let image = if icon != 0 { Gtk.image_from_icon(icon) } else { Gtk.image_from_name(c"application-x-executable") }
+    Gtk.image_set_pixel_size(image, ICON_SIZE)
+    Gtk.widget_set_margin_start(image, 8)
+    Gtk.widget_set_margin_top(image, 6)
+    Gtk.widget_set_margin_bottom(image, 6)
+    Gtk.box_append(row, image)
+    let title = label(name)
+    Gtk.label_set_ellipsize(title, ELLIPSIZE_END)
+    Gtk.widget_set_hexpand(title, TRUE)
+    Gtk.label_set_xalign(title, 0.0)
+    Gtk.box_append(row, title)
+    let kind = Gtk.label_new(c"Application")
+    Gtk.widget_add_css_class(kind, c"detail")
+    Gtk.box_append(row, kind)
+    row
+}
+
+priv fn build(app: u64, state: u64) -> View needs { Gtk } {
+    let window = Gtk.window_new()
+    Gtk.window_set_application(window, app)
+    Gtk.window_set_title(window, c"NanoCast")
+    Gtk.window_set_decorated(window, FALSE)
+    Gtk.window_set_default_size(window, 750, 544)
+    Gtk.widget_add_css_class(window, c"nanocast")
+    add_style()
+
+    let surface = Gtk.box_new(VERTICAL, 0)
+    Gtk.widget_add_css_class(surface, c"surface")
+    Gtk.window_set_child(window, surface)
+    let entry = Gtk.entry_new()
+    Gtk.box_append(surface, search_bar(entry))
+    let section = Gtk.label_new(c"Applications")
+    Gtk.widget_add_css_class(section, c"section")
+    Gtk.label_set_xalign(section, 0.0)
+    Gtk.box_append(surface, section)
+
+    let list = Gtk.list_new()
+    Gtk.list_set_placeholder(list, Gtk.label_new(c"No results"))
+    Gtk.list_set_selection_mode(list, SELECTION_BROWSE)
+    Gtk.list_set_single_click(list, TRUE)
+    let scroll = Gtk.scrolled_new()
+    Gtk.widget_set_vexpand(scroll, TRUE)
+    Gtk.scrolled_set_policy(scroll, POLICY_NEVER, POLICY_AUTOMATIC)
+    Gtk.scrolled_set_child(scroll, list)
+    Gtk.box_append(surface, scroll)
+
+    let open = Gtk.box_new(HORIZONTAL, 8)
+    caption(open, c"Open Application", c"action")
+    caption(open, c"↵", c"key")
+    let handle = Gtk.window_handle_new()
+    Gtk.window_handle_set_child(handle, footer(open))
+    Gtk.box_append(surface, handle)
+
+    let keys = Gtk.key_controller_new()
+    Gtk.controller_set_phase(keys, PHASE_CAPTURE)
+    Gtk.widget_add_controller(window, keys)
+    let _ = Gtk.connect_key(keys, c"key-pressed", Gtk.on_key(), state, 0, 0)
+    let _ = Gtk.connect(entry, c"changed", Gtk.on_changed(), state, 0, 0)
+    let _ = Gtk.connect(entry, c"activate", Gtk.on_enter(), state, 0, 0)
+    let _ = Gtk.connect_row(list, c"row-activated", Gtk.on_row(), state, 0, 0)
+    let _ = Gtk.connect_close(window, c"close-request", Gtk.on_close(), state, 0, 0)
+    View { window, entry, list, open }
+}
+
+priv fn search_bar(entry: u64) -> u64 needs { Gtk } {
+    let bar = Gtk.box_new(HORIZONTAL, 16)
+    Gtk.widget_add_css_class(bar, c"search")
+    let logo = Gtk.drawing_area_new()
+    Gtk.widget_add_css_class(logo, c"logo")
+    Gtk.widget_set_valign(logo, ALIGN_CENTER)
+    Gtk.drawing_area_set_draw(logo, Gtk.draw_logo(), 0, 0)
+    Gtk.box_append(bar, logo)
+    Gtk.entry_set_placeholder(entry, c"Search applications")
+    Gtk.widget_set_hexpand(entry, TRUE)
+    Gtk.box_append(bar, entry)
+    bar
+}
+
+priv fn footer(open: u64) -> u64 needs { Gtk } {
+    let bar = Gtk.box_new(HORIZONTAL, 8)
+    Gtk.widget_add_css_class(bar, c"footer")
+    caption(bar, c"↑", c"key")
+    caption(bar, c"↓", c"key")
+    let hint = Gtk.label_new(c"Navigate")
+    Gtk.widget_add_css_class(hint, c"hint")
+    Gtk.widget_set_hexpand(hint, TRUE)
+    Gtk.label_set_xalign(hint, 0.0)
+    Gtk.box_append(bar, hint)
+    Gtk.box_append(bar, open)
+    caption(bar, c"Close", c"hint")
+    caption(bar, c"Esc", c"key")
+    bar
+}
+
+priv fn caption(parent: u64, text: std.ffi.CStr, style: std.ffi.CStr) needs { Gtk } {
+    let widget = Gtk.label_new(text)
+    Gtk.widget_set_valign(widget, ALIGN_CENTER)
+    Gtk.widget_add_css_class(widget, style)
+    Gtk.box_append(parent, widget)
+}
+
+priv fn add_style() needs { Gtk } {
+    let provider = Gtk.css_provider_new()
+    provide { std.mem.Arena } {
+        try { Gtk.css_load(provider, std.ffi.CStr.from_str(STYLE)?) } catch { std.Malformed { .. } => assert false }
+    }
+    Gtk.css_add_for_display(Gtk.display_default(), provider, STYLE_PRIORITY_APPLICATION)
+    Gtk.object_unref(provider)
+}

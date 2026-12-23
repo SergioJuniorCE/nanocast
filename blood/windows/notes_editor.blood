@@ -1,0 +1,1936 @@
+// The floating Notes editor: a RichEdit control styled in place, with the format bar, find bar, rename bar,
+// checklists, links and 300 ms autosave. Port of notesui.h.
+//
+// The window split, which the settings window can copy:
+// - The window procedure and the edit subclass only answer what Windows needs during the call, using a small
+//   NotesInbox hot box whose handle is in GWLP_USERDATA: colours (WM_CTLCOLOR*), layout (WM_SIZE,
+//   WM_GETMINMAXINFO, WM_DPICHANGED), focus, and pushing notifications, close, end-session, paste and focus
+//   events into that box's event list.
+// - The main loop owns all state and does everything else: it takes posted keys, mouse presses and timers
+//   before DispatchMessage, drains the box's events after every message, and paints the edit's bullet and
+//   checkbox decorations right after DispatchMessage delivers the edit's WM_PAINT (RichEdit paints first).
+// AGPL-3.0, as Tinycast.
+namespace nanocast.windows
+
+const NOTE_MARKER_COLOR: u32 = 0x6E6464
+const NOTE_LINK_COLOR: u32 = 0xF7A27A
+
+const NOTE_CLASS: str = "NanoCastNotes"
+const NOTE_RICH_CLASS: str = "RICHEDIT50W"
+const NOTE_SAVE_TIMER: u64 = 1
+const NOTE_EM_SETUNDOLIMIT: u32 = 0x0452
+/// Changes closer together than this are undone together.
+const NOTE_UNDO_PAUSE_MS: u64 = 700
+const NOTE_UNDO_STEPS: u64 = 200
+const NOTE_DEBOUNCE_MS: u32 = 300
+
+const NOTE_FMT_BOLD: u64 = 101
+const NOTE_FMT_ITALIC: u64 = 102
+const NOTE_FMT_HEADING: u64 = 103
+const NOTE_FMT_LIST: u64 = 104
+const NOTE_FMT_CHECKLIST: u64 = 105
+const NOTE_FMT_CODE: u64 = 106
+const NOTE_FMT_LINK: u64 = 107
+const NOTE_FMT_COUNT: u64 = 7
+const NOTE_FMT_IDS: [u64; 7] = [101, 102, 103, 104, 105, 106, 107]
+const NOTE_FMT_LABELS: [str; 7] = ["B", "I", "H", "List", "Checklist", "Code", "Link"]
+const NOTE_FMT_WIDTHS: [i32; 7] = [28, 28, 28, 46, 74, 50, 44]
+const NOTE_FIND_EDIT: u64 = 108
+const NOTE_FIND_PREV: u64 = 109
+const NOTE_FIND_NEXT: u64 = 110
+const NOTE_FIND_CLOSE: u64 = 111
+const NOTE_FIND_LABEL: u64 = 112
+const NOTE_RENAME_EDIT: u64 = 113
+const NOTE_RENAME_OK: u64 = 114
+const NOTE_RENAME_CANCEL: u64 = 115
+
+const NOTE_WM_KILLFOCUS: u32 = 0x0008
+const NOTE_WM_NOTIFY: u32 = 0x004E
+const NOTE_WM_SETREDRAW: u32 = 0x000B
+const NOTE_WM_SETICON: u32 = 0x0080
+const NOTE_WM_PASTE: u32 = 0x0302
+const NOTE_EM_SCROLLCARET: u32 = 0x00B7
+const NOTE_EM_SETMARGINS: u32 = 0x00D3
+const NOTE_EM_EXGETSEL: u32 = 0x0434
+const NOTE_EM_EXSETSEL: u32 = 0x0437
+const NOTE_EM_HIDESELECTION: u32 = 0x043F
+const NOTE_EM_SETBKGNDCOLOR: u32 = 0x0443
+const NOTE_EM_SETCHARFORMAT: u32 = 0x0444
+const NOTE_EM_SETEVENTMASK: u32 = 0x0445
+const NOTE_EM_SETPARAFORMAT: u32 = 0x0447
+const NOTE_EM_GETTEXTEX: u32 = 0x045E
+const NOTE_EM_GETTEXTLENGTHEX: u32 = 0x045F
+const NOTE_EM_SETTEXTEX: u32 = 0x0461
+const NOTE_EM_POSFROMCHAR: u32 = 0x00D6
+const NOTE_EM_CHARFROMPOS: u32 = 0x00D7
+const NOTE_EN_SELCHANGE: u32 = 0x0702
+const NOTE_EN_UPDATE: u32 = 0x0400
+const NOTE_ENM_CHANGE: u64 = 0x00000001
+const NOTE_ENM_UPDATE: u64 = 0x00000002
+const NOTE_ENM_SELCHANGE: u64 = 0x00080000
+
+const NOTE_VK_F3: u64 = 0x72
+
+const NOTE_CS_DBLCLKS: u32 = 0x0008
+const NOTE_WS_OVERLAPPEDWINDOW: u32 = 0x00CF0000
+const NOTE_WS_EX_TOPMOST: u32 = 0x00000008
+const NOTE_WS_CHILD: u32 = 0x40000000
+const NOTE_WS_VISIBLE: u32 = 0x10000000
+const NOTE_WS_TABSTOP: u32 = 0x00010000
+const NOTE_WS_VSCROLL: u32 = 0x00200000
+const NOTE_WS_EX_CLIENTEDGE: u32 = 0x00000200
+const NOTE_ES_MULTILINE: u32 = 0x0004
+const NOTE_ES_AUTOVSCROLL: u32 = 0x0040
+const NOTE_ES_AUTOHSCROLL: u32 = 0x0080
+const NOTE_ES_NOHIDESEL: u32 = 0x0100
+const NOTE_ES_WANTRETURN: u32 = 0x1000
+const NOTE_SS_CENTERIMAGE: u32 = 0x0200
+const NOTE_IMAGE_ICON: u32 = 1
+const NOTE_LR_SHARED: u32 = 0x8000
+const NOTE_LR_DEFAULTSIZE: u32 = 0x0040
+const NOTE_SWP_NO_ZORDER: u32 = 0x0004
+const NOTE_SWP_NO_ACTIVATE: u32 = 0x0010
+const NOTE_MONITOR_NEAREST: u32 = 2
+
+const NOTE_CFM_BOLD: u32 = 0x00000001
+const NOTE_CFM_ITALIC: u32 = 0x00000002
+const NOTE_CFM_UNDERLINE: u32 = 0x00000004
+const NOTE_CFM_STRIKEOUT: u32 = 0x00000008
+const NOTE_CFM_SIZE: u32 = 0x80000000
+const NOTE_CFM_COLOR: u32 = 0x40000000
+const NOTE_CFM_FACE: u32 = 0x20000000
+const NOTE_CFM_BACKCOLOR: u32 = 0x04000000
+const NOTE_CFE_BOLD: u32 = 0x00000001
+const NOTE_CFE_ITALIC: u32 = 0x00000002
+const NOTE_CFE_UNDERLINE: u32 = 0x00000004
+const NOTE_CFE_STRIKEOUT: u32 = 0x00000008
+const NOTE_PFM_STARTINDENT: u32 = 0x00000001
+const NOTE_PFM_OFFSET: u32 = 0x00000004
+const NOTE_SCF_DEFAULT: u64 = 0
+const NOTE_SCF_SELECTION: u64 = 1
+
+const NOTE_LINE_HEIGHT: i32 = 20
+const NOTE_CHECK_RADIUS: i32 = 13
+const NOTE_BAR_HEIGHT: i32 = 24
+const NOTE_FIND_COUNT_WIDTH: i32 = 46
+const NOTE_FIND_PREV_WIDTH: i32 = 44
+const NOTE_FIND_NEXT_WIDTH: i32 = 44
+const NOTE_FIND_CLOSE_WIDTH: i32 = 28
+const NOTE_RENAME_OK_WIDTH: i32 = 44
+const NOTE_RENAME_CANCEL_WIDTH: i32 = 56
+
+/// How one stretch of the edit's text looks.
+@derive(Copy)
+priv struct NoteTextStyle {
+    dip: i32 = 15
+    bold: bool = false
+    italic: bool = false
+    strike: bool = false
+    underline: bool = false
+    mono: bool = false
+    color: u32 = COLOR_BACK
+    back: u32 = COLOR_BACK
+}
+
+/// The part of the editor state a window procedure may read while answering a message.
+priv struct NotesLook {
+    window: u64 = 0
+    edit: u64 = 0
+    fmt: [u64; 7] = [0; 7]
+    find_edit: u64 = 0
+    find_prev: u64 = 0
+    find_next: u64 = 0
+    find_close: u64 = 0
+    find_label: u64 = 0
+    rename_edit: u64 = 0
+    rename_ok: u64 = 0
+    rename_cancel: u64 = 0
+    bg_brush: u64 = 0
+    field_brush: u64 = 0
+    dpi: i32 = 96
+    find_visible: bool = false
+    rename_visible: bool = false
+}
+
+/// What the window procedures share with the main loop; the window carries its handle as user data.
+priv struct NotesInbox {
+    events: Vec<Event> = []
+    look: NotesLook = NotesLook {}
+}
+
+/// The editor window's state. It lives for the window's lifetime only; directory and face survive a close.
+pub struct NotesUi {
+    pub active: bool = false
+    class_registered: bool = false
+    pub hwnd: u64 = 0
+    pub edit: u64 = 0
+    inbox: u64 = 0
+    fmt: [u64; 7] = [0; 7]
+    find_edit: u64 = 0
+    find_prev: u64 = 0
+    find_next: u64 = 0
+    find_close: u64 = 0
+    find_label: u64 = 0
+    rename_edit: u64 = 0
+    rename_ok: u64 = 0
+    rename_cancel: u64 = 0
+    rich_lib: u64 = 0
+    bg_brush: u64 = 0
+    field_brush: u64 = 0
+    marker_brush: u64 = 0
+    marker_pen: u64 = 0
+    check_pen: u64 = 0
+    ui_font: u64 = 0
+    pub dpi: u32 = 96
+    id: str = ""
+    source: str = ""
+    md: nanocast.notes.Markdown = nanocast.notes.Markdown { units: [], lines: [], fence_blocks: [] }
+    revealed: Vec<bool> = []
+    find_query: str = ""
+    find_matches: Vec<nanocast.notes.Range> = []
+    find_index: i64 = -1
+    find_visible: bool = false
+    rename_visible: bool = false
+    pub dirty: bool = false
+    loading: bool = false
+    styling: bool = false
+    suppress: bool = false
+    /// The note before each change. RichEdit's own undo counts every restyling as a change, so it is turned off.
+    undo: Vec<str> = []
+    redo: Vec<str> = []
+    changed_at: u64 = 0
+    stepping: bool = false
+    pub dir: str = ""
+    pub last_path: str = ""
+    face: str = ""
+}
+
+@derive(Copy, Eq)
+enum NoteFindStep { Forward, Backward }
+
+// ---- Window procedures ---------------------------------------------------
+
+priv fn note_look(handle: u64) -> NotesLook {
+    if handle == 0 { return NotesLook {} }
+    let box = std.hot.box_take<NotesInbox>(handle)
+    let look = box.look.clone()
+    std.hot.box_put(handle, move box)
+    look
+}
+
+priv fn note_leave(handle: u64, move event: Event) needs { Win } {
+    if handle == 0 { return }
+    let box = std.hot.box_take<NotesInbox>(handle)
+    // One message wakes the loop for all that waits here. RichEdit can send thousands of notices for one change.
+    let wake = if box.events.is_empty() { box.look.window } else { 0 }
+    let count = box.events.len()
+    let repeated = count > 0 && box.events[count - 1].id == event.id && box.events[count - 1].wparam == event.wparam
+        && box.events[count - 1].lparam == event.lparam
+    if !repeated { box.events.push(move event) }
+    std.hot.box_put(handle, move box)
+    if wake != 0 { let _ = Win.post(wake, WM_INBOX, 0, 0) }
+}
+
+priv fn note_take_events(handle: u64) -> Vec<Event> {
+    if handle == 0 { return [] }
+    let box = std.hot.box_take<NotesInbox>(handle)
+    let events = box.events
+    box.events = []
+    std.hot.box_put(handle, move box)
+    events
+}
+
+priv fn note_set_look_dpi(handle: u64, dpi: i32) {
+    if handle == 0 { return }
+    let box = std.hot.box_take<NotesInbox>(handle)
+    box.look.dpi = dpi
+    std.hot.box_put(handle, move box)
+}
+
+priv fn note_write_point(at: u64, x: i32, y: i32) needs { Win } {
+    let xu = x.to_u32()
+    let yu = y.to_u32()
+    let units: [u16; 4] = [xu.to_u16(), (xu >> 16).to_u16(), yu.to_u16(), (yu >> 16).to_u16()]
+    let _ = Win.copy_out(at, units, 8)
+}
+
+priv fn note_apply_layout(look: NotesLook) needs { Win } {
+    if look.window == 0 || look.edit == 0 { return }
+    let area = Rect {}
+    let _ = Win.client_rect(look.window, mut area)
+    let dpi = look.dpi
+    let mx = scaled(16, dpi)
+    let my = scaled(8, dpi)
+    let mb = scaled(14, dpi)
+    let bar_h = scaled(NOTE_BAR_HEIGHT, dpi)
+    let gap = scaled(4, dpi)
+    let x = mx
+    for i in 0..NOTE_FMT_COUNT {
+        if look.fmt[i] != 0 {
+            let _ = Win.move_window(look.fmt[i], x, my, scaled(NOTE_FMT_WIDTHS[i], dpi), bar_h, 1)
+        }
+        x += scaled(NOTE_FMT_WIDTHS[i], dpi) + gap
+    }
+    let w = std.num.max(0, (area.right - area.left) - mx * 2)
+    let top = my + bar_h + scaled(8, dpi)
+    let content_top = if look.find_visible {
+        let find_y = my + bar_h + gap
+        let count_w = scaled(NOTE_FIND_COUNT_WIDTH, dpi)
+        let prev_w = scaled(NOTE_FIND_PREV_WIDTH, dpi)
+        let next_w = scaled(NOTE_FIND_NEXT_WIDTH, dpi)
+        let close_w = scaled(NOTE_FIND_CLOSE_WIDTH, dpi)
+        let edit_w = std.num.max(scaled(60, dpi), w - count_w - prev_w - next_w - close_w - gap * 4)
+        let fx = mx
+        if look.find_edit != 0 { let _ = Win.move_window(look.find_edit, fx, find_y, edit_w, bar_h, 1) }
+        fx += edit_w + gap
+        if look.find_label != 0 { let _ = Win.move_window(look.find_label, fx, find_y, count_w, bar_h, 1) }
+        fx += count_w + gap
+        if look.find_prev != 0 { let _ = Win.move_window(look.find_prev, fx, find_y, prev_w, bar_h, 1) }
+        fx += prev_w + gap
+        if look.find_next != 0 { let _ = Win.move_window(look.find_next, fx, find_y, next_w, bar_h, 1) }
+        fx += next_w + gap
+        if look.find_close != 0 { let _ = Win.move_window(look.find_close, fx, find_y, close_w, bar_h, 1) }
+        find_y + bar_h + scaled(8, dpi)
+    } else if look.rename_visible {
+        let rename_y = my + bar_h + gap
+        let ok_w = scaled(NOTE_RENAME_OK_WIDTH, dpi)
+        let cancel_w = scaled(NOTE_RENAME_CANCEL_WIDTH, dpi)
+        let edit_w = std.num.max(scaled(60, dpi), w - ok_w - cancel_w - gap * 2)
+        let rx = mx
+        if look.rename_edit != 0 { let _ = Win.move_window(look.rename_edit, rx, rename_y, edit_w, bar_h, 1) }
+        rx += edit_w + gap
+        if look.rename_ok != 0 { let _ = Win.move_window(look.rename_ok, rx, rename_y, ok_w, bar_h, 1) }
+        rx += ok_w + gap
+        if look.rename_cancel != 0 { let _ = Win.move_window(look.rename_cancel, rx, rename_y, cancel_w, bar_h, 1) }
+        rename_y + bar_h + scaled(8, dpi)
+    } else {
+        top
+    }
+    let h = std.num.max(0, (area.bottom - area.top) - content_top - mb)
+    let _ = Win.move_window(look.edit, mx, content_top, w, h, 1)
+}
+
+@c_fn("nanocast_notes_window_proc")
+pub fn note_window_proc(hwnd: u64, id: u32, wparam: u64, lparam: i64) -> i64 needs { Win } {
+    let handle = Win.window_long(hwnd, USER_DATA)
+    if handle == 0 { return Win.default_proc(hwnd, id, wparam, lparam) }
+    match id {
+        WM_SIZE => {
+            let look = note_look(handle)
+            note_apply_layout(look)
+            0
+        }
+        WM_GETMINMAXINFO => {
+            let look = note_look(handle)
+            if lparam != 0 {
+                note_write_point(lparam.to_u64() + 24, scaled(360, look.dpi), scaled(180, look.dpi))
+            }
+            0
+        }
+        WM_DPICHANGED => {
+            let new_dpi = ((wparam >> 16) & 0xFFFF).to_i32()
+            note_set_look_dpi(handle, new_dpi)
+            if lparam != 0 {
+                let at = lparam.to_u64()
+                let first = word_at(at)
+                let second = word_at(at + 8)
+                let left = (first & 0xFFFF_FFFF).to_u32().to_i32()
+                let top = ((first >> 32) & 0xFFFF_FFFF).to_u32().to_i32()
+                let right = (second & 0xFFFF_FFFF).to_u32().to_i32()
+                let bottom = ((second >> 32) & 0xFFFF_FFFF).to_u32().to_i32()
+                let _ = Win.position(hwnd, 0, left, top, right - left, bottom - top,
+                    NOTE_SWP_NO_ZORDER | NOTE_SWP_NO_ACTIVATE)
+            }
+            let look = note_look(handle)
+            note_apply_layout(look)
+            note_leave(handle, Event { id: WM_DPICHANGED, wparam: new_dpi.to_u64(), lparam: 0 })
+            0
+        }
+        WM_CTLCOLORBTN => {
+            let look = note_look(handle)
+            let _ = Win.text_color(wparam, COLOR_TEXT)
+            let _ = Win.back_color(wparam, COLOR_BACK)
+            look.bg_brush.to_i64()
+        }
+        WM_CTLCOLOREDIT => {
+            let look = note_look(handle)
+            let _ = Win.text_color(wparam, COLOR_TEXT)
+            let _ = Win.back_color(wparam, COLOR_KEY)
+            look.field_brush.to_i64()
+        }
+        WM_CTLCOLORSTATIC => {
+            let look = note_look(handle)
+            let _ = Win.text_color(wparam, COLOR_DIM)
+            let _ = Win.back_color(wparam, COLOR_BACK)
+            look.bg_brush.to_i64()
+        }
+        WM_COMMAND => {
+            note_leave(handle, Event { id, wparam, lparam })
+            0
+        }
+        NOTE_WM_NOTIFY => {
+            if lparam == 0 { return 0 }
+            let at = lparam.to_u64()
+            let from = word_at(at + 8)
+            let code = (word_at(at + 16) & 0xFFFF_FFFF).to_u32()
+            note_leave(handle, Event { id: NOTE_WM_NOTIFY, wparam: code.to_u64(), lparam: from.to_i64() })
+            0
+        }
+        WM_SETFOCUS => {
+            let look = note_look(handle)
+            if look.edit != 0 { let _ = Win.set_focus(look.edit) }
+            0
+        }
+        WM_CLOSE => {
+            note_leave(handle, Event { id: WM_CLOSE, wparam, lparam })
+            0
+        }
+        WM_DESTROY | WM_INBOX => 0
+        _ => Win.default_proc(hwnd, id, wparam, lparam)
+    }
+}
+
+@c_fn("nanocast_notes_edit_proc")
+pub fn note_edit_proc(hwnd: u64, id: u32, wparam: u64, lparam: i64, sub_id: u64, data: u64) -> i64
+    needs { Win } {
+    if id == NOTE_WM_PASTE {
+        note_leave(data, Event { id: NOTE_WM_PASTE, wparam: 0, lparam: 0 })
+        return 0
+    }
+    if id == WM_SETFOCUS || id == NOTE_WM_KILLFOCUS {
+        let result = Win.def_subclass_proc(hwnd, id, wparam, lparam)
+        note_leave(data, Event { id, wparam, lparam })
+        return result
+    }
+    Win.def_subclass_proc(hwnd, id, wparam, lparam)
+}
+
+// ---- Pure text and title helpers ----------------------------------------
+
+priv fn note_normalize_units(units: [u16]) -> str {
+    let out: Vec<u16> = []
+    let i: u64 = 0
+    while i < units.len() {
+        if units[i] == '\r' {
+            out.push('\n')
+            if i + 1 < units.len() && units[i + 1] == '\n' { i += 1 }
+        } else {
+            out.push(units[i])
+        }
+        i += 1
+    }
+    nanocast.notes.units_text(out)
+}
+
+priv fn note_normalize_newlines(text: str) -> str {
+    note_normalize_units(nanocast.notes.str_units(text))
+}
+
+priv fn note_edit_units(source: str) -> Vec<u16> {
+    let units = nanocast.notes.str_units(source)
+    let out: Vec<u16> = Vec.with_capacity(units.len())
+    for unit in units {
+        if unit == '\n' { out.push('\r') } else { out.push(unit) }
+    }
+    out
+}
+
+priv fn note_to_edit_text(source: str) -> Vec<u16> {
+    let units = note_edit_units(source)
+    units.push(0)
+    units
+}
+
+priv fn note_openable_url(url: str) -> str {
+    let lower = std.text.ascii_lower_str(url)
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:") {
+        return url.clone()
+    }
+    ""
+}
+
+priv fn note_title_of(id: str, source: str) -> str {
+    let title = if id.len() > 3 { id[0..id.len() - 3].clone() } else { id.clone() }
+    if !nanocast.notes.is_unnamed(title) { return title }
+    match nanocast.notes.first_line(source) {
+        .Some(first) => first,
+        .None => nanocast.notes.display_name(title),
+    }
+}
+
+priv fn note_hidden_style() -> NoteTextStyle {
+    NoteTextStyle { dip: 1, color: COLOR_BACK, back: COLOR_BACK }
+}
+
+priv fn note_marker_style(base: NoteTextStyle, rev: bool) -> NoteTextStyle {
+    if !rev { return note_hidden_style() }
+    let style = base
+    style.color = NOTE_MARKER_COLOR
+    style
+}
+
+priv fn note_fill_face(face: str) -> [u16; 32] {
+    let out: [u16; 32] = [0; 32]
+    let units = wide(face)
+    let i: u64 = 0
+    while i < units.len() && i < 31 {
+        out[i] = units[i]
+        i += 1
+    }
+    out
+}
+
+/// The lines an edit changed: the touched lines and one on each side, widened over later lines whose kind
+/// or depth changed, and over every line after a fence when fence blocks moved.
+priv fn note_dirty_scope(old_units: [u16], old_md: nanocast.notes.Markdown, new_units: [u16],
+    new_md: nanocast.notes.Markdown) -> Vec<bool> {
+    let n = new_md.lines.len().to_i64()
+    let dirty = Vec.filled(n.to_u64(), false)
+    if n == 0 { return dirty }
+    let old_len = old_units.len().to_i64()
+    let new_len = new_units.len().to_i64()
+    let min_len = std.num.min(old_len, new_len)
+    let prefix = 0
+    while prefix < min_len && old_units[prefix.to_u64()] == new_units[prefix.to_u64()] { prefix += 1 }
+    let suffix = 0
+    while suffix < old_len - prefix && suffix < new_len - prefix
+        && old_units[(old_len - 1 - suffix).to_u64()] == new_units[(new_len - 1 - suffix).to_u64()] {
+        suffix += 1
+    }
+    let old_edit = nanocast.notes.range_of(prefix, old_len - suffix)
+    let new_edit = nanocast.notes.range_of(prefix, new_len - suffix)
+    let old_lines = old_md.line_indexes(old_edit)
+    let new_lines = new_md.line_indexes(new_edit)
+    let lower = std.num.max(0, new_lines.0 - 1)
+    let upper = std.num.min(n, std.num.max(new_lines.1, new_lines.0 + 1) + 1)
+    let i = lower
+    while i < upper {
+        dirty[i.to_u64()] = true
+        i += 1
+    }
+    let delta = (new_lines.1 - new_lines.0) - (old_lines.1 - old_lines.0)
+    let fences_changed = old_md.fence_blocks.len() != new_md.fence_blocks.len()
+    if !fences_changed {
+        for index in 0..old_md.fence_blocks.len() {
+            let block = old_md.fence_blocks[index]
+            let first = if block.0 >= old_lines.1 { block.0 + delta } else { block.0 }
+            let second = if block.0 >= old_lines.1 { block.1 + delta } else { block.1 }
+            if first != new_md.fence_blocks[index].0 || second != new_md.fence_blocks[index].1 {
+                fences_changed = true
+                break
+            }
+        }
+    }
+    if fences_changed {
+        let j = lower
+        while j < n {
+            dirty[j.to_u64()] = true
+            j += 1
+        }
+        return dirty
+    }
+    let index = upper
+    while index < n {
+        let old_index = index - delta
+        let same = old_index >= 0 && old_index < old_md.lines.len().to_i64()
+            && old_md.lines[old_index.to_u64()].kind == new_md.lines[index.to_u64()].kind
+            && old_md.lines[old_index.to_u64()].level == new_md.lines[index.to_u64()].level
+        if !same {
+            dirty[index.to_u64()] = true
+        } else {
+            let kind = new_md.lines[index.to_u64()].kind.clone()
+            if !(kind.is_list() || kind.is_blank()) { break }
+        }
+        index += 1
+    }
+    dirty
+}
+
+// ---- Edit text -----------------------------------------------------------
+
+priv fn note_edit_text(ui: NotesUi) -> str needs { Win } {
+    if ui.edit == 0 { return "" }
+    let request = GetTextLengthEx { flags: 0, codepage: 1200 }
+    let raw_length = Win.send_text_length(ui.edit, NOTE_EM_GETTEXTLENGTHEX, request, 0)
+    let length: i64 = if raw_length < 0 { 0 } else { raw_length }
+    let units: Vec<u16> = Vec.filled((length + 1).to_u64(), 0)
+    let fetch = GetTextEx {
+        bytes: (units.len() * 2).to_u32()
+        flags: 0
+        codepage: 1200
+    }
+    let raw_got = Win.send_get_text(ui.edit, NOTE_EM_GETTEXTEX, fetch, mut units)
+    let got = if raw_got < 0 {
+        0
+    } else if raw_got > units.len().to_i64() {
+        units.len().to_i64()
+    } else {
+        raw_got
+    }
+    note_normalize_units(units[0..got.to_u64()])
+}
+
+priv fn note_set_edit_text(ui: NotesUi, source: str) needs { Win } {
+    if ui.edit == 0 { return }
+    let request = SetTextEx { flags: 0, codepage: 1200 }
+    let units = note_to_edit_text(source)
+    let _ = Win.send_set_text(ui.edit, NOTE_EM_SETTEXTEX, request, units)
+}
+
+priv fn note_selection(ui: NotesUi) -> nanocast.notes.Range needs { Win } {
+    let range = CharRange {}
+    if ui.edit != 0 { let _ = Win.send_range_get(ui.edit, NOTE_EM_EXGETSEL, 0, mut range) }
+    let a = std.num.min(range.first, range.last).to_i64()
+    let b = std.num.max(range.first, range.last).to_i64()
+    nanocast.notes.range_of(a, b)
+}
+
+priv fn note_select_range(ui: NotesUi, start: i64, end: i64) needs { Win } {
+    if ui.edit == 0 { return }
+    let range = CharRange { first: start.to_i32(), last: end.to_i32() }
+    let _ = Win.send_range_set(ui.edit, NOTE_EM_EXSETSEL, 0, range)
+}
+
+priv fn note_control_text(control: u64) -> str needs { Win } {
+    if control == 0 { return "" }
+    let length = Win.window_text_length(control)
+    if length <= 0 { return "" }
+    let units: Vec<u16> = Vec.filled((length + 1).to_u64(), 0)
+    let got = Win.window_text(control, mut units, length + 1)
+    if got <= 0 { return "" }
+    nanocast.notes.units_text(units[0..got.to_u64()])
+}
+
+// ---- Styling -------------------------------------------------------------
+
+priv fn note_apply_char_format(ui: NotesUi, start: i64, end: i64, style: NoteTextStyle) needs { Win } {
+    if end <= start || ui.edit == 0 { return }
+    note_select_range(ui, start, end)
+    let face = if style.mono { "Consolas" } else { ui.face }
+    let format = CharFormat2 {
+        size: 116
+        mask: NOTE_CFM_FACE | NOTE_CFM_SIZE | NOTE_CFM_BOLD | NOTE_CFM_ITALIC | NOTE_CFM_STRIKEOUT
+            | NOTE_CFM_UNDERLINE | NOTE_CFM_COLOR | NOTE_CFM_BACKCOLOR
+        effects: (if style.bold { NOTE_CFE_BOLD } else { 0 })
+            | (if style.italic { NOTE_CFE_ITALIC } else { 0 })
+            | (if style.strike { NOTE_CFE_STRIKEOUT } else { 0 })
+            | (if style.underline { NOTE_CFE_UNDERLINE } else { 0 })
+        height: style.dip * 15
+        text_color: style.color
+        back_color: style.back
+        face_name: note_fill_face(face)
+    }
+    let _ = Win.send_char_format(ui.edit, NOTE_EM_SETCHARFORMAT, NOTE_SCF_SELECTION, format)
+}
+
+priv fn note_apply_paragraph_indent(ui: NotesUi, line_start: i64, line_end: i64, indent_dip: i32) needs { Win } {
+    if ui.edit == 0 || line_end <= line_start { return }
+    note_select_range(ui, line_start, std.num.min(line_end, line_start + 1))
+    let format = ParaFormat2 {
+        size: 188
+        mask: NOTE_PFM_STARTINDENT | NOTE_PFM_OFFSET
+        start_indent: indent_dip * 15
+        offset: 0
+    }
+    let _ = Win.send_para_format(ui.edit, NOTE_EM_SETPARAFORMAT, 0, format)
+}
+
+priv fn note_style_line(ui: NotesUi, index: i64) needs { Win } {
+    let line_count = ui.md.lines.len().to_i64()
+    if index < 0 || index >= line_count { return }
+    let line = ui.md.lines[index.to_u64()].clone()
+    if line.range.length <= 0 { return }
+    let rev = index < ui.revealed.len().to_i64() && ui.revealed[index.to_u64()]
+
+    let indent: i32 = if line.kind.is_list() {
+        ((line.level + 1) * 18).to_i32()
+    } else {
+        match line.kind.clone() {
+            .Quote(depth) => (depth * 16).to_i32()
+            _ => 0
+        }
+    }
+    note_apply_paragraph_indent(ui, line.range.location, line.range.end(), indent)
+
+    let base = NoteTextStyle { color: COLOR_TEXT, back: COLOR_BACK }
+    let runs: Vec<(nanocast.notes.Range, NoteTextStyle)> = []
+
+    match line.kind.clone() {
+        .Heading(level) => {
+            base.dip = if level <= 1 { 26 } else if level == 2 { 21 } else { 17 }
+            base.bold = true
+            if line.marker_range is .Some(range) {
+                runs.push((range, note_marker_style(base, rev)))
+            }
+        }
+        .Quote(_) => {
+            base.color = COLOR_DIM
+            if line.marker_range is .Some(range) {
+                runs.push((range, note_marker_style(base, rev)))
+            }
+        }
+        .Bullet | .Ordered(_) | .Task(_) => {
+            if line.marker_range is .Some(range) {
+                let ms = base
+                if line.kind is .Ordered(_) {
+                    ms.color = COLOR_DIM
+                } else {
+                    ms.color = COLOR_BACK
+                    ms.back = COLOR_BACK
+                }
+                runs.push((range, ms))
+            }
+            if line.kind is .Task(checked) && checked {
+                let cs = base
+                cs.color = COLOR_DIM
+                cs.strike = true
+                runs.push((line.content_range, cs))
+            }
+        }
+        .Rule => {
+            if !rev {
+                base = note_hidden_style()
+            } else {
+                base.color = COLOR_DIM
+            }
+        }
+        .Table => {
+            base.mono = true
+            base.dip = 14
+            base.back = COLOR_KEY
+        }
+        .FenceOpen(_) | .FenceClose => {
+            base.mono = true
+            base.dip = if rev { 13 } else { 1 }
+            base.back = COLOR_KEY
+            base.color = if rev { COLOR_DIM } else { COLOR_BACK }
+        }
+        .Code => {
+            base.mono = true
+            base.dip = 13
+            base.back = COLOR_KEY
+        }
+        _ => {}
+    }
+
+    note_apply_char_format(ui, line.range.location, line.range.end(), base)
+    for run in runs {
+        note_apply_char_format(ui, run.0.location, run.0.end(), run.1)
+    }
+
+    let inlines = ui.md.inlines_of(line)
+    for i in 0..inlines.len() {
+        let span = inlines[i].clone()
+        let bold = base.bold
+        let italic = base.italic
+        for outer in inlines {
+            if outer.range.location <= span.range.location && span.range.end() <= outer.range.end() {
+                if outer.kind is .Strong | .StrongEmphasis { bold = true }
+                if outer.kind is .Emphasis | .StrongEmphasis { italic = true }
+            }
+        }
+        let content = base
+        content.bold = bold
+        content.italic = italic
+        let marker_style = note_hidden_style()
+        if rev {
+            marker_style = content
+            marker_style.color = NOTE_MARKER_COLOR
+            marker_style.underline = false
+        }
+        match span.kind {
+            .Strong | .Emphasis | .StrongEmphasis => {
+                note_apply_char_format(ui, span.content_range.location, span.content_range.end(), content)
+            }
+            .Strikethrough => {
+                content.strike = true
+                note_apply_char_format(ui, span.content_range.location, span.content_range.end(), content)
+            }
+            .Code => {
+                content.mono = true
+                content.dip = if base.mono { base.dip } else { std.num.min(base.dip, 14) }
+                content.back = COLOR_KEY
+                note_apply_char_format(ui, span.content_range.location, span.content_range.end(), content)
+            }
+            .Link | .Autolink => {
+                content.color = NOTE_LINK_COLOR
+                content.underline = true
+                note_apply_char_format(ui, span.content_range.location, span.content_range.end(), content)
+            }
+        }
+        for marker_range in span.marker_ranges {
+            note_apply_char_format(ui, marker_range.location, marker_range.end(), marker_style)
+        }
+    }
+}
+
+priv fn note_style_lines(mut ui: NotesUi, dirty: [bool]) needs { Win } {
+    if ui.edit == 0 { return }
+    let saved = CharRange {}
+    let _ = Win.send_range_get(ui.edit, NOTE_EM_EXGETSEL, 0, mut saved)
+    ui.styling = true
+    let mask = Win.send(ui.edit, NOTE_EM_SETEVENTMASK, 0, 0)
+    let _ = Win.send(ui.edit, NOTE_WM_SETREDRAW, 0, 0)
+    let _ = Win.send(ui.edit, NOTE_EM_HIDESELECTION, 1, 1)
+    let count = std.num.min(dirty.len().to_i64(), ui.md.lines.len().to_i64())
+    let i: i64 = 0
+    while i < count {
+        if dirty[i.to_u64()] { note_style_line(ui, i) }
+        i += 1
+    }
+    let _ = Win.send_range_set(ui.edit, NOTE_EM_EXSETSEL, 0, saved)
+    let _ = Win.send(ui.edit, NOTE_EM_HIDESELECTION, 0, 0)
+    let _ = Win.send(ui.edit, NOTE_WM_SETREDRAW, 1, 0)
+    let _ = Win.send(ui.edit, NOTE_EM_SETEVENTMASK, 0, mask)
+    let _ = Win.invalidate(ui.edit, 0, 1)
+    ui.styling = false
+}
+
+priv fn note_full_dirty(ui: NotesUi) -> Vec<bool> {
+    Vec.filled(ui.md.lines.len(), true)
+}
+
+priv fn note_active_title(ui: NotesUi) -> str { note_title_of(ui.id, ui.source) }
+
+priv fn note_update_title(ui: NotesUi) needs { Win } {
+    if ui.hwnd != 0 { let _ = Win.set_window_text(ui.hwnd, wide(note_active_title(ui))) }
+}
+
+// ---- Reveal, sync, persistence ------------------------------------------
+
+priv fn note_refresh_reveal(mut ui: NotesUi) needs { Win } {
+    if ui.edit == 0 || ui.styling || ui.loading { return }
+    let next = nanocast.notes.revealed_lines(note_selection(ui), ui.md, Win.get_focus() == ui.edit)
+    let n = std.num.max(ui.revealed.len(), next.len())
+    let dirty = Vec.filled(ui.md.lines.len(), false)
+    let changed = false
+    let i: u64 = 0
+    while i < n {
+        let a = i < ui.revealed.len() && ui.revealed[i]
+        let b = i < next.len() && next[i]
+        if a != b {
+            changed = true
+            if i < dirty.len() { dirty[i] = true }
+        }
+        i += 1
+    }
+    if !changed { return }
+    ui.revealed = next
+    note_style_lines(mut ui, dirty)
+}
+
+priv fn note_sync_from_edit(mut ui: NotesUi) needs { Win } {
+    if ui.edit == 0 || ui.styling || ui.loading || ui.suppress { return }
+    let text = note_edit_text(ui)
+    if text == ui.source {
+        note_refresh_reveal(mut ui)
+        return
+    }
+    let next_md = nanocast.notes.parse(text)
+    let next_revealed = nanocast.notes.revealed_lines(note_selection(ui), next_md, Win.get_focus() == ui.edit)
+    let dirty = note_dirty_scope(ui.md.units, ui.md, next_md.units, next_md)
+    for i in 0..dirty.len() {
+        let a = i < ui.revealed.len() && ui.revealed[i]
+        let b = i < next_revealed.len() && next_revealed[i]
+        if a != b { dirty[i] = true }
+    }
+    if !ui.stepping { note_record(mut ui) }
+    ui.source = text
+    ui.md = next_md
+    ui.revealed = next_revealed
+    note_style_lines(mut ui, dirty)
+    ui.dirty = true
+    if ui.hwnd != 0 {
+        let _ = Win.set_timer(ui.hwnd, NOTE_SAVE_TIMER, NOTE_DEBOUNCE_MS, 0)
+    }
+    note_update_title(ui)
+}
+
+/// Keeps the note as it is before a change, unless that change goes on from the one just made.
+priv fn note_record(mut ui: NotesUi) needs { Win } {
+    let now = Win.ticks()
+    if ui.undo.is_empty() || now - ui.changed_at >= NOTE_UNDO_PAUSE_MS {
+        if ui.undo.len() >= NOTE_UNDO_STEPS { ui.undo = ui.undo[1..].to_vec() }
+        ui.undo.push(ui.source.clone())
+    }
+    ui.changed_at = now
+    ui.redo = []
+}
+
+/// The edit that turns `from` into `to` by replacing only what differs, with the caret after it.
+pub fn note_difference(from: [u16], to: [u16]) -> nanocast.notes.EditPlan {
+    let least = std.num.min(from.len(), to.len())
+    let start: u64 = 0
+    while start < least && from[start] == to[start] { start += 1 }
+    // Never between the halves of one character.
+    if start > 0 && from[start - 1] & 0xFC00 == 0xD800 { start -= 1 }
+    let same: u64 = 0
+    while same < least - start && from[from.len() - 1 - same] == to[to.len() - 1 - same] { same += 1 }
+    if same > 0 && from[from.len() - same] & 0xFC00 == 0xDC00 { same -= 1 }
+    let first = start.to_i64()
+    let end = (to.len() - same).to_i64()
+    nanocast.notes.EditPlan {
+        valid: true
+        range: nanocast.notes.range_of(first, (from.len() - same).to_i64())
+        replacement: nanocast.notes.text_range(to, first, end)
+        selection: nanocast.notes.range_of(end, end)
+    }
+}
+
+priv fn note_turn_into(mut ui: NotesUi, text: str) needs { Win } {
+    let plan = note_difference(ui.md.units, nanocast.notes.str_units(text))
+    ui.stepping = true
+    let _ = note_apply_plan(mut ui, plan)
+    ui.stepping = false
+    ui.changed_at = 0
+    let _ = Win.send(ui.edit, NOTE_EM_SCROLLCARET, 0, 0)
+}
+
+priv fn note_step_back(mut ui: NotesUi) needs { Win } {
+    note_sync_from_edit(mut ui)
+    let text = ui.undo.pop() ?? return
+    ui.redo.push(ui.source.clone())
+    note_turn_into(mut ui, text)
+}
+
+priv fn note_step_forward(mut ui: NotesUi) needs { Win } {
+    note_sync_from_edit(mut ui)
+    let text = ui.redo.pop() ?? return
+    ui.undo.push(ui.source.clone())
+    note_turn_into(mut ui, text)
+}
+
+/// Writes the note if it has unsaved changes; false when the write failed and the note is still dirty.
+/// Reads the RichEdit text first, since its change notification can trail the keys that caused it.
+pub fn NotesUi.flush(mut ui: NotesUi) -> bool needs { Win, std.sys.Fs } {
+    if !ui.active { return true }
+    if ui.edit != 0 { note_sync_from_edit(mut ui) }
+    if !ui.dirty { return true }
+    if ui.id.is_empty() { return true }
+    if !nanocast.notes.save_note(ui.dir, ui.id, ui.source) { return false }
+    ui.dirty = false
+    if ui.hwnd != 0 { let _ = Win.kill_timer(ui.hwnd, NOTE_SAVE_TIMER) }
+    true
+}
+
+priv fn note_save_last_id(path: str, id: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    let _ = try { std.sys.write_text(path, id)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn note_read_last_id(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return "" }
+    let bytes = nanocast.notes.read_bytes(path, 1024) ?? return ""
+    let id = try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => return "" }
+    if !nanocast.notes.valid_note_id(id) { return "" }
+    id
+}
+
+/// A clean editor picks up a change another program made to its file when the window is focused again.
+/// Local unsaved edits are never replaced.
+priv fn note_reload_if_changed(mut ui: NotesUi) needs { Win, std.sys.Fs } {
+    if !ui.active || ui.dirty || ui.id.is_empty() || ui.loading || ui.styling { return }
+    let disk = nanocast.notes.read_note(ui.dir, ui.id) ?? return
+    let normalized = note_normalize_newlines(disk)
+    if normalized == ui.source { return }
+    let id = ui.id.clone()
+    let _ = note_load_id(mut ui, id)
+}
+
+priv fn note_load_id(mut ui: NotesUi, id: str) -> bool needs { Win, std.sys.Fs } {
+    let loaded = nanocast.notes.read_note(ui.dir, id) ?? return false
+    ui.id = id.clone()
+    ui.source = note_normalize_newlines(loaded)
+    ui.loading = true
+    note_set_edit_text(ui, ui.source)
+    ui.loading = false
+    ui.md = nanocast.notes.parse(ui.source)
+    ui.revealed = Vec.filled(ui.md.lines.len(), false)
+    ui.dirty = false
+    ui.undo = []
+    ui.redo = []
+    if ui.hwnd != 0 { let _ = Win.kill_timer(ui.hwnd, NOTE_SAVE_TIMER) }
+    note_select_range(ui, 0, 0)
+    let revealed = nanocast.notes.revealed_lines(nanocast.notes.range_of(0, 0), ui.md, Win.get_focus() == ui.edit)
+    ui.revealed = revealed
+    let dirty = note_full_dirty(ui)
+    note_style_lines(mut ui, dirty)
+    note_save_last_id(ui.last_path, id)
+    note_update_title(ui)
+    true
+}
+
+// ---- Window lifecycle ----------------------------------------------------
+
+pub fn NotesUi.configure(mut ui: NotesUi, dir: str, last_path: str, face: str) {
+    ui.dir = dir.clone()
+    ui.last_path = last_path.clone()
+    ui.face = face.clone()
+}
+
+priv fn note_sync_look(ui: NotesUi) {
+    if ui.inbox == 0 { return }
+    let box = std.hot.box_take<NotesInbox>(ui.inbox)
+    box.look = NotesLook {
+        window: ui.hwnd
+        edit: ui.edit
+        fmt: ui.fmt
+        find_edit: ui.find_edit
+        find_prev: ui.find_prev
+        find_next: ui.find_next
+        find_close: ui.find_close
+        find_label: ui.find_label
+        rename_edit: ui.rename_edit
+        rename_ok: ui.rename_ok
+        rename_cancel: ui.rename_cancel
+        bg_brush: ui.bg_brush
+        field_brush: ui.field_brush
+        dpi: ui.dpi.to_i32()
+        find_visible: ui.find_visible
+        rename_visible: ui.rename_visible
+    }
+    std.hot.box_put(ui.inbox, move box)
+}
+
+priv fn note_layout(mut ui: NotesUi) needs { Win } {
+    note_sync_look(ui)
+    let look = note_look(ui.inbox)
+    note_apply_layout(look)
+}
+
+priv fn note_scale(ui: NotesUi, value: i32) -> i32 { scaled(value, ui.dpi.to_i32()) }
+
+priv fn note_free_resources(mut ui: NotesUi) needs { Win } {
+    if ui.rich_lib != 0 { let _ = Win.free_library(ui.rich_lib) }
+    for object in [ui.field_brush, ui.marker_brush, ui.marker_pen, ui.check_pen, ui.ui_font] {
+        if object != 0 { let _ = Win.delete_object(object) }
+    }
+    if ui.inbox != 0 { std.hot.box_drop<NotesInbox>(ui.inbox) }
+    // A class takes its background brush with it.
+    if ui.class_registered {
+        let _ = Win.unregister_class(wide(NOTE_CLASS), Win.module(.None))
+    } else if ui.bg_brush != 0 {
+        let _ = Win.delete_object(ui.bg_brush)
+    }
+    let dir = ui.dir.clone()
+    let last_path = ui.last_path.clone()
+    let face = ui.face.clone()
+    ui = NotesUi { dir, last_path, face }
+}
+
+
+priv fn note_ensure_window(mut ui: NotesUi) -> bool needs { Win } {
+    if ui.active { return true }
+    ui.rich_lib = Win.load_library(wide("msftedit.dll"))
+    if ui.rich_lib == 0 { return false }
+    ui.bg_brush = Win.solid_brush(COLOR_BACK)
+    ui.field_brush = Win.solid_brush(COLOR_KEY)
+    ui.marker_brush = Win.solid_brush(COLOR_DIM)
+    ui.marker_pen = Win.pen(0, 1, COLOR_DIM)
+    ui.check_pen = Win.pen(0, std.num.max(1, scaled(2, 96)), COLOR_BACK)
+    let instance = Win.module(.None)
+    let class_text = wide(NOTE_CLASS)
+
+    if !ui.class_registered {
+        let icon = Win.load_image(instance, 1, NOTE_IMAGE_ICON, 0, 0, NOTE_LR_DEFAULTSIZE | NOTE_LR_SHARED)
+        let atom = Win.register_class(WindowClass {
+            style: NOTE_CS_DBLCLKS
+            proc: Win.notes_window_proc()
+            instance
+            icon
+            cursor: Win.load_cursor(0, ARROW)
+            background: ui.bg_brush
+            class_name: Win.address(class_text, 0, 0)
+        })
+        if atom == 0 {
+            note_free_resources(mut ui)
+            return false
+        }
+        ui.class_registered = true
+    }
+
+    let cursor = Point {}
+    let _ = Win.cursor_position(mut cursor)
+    let monitor = Win.monitor_at(cursor, NOTE_MONITOR_NEAREST)
+    let dpi_x: u32 = 96
+    let dpi_y: u32 = 96
+    let _ = Win.monitor_dpi(monitor, 0, mut dpi_x, mut dpi_y)
+    ui.dpi = dpi_x
+    let info = MonitorInfo {}
+    let _ = Win.monitor_info(monitor, mut info)
+    let width = note_scale(ui, 440)
+    let height = note_scale(ui, 240)
+    let x = info.work.left + (info.work.right - info.work.left - width) / 2
+    let y = info.work.top + (info.work.bottom - info.work.top - height) / 2
+    ui.hwnd = Win.create_window(NOTE_WS_EX_TOPMOST, class_text, wide("NanoCast Notes"),
+        NOTE_WS_OVERLAPPEDWINDOW, x, y, width, height, 0, 0, instance, 0)
+    if ui.hwnd == 0 {
+        note_free_resources(mut ui)
+        return false
+    }
+    ui.active = true
+
+    let inbox = NotesInbox {
+        look: NotesLook {
+            window: ui.hwnd
+            bg_brush: ui.bg_brush
+            field_brush: ui.field_brush
+            dpi: ui.dpi.to_i32()
+        }
+    }
+    ui.inbox = std.hot.box_new(move inbox)
+    let _ = Win.set_window_long(ui.hwnd, USER_DATA, ui.inbox)
+
+    ai_dark_frame(ui.hwnd)
+    let window_icon = Win.load_image(instance, 1, NOTE_IMAGE_ICON, 0, 0, NOTE_LR_DEFAULTSIZE | NOTE_LR_SHARED)
+    if window_icon != 0 {
+        let _ = Win.send(ui.hwnd, NOTE_WM_SETICON, 0, window_icon.to_i64())
+        let _ = Win.send(ui.hwnd, NOTE_WM_SETICON, 1, window_icon.to_i64())
+    }
+
+    let edit_style = NOTE_WS_CHILD | NOTE_WS_VISIBLE | NOTE_WS_VSCROLL | NOTE_ES_MULTILINE | NOTE_ES_NOHIDESEL
+        | NOTE_ES_AUTOVSCROLL | NOTE_ES_WANTRETURN
+    ui.edit = Win.create_window(0, wide(NOTE_RICH_CLASS), wide(""), edit_style, 0, 0, 10, 10, ui.hwnd, 1,
+        instance, 0)
+    if ui.edit == 0 {
+        let hwnd = ui.hwnd
+        let _ = Win.destroy_window(hwnd)
+        note_free_resources(mut ui)
+        return false
+    }
+
+    let button_style = NOTE_WS_CHILD | NOTE_WS_VISIBLE | NOTE_WS_TABSTOP
+    ui.ui_font = Win.create_font(-note_scale(ui, 12), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(ui.face))
+    for i in 0..NOTE_FMT_COUNT {
+        let control = Win.create_window(0, wide("BUTTON"), wide(NOTE_FMT_LABELS[i]), button_style, 0, 0, 10, 10,
+            ui.hwnd, NOTE_FMT_IDS[i], instance, 0)
+        ui.fmt[i] = control
+        if control != 0 && ui.ui_font != 0 {
+            let _ = Win.send(control, WM_SETFONT, ui.ui_font, 0)
+        }
+    }
+    let edit_control_style = NOTE_WS_CHILD | NOTE_WS_TABSTOP | NOTE_ES_AUTOHSCROLL
+    ui.find_edit = Win.create_window(NOTE_WS_EX_CLIENTEDGE, wide("EDIT"), wide(""), edit_control_style, 0, 0, 10, 10,
+        ui.hwnd, NOTE_FIND_EDIT, instance, 0)
+    ui.find_label = Win.create_window(0, wide("STATIC"), wide(""), NOTE_WS_CHILD | NOTE_SS_CENTERIMAGE, 0, 0, 10,
+        10, ui.hwnd, NOTE_FIND_LABEL, instance, 0)
+    ui.find_prev = Win.create_window(0, wide("BUTTON"), wide("Prev"), NOTE_WS_CHILD, 0, 0, 10, 10, ui.hwnd,
+        NOTE_FIND_PREV, instance, 0)
+    ui.find_next = Win.create_window(0, wide("BUTTON"), wide("Next"), NOTE_WS_CHILD, 0, 0, 10, 10, ui.hwnd,
+        NOTE_FIND_NEXT, instance, 0)
+    ui.find_close = Win.create_window(0, wide("BUTTON"), wide("x"), NOTE_WS_CHILD, 0, 0, 10, 10, ui.hwnd,
+        NOTE_FIND_CLOSE, instance, 0)
+    ui.rename_edit = Win.create_window(NOTE_WS_EX_CLIENTEDGE, wide("EDIT"), wide(""), edit_control_style, 0, 0, 10,
+        10, ui.hwnd, NOTE_RENAME_EDIT, instance, 0)
+    ui.rename_ok = Win.create_window(0, wide("BUTTON"), wide("Rename"), NOTE_WS_CHILD, 0, 0, 10, 10, ui.hwnd,
+        NOTE_RENAME_OK, instance, 0)
+    ui.rename_cancel = Win.create_window(0, wide("BUTTON"), wide("Cancel"), NOTE_WS_CHILD, 0, 0, 10, 10, ui.hwnd,
+        NOTE_RENAME_CANCEL, instance, 0)
+    for control in [ui.find_edit, ui.find_label, ui.find_prev, ui.find_next, ui.find_close, ui.rename_edit,
+                    ui.rename_ok, ui.rename_cancel] {
+        if control != 0 && ui.ui_font != 0 {
+            let _ = Win.send(control, WM_SETFONT, ui.ui_font, 0)
+        }
+    }
+    let _ = Win.set_subclass(ui.edit, Win.notes_edit_proc(), 1, ui.inbox)
+    let _ = Win.set_window_theme(ui.edit, wide("DarkMode_Explorer"), .None)
+    let _ = Win.send(ui.edit, NOTE_EM_SETEVENTMASK, 0, (NOTE_ENM_CHANGE | NOTE_ENM_UPDATE | NOTE_ENM_SELCHANGE).to_i64())
+    let _ = Win.send(ui.edit, NOTE_EM_SETBKGNDCOLOR, 0, COLOR_BACK.to_i64())
+    let _ = Win.send(ui.edit, NOTE_EM_SETMARGINS, 3, 0)
+    let _ = Win.send(ui.edit, NOTE_EM_SETUNDOLIMIT, 0, 0)
+    let base = NoteTextStyle { color: COLOR_TEXT, back: COLOR_BACK }
+    let format = CharFormat2 {
+        size: 116
+        mask: NOTE_CFM_FACE | NOTE_CFM_SIZE | NOTE_CFM_COLOR | NOTE_CFM_BACKCOLOR
+        height: base.dip * 15
+        text_color: COLOR_TEXT
+        back_color: COLOR_BACK
+        face_name: note_fill_face(ui.face)
+    }
+    let _ = Win.send_char_format(ui.edit, NOTE_EM_SETCHARFORMAT, NOTE_SCF_DEFAULT, format)
+    note_layout(mut ui)
+    true
+}
+
+priv fn note_destroy(mut ui: NotesUi) needs { Win, std.sys.Fs } {
+    if ui.active && ui.hwnd != 0 {
+        let _ = Win.kill_timer(ui.hwnd, NOTE_SAVE_TIMER)
+        let _ = ui.flush()
+        let hwnd = ui.hwnd
+        let _ = Win.destroy_window(hwnd)
+    }
+    note_free_resources(mut ui)
+}
+
+priv fn note_show(ui: NotesUi) needs { Win } {
+    if !ui.active { return }
+    let _ = Win.show_window(ui.hwnd, SW_SHOWNORMAL)
+    let _ = Win.set_foreground(ui.hwnd)
+    let _ = Win.set_focus(ui.edit)
+}
+
+pub fn NotesUi.open_last(mut ui: NotesUi) needs { Win, std.sys.Fs } {
+    if ui.active {
+        if ui.hwnd != 0 {
+            let _ = Win.show_window(ui.hwnd, SW_SHOW)
+            let _ = Win.set_foreground(ui.hwnd)
+            let _ = Win.set_focus(ui.edit)
+        }
+        return
+    }
+    let summaries = nanocast.notes.list(ui.dir)
+    let last = note_read_last_id(ui.last_path)
+    let id = ""
+    for summary in summaries {
+        if summary.id == last {
+            id = summary.id.clone()
+            break
+        }
+    }
+    if id.is_empty() && !summaries.is_empty() { id = summaries[0].id.clone() }
+    if !note_ensure_window(mut ui) { return }
+    if id.is_empty() {
+        let created = nanocast.notes.create_note(ui.dir)
+        let .Some(document) = created else {
+            note_destroy(mut ui)
+            return
+        }
+        id = document.id.clone()
+    }
+    if !note_load_id(mut ui, id) {
+        note_destroy(mut ui)
+        return
+    }
+    note_show(ui)
+}
+
+pub fn NotesUi.new_note(mut ui: NotesUi) needs { Win, std.sys.Fs } {
+    let was_open = ui.active
+    if !note_ensure_window(mut ui) { return }
+    if !ui.flush() {
+        let _ = Win.message_box(ui.hwnd,
+            wide("This note could not be saved. Check that the notes folder is writable."),
+            wide("NanoCast Notes"), MB_ICONWARNING)
+        return
+    }
+    let created = nanocast.notes.create_note(ui.dir)
+    let loaded = if created is .Some(document) { note_load_id(mut ui, document.id) } else { false }
+    if !loaded {
+        if !was_open && ui.active && ui.hwnd != 0 { note_destroy(mut ui) }
+        return
+    }
+    note_show(ui)
+    note_select_range(ui, 0, 0)
+    note_refresh_reveal(mut ui)
+}
+
+pub fn NotesUi.open_note(mut ui: NotesUi, id: str) needs { Win, std.sys.Fs } {
+    if !nanocast.notes.valid_note_id(id) { return }
+    let was_open = ui.active
+    if !note_ensure_window(mut ui) { return }
+    if ui.id == id {
+        let _ = ui.flush()
+        note_show(ui)
+        return
+    }
+    if !ui.flush() {
+        let _ = Win.message_box(ui.hwnd,
+            wide("This note could not be saved. Check that the notes folder is writable."),
+            wide("NanoCast Notes"), MB_ICONWARNING)
+        if !was_open && ui.active && ui.hwnd != 0 { note_destroy(mut ui) }
+        return
+    }
+    if !note_load_id(mut ui, id) {
+        if !was_open && ui.active && ui.hwnd != 0 { note_destroy(mut ui) }
+        return
+    }
+    note_show(ui)
+}
+
+pub fn NotesUi.directory(ui: NotesUi) -> str { ui.dir.clone() }
+
+// ---- Editing actions -----------------------------------------------------
+
+priv fn note_apply_plan(mut ui: NotesUi, plan: nanocast.notes.EditPlan) -> bool needs { Win } {
+    if !plan.valid || ui.edit == 0 { return false }
+    ui.changed_at = 0
+    ui.suppress = true
+    note_select_range(ui, plan.range.location, plan.range.end())
+    let replacement = note_to_edit_text(plan.replacement)
+    let _ = Win.send_text(ui.edit, EM_REPLACESEL, 1, replacement)
+    note_select_range(ui, plan.selection.location, plan.selection.end())
+    ui.suppress = false
+    note_sync_from_edit(mut ui)
+    true
+}
+
+priv fn note_toggle_task_at(mut ui: NotesUi, char_index: i64) -> bool needs { Win } {
+    if ui.edit == 0 { return false }
+    let line_index = ui.md.line_index(char_index) ?? return false
+    let line = ui.md.lines[line_index.to_u64()].clone()
+    if !(line.kind is .Task(_)) { return false }
+    let .Some(checkbox) = line.checkbox_range else { return false }
+    if char_index < checkbox.location || char_index >= checkbox.end() { return false }
+    let plan = nanocast.notes.plan_toggle_task(ui.source, line_index, note_selection(ui))
+    if !plan.valid { return false }
+    ui.suppress = true
+    note_select_range(ui, plan.range.location, plan.range.end())
+    let replacement = note_to_edit_text(plan.replacement)
+    let _ = Win.send_text(ui.edit, EM_REPLACESEL, 1, replacement)
+    note_select_range(ui, plan.selection.location, plan.selection.end())
+    ui.suppress = false
+    note_sync_from_edit(mut ui)
+    true
+}
+
+priv fn note_open_link_at(ui: NotesUi, char_index: i64) -> bool needs { Win } {
+    if char_index < 0 || char_index > ui.md.units.len().to_i64() { return false }
+    let line_index = ui.md.line_index(char_index) ?? return false
+    let line = ui.md.lines[line_index.to_u64()].clone()
+    for span in ui.md.inlines_of(line) {
+        let url = if span.kind == .Link && span.content_range.location <= char_index
+            && char_index < span.content_range.end() {
+            span.destination.clone()
+        } else if span.kind == .Autolink && span.range.location <= char_index
+            && char_index < span.range.end() {
+            nanocast.notes.text_range(ui.md.units, span.range.location, span.range.end())
+        } else {
+            continue
+        }
+        let open = note_openable_url(url)
+        if !open.is_empty() {
+            let _ = Win.shell_execute(ui.hwnd, .Some(wide("open")), wide(open), 0, 0, SW_SHOWNORMAL)
+            return true
+        }
+    }
+    false
+}
+
+priv fn note_run_format(mut ui: NotesUi, id: u64) needs { Win } {
+    if ui.edit == 0 { return }
+    note_sync_from_edit(mut ui)
+    let _ = Win.set_focus(ui.edit)
+    let selection = note_selection(ui)
+    let plan = match id {
+        NOTE_FMT_BOLD => nanocast.notes.plan_toggle_inline(ui.source, selection, .Bold)
+        NOTE_FMT_ITALIC => nanocast.notes.plan_toggle_inline(ui.source, selection, .Italic)
+        NOTE_FMT_HEADING => nanocast.notes.plan_set_heading(ui.source, selection, 1)
+        NOTE_FMT_LIST => nanocast.notes.plan_toggle_list(ui.source, selection, .Bullet)
+        NOTE_FMT_CHECKLIST => nanocast.notes.plan_toggle_list(ui.source, selection, .Task)
+        NOTE_FMT_CODE => nanocast.notes.plan_toggle_inline(ui.source, selection, .Code)
+        NOTE_FMT_LINK => nanocast.notes.plan_toggle_link(ui.source, selection)
+        _ => nanocast.notes.EditPlan {}
+    }
+    let _ = note_apply_plan(mut ui, plan)
+}
+
+// ---- Find bar ------------------------------------------------------------
+
+priv fn note_update_find_label(ui: NotesUi) needs { Win } {
+    if ui.find_label == 0 { return }
+    let label = ""
+    if !ui.find_query.is_empty() {
+        let total = ui.find_matches.len()
+        if total > 0 && ui.find_index >= 0 && ui.find_index < total.to_i64() {
+            label = "${ui.find_index + 1}/${total}"
+        } else {
+            label = "0/${total}"
+        }
+    }
+    let _ = Win.set_window_text(ui.find_label, wide(label))
+}
+
+priv fn note_select_find_match(mut ui: NotesUi) needs { Win } {
+    if ui.find_index < 0 || ui.find_index >= ui.find_matches.len().to_i64() { return }
+    let range = ui.find_matches[ui.find_index.to_u64()]
+    note_select_range(ui, range.location, range.end())
+    let _ = Win.send(ui.edit, NOTE_EM_SCROLLCARET, 0, 0)
+    note_update_find_label(ui)
+}
+
+priv fn note_on_find_changed(mut ui: NotesUi) needs { Win } {
+    if ui.find_edit == 0 { return }
+    note_sync_from_edit(mut ui)
+    ui.find_query = note_control_text(ui.find_edit)
+    ui.find_matches = nanocast.notes.find_matches(ui.source, ui.find_query)
+    if ui.find_matches.is_empty() {
+        ui.find_index = -1
+        note_update_find_label(ui)
+        return
+    }
+    ui.find_index = nanocast.notes.find_next_index(ui.find_matches, note_selection(ui).location, false)
+    note_select_find_match(mut ui)
+}
+
+priv fn note_step_find(mut ui: NotesUi, step: NoteFindStep) needs { Win } {
+    if ui.find_edit == 0 { return }
+    note_sync_from_edit(mut ui)
+    ui.find_query = note_control_text(ui.find_edit)
+    ui.find_matches = nanocast.notes.find_matches(ui.source, ui.find_query)
+    if ui.find_matches.is_empty() {
+        ui.find_index = -1
+        note_update_find_label(ui)
+        return
+    }
+    let count = ui.find_matches.len().to_i64()
+    if ui.find_index >= 0 && ui.find_index < count {
+        if step == .Backward {
+            ui.find_index = (ui.find_index + count - 1) % count
+        } else {
+            ui.find_index = (ui.find_index + 1) % count
+        }
+    } else {
+        ui.find_index = nanocast.notes.find_next_index(ui.find_matches, note_selection(ui).location,
+            step == .Backward)
+    }
+    note_select_find_match(mut ui)
+}
+
+priv fn note_open_find(mut ui: NotesUi) needs { Win } {
+    if ui.find_edit == 0 { return }
+    note_sync_from_edit(mut ui)
+    if ui.rename_visible { note_cancel_rename(mut ui) }
+    if !ui.find_visible {
+        ui.find_visible = true
+        let _ = Win.show_window(ui.find_edit, SW_SHOW)
+        let _ = Win.show_window(ui.find_label, SW_SHOW)
+        let _ = Win.show_window(ui.find_prev, SW_SHOW)
+        let _ = Win.show_window(ui.find_next, SW_SHOW)
+        let _ = Win.show_window(ui.find_close, SW_SHOW)
+        let selection = note_selection(ui)
+        if selection.length > 0 && selection.length <= 100 {
+            let picked = nanocast.notes.text_range(ui.md.units, selection.location, selection.end())
+            if !picked.contains("\n") { let _ = Win.set_window_text(ui.find_edit, wide(picked)) }
+        } else if !ui.find_query.is_empty() {
+            let _ = Win.set_window_text(ui.find_edit, wide(ui.find_query))
+        }
+        note_layout(mut ui)
+    }
+    let _ = Win.set_focus(ui.find_edit)
+    let _ = Win.send(ui.find_edit, EM_SETSEL, 0, -1)
+    note_on_find_changed(mut ui)
+}
+
+priv fn note_close_find(mut ui: NotesUi) needs { Win } {
+    if !ui.find_visible { return }
+    ui.find_visible = false
+    let _ = Win.show_window(ui.find_edit, SW_HIDE)
+    let _ = Win.show_window(ui.find_label, SW_HIDE)
+    let _ = Win.show_window(ui.find_prev, SW_HIDE)
+    let _ = Win.show_window(ui.find_next, SW_HIDE)
+    let _ = Win.show_window(ui.find_close, SW_HIDE)
+    let _ = Win.set_focus(ui.edit)
+    note_layout(mut ui)
+}
+
+// ---- Rename bar ----------------------------------------------------------
+
+priv fn note_confirm_rename(mut ui: NotesUi) needs { Win, std.sys.Fs } {
+    if !ui.rename_visible { return }
+    let renamed = nanocast.notes.rename_note(ui.dir, ui.id, note_control_text(ui.rename_edit))
+    let .Some(new_id) = renamed else {
+        let _ = Win.message_box(ui.hwnd,
+            wide("That title cannot be used, or the note could not be renamed."), wide("NanoCast Notes"),
+            MB_ICONWARNING)
+        return
+    }
+    if new_id != ui.id {
+        ui.id = new_id
+        note_save_last_id(ui.last_path, ui.id)
+        note_update_title(ui)
+    }
+    note_cancel_rename(mut ui)
+}
+
+priv fn note_open_rename(mut ui: NotesUi) needs { Win } {
+    if ui.rename_edit == 0 { return }
+    if ui.find_visible { note_close_find(mut ui) }
+    if !ui.rename_visible {
+        ui.rename_visible = true
+        let _ = Win.show_window(ui.rename_edit, SW_SHOW)
+        let _ = Win.show_window(ui.rename_ok, SW_SHOW)
+        let _ = Win.show_window(ui.rename_cancel, SW_SHOW)
+        let title = if ui.id.len() > 3 { ui.id[0..ui.id.len() - 3].clone() } else { ui.id.clone() }
+        let _ = Win.set_window_text(ui.rename_edit, wide(title))
+        note_layout(mut ui)
+    }
+    let _ = Win.set_focus(ui.rename_edit)
+    let _ = Win.send(ui.rename_edit, EM_SETSEL, 0, -1)
+}
+
+priv fn note_cancel_rename(mut ui: NotesUi) needs { Win } {
+    if !ui.rename_visible { return }
+    ui.rename_visible = false
+    let _ = Win.show_window(ui.rename_edit, SW_HIDE)
+    let _ = Win.show_window(ui.rename_ok, SW_HIDE)
+    let _ = Win.show_window(ui.rename_cancel, SW_HIDE)
+    let _ = Win.set_focus(ui.edit)
+    note_layout(mut ui)
+}
+
+// ---- Paste, folder, close ------------------------------------------------
+
+priv fn note_paste_plain_text(mut ui: NotesUi) needs { Win } {
+    if ui.edit == 0 { return }
+    note_sync_from_edit(mut ui)
+    let text = note_normalize_newlines(read_clipboard_text(ui.edit) ?? "")
+    if text.is_empty() { return }
+    let selection = note_selection(ui)
+    if selection.length > 0 {
+        let link = nanocast.notes.plan_paste_url(ui.source, selection, text)
+        if link.valid && note_apply_plan(mut ui, link) { return }
+    }
+    ui.suppress = true
+    let edited = note_to_edit_text(text)
+    let _ = Win.send_text(ui.edit, EM_REPLACESEL, 1, edited)
+    ui.suppress = false
+    note_sync_from_edit(mut ui)
+}
+
+priv fn note_open_folder(ui: NotesUi) needs { Win, std.sys.Fs } {
+    let _ = nanocast.notes.ensure_directory(ui.dir)
+    let _ = Win.shell_execute(0, .Some(wide("open")), wide(ui.dir), 0, 0, SW_SHOWNORMAL)
+}
+
+priv fn note_close_requested(mut ui: NotesUi) needs { Win, std.sys.Fs } {
+    if !ui.active || ui.hwnd == 0 { return }
+    if !ui.flush() {
+        let choice = Win.message_box(ui.hwnd,
+            wide("This note could not be saved. Close anyway and lose the last changes?"), wide("NanoCast Notes"),
+            MB_OKCANCEL | MB_ICONWARNING)
+        if choice != IDOK { return }
+    }
+    note_destroy(mut ui)
+    release_memory()
+}
+
+// ---- Input and painting, called by the main loop ------------------------
+
+priv fn note_checkbox_rect(ui: NotesUi, line: nanocast.notes.Line) -> Option<Rect> needs { Win } {
+    if ui.edit == 0 { return .None }
+    let .Some(checkbox) = line.checkbox_range else { return .None }
+    let x = note_char_pos_x(ui, checkbox.location)
+    let y = note_char_pos_y(ui, line.range.location)
+    let box = note_scale(ui, NOTE_CHECK_RADIUS)
+    let line_h = note_scale(ui, NOTE_LINE_HEIGHT)
+    .Some(Rect { left: x, top: y + (line_h - box) / 2, right: x + box, bottom: y + (line_h + box) / 2 })
+}
+
+priv fn note_char_pos(ui: NotesUi, index: i64) -> i64 needs { Win } {
+    if ui.edit == 0 { return 0 }
+    Win.send(ui.edit, NOTE_EM_POSFROMCHAR, index.to_u64(), 0)
+}
+
+priv fn note_char_pos_x(ui: NotesUi, index: i64) -> i32 needs { Win } {
+    let pos = note_char_pos(ui, index).to_u64()
+    (pos & 0xFFFF).to_u16().to_i16().to_i32()
+}
+
+priv fn note_char_pos_y(ui: NotesUi, index: i64) -> i32 needs { Win } {
+    let pos = note_char_pos(ui, index).to_u64()
+    ((pos >> 16) & 0xFFFF).to_u16().to_i16().to_i32()
+}
+
+priv fn note_client_x(lparam: i64) -> i32 {
+    (lparam.to_u64() & 0xFFFF).to_u16().to_i16().to_i32()
+}
+
+priv fn note_client_y(lparam: i64) -> i32 {
+    ((lparam.to_u64() >> 16) & 0xFFFF).to_u16().to_i16().to_i32()
+}
+
+priv fn note_paint_decorations(ui: NotesUi) needs { Win } {
+    if ui.edit == 0 || ui.styling || ui.md.lines.is_empty() { return }
+    let area = Rect {}
+    let _ = Win.client_rect(ui.edit, mut area)
+    if area.right <= area.left || area.bottom <= area.top { return }
+    let top = Point { x: 0, y: 0 }
+    let bottom = Point { x: area.right - 1, y: area.bottom - 1 }
+    let first_char = Win.send_point(ui.edit, NOTE_EM_CHARFROMPOS, 0, top).to_i32()
+    let last_char = Win.send_point(ui.edit, NOTE_EM_CHARFROMPOS, 0, bottom).to_i32()
+    let .Some(first) = ui.md.line_index(first_char.to_i64()) else { return }
+    let .Some(last) = ui.md.line_index(last_char.to_i64()) else { return }
+    let dc = Win.window_dc(ui.edit)
+    if dc == 0 { return }
+    let saved = Win.save_dc(dc)
+    let _ = Win.back_mode(dc, 1)
+    let line_h = note_scale(ui, NOTE_LINE_HEIGHT)
+    let line_index = first
+    let line_count = ui.md.lines.len().to_i64()
+    while line_index <= last && line_index < line_count {
+        let line = ui.md.lines[line_index.to_u64()].clone()
+        if line.kind is .Bullet {
+            let y = note_char_pos_y(ui, line.range.location)
+            let indent = line.range.location
+            while indent < line.content_range.location && indent < ui.md.units.len().to_i64() {
+                let unit = ui.md.units[indent.to_u64()]
+                if unit == ' ' || unit == '\t' { indent += 1 } else { break }
+            }
+            let x = note_char_pos_x(ui, indent) + note_scale(ui, 3)
+            let radius = std.num.max(2, note_scale(ui, 2))
+            let cy = y + line_h / 2
+            let old_brush = Win.select(dc, ui.marker_brush)
+            let old_pen = Win.select(dc, Win.stock(STOCK_NULL_PEN))
+            let _ = Win.ellipse(dc, x - radius, cy - radius, x + radius + 1, cy + radius + 1)
+            let _ = Win.select(dc, old_pen)
+            let _ = Win.select(dc, old_brush)
+        } else if line.kind is .Task(checked) {
+            if note_checkbox_rect(ui, line) is .Some(box) {
+                let old_brush = Win.select(dc, if checked { ui.marker_brush } else { ui.bg_brush })
+                let old_pen = Win.select(dc, ui.marker_pen)
+                let radius = note_scale(ui, 3)
+                let _ = Win.round_rect(dc, box.left, box.top, box.right, box.bottom, radius, radius)
+                if checked {
+                    let _ = Win.select(dc, ui.check_pen)
+                    let width = box.right - box.left
+                    let height = box.bottom - box.top
+                    let points: [Point; 3] = [
+                        Point { x: box.left + width / 4, y: box.top + height * 5 / 10 },
+                        Point { x: box.left + width * 4 / 10, y: box.top + height * 7 / 10 },
+                        Point { x: box.left + width * 3 / 4, y: box.top + height / 3 },
+                    ]
+                    let _ = Win.polyline(dc, points, 3)
+                }
+                let _ = Win.select(dc, old_pen)
+                let _ = Win.select(dc, old_brush)
+            }
+        }
+        line_index += 1
+    }
+    let _ = Win.restore_dc(dc, saved)
+    let _ = Win.release_dc(ui.edit, dc)
+}
+
+priv fn note_edit_char(mut ui: NotesUi, ch: u64) -> bool needs { Win } {
+    if ch == VK_ESCAPE { return true }
+    if ch < 0x20 && ch != '\t' && ch != '\r' && ch != '\n' && ch != 8 { return true }
+    if ch == ' ' && Win.key_state(VK_CONTROL) >= 0 && Win.key_state(VK_MENU) >= 0 {
+        note_sync_from_edit(mut ui)
+        let selection = note_selection(ui)
+        if selection.length == 0 {
+            let plan = nanocast.notes.plan_typed_space(ui.source, selection.location)
+            if plan.valid && note_apply_plan(mut ui, plan) { return true }
+        }
+    }
+    false
+}
+
+priv fn note_edit_click(mut ui: NotesUi, lparam: i64) -> bool needs { Win } {
+    note_sync_from_edit(mut ui)
+    let x = note_client_x(lparam)
+    let y = note_client_y(lparam)
+    let point = Point { x, y }
+    let index = Win.send_point(ui.edit, NOTE_EM_CHARFROMPOS, 0, point).to_i32()
+    if index >= 0 && ui.active {
+        if ui.md.line_index(index.to_i64()) is .Some(line_index) {
+            let line = ui.md.lines[line_index.to_u64()].clone()
+            if line.kind is .Task(_) {
+                if note_checkbox_rect(ui, line) is .Some(box) && Win.point_in_rect(box, point) != 0 {
+                    if line.checkbox_range is .Some(checkbox) && note_toggle_task_at(mut ui, checkbox.location) {
+                        return true
+                    }
+                }
+            }
+        }
+        if note_toggle_task_at(mut ui, index.to_i64()) { return true }
+        if note_open_link_at(ui, index.to_i64()) { return true }
+    }
+    false
+}
+
+priv fn note_command(mut ui: NotesUi, wparam: u64) needs { Win, std.sys.Fs } {
+    let id = wparam & 0xFFFF
+    let code = wparam >> 16
+    if code == EN_CHANGE.to_u64() && id == NOTE_FIND_EDIT {
+        note_on_find_changed(mut ui)
+        return
+    }
+    if code == 0 {
+        if id == NOTE_FIND_PREV {
+            note_step_find(mut ui, .Backward)
+            return
+        }
+        if id == NOTE_FIND_NEXT {
+            note_step_find(mut ui, .Forward)
+            return
+        }
+        if id == NOTE_FIND_CLOSE {
+            note_close_find(mut ui)
+            return
+        }
+        if id == NOTE_RENAME_OK {
+            note_confirm_rename(mut ui)
+            return
+        }
+        if id == NOTE_RENAME_CANCEL {
+            note_cancel_rename(mut ui)
+            return
+        }
+        for fmt_id in NOTE_FMT_IDS {
+            if id == fmt_id {
+                note_run_format(mut ui, fmt_id)
+                return
+            }
+        }
+    }
+    if id == 1 && (code == EN_CHANGE.to_u64() || code == NOTE_EN_UPDATE.to_u64()) && !ui.styling
+        && !ui.loading && !ui.suppress {
+        note_sync_from_edit(mut ui)
+    }
+    if id == 1 && code == NOTE_EN_SELCHANGE.to_u64() && !ui.styling && !ui.loading {
+        note_refresh_reveal(mut ui)
+    }
+}
+
+priv fn note_notify(mut ui: NotesUi, code: u32, from: u64) needs { Win } {
+    if from == 1 && code == NOTE_EN_SELCHANGE && !ui.styling && !ui.loading {
+        note_refresh_reveal(mut ui)
+    }
+}
+
+priv fn Launcher.note_plan_inline(mut launcher: Launcher, style: nanocast.notes.InlineStyle) needs { Win } {
+    let selection = note_selection(launcher.notes.ui)
+    let plan = nanocast.notes.plan_toggle_inline(launcher.notes.ui.source, selection, style)
+    let _ = note_apply_plan(mut launcher.notes.ui, plan)
+}
+
+priv fn Launcher.note_edit_keydown(mut launcher: Launcher, vk: u64) -> bool needs { App } {
+    let ctrl = Win.key_state(VK_CONTROL) < 0
+    let shift = Win.key_state(VK_SHIFT) < 0
+    let alt = Win.key_state(VK_MENU) < 0
+    if ctrl || shift || alt || vk == VK_RETURN || vk == VK_BACK || vk == VK_TAB || vk == NOTE_VK_F3 {
+        note_sync_from_edit(mut launcher.notes.ui)
+    }
+    if ctrl && !shift && !alt {
+        if vk == 'N' {
+            launcher.notes.ui.new_note()
+            return true
+        }
+        if vk == 'F' {
+            note_open_find(mut launcher.notes.ui)
+            return true
+        }
+        if vk == 'P' {
+            launcher.show(Screen.Notes)
+            return true
+        }
+        if vk == 'O' {
+            note_open_folder(launcher.notes.ui)
+            return true
+        }
+        if vk == 'W' {
+            note_close_requested(mut launcher.notes.ui)
+            return true
+        }
+        if vk == 'B' {
+            launcher.note_plan_inline(.Bold)
+            return true
+        }
+        if vk == 'I' {
+            launcher.note_plan_inline(.Italic)
+            return true
+        }
+        if vk == 'E' {
+            launcher.note_plan_inline(.Code)
+            return true
+        }
+        if vk == 'K' {
+            let selection = note_selection(launcher.notes.ui)
+            let plan = nanocast.notes.plan_toggle_link(launcher.notes.ui.source, selection)
+            let _ = note_apply_plan(mut launcher.notes.ui, plan)
+            return true
+        }
+        if vk == 'V' {
+            note_paste_plain_text(mut launcher.notes.ui)
+            return true
+        }
+        if vk == 'Z' {
+            note_step_back(mut launcher.notes.ui)
+            return true
+        }
+        if vk == 'Y' {
+            note_step_forward(mut launcher.notes.ui)
+            return true
+        }
+    } else if ctrl && shift && !alt {
+        if vk == 'R' {
+            note_open_rename(mut launcher.notes.ui)
+            return true
+        }
+        if vk == 'Z' {
+            note_step_forward(mut launcher.notes.ui)
+            return true
+        }
+        if vk == 'X' {
+            launcher.note_plan_inline(.Strikethrough)
+            return true
+        }
+        if vk == 'B' {
+            let selection = note_selection(launcher.notes.ui)
+            let plan = nanocast.notes.plan_toggle_quote(launcher.notes.ui.source, selection)
+            let _ = note_apply_plan(mut launcher.notes.ui, plan)
+            return true
+        }
+        if vk == '7' {
+            let selection = note_selection(launcher.notes.ui)
+            let plan = nanocast.notes.plan_toggle_list(launcher.notes.ui.source, selection, .Ordered)
+            let _ = note_apply_plan(mut launcher.notes.ui, plan)
+            return true
+        }
+        if vk == '8' {
+            let selection = note_selection(launcher.notes.ui)
+            let plan = nanocast.notes.plan_toggle_list(launcher.notes.ui.source, selection, .Bullet)
+            let _ = note_apply_plan(mut launcher.notes.ui, plan)
+            return true
+        }
+        if vk == '9' {
+            let selection = note_selection(launcher.notes.ui)
+            let plan = nanocast.notes.plan_toggle_list(launcher.notes.ui.source, selection, .Task)
+            let _ = note_apply_plan(mut launcher.notes.ui, plan)
+            return true
+        }
+    } else if ctrl && alt && !shift {
+        if vk == '1' || vk == '2' || vk == '3' || vk == '0' {
+            let level: i64 = if vk == '1' { 1 } else if vk == '2' { 2 } else if vk == '3' { 3 } else { 0 }
+            let selection = note_selection(launcher.notes.ui)
+            let plan = nanocast.notes.plan_set_heading(launcher.notes.ui.source, selection, level)
+            let _ = note_apply_plan(mut launcher.notes.ui, plan)
+            return true
+        }
+        if vk == 'C' {
+            let selection = note_selection(launcher.notes.ui)
+            let plan = nanocast.notes.plan_toggle_code_block(launcher.notes.ui.source, selection)
+            let _ = note_apply_plan(mut launcher.notes.ui, plan)
+            return true
+        }
+    }
+    if vk == VK_ESCAPE && !ctrl && !alt {
+        if launcher.notes.ui.find_visible {
+            note_close_find(mut launcher.notes.ui)
+        } else {
+            note_close_requested(mut launcher.notes.ui)
+        }
+        return true
+    }
+    if vk == NOTE_VK_F3 && !ctrl && !alt && launcher.notes.ui.find_visible {
+        note_step_find(mut launcher.notes.ui, if shift { .Backward } else { .Forward })
+        return true
+    }
+    if vk == VK_TAB && !ctrl && !alt {
+        let selection = note_selection(launcher.notes.ui)
+        let plan = if shift {
+            nanocast.notes.plan_outdent(launcher.notes.ui.source, selection)
+        } else {
+            nanocast.notes.plan_indent(launcher.notes.ui.source, selection)
+        }
+        if plan.valid { let _ = note_apply_plan(mut launcher.notes.ui, plan) }
+        return true
+    }
+    if vk == VK_RETURN && !ctrl && !alt && !shift {
+        let selection = note_selection(launcher.notes.ui)
+        if selection.length == 0 {
+            let plan = nanocast.notes.plan_newline(launcher.notes.ui.source, selection.location)
+            if plan.valid {
+                let _ = note_apply_plan(mut launcher.notes.ui, plan)
+                return true
+            }
+        }
+    }
+    if vk == VK_BACK && !ctrl && !alt && !shift {
+        let selection = note_selection(launcher.notes.ui)
+        if selection.length == 0 {
+            let plan = nanocast.notes.plan_delete_backward(launcher.notes.ui.source, selection.location)
+            if plan.valid {
+                let _ = note_apply_plan(mut launcher.notes.ui, plan)
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Takes a message for the notes window or its controls before Windows dispatches it. Anything false goes on
+/// to DefWindowProc/RichEdit as usual.
+pub fn Launcher.take_note_message(mut launcher: Launcher, message: Message) -> bool needs { App } {
+    if !launcher.notes.ui.active { return false }
+    let hwnd = message.hwnd
+    if hwnd == 0 { return false }
+    if hwnd == launcher.notes.ui.hwnd && message.id == WM_TIMER {
+        if message.wparam == NOTE_SAVE_TIMER {
+            let _ = Win.kill_timer(launcher.notes.ui.hwnd, NOTE_SAVE_TIMER)
+            if !launcher.notes.ui.flush() { launcher.notes.ui.dirty = true }
+        }
+        return true
+    }
+    if hwnd == launcher.notes.ui.edit {
+        if message.id == WM_KEYDOWN { return launcher.note_edit_keydown(message.wparam) }
+        if message.id == WM_CHAR { return note_edit_char(mut launcher.notes.ui, message.wparam) }
+        if message.id == WM_LBUTTONDOWN { return note_edit_click(mut launcher.notes.ui, message.lparam) }
+        return false
+    }
+    if hwnd == launcher.notes.ui.find_edit {
+        if message.id == WM_KEYDOWN {
+            let shift = Win.key_state(VK_SHIFT) < 0
+            if message.wparam == VK_RETURN || message.wparam == NOTE_VK_F3 {
+                note_step_find(mut launcher.notes.ui, if shift { .Backward } else { .Forward })
+                return true
+            }
+            if message.wparam == VK_ESCAPE {
+                note_close_find(mut launcher.notes.ui)
+                return true
+            }
+        } else if message.id == WM_CHAR {
+            if message.wparam == VK_RETURN || message.wparam == VK_ESCAPE { return true }
+        }
+        return false
+    }
+    if hwnd == launcher.notes.ui.rename_edit {
+        if message.id == WM_KEYDOWN {
+            if message.wparam == VK_RETURN {
+                note_confirm_rename(mut launcher.notes.ui)
+                return true
+            }
+            if message.wparam == VK_ESCAPE {
+                note_cancel_rename(mut launcher.notes.ui)
+                return true
+            }
+        } else if message.id == WM_CHAR {
+            if message.wparam == VK_RETURN || message.wparam == VK_ESCAPE { return true }
+        }
+        return false
+    }
+    false
+}
+
+pub fn Launcher.paint_note_decorations(mut launcher: Launcher, message: Message) needs { Win } {
+    if message.id != WM_PAINT { return }
+    if !launcher.notes.ui.active || launcher.notes.ui.edit == 0 { return }
+    if message.hwnd != launcher.notes.ui.edit { return }
+    note_paint_decorations(launcher.notes.ui)
+}
+
+pub fn Launcher.flush_notes(mut launcher: Launcher) needs { Win, std.sys.Fs } {
+    let _ = launcher.notes.ui.flush()
+}
+
+pub fn Launcher.drain_notes(mut launcher: Launcher) needs { Win, std.sys.Fs } {
+    if launcher.notes.ui.inbox == 0 { return }
+    let events = note_take_events(launcher.notes.ui.inbox)
+    for event in events { launcher.hear_note_event(event) }
+}
+
+priv fn Launcher.hear_note_event(mut launcher: Launcher, event: Event) needs { Win, std.sys.Fs } {
+    if !launcher.notes.ui.active { return }
+    match event.id {
+        WM_COMMAND => note_command(mut launcher.notes.ui, event.wparam)
+        NOTE_WM_NOTIFY => note_notify(mut launcher.notes.ui, event.wparam.to_u32(), event.lparam.to_u64())
+        WM_SETFOCUS | NOTE_WM_KILLFOCUS => {
+            if event.id == WM_SETFOCUS { note_reload_if_changed(mut launcher.notes.ui) }
+            note_refresh_reveal(mut launcher.notes.ui)
+        }
+        NOTE_WM_PASTE => note_paste_plain_text(mut launcher.notes.ui)
+        WM_CLOSE => note_close_requested(mut launcher.notes.ui)
+        WM_DPICHANGED => launcher.notes.ui.dpi = event.wparam.to_u32()
+        _ => {}
+    }
+}

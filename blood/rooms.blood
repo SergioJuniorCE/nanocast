@@ -1,0 +1,553 @@
+// Rooms: saved sets of windows for a project, with a layout that brings them to one display while
+// other apps step back. Pure model, layout engine, matching, storage and Win32 glue, ported from
+// Tinycast's Features/WindowManagement (Room*, RoomPlan, RoomLayoutEngine, RoomGrid, RoomArrangement,
+// RoomParking, RoomStore, RoomRunner). AGPL-3.0, as Tinycast; adapted upstream from Rooms (MIT).
+// shortcut: at most 64 windows per room and 128 rooms; raise if anyone needs more.
+namespace nanocast.rooms
+
+pub const MAX_WINDOWS: i32 = 64
+pub const MAX_ROOMS: u64 = 128
+
+@derive(Copy, Eq)
+pub struct Size {
+    pub width: i32 = 0
+    pub height: i32 = 0
+}
+
+priv const ROOMS_NO_SIZES: [Size; 0] = []
+
+@derive(Copy, Eq)
+pub struct Point {
+    pub x: i32 = 0
+    pub y: i32 = 0
+}
+
+@derive(Eq)
+pub struct Display {
+    pub device: str = ""
+    pub frame: nanocast.windowlayout.Rect = nanocast.windowlayout.Rect {}  // full display bounds, for parking and overlap
+    pub work: nanocast.windowlayout.Rect = nanocast.windowlayout.Rect {}   // work area
+}
+
+@derive(Copy, Eq)
+pub struct Cell {
+    pub column: i32 = 0
+    pub columns: i32 = 0
+    pub row: i32 = 0
+    pub rows: i32 = 0
+}
+
+@derive(Copy, Eq)
+pub enum LayoutKind { Auto, Focus, Stack, Columns, Grid, Custom, Saved }
+
+pub fn kind_name(kind: LayoutKind) -> str {
+    match kind {
+        .Auto => "auto"
+        .Focus => "focus"
+        .Stack => "stack"
+        .Columns => "columns"
+        .Grid => "grid"
+        .Custom => "custom"
+        .Saved => "saved"
+    }
+}
+
+pub fn kind_title(kind: LayoutKind) -> str {
+    match kind {
+        .Auto => "Auto"
+        .Focus => "Focus"
+        .Stack => "Stack"
+        .Columns => "Columns"
+        .Grid => "Grid"
+        .Custom => "Custom"
+        .Saved => "As Arranged"
+    }
+}
+
+pub fn parse_kind(text: str) -> Option<LayoutKind> {
+    let s = nanocast.layouts.trim(text)
+    for k in all_kinds() {
+        if std.text.eq_fold(s, kind_name(k)) { return .Some(k) }
+    }
+    .None
+}
+
+pub fn all_kinds() -> [LayoutKind; 7] {
+    [
+        LayoutKind.Auto
+        LayoutKind.Focus
+        LayoutKind.Stack
+        LayoutKind.Columns
+        LayoutKind.Grid
+        LayoutKind.Custom
+        LayoutKind.Saved
+    ]
+}
+
+// App identity for keeps, parks and minimums: the friendly app name, which both a window and an
+// app picked from the launcher carry. Falls back to AppUserModelID or exe path when it is empty.
+pub fn app_key(app: str, app_id: str, app_name: str) -> str {
+    if !app_name.is_empty() { return nanocast.layouts.folded(app_name) }
+    if !app_id.is_empty() { return nanocast.layouts.folded(app_id) }
+    nanocast.layouts.folded(app)
+}
+
+pub fn window_key(app: str, app_id: str, app_name: str = "") -> str {
+    app_key(app, app_id, app_name)
+}
+
+priv fn rooms_has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0 { return true }
+    }
+    false
+}
+
+priv fn rooms_ascii_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+priv fn rooms_starts_with_fold(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if rooms_ascii_lower(s.byte(i)) != rooms_ascii_lower(prefix.byte(i)) { return false }
+    }
+    true
+}
+
+// ---- Layout engine -----------------------------------------------------------
+
+const COMFORTABLE: Size = Size { width: 480, height: 360 }
+const USABLE: Size = Size { width: 320, height: 240 }
+const PEEK: f64 = 32.0
+
+@derive(Copy, Eq)
+pub struct Area {
+    pub canvas: nanocast.windowlayout.Rect = nanocast.windowlayout.Rect {}
+    pub gap: f64 = 0.0
+}
+
+pub fn area_for(visible: nanocast.windowlayout.Rect, gap: f64) -> Area {
+    let g = nanocast.windowlayout.sanitized_gap(gap, visible)
+    Area { canvas: nanocast.windowlayout.canvas(visible, g), gap: g }
+}
+
+pub fn padded(minimums: [Size], count: i32) -> Vec<Size> {
+    if count >= 0 && minimums.len() == count.to_u64() {
+        let out: Vec<Size> = Vec.with_capacity(minimums.len())
+        for m in minimums { out.push(m) }
+        return out
+    }
+    let out: Vec<Size> = []
+    if count > 0 {
+        for _ in 0..count.to_u64() { out.push(Size {}) }
+    }
+    out
+}
+
+priv fn rooms_weight_at(weights: [f64], i: u64) -> f64 {
+    if i < weights.len() { weights[i] } else { 1.0 }
+}
+
+// Splits `total` by `weights` in whole pixels, never below `minimums`, which may overflow.
+pub fn distribute(total: f64, gap: f64, minimums: [f64], weights: [f64]) -> Vec<i32> {
+    let count = minimums.len()
+    let rounded: Vec<i32> = []
+    if count == 0 { return rounded }
+    let available = total - gap * (count - 1).to_f64()
+    let fixed: Vec<bool> = Vec.with_capacity(count)
+    let sizes: Vec<f64> = Vec.with_capacity(count)
+    for _ in 0..count {
+        fixed.push(false)
+        sizes.push(0.0)
+    }
+    let looping = true
+    while looping {
+        let flexible_weight: f64 = 0.0
+        let fixed_space: f64 = 0.0
+        for i in 0..count {
+            if fixed[i] { fixed_space += sizes[i] } else { flexible_weight += rooms_weight_at(weights, i) }
+        }
+        if flexible_weight <= 0.0 { break }
+        for i in 0..count {
+            if !fixed[i] {
+                let w = rooms_weight_at(weights, i)
+                sizes[i] = std.f64.max(0.0, available - fixed_space) * w / flexible_weight
+            }
+        }
+        let changed = false
+        for i in 0..count {
+            if !fixed[i] && sizes[i] < minimums[i] {
+                sizes[i] = minimums[i]
+                fixed[i] = true
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    let sum: f64 = 0.0
+    for i in 0..count {
+        let r = std.f64.floor(sizes[i]).to_i32()
+        rounded.push(r)
+        sum += r.to_f64()
+    }
+    let spare = std.f64.floor(available - sum).to_i32()
+    let order: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count { order.push(i) }
+    order.sort_by { a, b =>
+        let ra = sizes[a] - rounded[a].to_f64()
+        let rb = sizes[b] - rounded[b].to_f64()
+        if ra != rb {
+            if ra > rb { .Less } else { .Greater }
+        } else {
+            a.cmp(b)
+        }
+    }
+    for index in order {
+        if spare <= 0 { break }
+        rounded[index] += 1
+        spare -= 1
+    }
+    rounded
+}
+
+pub fn grid_rects(count: i32, columns_in: i32, rect: nanocast.windowlayout.Rect, gap: f64,
+                   given: [Size]) -> Vec<nanocast.windowlayout.Rect> {
+    let frames_out: Vec<nanocast.windowlayout.Rect> = []
+    if count <= 0 { return frames_out }
+    let columns = std.num.max(1i32, columns_in)
+    let rows = (count + columns - 1) / columns
+    let minimums = padded(given, count)
+    let row_items: Vec<Vec<i32>> = []
+    let row_minimums: Vec<f64> = []
+    for row in 0..rows {
+        let start = row * columns
+        let end = std.num.min(count, start + columns)
+        let items: Vec<i32> = []
+        let min_height: f64 = 0.0
+        for i in start..end {
+            items.push(i)
+            min_height = std.f64.max(min_height, minimums[i.to_u64()].height.to_f64())
+        }
+        row_items.push(items)
+        row_minimums.push(min_height)
+    }
+    let even_rows: Vec<f64> = []
+    for _ in 0..rows { even_rows.push(1.0) }
+    let heights = distribute((rect.bottom - rect.top).to_f64(), gap, row_minimums, even_rows)
+    let y = rect.top.to_f64()
+    for row in 0..rows {
+        let items = row_items[row.to_u64()]
+        let mins: Vec<f64> = Vec.with_capacity(items.len())
+        for item in items { mins.push(minimums[item.to_u64()].width.to_f64()) }
+        let even: Vec<f64> = []
+        for _ in 0..items.len() { even.push(1.0) }
+        let widths = distribute((rect.right - rect.left).to_f64(), gap, mins, even)
+        let x = rect.left.to_f64()
+        for width in widths {
+            let y_row = heights[row.to_u64()].to_f64()
+            frames_out.push(nanocast.windowlayout.rounded(x, y, x + width.to_f64(), y + y_row))
+            x += width.to_f64() + gap
+        }
+        y += heights[row.to_u64()].to_f64() + gap
+    }
+    frames_out
+}
+
+pub fn row_minimum_width(order: [i32], columns: i32, minimums: [Size], gap: f64) -> f64 {
+    let best: f64 = 0.0
+    let col_count = columns.to_u64()
+    let start: u64 = 0
+    while start < order.len() {
+        let end = std.num.min(order.len(), start + col_count)
+        let sum: f64 = 0.0
+        for i in start..end {
+            sum += minimums[order[i].to_u64()].width.to_f64()
+        }
+        sum += gap * (end - start - 1).to_f64()
+        best = std.f64.max(best, sum)
+        start += col_count
+    }
+    best
+}
+
+priv struct RoomsFocusOption {
+    rects: Vec<nanocast.windowlayout.Rect>
+    hero_width: i32
+    is_preferred: bool
+    is_reordered: bool
+    rank: i32
+}
+
+pub fn focus_arrangements(count: i32, area: Area, minimums: [Size]) -> Vec<Vec<nanocast.windowlayout.Rect>> {
+    let out: Vec<Vec<nanocast.windowlayout.Rect>> = []
+    if count <= 1 {
+        let one: Vec<nanocast.windowlayout.Rect> = []
+        one.push(area.canvas)
+        out.push(one)
+        return out
+    }
+    let side: Vec<i32> = Vec.with_capacity((count - 1).to_u64())
+    for i in 1..count { side.push(i) }
+    let preferred_columns = if side.len() > 3 { 2 } else { 1 }
+    let orders: Vec<Vec<i32>> = []
+    let first_order: Vec<i32> = Vec.with_capacity(side.len())
+    for index in side { first_order.push(index) }
+    orders.push(first_order)
+    let widest = side[0]
+    for index in side {
+        if minimums[index.to_u64()].width > minimums[widest.to_u64()].width { widest = index }
+    }
+    if widest != side[side.len() - 1] && minimums[widest.to_u64()].width > 0 {
+        let reordered: Vec<i32> = Vec.with_capacity(side.len())
+        for index in side {
+            if index != widest { reordered.push(index) }
+        }
+        reordered.push(widest)
+        orders.push(reordered)
+    }
+    let options: Vec<RoomsFocusOption> = []
+    let canvas = area.canvas
+    let shares: [f64; 2] = [0.6, 0.5]
+    for share in shares {
+        let max_columns = std.num.min(3, side.len().to_i32())
+        for columns in 1..=max_columns {
+            for order_index in 0..orders.len() {
+                let order: [i32] = orders[order_index].view_of()
+                let side_width = row_minimum_width(order, columns, minimums, area.gap)
+                let min_widths: [f64; 2] = [minimums[0].width.to_f64(), side_width]
+                let weights: [f64; 2] = [share, 1.0 - share]
+                let widths = distribute((canvas.right - canvas.left).to_f64(), area.gap, min_widths, weights)
+                let hero = nanocast.windowlayout.Rect {
+                    left: canvas.left
+                    top: canvas.top
+                    right: canvas.left + widths[0]
+                    bottom: canvas.bottom
+                }
+                let column = nanocast.windowlayout.rounded(hero.right.to_f64() + area.gap, canvas.top.to_f64(),
+                    hero.right.to_f64() + area.gap + widths[1].to_f64(), canvas.bottom.to_f64())
+                let side_min: Vec<Size> = Vec.with_capacity(order.len())
+                for index in order { side_min.push(minimums[index.to_u64()]) }
+                let cells = grid_rects(order.len().to_i32(), columns, column, area.gap, side_min)
+                let rects: Vec<nanocast.windowlayout.Rect> = Vec.with_capacity(count.to_u64())
+                for _ in 0..count { rects.push(nanocast.windowlayout.Rect {}) }
+                rects[0] = hero
+                for i in 0..order.len() {
+                    if i < cells.len() { rects[order[i].to_u64()] = cells[i] }
+                }
+                options.push(RoomsFocusOption {
+                    rects
+                    hero_width: widths[0]
+                    is_preferred: columns == preferred_columns && share == 0.6 && order_index == 0
+                    is_reordered: order_index > 0
+                    rank: options.len().to_i32()
+                })
+            }
+        }
+    }
+    options.sort_by { lhs, rhs =>
+        if lhs.is_preferred != rhs.is_preferred {
+            if lhs.is_preferred { .Less } else { .Greater }
+        } else if std.i32.abs(lhs.hero_width - rhs.hero_width) > 1 {
+            if lhs.hero_width > rhs.hero_width { .Less } else { .Greater }
+        } else if lhs.is_reordered != rhs.is_reordered {
+            if !lhs.is_reordered { .Less } else { .Greater }
+        } else {
+            lhs.rank.cmp(rhs.rank)
+        }
+    }
+    for option in move options { out.push(option.rects) }
+    out
+}
+
+pub fn stack_arrangement(count: i32, area: Area, minimums: [Size]) -> Vec<nanocast.windowlayout.Rect> {
+    let out: Vec<nanocast.windowlayout.Rect> = []
+    let canvas = area.canvas
+    if count <= 1 {
+        out.push(canvas)
+        return out
+    }
+    let side_min_w = 0
+    let side_min_h = 0
+    for i in 1..count {
+        side_min_w = std.num.max(side_min_w, minimums[i.to_u64()].width)
+        side_min_h = std.num.max(side_min_h, minimums[i.to_u64()].height)
+    }
+    let min_widths: [f64; 2] = [minimums[0].width.to_f64(), side_min_w.to_f64()]
+    let weights: [f64; 2] = [0.6, 0.4]
+    let widths = distribute((canvas.right - canvas.left).to_f64(), area.gap, min_widths, weights)
+    let hero = nanocast.windowlayout.Rect {
+        left: canvas.left
+        top: canvas.top
+        right: canvas.left + widths[0]
+        bottom: canvas.bottom
+    }
+    let behind = count - 2
+    let spare_h = canvas.bottom - canvas.top - side_min_h
+    let denom = std.num.max(1i32, behind).to_f64()
+    let peek = std.f64.min(PEEK, std.f64.floor(std.f64.max(0.0, spare_h.to_f64() / denom)))
+    let height = (canvas.bottom - canvas.top).to_f64() - peek * behind.to_f64()
+    let x = hero.right.to_f64() + area.gap
+    out.push(hero)
+    for index in 0..count - 1 {
+        let y = canvas.top.to_f64() + peek * (behind - index).to_f64()
+        out.push(nanocast.windowlayout.rounded(x, y, x + widths[1].to_f64(), y + height))
+    }
+    out
+}
+
+pub fn arrangements(count: i32, kind: LayoutKind, area: Area, given: [Size]) -> Vec<Vec<nanocast.windowlayout.Rect>> {
+    let minimums: Vec<Size> = Vec.with_capacity(given.len())
+    for m in given {
+        minimums.push(Size {
+            width: std.num.max(m.width, USABLE.width)
+            height: std.num.max(m.height, USABLE.height)
+        })
+    }
+    let out: Vec<Vec<nanocast.windowlayout.Rect>> = []
+    if kind == .Focus { return focus_arrangements(count, area, minimums) }
+    if kind == .Columns {
+        let preferred = std.num.min(count, 4)
+        let columns = preferred
+        while columns >= 1 {
+            out.push(grid_rects(count, columns, area.canvas, area.gap, minimums))
+            columns -= 1
+        }
+        return out
+    }
+    let preferred = std.f64.ceil(std.f64.sqrt(count.to_f64())).to_i32()
+    let candidates: [i32; 3] = [preferred, preferred + 1, std.num.max(1i32, preferred - 1)]
+    for columns in candidates {
+        if columns <= count {
+            out.push(grid_rects(count, columns, area.canvas, area.gap, minimums))
+        }
+    }
+    out
+}
+
+pub fn overflow(rects: [nanocast.windowlayout.Rect], box: nanocast.windowlayout.Rect) -> f64 {
+    let sum: f64 = 0.0
+    for r in rects {
+        sum += std.num.max(0i32, box.left - r.left).to_f64() +
+               std.num.max(0i32, r.right - box.right).to_f64() +
+               std.num.max(0i32, box.top - r.top).to_f64() +
+               std.num.max(0i32, r.bottom - box.bottom).to_f64()
+    }
+    sum
+}
+
+pub fn works(rects: [nanocast.windowlayout.Rect], box: nanocast.windowlayout.Rect) -> bool {
+    if overflow(rects, box) >= 1.0 { return false }
+    for r in rects {
+        if r.right - r.left < USABLE.width - 1 || r.bottom - r.top < USABLE.height - 1 { return false }
+    }
+    true
+}
+
+pub fn fits(count: i32, kind: LayoutKind, visible: nanocast.windowlayout.Rect, gap: f64,
+            minimums: [Size] = ROOMS_NO_SIZES) -> bool {
+    if count <= 0 { return false }
+    if kind == .Auto || kind == .Stack || kind == .Custom || kind == .Saved { return true }
+    let area = area_for(visible, gap)
+    let minimums_padded = padded(minimums, count)
+    for rects in arrangements(count, kind, area, minimums_padded) {
+        if works(rects, area.canvas) { return true }
+    }
+    false
+}
+
+pub fn auto_kind(count: i32, visible: nanocast.windowlayout.Rect, gap: f64, given: [Size] = ROOMS_NO_SIZES) -> LayoutKind {
+    if count <= 1 { return .Focus }
+    let area = area_for(visible, gap)
+    let minimums = padded(given, count)
+    let order: [LayoutKind; 3] = [
+        if count <= 4 { LayoutKind.Focus } else { LayoutKind.Grid }
+        LayoutKind.Columns
+        if count <= 4 { LayoutKind.Grid } else { LayoutKind.Focus }
+    ]
+    for kind in order {
+        let options: Vec<Vec<nanocast.windowlayout.Rect>> = []
+        let all = arrangements(count, kind, area, minimums)
+        for rects in move all {
+            if kind == .Columns {
+                let single_row = true
+                for i in 1..rects.len() {
+                    if rects[i].top != rects[0].top { single_row = false }
+                }
+                if !single_row { continue }
+            }
+            options.push(rects)
+        }
+        let fit_index: Option<u64> = .None
+        for i in 0..options.len() {
+            if works(options[i], area.canvas) {
+                fit_index = .Some(i)
+                break
+            }
+        }
+        let .Some(index) = fit_index else { continue }
+        let roomy = true
+        for i in 1..options[index].len() {
+            let r = options[index][i]
+            if r.right - r.left < COMFORTABLE.width - 1 || r.bottom - r.top < COMFORTABLE.height - 1 {
+                roomy = false
+            }
+        }
+        if roomy { return kind }
+    }
+    .Stack
+}
+
+pub fn frames(count: i32, kind: LayoutKind, visible: nanocast.windowlayout.Rect, gap: f64,
+              given: [Size] = ROOMS_NO_SIZES) -> Vec<nanocast.windowlayout.Rect> {
+    let out: Vec<nanocast.windowlayout.Rect> = []
+    if count <= 0 { return out }
+    let area = area_for(visible, gap)
+    let minimums = padded(given, count)
+    if kind == .Auto || kind == .Custom || kind == .Saved {
+        let tidy = auto_kind(count, visible, gap, minimums)
+        return frames(count, tidy, visible, gap, minimums)
+    }
+    if kind == .Stack {
+        let stacked = stack_arrangement(count, area, minimums)
+        for r in stacked {
+            out.push(nanocast.windowlayout.clamped(r, area.canvas))
+        }
+        return out
+    }
+    let candidates = arrangements(count, kind, area, minimums)
+    let best_index: Option<u64> = .None
+    for i in 0..candidates.len() {
+        if works(candidates[i], area.canvas) {
+            best_index = .Some(i)
+            break
+        }
+    }
+    if best_index is .None {
+        let least: f64 = 0.0
+        for i in 0..candidates.len() {
+            let spill = overflow(candidates[i], area.canvas)
+            if best_index is .None || spill < least {
+                best_index = .Some(i)
+                least = spill
+            }
+        }
+    }
+    if best_index is .Some(index) {
+        for r in candidates[index] {
+            out.push(nanocast.windowlayout.clamped(r, area.canvas))
+        }
+    }
+    out
+}
+
+pub fn is_clean(rects: [nanocast.windowlayout.Rect], box: nanocast.windowlayout.Rect) -> bool {
+    if overflow(rects, box) >= 1.0 { return false }
+    for i in 0..rects.len() {
+        for j in i + 1..rects.len() {
+            let shared = nanocast.windowlayout.intersect(rects[i], rects[j])
+            if shared.right - shared.left > 1 && shared.bottom - shared.top > 1 { return false }
+        }
+    }
+    true
+}

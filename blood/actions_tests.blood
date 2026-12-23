@@ -1,0 +1,151 @@
+// tests/actions_test.cpp, case for case.
+namespace nanocast.actions
+
+priv fn actions_test_check_list(items: [Item], ids: [Id], min_items: u64) {
+    assert items.len() >= min_items
+    let seen: [bool; 26] = [false; 26]
+    for i in 0..items.len() {
+        assert !items[i].label.is_empty()
+        if i < ids.len() { assert items[i].id == ids[i] }
+        let found = false
+        let slot: i32 = -1
+        let label = items[i].label
+        for j in 0..label.len() {
+            if label.byte(j) == '&' && j + 1 < label.len() {
+                found = true
+                let c = label.byte(j + 1)
+                if c >= 'a' && c <= 'z' {
+                    slot = (c - 'a').to_i32()
+                } else if c >= 'A' && c <= 'Z' {
+                    slot = (c - 'A').to_i32()
+                } else {
+                    slot = -1
+                }
+                break
+            }
+        }
+        assert found && slot >= 0 && !seen[slot.to_u64()]  // each label has a distinct accelerator
+        seen[slot.to_u64()] = true
+    }
+}
+
+test "action lists" {
+    actions_test_check_list(items_for(Kind.App, Options { run_as_administrator: true, open_file_location: true }),
+        [Id.Open, Id.RunAsAdmin, Id.OpenFileLocation, Id.CopyName, Id.CopyAppId, Id.Uninstall], 6)
+    actions_test_check_list(items_for(Kind.App), [Id.Open, Id.CopyName, Id.CopyAppId, Id.Uninstall], 4)
+    actions_test_check_list(items_for(Kind.App, Options { run_as_administrator: true }),
+        [Id.Open, Id.RunAsAdmin, Id.CopyName, Id.CopyAppId, Id.Uninstall], 5)
+    actions_test_check_list(items_for(Kind.App, Options { open_file_location: true }),
+        [Id.Open, Id.OpenFileLocation, Id.CopyName, Id.CopyAppId, Id.Uninstall], 5)
+
+    actions_test_check_list(items_for(Kind.Answer), [Id.CopyAnswer, Id.CopyAnswerGrouped], 2)
+    actions_test_check_list(items_for(Kind.PlainAnswer), [Id.CopyAnswer], 1)
+    actions_test_check_list(items_for(Kind.File), [Id.Open, Id.OpenFileLocation, Id.CopyPath], 3)
+    actions_test_check_list(items_for(Kind.ClipboardCommand), [Id.Open], 1)
+    actions_test_check_list(items_for(Kind.Window), [Id.CloseWindow, Id.MinimizeWindow], 2)
+    actions_test_check_list(items_for(Kind.Emoji), [Id.Paste, Id.Copy], 2)
+    actions_test_check_list(items_for(Kind.Layout), [Id.DeleteLayout], 1)
+    actions_test_check_list(items_for(Kind.Room),
+        [Id.EnterRoom, Id.NextLayout, Id.RememberArrangement, Id.ChooseWindows, Id.DeleteRoom], 5)
+    actions_test_check_list(items_for(Kind.Note), [Id.Open, Id.CopyContents, Id.DeleteNote], 3)
+    actions_test_check_list(items_for(Kind.Dictionary), [Id.CopyWord, Id.CopyDefinition], 2)
+    actions_test_check_list(items_for(Kind.McpTool), [Id.CopyToolName], 1)
+    actions_test_check_list(items_for(Kind.Clip), [Id.Paste, Id.Copy, Id.TogglePin, Id.DeleteEntry], 4)
+    actions_test_check_list(items_for(Kind.Clip, Options { pinned: true }),
+        [Id.Paste, Id.Copy, Id.TogglePin, Id.DeleteEntry], 4)
+    actions_test_check_list(items_for(Kind.Calendar, Options { calendar_has_link: true }),
+        [Id.JoinMeeting, Id.CopyMeetingLink], 2)
+    assert items_for(Kind.Calendar).is_empty()
+    assert plain(items_for(Kind.Layout)[0].label) == "Delete layout"
+    assert plain(items_for(Kind.Clip)[2].label) == "Pin"
+    assert plain(items_for(Kind.Clip, Options { pinned: true })[2].label) == "Unpin"
+
+    // The Ctrl+K popover: '&' is hidden from search, "&&" is a literal ampersand.
+    assert plain("Copy && &paste") == "Copy & paste"
+}
+
+test "the Ctrl+K popover filters, lays out and scrolls" {
+    let app: Vec<Entry> = []
+    for item in items_for(Kind.App, Options { run_as_administrator: true, open_file_location: true }) {
+        app.push(Entry {
+            glyph: glyph(item.id),
+            label: item.label.clone(),
+            keys: keys(item.id),
+            group: group(item.id),
+        })
+    }
+    assert filter(app, "") == [0, 1, 2, 3, 4, 5]
+    assert filter(app, "copy") == [3, 4]
+    assert filter(app, "file loc") == [2]  // "Open &file location"
+    assert filter(app, "zzz").is_empty()
+
+    // Run | copy | destructive: two dividers between the six 32 px rows.
+    let l = layout(app, filter(app, ""), 96)
+    assert l.tops == [0, 32, 64, 105, 137, 178] && l.content == 210
+    assert height(l.content, 420, 96) == 30 + 210 + 6 + 1 + 40
+    assert height(5000, 420, 96) == 420
+    assert layout(app, [], 96).content == 32  // room for "No actions"
+    assert layout(app, filter(app, ""), 144).content == 316
+
+    assert scroll_for(0, 300, 32, 200) == 132  // below the view: scroll down to it
+    assert scroll_for(150, 100, 32, 200) == 100  // above: scroll up to it
+    assert scroll_for(40, 100, 32, 200) == 40  // in view: stay
+
+    // Keycaps only for what Enter and Ctrl+Enter really run.
+    assert keys(Id.Open) == .Some("\u{E751}") && keys(Id.Copy) == .Some("Ctrl \u{E751}")
+    assert keys(Id.CopyName).is_none() && keys(Id.Uninstall).is_none()
+    assert glyph(Id.RunAsAdmin) == 0xEA18 && group(Id.Uninstall) > group(Id.CopyName)
+}
+
+test "an app's available shell verbs decide which two entries exist" {
+    assert items_for(Kind.App).len() == 4
+    assert items_for(Kind.App, Options { run_as_administrator: true, open_file_location: true }).len() == 6
+}
+
+test "uninstall entry matching" {
+    let entries = [
+        UninstallEntry {
+            display_name: "Visual Studio Code",
+            install_location: "C:\\Program Files\\Microsoft VS Code",
+            uninstall_string: "\"C:\\Program Files\\Microsoft VS Code\\unins000.exe\" /s",
+        },
+        UninstallEntry {
+            display_name: "Windows Terminal",
+            install_location: "",
+            uninstall_string: "",
+        },
+        UninstallEntry {
+            display_name: "Notepad++",
+            install_location: "C:\\Program Files\\Notepad++\\",
+            uninstall_string: "C:\\Program Files\\Notepad++\\uninstall.exe",
+        },
+        UninstallEntry {
+            display_name: "Notepad",
+            install_location: "C:\\Program Files (x86)\\Notepad",
+            uninstall_string: "uninstall.exe",
+        },
+    ]
+    assert find_uninstall_entry(entries, "  visual studio code ") == .Some(0)
+    assert find_uninstall_entry(entries, "WINDOWS TERMINAL") == .None
+    assert find_uninstall_entry(entries, "Notepad++") == .Some(2)
+    assert find_uninstall_entry(entries, "Notepad") == .Some(3)
+    assert find_uninstall_entry(entries, "unknown") == .None
+    assert find_uninstall_entry(entries, "", "C:\\Program Files\\Notepad++\\bin") == .Some(2)
+    assert find_uninstall_entry(entries, "something else", "C:/Program Files/Microsoft VS Code/Code.exe") == .Some(0)
+    assert find_uninstall_entry(entries, "x", "C:\\Program Files\\Notepad++Extra") == .None
+
+    // The longest InstallLocation wins, unless the display name matches outright.
+    let nested = [
+        UninstallEntry { display_name: "A", install_location: "C:\\App", uninstall_string: "a.exe" },
+        UninstallEntry { display_name: "B", install_location: "C:\\App\\Sub", uninstall_string: "b.exe" },
+    ]
+    assert find_uninstall_entry(nested, "x", "C:\\App\\Sub\\bin") == .Some(1)
+    assert find_uninstall_entry(nested, "x", "C:\\App\\Other") == .Some(0)
+    assert find_uninstall_entry(nested, "a", "C:\\App\\Sub\\bin") == .Some(0)
+    let none: [UninstallEntry; 0] = []
+    assert find_uninstall_entry(none, "x") == .None
+
+    assert is_packaged_app_id("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App")
+    assert !is_packaged_app_id("Microsoft.AutoGenerated.{ABC}")
+    assert !is_packaged_app_id("Chrome")
+}

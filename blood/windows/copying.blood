@@ -1,0 +1,151 @@
+// The clipboard's text, files and images, and the borrowed-clipboard restore. Port of copyText, copyFiles, copyImage,
+// readClipboardText, finishClipboardRestore and copyForPaste in main.cpp.
+namespace nanocast.windows
+
+const UNICODE_TEXT: u32 = 13
+const DIB_FORMAT: u32 = 8
+const HDROP_FORMAT: u32 = 15
+const MOVEABLE: u32 = 2
+const DROPFILES_BYTES: u64 = 20
+pub const CLIP_RESTORE_TIMER: u64 = 4
+const RESTORE_DELAY_MS: u32 = 400
+
+/// A clipboard write is either the user's copy, which history keeps, or NanoCast's own, which it ignores.
+@derive(Copy, Eq)
+pub enum CopyMark { Plain, Internal }
+
+/// Marks the open clipboard as NanoCast's own.
+priv fn mark_internal() needs { Win } {
+    let marker = Win.register_format(wide(nanocast.clipboard.FORMAT_INTERNAL))
+    let tag = Win.global_alloc(MOVEABLE, 1)
+    if tag != 0 && Win.set_clipboard(marker, tag) == 0 { let _ = Win.global_free(tag) }
+}
+
+pub fn copy_text(window: u64, text: str, mark: CopyMark) needs { Win } {
+    if Win.open_clipboard(window) == 0 { return }
+    let _ = Win.empty_clipboard()
+    let units = wide(text)
+    let bytes = units.len() * 2
+    let memory = Win.global_alloc(MOVEABLE, bytes)
+    if memory != 0 {
+        let at = Win.global_lock(memory)
+        if at != 0 {
+            let _ = Win.copy_out(at, units, bytes)
+            let _ = Win.global_unlock(memory)
+        }
+        // Windows owns the memory once it has taken it.
+        if Win.set_clipboard(UNICODE_TEXT, memory) == 0 { let _ = Win.global_free(memory) }
+    }
+    if mark == .Internal { mark_internal() }
+    let _ = Win.close_clipboard()
+}
+
+/// Puts the paths on the clipboard as Explorer does, as NanoCast's own write.
+pub fn copy_files(window: u64, paths: [str]) -> bool needs { Win } {
+    if paths.is_empty() { return false }
+    // DROPFILES: the names start at 20, and are UTF-16.
+    let header: [u8; 20] = [20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]
+    let names: Vec<u16> = []
+    for path in paths {
+        for unit in wide(path) { names.push(unit) }
+    }
+    names.push(0)
+    let memory = Win.global_alloc(MOVEABLE, DROPFILES_BYTES + names.len() * 2)
+    if memory == 0 { return false }
+    let at = Win.global_lock(memory)
+    if at != 0 {
+        let _ = Win.copy_bytes_out(at, header, DROPFILES_BYTES)
+        let _ = Win.copy_out(at + DROPFILES_BYTES, names, names.len() * 2)
+        let _ = Win.global_unlock(memory)
+    }
+    put_internal(window, HDROP_FORMAT, memory, at != 0)
+}
+
+/// Puts a stored image on the clipboard, as NanoCast's own write. It is PNG on disk; apps expect a CF_DIB.
+pub fn copy_image(window: u64, dir: str, hash: str) -> bool needs { Win, Com, std.sys.Fs, nanocast.clipboard.Protector } {
+    let dib = png_to_dib(nanocast.clipboard.read_image(dir, hash) ?? return false) ?? return false
+    let memory = Win.global_alloc(MOVEABLE, dib.bytes.len())
+    if memory == 0 { return false }
+    let at = Win.global_lock(memory)
+    if at != 0 {
+        let _ = Win.copy_bytes_out(at, dib.bytes, dib.bytes.len())
+        let _ = Win.global_unlock(memory)
+    }
+    put_internal(window, DIB_FORMAT, memory, at != 0)
+}
+
+/// Replaces the clipboard with `memory`, which Windows owns once it has taken it, or frees it.
+priv fn put_internal(window: u64, format: u32, memory: u64, filled: bool) -> bool needs { Win } {
+    if !filled || Win.open_clipboard(window) == 0 {
+        let _ = Win.global_free(memory)
+        return false
+    }
+    let _ = Win.empty_clipboard()
+    let taken = Win.set_clipboard(format, memory) != 0
+    if taken { mark_internal() } else { let _ = Win.global_free(memory) }
+    let _ = Win.close_clipboard()
+    taken
+}
+
+/// The clipboard's text, once the clipboard is open.
+pub fn held_text() -> Option<str> needs { Win } {
+    if Win.has_format(UNICODE_TEXT) == 0 { return .None }
+    let memory = Win.clipboard_data(UNICODE_TEXT)
+    let at = if memory == 0 { 0 } else { Win.global_lock(memory) }
+    if at == 0 { return .None }
+    let units: Vec<u16> = Vec.filled(Win.global_size(memory) / 2, 0)
+    let bytes = units.len() * 2
+    let _ = Win.copy_units(mut units, at, bytes)
+    let _ = Win.global_unlock(memory)
+    .Some(until_nul(units))
+}
+
+/// None when the clipboard cannot be opened, and `.Some(.None)` when it holds no text.
+pub fn clipboard_snapshot(window: u64) -> Option<Option<str>> needs { Win } {
+    if Win.open_clipboard(window) == 0 { return .None }
+    let text = held_text()
+    let _ = Win.close_clipboard()
+    .Some(text)
+}
+
+/// The clipboard's text, or none when it holds something else or cannot be opened.
+pub fn read_clipboard_text(window: u64) -> Option<str> needs { Win } {
+    if Win.has_format(UNICODE_TEXT) == 0 { return .None }
+    clipboard_snapshot(window) ?? .None
+}
+
+pub fn clear_clipboard(window: u64) needs { Win } {
+    if Win.open_clipboard(window) != 0 {
+        let _ = Win.empty_clipboard()
+        let _ = Win.close_clipboard()
+    }
+}
+
+pub fn clipboard_sequence() -> u32 needs { Win } { Win.clipboard_sequence() }
+
+/// A borrowed paste keeps the plain-text clipboard contents and puts them back after the target app
+/// has had time to read the copy.
+pub struct ClipRestore {
+    pub pending: bool = false
+    pub text: Option<str> = .None
+    pub sequence: u32 = 0
+}
+
+pub fn finish_restore(mut state: ClipRestore, window: u64) needs { Win } {
+    let _ = Win.kill_timer(window, CLIP_RESTORE_TIMER)
+    if state.pending && state.text is .Some(saved) && Win.clipboard_sequence() == state.sequence {
+        copy_text(window, saved, .Internal)
+    }
+    state = ClipRestore {}
+}
+
+pub fn copy_for_paste(mut state: ClipRestore, window: u64, text: str) needs { Win } {
+    if state.pending { finish_restore(mut state, window) }
+    state.text = read_clipboard_text(window)
+    copy_text(window, text, .Internal)
+    if state.text is .Some(_) {
+        state.sequence = Win.clipboard_sequence()
+        state.pending = true
+        let _ = Win.set_timer(window, CLIP_RESTORE_TIMER, RESTORE_DELAY_MS, 0)
+    }
+}

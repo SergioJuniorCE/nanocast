@@ -1,0 +1,378 @@
+// Palette side of dictation: starts the helper process, reads its pipe, tracks the session and drives
+// the indicator window. Port of src/dictationsource.h and the dictation part of main.cpp.
+namespace nanocast.windows
+
+const DICTATION_E_FAIL: u32 = 0x80004005
+const DICTATION_WAIT_TIMEOUT: u32 = 258
+const DICTATION_HANDLE_INHERIT: u32 = 1
+const DICTATION_GENERIC_WRITE: u32 = 0x4000_0000
+const DICTATION_SHARE_BOTH: u32 = 3
+const DICTATION_OPEN_EXISTING: u32 = 3
+const DICTATION_INFO_ICON: u32 = 0x40
+const DICTATION_WARNING_ICON: u32 = 0x30
+
+pub struct DictationDone {
+    pub error: nanocast.dictation.Error = .None
+    pub text: str = ""
+}
+
+@derive(Copy)
+pub struct HelperLaunch {
+    pub in_write: u64 = 0
+    pub out_read: u64 = 0
+    pub process: u64 = 0
+    pub job: u64 = 0
+}
+
+pub struct DictationState {
+    pub enabled: bool = false
+    pub language: str = ""
+    pub active: bool = false
+    pub session: nanocast.dictation.Session = nanocast.dictation.Session {}
+    pub target: u64 = 0
+    pub finish_requested: bool = false
+    pub generation: u64 = 0
+    pub in_write: u64 = 0
+    pub process: u64 = 0
+    pub job: u64 = 0
+    pub panel: DictationPanel = DictationPanel {}
+}
+
+/// The protocol's numeric values for dictation::Error.
+pub fn error_code(error: nanocast.dictation.Error) -> u32 {
+    match error {
+        .None => 0
+        .Cancelled => 1
+        .OnlineSpeechOff => 2
+        .MicrophoneDenied => 3
+        .NoMicrophone => 4
+        .LanguageNotInstalled => 5
+        .Network => 6
+        .Generic => 7
+    }
+}
+
+pub fn error_from_code(value: u32) -> Option<nanocast.dictation.Error> {
+    match value {
+        0 => .Some(.None)
+        1 => .Some(.Cancelled)
+        2 => .Some(.OnlineSpeechOff)
+        3 => .Some(.MicrophoneDenied)
+        4 => .Some(.NoMicrophone)
+        5 => .Some(.LanguageNotInstalled)
+        6 => .Some(.Network)
+        7 => .Some(.Generic)
+        _ => .None
+    }
+}
+
+/// The status line while the panel is up, or none while there is nothing to show.
+pub fn panel_status(phase: nanocast.dictation.Phase) -> Option<str> {
+    match phase {
+        .Listening => .Some("Listening — Enter to finish, Esc to cancel")
+        .Stopping => .Some("Finishing...")
+        _ => .None
+    }
+}
+
+/// Port of dictationsource::Session::buildDone.
+pub fn dictation_done(session: nanocast.dictation.Session, finish_requested: bool) -> DictationDone {
+    match session.phase {
+        .Finished => DictationDone { error: .None, text: session.final_text.clone() }
+        .Error => DictationDone {
+            error: if session.error == .None { .Generic } else { session.error }
+            text: ""
+        }
+        .Cancelled => DictationDone { error: .Cancelled, text: "" }
+        _ => if finish_requested {
+            DictationDone { error: .None, text: session.final_text.clone() }
+        } else {
+            DictationDone { error: .Cancelled, text: "" }
+        }
+    }
+}
+
+pub fn dictation_int_payload(payload: [u8]) -> Option<u32> {
+    if payload.len() != 4 { return .None }
+    let value = payload[0].to_u32() | payload[1].to_u32() << 8 | payload[2].to_u32() << 16
+        | payload[3].to_u32() << 24
+    .Some(value)
+}
+
+priv fn dictation_write_all(handle: u64, data: Vec<u8>) needs { Win } {
+    let offset: u64 = 0
+    let view = data.view_of()
+    while offset < data.len() {
+        let written: u32 = 0
+        if Win.write_file(handle, view[offset..], (data.len() - offset).to_u32(), mut written, 0) == 0 || written == 0 {
+            return
+        }
+        offset += written.to_u64()
+    }
+}
+
+pub fn dictation_send_frame(handle: u64, kind: nanocast.dictation.Type, payload: [u8]) needs { Win } {
+    if handle == 0 { return }
+    dictation_write_all(handle, nanocast.dictation.encode(kind, payload))
+}
+
+pub fn dictation_send_text(handle: u64, kind: nanocast.dictation.Type, text: str) needs { Win } {
+    if handle == 0 { return }
+    dictation_write_all(handle, nanocast.dictation.encode_text(kind, text))
+}
+
+/// Starts this program again as the helper that listens, with a pipe each way.
+pub fn launch_dictation_helper() -> Option<HelperLaunch> needs { Win } {
+    let exe = current_exe_path()
+    if exe.is_empty() { return .None }
+    let security = SecurityAttributes { inherit: 1 }
+    let in_read: u64 = 0
+    let in_write: u64 = 0
+    if Win.create_pipe(mut in_read, mut in_write, security, 0) == 0 { return .None }
+    let out_read: u64 = 0
+    let out_write: u64 = 0
+    if Win.create_pipe(mut out_read, mut out_write, security, 0) == 0 {
+        let _ = Win.close_handle(in_read)
+        let _ = Win.close_handle(in_write)
+        return .None
+    }
+    let _ = Win.set_handle_information(in_write, DICTATION_HANDLE_INHERIT, 0)
+    let _ = Win.set_handle_information(out_read, DICTATION_HANDLE_INHERIT, 0)
+    let nul = Win.create_shared_file(wide("NUL"), DICTATION_GENERIC_WRITE, DICTATION_SHARE_BOTH, security,
+        DICTATION_OPEN_EXISTING, 0, 0)
+    if nul == INVALID_HANDLE { nul = 0 }
+    let line = wide("\"${exe}\" --dictation-helper")
+    let child = start_child(mut line, [in_read, out_write, nul], .None, .None)
+    if child.process == 0 {
+        let _ = Win.close_handle(in_write)
+        let _ = Win.close_handle(out_read)
+        return .None
+    }
+    .Some(HelperLaunch { in_write, out_read, process: child.process, job: child.job })
+}
+
+pub fn dictation_read(gen: u64, out_read: u64, window: u64, answers: std.sync.Channel<Done>) needs { Win } {
+    let parser = nanocast.dictation.Parser {}
+    let buffer: [u8; 4096] = [0; 4096]
+    loop {
+        let n: u32 = 0
+        if Win.read_file(out_read, mut buffer, 4096, mut n, 0) == 0 || n == 0 { break }
+        parser.append(buffer[0..n.to_u64()])
+        loop {
+            match parser.next() {
+                .Ready(frame) => {
+                    let kind = nanocast.dictation.type_code(frame.kind)
+                    let _ = answers.try_send(Done.DictationFrame(gen, kind, frame.payload))
+                    let _ = Win.post(window, WM_DONE, 0, 0)
+                }
+                .NeedMore => break
+                .Failed => break
+            }
+        }
+        if parser.failed() { break }
+    }
+    let _ = Win.close_handle(out_read)
+    let _ = answers.try_send(Done.DictationEnd(gen))
+    let _ = Win.post(window, WM_DONE, 0, 0)
+}
+
+pub fn Launcher.toggle_dictation(mut launcher: Launcher) needs { App } {
+    if launcher.dictation.active {
+        launcher.dictation_panel_finish()
+        return
+    }
+    if !launcher.dictation.enabled { return }
+    let found = Win.foreground()
+    let target = if found == launcher.palette.window || Win.is_window(found) == 0 { launcher.previous } else { found }
+    launcher.dictation.target = target
+    launcher.dictation.generation += 1
+    launcher.dictation.session = nanocast.dictation.Session {}
+    let _ = launcher.dictation.session.start()
+    launcher.dictation.active = true
+    launcher.dictation.finish_requested = false
+    match launch_dictation_helper() {
+        .None => {
+            let _ = launcher.dictation.session.fail_hresult(DICTATION_E_FAIL)
+            launcher.complete_dictation()
+        }
+        .Some(launch) => {
+            launcher.dictation.in_write = launch.in_write
+            launcher.dictation.process = launch.process
+            launcher.dictation.job = launch.job
+            let language = launcher.dictation.language.clone()
+            dictation_send_text(launch.in_write, .Start, language)
+            launcher.jobs.push(.Dictation(launcher.dictation.generation, launch.out_read))
+        }
+    }
+}
+
+/// The kDictationUpdate path: shows the indicator once the recognizer is listening.
+pub fn Launcher.update_dictation_panel(mut launcher: Launcher) needs { Win } {
+    if !launcher.dictation.active { return }
+    let phase = launcher.dictation.session.phase
+    let status = match panel_status(phase) {
+        .Some(value) => value
+        .None => return
+    }
+    let display = launcher.dictation.session.display_text()
+    if launcher.dictation.panel.window == 0 {
+        launcher.dictation.panel.show(status, display)
+    } else {
+        launcher.dictation.panel.update(status, display)
+    }
+}
+
+pub fn Launcher.dictation_panel_finish(mut launcher: Launcher) needs { Win } {
+    if !launcher.dictation.active { return }
+    let phase = launcher.dictation.session.phase
+    if phase == .Starting || phase == .Listening || phase == .Stopping {
+        let changed = launcher.dictation.session.finish()
+        launcher.dictation.finish_requested = true
+        if changed {
+            dictation_send_frame(launcher.dictation.in_write, .Finish, [])
+        }
+    }
+    if launcher.dictation.panel.window != 0 {
+        let display = launcher.dictation.session.display_text()
+        launcher.dictation.panel.update("Finishing...", display)
+    }
+}
+
+pub fn Launcher.dictation_panel_cancel(mut launcher: Launcher) needs { Win } {
+    if !launcher.dictation.active { return }
+    let changed = launcher.dictation.session.cancel()
+    if changed { dictation_send_frame(launcher.dictation.in_write, .Cancel, []) }
+}
+
+/// Settings turned dictation off while a session was running.
+pub fn Launcher.cancel_dictation(mut launcher: Launcher) needs { Win } {
+    if !launcher.dictation.active { return }
+    let changed = launcher.dictation.session.cancel()
+    if changed { dictation_send_frame(launcher.dictation.in_write, .Cancel, []) }
+}
+
+pub fn Launcher.pump_dictation_panel(mut launcher: Launcher) needs { Win } {
+    let handle = launcher.dictation.panel.inbox
+    if handle == 0 { return }
+    for event in dictation_panel_take_events(handle) {
+        match event {
+            .Finish => launcher.dictation_panel_finish()
+            .Cancel => launcher.dictation_panel_cancel()
+        }
+    }
+}
+
+pub fn Launcher.hear_dictation_frame(mut launcher: Launcher, gen: u64, code: u8, payload: [u8]) needs { Win } {
+    if gen != launcher.dictation.generation || !launcher.dictation.active { return }
+    let kind = nanocast.dictation.type_from_code(code) ?? return
+    match kind {
+        .Started => {
+            launcher.dictation.session.started()
+            launcher.update_dictation_panel()
+        }
+        .Hypothesis => {
+            let text = std.text.from_utf8_lossy(payload)
+            launcher.dictation.session.hypothesis(text)
+            launcher.update_dictation_panel()
+        }
+        .Result => {
+            let text = std.text.from_utf8_lossy(payload)
+            let _ = launcher.dictation.session.result(text)
+            launcher.update_dictation_panel()
+        }
+        .Completed => if dictation_int_payload(payload) is .Some(value) {
+            let _ = launcher.dictation.session.complete_status(value.to_i32())
+            launcher.update_dictation_panel()
+        }
+        .FailedHResult => if dictation_int_payload(payload) is .Some(value) {
+            let _ = launcher.dictation.session.fail_hresult(value)
+        }
+        .FailedError => if dictation_int_payload(payload) is .Some(value) {
+            if value <= 7 && error_from_code(value) is .Some(error) {
+                let _ = launcher.dictation.session.complete(error)
+            }
+        }
+        .FailedStatus => if dictation_int_payload(payload) is .Some(value) {
+            let _ = launcher.dictation.session.complete_status(value.to_i32())
+        }
+        _ => ()
+    }
+}
+
+priv fn Launcher.release_dictation_handles(mut launcher: Launcher) needs { Win } {
+    let process = launcher.dictation.process
+    launcher.dictation.process = 0
+    if process != 0 {
+        if Win.wait_for_single(process, 5000) == DICTATION_WAIT_TIMEOUT {
+            let _ = Win.terminate_process(process, 0)
+            let _ = Win.wait_for_single(process, 1000)
+        }
+        let _ = Win.close_handle(process)
+    }
+    let job = launcher.dictation.job
+    launcher.dictation.job = 0
+    if job != 0 { let _ = Win.close_handle(job) }
+    let in_write = launcher.dictation.in_write
+    launcher.dictation.in_write = 0
+    if in_write != 0 { let _ = Win.close_handle(in_write) }
+}
+
+pub fn Launcher.complete_dictation(mut launcher: Launcher) needs { App } {
+    if !launcher.dictation.active { return }
+    launcher.release_dictation_handles()
+    let done = dictation_done(launcher.dictation.session, launcher.dictation.finish_requested)
+    launcher.dictation.active = false
+    launcher.dictation.finish_requested = false
+    launcher.dictation.panel.close()
+    let target = launcher.dictation.target
+    launcher.dictation.target = 0
+    launcher.dictation.session = nanocast.dictation.Session {}
+    launcher.dictation.generation += 1
+    if done.error == .None {
+        if !done.text.is_empty() {
+            if Win.is_window(target) != 0 { let _ = Win.set_foreground(target) }
+            let window = launcher.palette.window
+            copy_for_paste(mut launcher.clip_restore, window, done.text)
+            let _ = launcher.paste_into(target, 0, 0)
+        } else {
+            if Win.is_window(target) != 0 { let _ = Win.set_foreground(target) }
+            let _ = Win.message_box(0, wide("No speech was recorded."), wide("NanoCast"), DICTATION_INFO_ICON)
+        }
+    } else if done.error != .Cancelled {
+        if Win.is_window(target) != 0 { let _ = Win.set_foreground(target) }
+        let _ = Win.message_box(0, wide(nanocast.dictation.message(done.error)), wide("NanoCast"),
+            DICTATION_WARNING_ICON)
+    } else if Win.is_window(target) != 0 {
+        let _ = Win.set_foreground(target)
+    }
+}
+
+pub fn Launcher.take_dictation_end(mut launcher: Launcher, gen: u64) needs { App } {
+    if gen != launcher.dictation.generation || !launcher.dictation.active { return }
+    launcher.complete_dictation()
+}
+
+/// Stops the helper as the palette closes, without waiting for it.
+pub fn Launcher.shutdown_dictation(mut launcher: Launcher) needs { Win } {
+    if launcher.dictation.active {
+        let changed = launcher.dictation.session.cancel()
+        if changed { dictation_send_frame(launcher.dictation.in_write, .Cancel, []) }
+        launcher.dictation.active = false
+        launcher.dictation.generation += 1
+        launcher.dictation.panel.close()
+        launcher.dictation.session = nanocast.dictation.Session {}
+        let process = launcher.dictation.process
+        let job = launcher.dictation.job
+        let in_write = launcher.dictation.in_write
+        launcher.dictation.process = 0
+        launcher.dictation.job = 0
+        launcher.dictation.in_write = 0
+        if in_write != 0 { let _ = Win.close_handle(in_write) }
+        if job != 0 { let _ = Win.close_handle(job) }
+        if process != 0 {
+            let _ = Win.terminate_process(process, 0)
+            let _ = Win.close_handle(process)
+        }
+    }
+    launcher.dictation.panel.close()
+}

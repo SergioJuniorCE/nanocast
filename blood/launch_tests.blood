@@ -1,0 +1,86 @@
+namespace nanocast.launch
+
+const LAUNCH_NOW: f64 = 1.8e9
+
+priv fn launch_items() -> Vec<Item> {
+    [item("Calculator", "calc", "Applications"), item("Notepad", "notepad", "Applications"),
+     item("Visual Studio Code", "code", "Applications"), item("Visual Studio", "vs2026", "Applications"),
+     item("Lock Screen", "nanocast:lock-screen", "Commands"), item("Search Emoji", "nanocast:emoji", "Commands")]
+}
+
+priv fn launch_names(library: Library, hits: [Hit]) -> str {
+    let names: Vec<str> = []
+    for hit in hits { names.push("${hit.section}/${library.items[hit.item].name}") }
+    std.text.join(names, ", ")
+}
+
+test "an empty search shows favorites, then recent opens, then places to start" {
+    let library = Library { items: launch_items(), favorites: ["Notepad", "no such app", "NOTEPAD"] }
+    nanocast.ranking.visit(mut library.visits, "calc", "", LAUNCH_NOW - 60.0)
+    nanocast.ranking.visit(mut library.visits, "code", "", LAUNCH_NOW - 30.0)
+    // A favorite is listed once, though it was also opened lately.
+    nanocast.ranking.visit(mut library.visits, "notepad", "", LAUNCH_NOW)
+    let hits = library.find("  ", LAUNCH_NOW)
+    assert launch_names(library, hits) == "Favorites/Notepad, Recent/Visual Studio Code, Recent/Calculator, Suggestions/Search Emoji"
+}
+
+test "the home view lists five recent opens" {
+    let items: Vec<Item> = [item("App $i", "app$i", "Applications") for i in 0..9u64]
+    let library = Library { items }
+    for i in 0..9u64 { nanocast.ranking.visit(mut library.visits, "app$i", "", LAUNCH_NOW + i.to_f64()) }
+    assert launch_names(library, library.find("", LAUNCH_NOW + 9.0)) == "Recent/App 8, Recent/App 7, Recent/App 6, Recent/App 5, Recent/App 4"
+}
+
+test "a search ranks by match, then by how often and how lately an item was opened" {
+    let library = Library { items: launch_items() }
+    let hits = library.find("visual", LAUNCH_NOW)
+    assert hits.len() == 2
+    let first = hits[0].item
+    let other = hits[1].item
+    for _ in 0..3u64 { nanocast.ranking.visit(mut library.visits, library.items[other].id.clone(), "visual", LAUNCH_NOW) }
+    let again = library.find("visual", LAUNCH_NOW + 1.0)
+    assert again[0].item == other
+    assert again[1].item == first
+}
+
+test "an alias finds what it names, and an exact one leads" {
+    let library = Library { items: launch_items() }
+    library.aliases.push(nanocast.userlists.Alias { name: "np", target: "Notepad" })
+    library.aliases.push(nanocast.userlists.Alias { name: "vs", target: "Visual Studio Code" })
+    assert library.items[library.find("np", LAUNCH_NOW)[0].item].name == "Notepad"
+    assert library.items[library.find("vs", LAUNCH_NOW)[0].item].name == "Visual Studio Code"
+}
+
+test "text after a name runs the item with it, ahead of the ranked rows" {
+    let items = launch_items()
+    let google = item("Google", "quicklink:Google", "Quicklinks")
+    google.takes_argument = true
+    items.push(move google)
+    let say = item("Say", "command:Say", "Commands")
+    say.takes_argument = true
+    items.push(move say)
+    let library = Library { items }
+    let hits = library.find("google blue whales", LAUNCH_NOW)
+    assert library.items[hits[0].item].name == "Google"
+    assert hits[0].argument == "blue whales"
+    // Just the name is an ordinary match, which asks for the text.
+    let plain = library.find("google", LAUNCH_NOW)
+    assert library.items[plain[0].item].name == "Google"
+    assert plain[0].argument.is_empty()
+    // Lock Screen takes nothing, so what follows its name is not an argument.
+    assert library.find("lock screen now", LAUNCH_NOW).is_empty()
+}
+
+test "a search lists at most fifty rows" {
+    let library = Library { items: [item("Tool $i", "tool$i", "Applications") for i in 0..80u64] }
+    let hits = library.find("tool", LAUNCH_NOW)
+    assert hits.len() == SEARCH_ROWS
+    // Equal matches keep the order they were listed in, unless their names say otherwise.
+    assert library.find("zebra", LAUNCH_NOW).is_empty()
+}
+
+test "an item is found by its ID before another's name" {
+    let library = Library { items: [item("calc", "first", "Applications"), item("Calculator", "CALC", "Applications")] }
+    assert library.resolve("calc") == .Some(1)
+    assert library.resolve("nothing") is .None
+}

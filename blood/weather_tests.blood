@@ -1,0 +1,49 @@
+// tests/weather_test.cpp, case for case.
+namespace nanocast.weather
+
+priv fn weather_test_location(q: Option<Query>) -> str {
+    if q is .Some(request) { request.location.clone() } else { "<none>" }
+}
+
+test "query matching and parsing" {
+    assert matches("weather")
+    assert matches("clima")
+    assert matches("clima ensenada")
+    assert matches("weather in new york")
+    assert matches("Clima Mérida")
+    assert !matches("weath")
+    assert !matches("climate")
+    assert !matches("clima en")
+    assert weather_test_location(parse_query("weather")).is_empty()
+    assert weather_test_location(parse_query("clima")).is_empty()
+    assert weather_test_location(parse_query("weather ensenada")) == "ensenada"
+    assert weather_test_location(parse_query("clima ensenada")) == "ensenada"
+    assert weather_test_location(parse_query("clima de ensenada")) == "ensenada"
+    assert weather_test_location(parse_query("clima en hermosillo")) == "hermosillo"
+    assert weather_test_location(parse_query("weather in new york")) == "new york"
+    assert weather_test_location(parse_query("el clima de la paz")) == "la paz"
+    assert weather_test_location(parse_query("the weather for london")) == "london"
+    assert weather_test_location(parse_query("Clima Mérida")) == "Mérida"
+    assert weather_test_location(parse_query("CLIMA DE ENSENADA")) == "ENSENADA"
+}
+
+test "wttr.in url" {
+    assert url(Query {}, false) == "https://wttr.in/?format=%25l%7C%25C%7C%25t&m"
+    assert url(Query { location: "ensenada" }, true) ==
+           "https://wttr.in/ensenada?format=%25l%7C%25C%7C%25t&u"
+    assert url(Query { location: "new york" }, false) ==
+           "https://wttr.in/new%20york?format=%25l%7C%25C%7C%25t&m"
+    assert url(Query { location: "Mérida" }, false) ==
+           "https://wttr.in/M%C3%A9rida?format=%25l%7C%25C%7C%25t&m"
+}
+
+test "response parsing" {
+    let current = parse("Ciudad Obregón, MX|Sunny|+23°C\r\n")
+    assert current.location == "Ciudad Obregón, MX"
+    assert current.conditions == "23°C Sunny"
+    assert parse("Boston|Snow|-1°F").conditions == "-1°F Snow"
+    for body in ["", "Unavailable", "|Sunny|+23°C", "City||+23°C", "City|Cloudy|unknown",
+                 "City|Rain|+2°C\nerror"] {
+        assert parse(body).conditions.is_empty()
+    }
+}

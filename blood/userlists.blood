@@ -1,0 +1,102 @@
+// [Aliases] and [Favorites] from settings.ini: section parsing and app name/ID resolution.
+// Pure: no UI or settings I/O. AGPL-3.0, as Tinycast.
+namespace nanocast.userlists
+
+/// One "key=value" line from a settings section.
+@derive(Eq)
+pub struct Pair {
+    pub first: str
+    pub second: str
+}
+
+/// An alias target: an app name or app ID.
+@derive(Eq)
+pub struct Alias {
+    pub name: str
+    pub target: str
+}
+
+/// An item that resolve and matches can look up by app ID or display name.
+pub trait Named {
+    fn app_id(x: Self) -> str from {};
+    fn app_name(x: Self) -> str from {};
+}
+
+priv fn userlists_trim_char(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+/// Strips spaces, tabs and newlines from both ends.
+pub fn trim(s: view str) -> str {
+    let a: u64 = 0
+    while a < s.len() && userlists_trim_char(s.byte(a)) { a += 1 }
+    let b = s.len()
+    while b > a && userlists_trim_char(s.byte(b - 1)) { b -= 1 }
+    s[a..b].clone()
+}
+
+/// "key=value" entries, separated by NUL (GetPrivateProfileSection) or newlines. Blank and comment lines are skipped.
+pub fn parse(text: view str) -> Vec<Pair> {
+    let entries: Vec<Pair> = []
+    let start: u64 = 0
+    while start <= text.len() {
+        let end = start
+        while end < text.len() && text.byte(end) != '\0' && text.byte(end) != '\n' { end += 1 }
+        let line = trim(text[start..end])
+        start = end + 1
+        if line.is_empty() || line.byte(0) == ';' || line.byte(0) == '#' { continue }
+        let eq = line.find("=") ?? line.len()
+        if eq == line.len() { continue }
+        let key = trim(line[..eq])
+        let value = trim(line[eq + 1..])
+        if !key.is_empty() && !value.is_empty() { entries.push(Pair { first: key, second: value }) }
+    }
+    entries
+}
+
+/// `alias=app name or app ID`. The first alias listed for an entry is the one used.
+pub fn parse_aliases(text: view str) -> Vec<Alias> {
+    let aliases: Vec<Alias> = []
+    for pair in parse(text) {
+        aliases.push(Alias { name: pair.first.clone(), target: pair.second.clone() })
+    }
+    aliases
+}
+
+priv fn userlists_all_digits(s: view str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+/// `1=name or ID`, `2=...` in numeric key order; keys that are not positive numbers are ignored.
+pub fn parse_favorites(text: view str) -> Vec<str> {
+    let numbered: Vec<(u64, str)> = []
+    for pair in parse(text) {
+        if pair.first.is_empty() || pair.first.len() > 9 || !userlists_all_digits(pair.first) { continue }
+        let n: u64 = std.num.parse_u64(pair.first) ?? 0
+        if n > 0 { numbered.push((n, pair.second.clone())) }
+    }
+    numbered.sort_by { a, b => a.0.cmp(b.0) }
+    let favorites: Vec<str> = []
+    for entry in numbered { favorites.push(entry.1.clone()) }
+    favorites
+}
+
+/// Case-insensitive match on app ID or display name.
+pub fn matches<T: Named>(item: T, target: str) -> bool {
+    std.text.eq_fold(Named.app_id(item), target) || std.text.eq_fold(Named.app_name(item), target)
+}
+
+/// Resolves by exact ID first, then display name, case-insensitive; `None` when nothing matches.
+pub fn resolve<T: Named>(items: [T], target: str) -> Option<u64> {
+    for i in 0..items.len() {
+        if std.text.eq_fold(Named.app_id(items[i]), target) { return .Some(i) }
+    }
+    for i in 0..items.len() {
+        if std.text.eq_fold(Named.app_name(items[i]), target) { return .Some(i) }
+    }
+    .None
+}

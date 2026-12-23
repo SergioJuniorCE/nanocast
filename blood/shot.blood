@@ -1,0 +1,420 @@
+// Port of src/shot.h: headless screenshot CLI parsing, named scenes, JSON escaping, PNG encoding and geometry.
+// The offscreen GDI painter stays with the Windows port. AGPL-3.0, as NanoCast.
+namespace nanocast.shot
+
+pub struct Options {
+    pub active: bool = false
+    pub help: bool = false
+    pub list_scenes: bool = false
+    pub settle: bool = false
+    pub actions: bool = false
+    pub has_query: bool = false
+    pub has_select: bool = false
+    pub has_dpi: bool = false
+    pub has_scale: bool = false
+    pub out_path: str = ""
+    pub tree_path: str = ""
+    pub scene_name: str = ""
+    pub query: str = ""
+    pub script_path: str = ""
+    pub dpi: u32 = 96
+    pub select: i32 = 0
+    pub scale: f64 = 1.0
+}
+
+pub struct Scene {
+    pub name: str
+    pub description: str
+    pub query: str
+    pub actions: bool = false
+}
+
+pub const SCENES: [Scene; 9] = [
+    Scene { name: "home", description: "Empty query: Favorites, Recent and Suggestions", query: "", actions: false },
+    Scene { name: "apps", description: "App and command results (query \"settings\")", query: "settings", actions: false },
+    Scene { name: "calculator", description: "Calculator answer card (query \"10 km to miles\")", query: "10 km to miles", actions: false },
+    Scene { name: "fallback", description: "Fallback-only query (query \"zzqxq\")", query: "zzqxq", actions: false },
+    Scene { name: "actions", description: "Ctrl+K action popover over \"settings\"", query: "settings", actions: true },
+    Scene { name: "onboarding-welcome", description: "Onboarding wizard: welcome page", query: "", actions: false },
+    Scene { name: "onboarding-import", description: "Onboarding wizard: import from Raycast page", query: "", actions: false },
+    Scene { name: "onboarding-shortcut", description: "Onboarding wizard: shortcut and launch at login page", query: "", actions: false },
+    Scene { name: "onboarding-shortcut-taken", description: "Onboarding wizard: shortcut conflict notice", query: "", actions: false },
+]
+
+const FLAGS: [str; 14] = [
+    "--shot", "--snap", "--query", "--actions", "--scene", "--list-scenes", "--tree", "--settle",
+    "--dpi", "--scale", "--select", "--script", "--help", "-h",
+]
+
+pub fn is_flag(arg: str) -> bool {
+    for flag in FLAGS { if arg == flag { return true } }
+    false
+}
+
+pub fn parse_uint(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0B || c == 0x0C { i += 1 } else { break }
+    }
+    if i >= text.len() { return .None }
+    let negative = false
+    if text.byte(i) == '+' || text.byte(i) == '-' {
+        negative = text.byte(i) == '-'
+        i += 1
+    }
+    let start = i
+    let value: u64 = 0
+    let over = false
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { break }
+        let digit = (c - '0').to_u64()
+        if value > 100000 || value * 10 + digit > 100000 {
+            over = true
+        } else {
+            value = value * 10 + digit
+        }
+        i += 1
+    }
+    if i == start || i != text.len() || over { return .None }
+    if negative && value != 0 { return .None }
+    .Some(value)
+}
+
+pub struct ParseOutcome {
+    pub triggered: bool = false
+    pub options: Options = Options {}
+    pub error: str = ""
+}
+
+priv fn shot_take(args: [str], mut i: u64, flag: str, mut error: str) -> Option<str> {
+    if i + 1 >= args.len() {
+        error = "missing value for "
+        error.push(flag)
+        return .None
+    }
+    i += 1
+    .Some(args[i].clone())
+}
+
+pub fn parse_args(args: [str]) -> ParseOutcome {
+    let out = Options {}
+    let error = ""
+    let triggered = for i in 1..args.len() {
+        if is_flag(args[i]) { break true }
+    } else { false }
+    if !triggered { return ParseOutcome {} }
+    out.active = true
+    let i = 1
+    while i < args.len() {
+        let arg = args[i].clone()
+        if arg == "--shot" || arg == "--snap" {
+            let value = match shot_take(args, mut i, arg, mut error) {
+                .Some(value) => value
+                .None => return ParseOutcome { triggered: true, options: out, error }
+            }
+            out.out_path = value
+            if out.out_path.is_empty() {
+                error = "output path cannot be empty"
+                return ParseOutcome { triggered: true, options: out, error }
+            }
+        } else if arg == "--query" {
+            out.has_query = true
+            let value = match shot_take(args, mut i, "--query", mut error) {
+                .Some(value) => value
+                .None => return ParseOutcome { triggered: true, options: out, error }
+            }
+            out.query = value
+        } else if arg == "--actions" {
+            out.actions = true
+        } else if arg == "--scene" {
+            let value = match shot_take(args, mut i, "--scene", mut error) {
+                .Some(value) => value
+                .None => return ParseOutcome { triggered: true, options: out, error }
+            }
+            out.scene_name = value
+        } else if arg == "--list-scenes" {
+            out.list_scenes = true
+        } else if arg == "--tree" {
+            let value = match shot_take(args, mut i, "--tree", mut error) {
+                .Some(value) => value
+                .None => return ParseOutcome { triggered: true, options: out, error }
+            }
+            out.tree_path = value
+            if out.tree_path.is_empty() {
+                error = "tree path cannot be empty"
+                return ParseOutcome { triggered: true, options: out, error }
+            }
+        } else if arg == "--settle" {
+            out.settle = true
+        } else if arg == "--dpi" {
+            let value = match shot_take(args, mut i, "--dpi", mut error) {
+                .Some(value) => value
+                .None => return ParseOutcome { triggered: true, options: out, error }
+            }
+            let parsed = parse_uint(value)
+            let n = match parsed {
+                .Some(value) => value
+                .None => {
+                    error = "--dpi must be a whole number from 48 to 384 (such as 96, 120 or 144)"
+                    return ParseOutcome { triggered: true, options: out, error }
+                }
+            }
+            if n < 48 || n > 384 {
+                error = "--dpi must be a whole number from 48 to 384 (such as 96, 120 or 144)"
+                return ParseOutcome { triggered: true, options: out, error }
+            }
+            out.dpi = n.to_u32()
+            out.has_dpi = true
+        } else if arg == "--scale" {
+            let value = match shot_take(args, mut i, "--scale", mut error) {
+                .Some(value) => value
+                .None => return ParseOutcome { triggered: true, options: out, error }
+            }
+            let scale = std.num.parse_f64(value) ?? 0.0
+            if value.is_empty() || !std.f64.is_finite(scale) || scale < 0.25 || scale > 4.0 {
+                error = "--scale must be a number from 0.25 to 4.0 (1.0 is 96 dpi)"
+                return ParseOutcome { triggered: true, options: out, error }
+            }
+            out.scale = scale
+            let rounded = std.f64.round(96.0 * scale).to_i64()
+            out.dpi = std.num.clamp(rounded, 48, 384).to_u32()
+            out.has_scale = true
+        } else if arg == "--select" {
+            let value = match shot_take(args, mut i, "--select", mut error) {
+                .Some(value) => value
+                .None => return ParseOutcome { triggered: true, options: out, error }
+            }
+            let parsed = parse_uint(value)
+            let n = match parsed {
+                .Some(value) => value
+                .None => {
+                    error = "--select must be a non-negative row index"
+                    return ParseOutcome { triggered: true, options: out, error }
+                }
+            }
+            if n > 10000 {
+                error = "--select must be a non-negative row index"
+                return ParseOutcome { triggered: true, options: out, error }
+            }
+            out.select = n.to_i32()
+            out.has_select = true
+        } else if arg == "--script" {
+            let value = match shot_take(args, mut i, "--script", mut error) {
+                .Some(value) => value
+                .None => return ParseOutcome { triggered: true, options: out, error }
+            }
+            out.script_path = value
+        } else if arg == "--help" || arg == "-h" {
+            out.help = true
+        } else {
+            let message = "unknown option: "
+            message.push(arg)
+            error = message
+            return ParseOutcome { triggered: true, options: out, error }
+        }
+        i += 1
+    }
+    if out.help { return ParseOutcome { triggered: true, options: out, error } }
+    if !out.scene_name.is_empty() {
+        let found: Option<u64> = .None
+        for k in 0..SCENES.len() {
+            if std.text.eq_fold(out.scene_name, SCENES[k].name) {
+                found = .Some(k)
+                break
+            }
+        }
+        if found is .None {
+            let message = "unknown scene \""
+            message.push(out.scene_name)
+            message.push("\" (use --list-scenes)")
+            error = message
+            return ParseOutcome { triggered: true, options: out, error }
+        }
+        let index = found ?? 0
+        out.scene_name = SCENES[index].name.clone()
+        if !out.has_query { out.query = SCENES[index].query.clone() }
+        if SCENES[index].actions { out.actions = true }
+    }
+    if !out.list_scenes && out.script_path.is_empty() && out.out_path.is_empty() && out.tree_path.is_empty() {
+        error = "no output requested: use --shot/--snap <out.png>, --tree <out.json>, or --list-scenes"
+        return ParseOutcome { triggered: true, options: out, error }
+    }
+    ParseOutcome { triggered: true, options: out, error }
+}
+
+pub fn usage() -> str {
+    let out = "NanoCast headless screenshots (no palette window, tray icon, or global hotkeys):\n"
+    out.push("  nanocast.exe --shot <out.png> [options]\n")
+    out.push("  nanocast.exe --snap <out.png> [options]     (alias of --shot)\n")
+    out.push("  nanocast.exe --list-scenes\n")
+    out.push("  nanocast.exe --tree <out.json> [--shot <out.png>] [options]\n")
+    out.push("Options:\n")
+    out.push("  --query <text>      Search text (overrides the scene's query)\n")
+    out.push("  --actions           Show the Ctrl+K action popover over the selected row\n")
+    out.push("  --scene <name>      Named scenario: home, apps, calculator, fallback, actions, onboarding-* (or custom with --query)\n")
+    out.push("  --select <n>        Select row n (0-based) before capture/actions\n")
+    out.push("  --dpi <n>           Render scale DPI, 48-384 (e.g. 96, 120, 144; default 96)\n")
+    out.push("  --scale <n>         Render scale factor, 0.25-4.0 (1.5 = 144 dpi)\n")
+    out.push("  --settle            Extra bounded wait until indexing, icon queue and helper are quiet\n")
+    out.push("  --tree <out.json>   Write a JSON element/row tree with rects and state\n")
+    out.push("  --script <file>     Reserved for scripted replay (not implemented in this build)\n")
+    out.push("  --help              Show this help\n")
+    out.push("Paths may be absolute or relative to the current directory. NanoCast uses %APPDATA% as-is;\n")
+    out.push("point APPDATA at a sandbox folder to keep snapshots away from real user data.\n")
+    out
+}
+
+pub fn scenes_text() -> str {
+    let out = "Scenes (use with --scene <name>):\n"
+    for scene in SCENES {
+        out.push("  ")
+        out.push(scene.name)
+        out.push("\t")
+        out.push(scene.description)
+        out.push("\n")
+    }
+    out
+}
+
+pub fn escape_json(text: str) -> str {
+    if text.is_empty() { return "" }
+    let out = ""
+    for c in text.chars() {
+        let unit: u32 = c
+        match unit {
+            0x22 => out.push("\\\"")
+            0x5C => out.push("\\\\")
+            0x08 => out.push("\\b")
+            0x0C => out.push("\\f")
+            0x0A => out.push("\\n")
+            0x0D => out.push("\\r")
+            0x09 => out.push("\\t")
+            _ if unit < 0x20 => {
+                out.push("\\u00")
+                out.push_scalar("0123456789abcdef".byte((unit >> 4).to_u64()).to_u32())
+                out.push_scalar("0123456789abcdef".byte((unit & 15).to_u64()).to_u32())
+            }
+            _ => out.push_scalar(unit)
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub struct Rect {
+    pub left: i32 = 0
+    pub top: i32 = 0
+    pub right: i32 = 0
+    pub bottom: i32 = 0
+}
+
+pub fn rect_inside(inner: Rect, outer: Rect) -> bool {
+    inner.left >= outer.left && inner.top >= outer.top && inner.right <= outer.right && inner.bottom <= outer.bottom
+}
+
+const PNG_SIGNATURE: [u8; 8] = b"\x89PNG\r\n\x1a\n"
+
+priv fn png_chunk(mut out: std.bytes.Bytes, tag: [u8; 4], data: [u8]) {
+    out.push_u32_be(data.len().to_u32())
+    out.push_bytes(tag)
+    out.push_bytes(data)
+    let crc = std.hash.crc32(tag)
+    crc = std.hash.crc32_from(crc, data)
+    out.push_u32_be(crc)
+}
+
+/// Encodes a top-down 32bpp BGRA DIB (alpha is ignored and written opaque) as PNG.
+pub fn encode_png(width: u32, height: u32, pixels: [u8]) -> Result<Vec<u8>, str> {
+    if width == 0 || height == 0 || width > 16384 || height > 16384 {
+        return .Err("invalid image dimensions")
+    }
+    let pixel_count = width.to_u64() * height.to_u64()
+    if pixel_count > (1 << 28) / 4 { return .Err("image too large") }
+    let expected = pixel_count * 4
+    if pixels.len() < expected { return .Err("invalid image dimensions") }
+    let raw: Vec<u8> = []
+    for y in 0..height.to_u64() {
+        raw.push(0)
+        for x in 0..width.to_u64() {
+            let at = (y * width.to_u64() + x) * 4
+            raw.push(pixels[at + 2])
+            raw.push(pixels[at + 1])
+            raw.push(pixels[at])
+            raw.push(255)
+        }
+    }
+    let compressed = std.compress.deflate.deflate_zlib(raw)
+    let out = std.bytes.Bytes.with_capacity(8 + 25 + compressed.len() + 12 + 12)
+    out.push_bytes(PNG_SIGNATURE)
+    let header = std.bytes.Bytes.new()
+    header.push_u32_be(width)
+    header.push_u32_be(height)
+    header.push_byte(8)
+    header.push_byte(6)
+    header.push_byte(0)
+    header.push_byte(0)
+    header.push_byte(0)
+    let header_bytes = std.bytes.Bytes.into_vec(move header)
+    png_chunk(mut out, b"IHDR", header_bytes)
+    png_chunk(mut out, b"IDAT", compressed)
+    let empty: Vec<u8> = []
+    png_chunk(mut out, b"IEND", empty)
+    return .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn save_png(path: str, width: u32, height: u32, pixels: [u8]) -> Result<(), str> needs { std.sys.Fs } {
+    let png = match encode_png(width, height, pixels) {
+        .Ok(bytes) => bytes
+        .Err(message) => return .Err(message)
+    }
+    let wrote = try {
+        std.sys.Fs.write(path, png)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        let message = "could not write \""
+        message.push(path)
+        message.push("\"")
+        return .Err(message)
+    }
+    return .Ok(())
+}
+
+@derive(Copy, Eq)
+pub struct Point {
+    pub x: i32 = 0
+    pub y: i32 = 0
+}
+
+pub struct PopoverGeometry {
+    pub rect: Rect = Rect {}
+    pub shown: Vec<i32> = []
+    pub layout: nanocast.actions.Layout = nanocast.actions.Layout {}
+    pub width: i32 = 0
+    pub height: i32 = 0
+    pub max_height: i32 = 0
+}
+
+/// Anchored at its bottom-right corner, in the same client coordinates as the palette.
+pub fn layout_action_popover(anchor: Point, dpi: u32, entries: [nanocast.actions.Entry]) -> Option<PopoverGeometry> {
+    if entries.is_empty() { return .None }
+    let geo = PopoverGeometry {}
+    geo.shown = nanocast.actions.filter(entries, "")
+    let lay = nanocast.actions.layout(entries, geo.shown, dpi)
+    geo.layout = lay
+    geo.width = nanocast.actions.scaled(nanocast.actions.WIDTH, dpi)
+    geo.max_height = nanocast.actions.scaled(nanocast.actions.MAX_HEIGHT, dpi)
+    geo.height = nanocast.actions.height(geo.layout.content, geo.max_height, dpi)
+    geo.rect = Rect {
+        left: anchor.x - geo.width
+        top: anchor.y - geo.height
+        right: anchor.x
+        bottom: anchor.y
+    }
+    return .Some(geo)
+}

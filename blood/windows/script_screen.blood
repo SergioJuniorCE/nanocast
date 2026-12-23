@@ -1,0 +1,193 @@
+// Script output: what a command starting with '!' printed, fetched off the message loop and listed on its own screen.
+// Port of startScriptOutput, launchCustom, scriptCompute/Describe/Activate and runCustom's output mode in main.cpp.
+namespace nanocast.windows
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000
+const STARTF_USESHOWWINDOW: u32 = 0x1
+const STARTF_USESTDHANDLES: u32 = 0x100
+const HANDLE_FLAG_INHERIT: u32 = 0x1
+const WAIT_OBJECT: u32 = 0
+
+/// The place of the one row shown when there is nothing to pick.
+pub const SCRIPT_NOTICE: u64 = std.u64.MAX
+
+pub struct ScriptJob {
+    pub generation: u64 = 0
+    pub title: str = ""
+    pub line: str = ""
+    pub cwd: str = ""
+}
+
+pub struct ScriptDone {
+    pub generation: u64 = 0
+    pub title: str = ""
+    pub lines: Vec<str> = []
+}
+
+@derive(Default)
+pub struct ScriptScreen {
+    pub lines: Vec<str> = []
+    pub title: str = ""
+    pub notice: str = ""
+    /// The newest started script; an older answer is dropped.
+    pub generation: u64 = 0
+}
+
+pub fn ScriptScreen.list(mut screen: ScriptScreen, query: str) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    if screen.lines.is_empty() {
+        screen.notice = "No output"
+        rows.push(Row { act: .Place(SCRIPT_NOTICE), section: "Script Output" })
+        return rows
+    }
+    for i in 0..screen.lines.len() {
+        if query.is_empty() || nanocast.clipboard.contains(screen.lines[i], query) {
+            rows.push(Row { act: .Place(i), section: "Script Output" })
+        }
+    }
+    if rows.is_empty() {
+        screen.notice = "No matching output"
+        rows.push(Row { act: .Place(SCRIPT_NOTICE), section: "Script Output" })
+    }
+    rows
+}
+
+pub fn ScriptScreen.describe(screen: ScriptScreen, place: u64) -> View {
+    let title = if place != SCRIPT_NOTICE && place < screen.lines.len() {
+        screen.lines[place].clone()
+    } else {
+        screen.notice.clone()
+    }
+    View {
+        title
+        glyph: Glyph { code: "\u{E756}", tint: TINT_GREY }
+        enter: "Copy"
+    }
+}
+
+pub fn ScriptScreen.open(screen: ScriptScreen, place: u64) -> Next {
+    if place == SCRIPT_NOTICE || place >= screen.lines.len() { return .Stay }
+    .Copy(screen.lines[place].clone())
+}
+
+/// Lets go of the lines and title; a script still running keeps its generation and still opens when it ends.
+pub fn ScriptScreen.forget(mut screen: ScriptScreen) {
+    screen.lines = []
+    screen.title = ""
+    screen.notice = ""
+}
+
+/// Starts a command in the background and asks for its output screen when it finishes.
+pub fn Launcher.start_script(mut launcher: Launcher, name: str, line: str, argument: str) needs { std.sys.Env } {
+    let expanded = nanocast.customcommands.expand(line, argument)
+    if expanded.is_empty() { return }
+    launcher.script_output.generation += 1
+    let cwd = std.sys.Env.var_non_empty("USERPROFILE") ?? ""
+    launcher.jobs.push(Job.Script(ScriptJob {
+        generation: launcher.script_output.generation
+        title: name.clone()
+        line: expanded
+        cwd
+    }))
+}
+
+/// Runs one script job on a worker, adding the timeout or exit code line.
+pub fn run_script_job(job: ScriptJob) -> ScriptDone needs { Win } {
+    let result = capture_output(job.line, job.cwd)
+    let lines: Vec<str> = []
+    if !result.started {
+        lines.push(if result.error.is_empty() { "The command could not start." } else { result.error.clone() })
+        return ScriptDone { generation: job.generation, title: job.title.clone(), lines }
+    }
+    lines = result.lines
+    if result.timed_out {
+        lines.push("[timed out after ${nanocast.customcommands.OUTPUT_TIMEOUT_MS / 1000} s]")
+    } else if result.exit_code != 0 {
+        lines.push("[exit code ${result.exit_code}]")
+    }
+    ScriptDone { generation: job.generation, title: job.title.clone(), lines }
+}
+
+/// Runs `command_line` hidden with stdout and stderr joined through a pipe. Blocks on a worker thread;
+/// keeps the last `max_bytes` while reading, so a noisy script cannot grow memory.
+pub fn capture_output(command_line: str, working_dir: str, max_bytes: u64 = nanocast.customcommands.OUTPUT_BYTES,
+                      timeout_ms: u32 = nanocast.customcommands.OUTPUT_TIMEOUT_MS)
+    -> nanocast.customcommands.OutputResult needs { Win } {
+    let result = nanocast.customcommands.OutputResult { started: false, timed_out: false, exit_code: 0, error: "", lines: [] }
+    if command_line.is_empty() {
+        result.error = "The command is empty."
+        return result
+    }
+    let security = SecurityAttributes { length: 24, inherit: 1 }
+    let read: u64 = 0
+    let write: u64 = 0
+    if Win.create_pipe(mut read, mut write, security, 0) == 0 {
+        result.error = "Could not create a pipe for the script output."
+        return result
+    }
+    let _ = Win.set_handle_information(read, HANDLE_FLAG_INHERIT, 0)
+    let nul = Win.create_shared_file(wide("NUL"), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, security,
+        OPEN_EXISTING, 0, 0)
+    let si = StartupInfo {}
+    si.place[7] = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW
+    si.show = 0
+    si.handles[0] = if nul != INVALID_HANDLE { nul } else { 0 }
+    si.handles[1] = write
+    si.handles[2] = write
+    let info = ProcessInfo {}
+    let command = wide(command_line)
+    let ok = if working_dir.is_empty() {
+        Win.start_process(0, mut command, 0, 0, 1, CREATE_NO_WINDOW, 0, .None, si, mut info) != 0
+    } else {
+        Win.start_process(0, mut command, 0, 0, 1, CREATE_NO_WINDOW, 0, .Some(wide(working_dir)), si, mut info) != 0
+    }
+    let create_error = if ok { 0 } else { Win.last_error() }
+    let _ = Win.close_handle(write)
+    if nul != INVALID_HANDLE { let _ = Win.close_handle(nul) }
+    if !ok {
+        let _ = Win.close_handle(read)
+        result.error = "Could not run the command (error $create_error)."
+        return result
+    }
+    result.started = true
+    let _ = Win.close_handle(info.thread)
+    let raw: Vec<u8> = []
+    let deadline = Win.ticks() + timeout_ms.to_u64()
+    loop {
+        drain_pipe(read, mut raw, max_bytes)
+        if Win.wait_for_single(info.process, 0) == WAIT_OBJECT {
+            drain_pipe(read, mut raw, max_bytes)
+            let code: u32 = 0
+            if Win.exit_code(info.process, mut code) != 0 { result.exit_code = code }
+            break
+        }
+        let now = Win.ticks()
+        if now >= deadline {
+            result.timed_out = true
+            let _ = Win.terminate_process(info.process, 1)
+            let _ = Win.wait_for_single(info.process, 1000)
+            drain_pipe(read, mut raw, max_bytes)
+            break
+        }
+        let pause = std.num.min(20, deadline - now)
+        Win.sleep(if pause != 0 { pause.to_u32() } else { 1 })
+    }
+    let _ = Win.close_handle(read)
+    let _ = Win.close_handle(info.process)
+    result.lines = nanocast.customcommands.prepare_output(raw, max_bytes)
+    result
+}
+
+/// Reads whatever the pipe has ready, keeping at most the last `max_bytes`.
+priv fn drain_pipe(pipe: u64, mut raw: Vec<u8>, max_bytes: u64) needs { Win } {
+    loop {
+        let avail: u32 = 0
+        if Win.peek_pipe(pipe, 0, 0, 0, mut avail, 0) == 0 || avail == 0 { break }
+        let chunk: [u8; 4096] = [0; 4096]
+        let want = std.num.min(avail.to_u64(), 4096).to_u32()
+        let got: u32 = 0
+        if Win.read_file(pipe, mut chunk, want, mut got, 0) == 0 || got == 0 { break }
+        for i in 0..got.to_u64() { raw.push(chunk[i]) }
+        if raw.len() > max_bytes { raw = std.slice.to_vec(raw[raw.len() - max_bytes..]) }
+    }
+}

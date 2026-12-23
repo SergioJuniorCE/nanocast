@@ -1,0 +1,450 @@
+// Calendar sources for Windows: Windows.ApplicationModel.Appointments through the raw WinRT ABI, with
+// Outlook's COM automation as the fallback. Port of src/calendarsource.h; runs on a worker thread.
+namespace nanocast.windows
+
+pub struct CalendarResult {
+    pub events: Vec<nanocast.calendar.Event> = []
+    /// "Windows appointments", "Outlook", or empty when neither was readable.
+    pub source: str = ""
+    /// One-line status for the screen when no events are shown.
+    pub notice: str = ""
+    pub has_calendar: bool = false
+}
+
+// WinRT interface IDs, method-table slots and enum values, as in Microsoft's metadata (windows-rs 0.58). IUnknown is 0-2
+// and IInspectable 3-5, so each interface's own methods start at 6.
+const CALSRC_IID_ASYNC_INFO: Guid = Guid { a: 0x00000036, b: 0, c: 0, d: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] }
+const CALSRC_IID_APPOINTMENT_MANAGER_STATICS2: Guid = Guid { a: 0x0A81F60D, b: 0xD04F, c: 0x4034, d: [0xAF, 0x72, 0xA3, 0x65, 0x73, 0xB4, 0x5F, 0xF0] }
+const CALSRC_IID_APPOINTMENT2: Guid = Guid { a: 0x5E85983C, b: 0x540F, c: 0x3452, d: [0x9B, 0x5C, 0x0D, 0xD7, 0xAD, 0x4C, 0x65, 0xA2] }
+const CALSRC_RO_INIT_MULTITHREADED: i32 = 1
+const CALSRC_RPC_E_CHANGED_MODE: i32 = -2147417850
+const CALSRC_COINIT_MULTITHREADED: u32 = 0
+
+// IAsyncInfo, then IAsyncOperation<T>
+const CALSRC_SLOT_ASYNC_STATUS: u64 = 7
+const CALSRC_SLOT_ASYNC_CANCEL: u64 = 9
+const CALSRC_SLOT_ASYNC_RESULTS: u64 = 8
+// IVectorView<T>
+const CALSRC_SLOT_LIST_GET_AT: u64 = 6
+const CALSRC_SLOT_LIST_SIZE: u64 = 7
+// IAppointmentManagerStatics2, IAppointmentStore, IAppointmentCalendar
+const CALSRC_SLOT_REQUEST_STORE: u64 = 9
+const CALSRC_SLOT_STORE_GET_CALENDAR: u64 = 8
+const CALSRC_SLOT_STORE_FIND_APPOINTMENTS: u64 = 13
+const CALSRC_SLOT_CALENDAR_DISPLAY_NAME: u64 = 7
+// IAppointment
+const CALSRC_SLOT_APPOINTMENT_START_TIME: u64 = 6
+const CALSRC_SLOT_APPOINTMENT_DURATION: u64 = 8
+const CALSRC_SLOT_APPOINTMENT_LOCATION: u64 = 10
+const CALSRC_SLOT_APPOINTMENT_SUBJECT: u64 = 12
+const CALSRC_SLOT_APPOINTMENT_DETAILS: u64 = 14
+const CALSRC_SLOT_APPOINTMENT_ALL_DAY: u64 = 25
+// IAppointment2
+const CALSRC_SLOT_APPOINTMENT2_LOCAL_ID: u64 = 6
+const CALSRC_SLOT_APPOINTMENT2_CALENDAR_ID: u64 = 7
+const CALSRC_SLOT_APPOINTMENT2_ONLINE_MEETING: u64 = 15
+const CALSRC_SLOT_APPOINTMENT2_USER_RESPONSE: u64 = 19
+const CALSRC_SLOT_APPOINTMENT2_IS_CANCELED: u64 = 22
+const CALSRC_ACCESS_ALL_CALENDARS_READ_ONLY: i32 = 1
+const CALSRC_RESPONSE_DECLINED: i32 = 3
+
+const CALSRC_FILE_TIME_EPOCH: i64 = 116_444_736_000_000_000
+const CALSRC_TICKS_PER_SECOND: f64 = 10_000_000.0
+const CALSRC_SLOT_UNKNOWN_QUERY: u64 = 0
+
+/// Windows appointments first, Outlook second, or a status saying neither is readable.
+pub fn calendar_load(now_utc: f64, span_days: i32 = nanocast.calendar.SPAN_DAYS) -> CalendarResult needs { Win, Com } {
+    let ro = Win.ro_initialize(CALSRC_RO_INIT_MULTITHREADED)
+    let ro_initialized = ro >= 0
+    let com_initialized = false
+    if !ro_initialized && ro != CALSRC_RPC_E_CHANGED_MODE {
+        com_initialized = Win.com_start(0, CALSRC_COINIT_MULTITHREADED) >= 0
+    }
+    let result = CalendarResult {}
+    let windows_worked = load_windows_appointments(now_utc, span_days, mut result.events)
+    if windows_worked {
+        result.has_calendar = true
+        result.source = "Windows appointments"
+        result.notice = "Nothing scheduled in the next 7 days"
+    } else {
+        result.events = []
+        let outlook_worked = load_outlook(now_utc, span_days, mut result.events)
+        if outlook_worked {
+            result.has_calendar = true
+            result.source = "Outlook"
+            result.notice = "Nothing scheduled in the next 7 days"
+        } else {
+            result.events = []
+            result.has_calendar = false
+            result.source = ""
+            result.notice = "No calendar available. Add a calendar account in Windows Settings or install Outlook."
+        }
+    }
+    Win.com_free_unused(0, 0)
+    if com_initialized { Win.com_stop() }
+    if ro_initialized { Win.ro_uninitialize() }
+    result
+}
+
+// --- Windows.ApplicationModel.Appointments -------------------------------------------------------
+
+priv fn load_windows_appointments(now_utc: f64, span_days: i32, mut out: Vec<nanocast.calendar.Event>)
+    -> bool needs { Win, Com } {
+    let start_local = SystemTime {}
+    let end_local = SystemTime {}
+    if !local_day_range(now_utc, span_days, mut start_local, mut end_local) { return false }
+    let start_utc = SystemTime {}
+    let end_utc = SystemTime {}
+    if Win.utc_from_local(0, start_local, mut start_utc) == 0
+        || Win.utc_from_local(0, end_local, mut end_utc) == 0 {
+        return false
+    }
+    let start_ticks = system_time_to_ticks(start_utc)
+    let end_ticks = system_time_to_ticks(end_utc)
+    if end_ticks <= start_ticks { return false }
+
+    let class_name = "Windows.ApplicationModel.Appointments.AppointmentManager"
+    let manager_hstring = make_hstring(class_name)
+    if manager_hstring == 0 { return false }
+    let manager: u64 = 0
+    let hr = Win.ro_factory(manager_hstring, CALSRC_IID_APPOINTMENT_MANAGER_STATICS2, mut manager)
+    Win.delete_string(manager_hstring)
+    if hr < 0 || manager == 0 { return false }
+    let store_op: u64 = 0
+    let requested = Com.call_request(method(manager, CALSRC_SLOT_REQUEST_STORE), manager, CALSRC_ACCESS_ALL_CALENDARS_READ_ONLY, mut store_op)
+    release(manager)
+    if requested < 0 || store_op == 0 { return false }
+    let .Some(store) = await_operation(store_op, 15_000) else { return false }
+    let worked = collect_windows_appointments(store, start_ticks, end_ticks, mut out)
+    release(store)
+    worked
+}
+
+priv fn collect_windows_appointments(store: u64, start_ticks: i64, end_ticks: i64, mut out: Vec<nanocast.calendar.Event>)
+    -> bool needs { Win, Com } {
+    let list_op: u64 = 0
+    if Com.call_range(method(store, CALSRC_SLOT_STORE_FIND_APPOINTMENTS), store, start_ticks, end_ticks - start_ticks,
+        mut list_op) < 0 || list_op == 0 {
+        return false
+    }
+    let .Some(list) = await_operation(list_op, 15_000) else { return false }
+    let count: u32 = 0
+    if Com.call_out_u32(method(list, CALSRC_SLOT_LIST_SIZE), list, mut count) < 0 {
+        release(list)
+        return false
+    }
+    let names: Map<str, str> = Map.new()
+    for i in 0..count.to_u64() {
+        let appointment: u64 = 0
+        if Com.call_get(method(list, CALSRC_SLOT_LIST_GET_AT), list, i.to_u32(), mut appointment) < 0 || appointment == 0 {
+            continue
+        }
+        read_appointment(store, appointment, mut names, mut out)
+    }
+    release(list)
+    true
+}
+
+priv fn read_appointment(store: u64, appointment: u64, mut names: Map<str, str>,
+                         mut out: Vec<nanocast.calendar.Event>) needs { Win, Com } {
+    let extra: u64 = 0
+    let has_extra = Com.call_query(method(appointment, CALSRC_SLOT_UNKNOWN_QUERY), appointment, CALSRC_IID_APPOINTMENT2, mut extra) >= 0
+        && extra != 0
+    if has_extra {
+        let canceled: u8 = 0
+        if Com.call_out_bool(method(extra, CALSRC_SLOT_APPOINTMENT2_IS_CANCELED), extra, mut canceled) >= 0 && canceled != 0 {
+            release(extra)
+            release(appointment)
+            return
+        }
+    }
+    let start_time: i64 = 0
+    let duration: i64 = 0
+    if Com.call_out_i64(method(appointment, CALSRC_SLOT_APPOINTMENT_START_TIME), appointment, mut start_time) < 0
+        || Com.call_out_i64(method(appointment, CALSRC_SLOT_APPOINTMENT_DURATION), appointment, mut duration) < 0 {
+        if has_extra { release(extra) }
+        release(appointment)
+        return
+    }
+    let event = nanocast.calendar.Event {}
+    event.start = ticks_to_unix(start_time)
+    event.end = ticks_to_unix(start_time + duration)
+    if event.end < event.start { event.end = event.start }
+    event.local_start = local_civil_from_unix(event.start)
+    event.local_end = local_civil_from_unix(event.end)
+
+    let subject = 0u64
+    if Com.call_out(method(appointment, CALSRC_SLOT_APPOINTMENT_SUBJECT), appointment, mut subject) >= 0 {
+        event.title = take_hstring(subject)
+    }
+    if event.title.is_empty() { event.title = "(No Title)" }
+    let location = 0u64
+    if Com.call_out(method(appointment, CALSRC_SLOT_APPOINTMENT_LOCATION), appointment, mut location) >= 0 {
+        event.location = take_hstring(location)
+    }
+    let details = 0u64
+    let body = ""
+    if Com.call_out(method(appointment, CALSRC_SLOT_APPOINTMENT_DETAILS), appointment, mut details) >= 0 {
+        body = take_hstring(details)
+    }
+    let all_day: u8 = 0
+    if Com.call_out_bool(method(appointment, CALSRC_SLOT_APPOINTMENT_ALL_DAY), appointment, mut all_day) >= 0 {
+        event.all_day = all_day != 0
+    }
+
+    let calendar_id = ""
+    let online = ""
+    if has_extra {
+        let local_id = 0u64
+        if Com.call_out(method(extra, CALSRC_SLOT_APPOINTMENT2_LOCAL_ID), extra, mut local_id) >= 0 {
+            event.id = take_hstring(local_id)
+        }
+        let calendar = 0u64
+        if Com.call_out(method(extra, CALSRC_SLOT_APPOINTMENT2_CALENDAR_ID), extra, mut calendar) >= 0 {
+            calendar_id = take_hstring(calendar)
+        }
+        let link = 0u64
+        if Com.call_out(method(extra, CALSRC_SLOT_APPOINTMENT2_ONLINE_MEETING), extra, mut link) >= 0 {
+            online = take_hstring(link)
+        }
+        let response: i32 = 0
+        if Com.call_out_i32(method(extra, CALSRC_SLOT_APPOINTMENT2_USER_RESPONSE), extra, mut response) >= 0 {
+            event.declined = response == CALSRC_RESPONSE_DECLINED
+        }
+        release(extra)
+    }
+    if event.id.is_empty() { event.id = "${calendar_id}|${start_time}" }
+    event.link = nanocast.calendar.detect([online, event.location.clone(), body])
+    event.calendar_name = calendar_name_for(store, calendar_id, mut names)
+    out.push(event)
+    release(appointment)
+}
+
+priv fn calendar_name_for(store: u64, calendar_id: str, mut names: Map<str, str>) -> str needs { Win, Com } {
+    if calendar_id.is_empty() { return "" }
+    if names.get_cloned(calendar_id) is .Some(found) { return found }
+    let name = ""
+    let id = make_hstring(calendar_id)
+    if id != 0 {
+        let op: u64 = 0
+        if Com.call_hstring(method(store, CALSRC_SLOT_STORE_GET_CALENDAR), store, id, mut op) >= 0 && op != 0 {
+            if await_operation(op, 15_000) is .Some(calendar) {
+                let display: u64 = 0
+                if Com.call_out(method(calendar, CALSRC_SLOT_CALENDAR_DISPLAY_NAME), calendar, mut display) >= 0 {
+                    name = take_hstring(display)
+                }
+                release(calendar)
+            }
+        }
+        Win.delete_string(id)
+    }
+    names.insert(calendar_id.clone(), name.clone())
+    name
+}
+
+/// Waits for a WinRT async operation and returns the interface pointer from GetResults, releasing the operation.
+priv fn await_operation(op: u64, timeout_ms: u32) -> Option<u64> needs { Win, Com } {
+    if op == 0 { return .None }
+    let info: u64 = 0
+    if Com.call_query(method(op, CALSRC_SLOT_UNKNOWN_QUERY), op, CALSRC_IID_ASYNC_INFO, mut info) < 0 || info == 0 {
+        release(op)
+        return .None
+    }
+    let status: u32 = 0
+    let deadline = Win.ticks() + timeout_ms.to_u64()
+    let waiting = true
+    while waiting {
+        if Com.call_out_u32(method(info, CALSRC_SLOT_ASYNC_STATUS), info, mut status) < 0 {
+            release(info)
+            release(op)
+            return .None
+        }
+        if status != 0 { break }
+        if Win.ticks() >= deadline {
+            let _ = Com.call(method(info, CALSRC_SLOT_ASYNC_CANCEL), info)
+            release(info)
+            release(op)
+            return .None
+        }
+        Win.sleep(10)
+    }
+    release(info)
+    if status != 1 {
+        release(op)
+        return .None
+    }
+    let result: u64 = 0
+    let found = Com.call_out(method(op, CALSRC_SLOT_ASYNC_RESULTS), op, mut result) >= 0 && result != 0
+    release(op)
+    if found { .Some(result) } else { .None }
+}
+
+// --- Outlook COM fallback -----------------------------------------------------------------------
+
+pub fn load_outlook(now_utc: f64, span_days: i32, mut out: Vec<nanocast.calendar.Event>)
+    -> bool needs { Win, Com } {
+    let app = auto_create("Outlook.Application")
+    if app == 0 { return false }
+
+    let namespace_obj = auto_method(app, "GetNamespace", AutoArg.Text("MAPI"))
+    release(app)
+    if namespace_obj == 0 { return false }
+    let folder = auto_method(namespace_obj, "GetDefaultFolder", AutoArg.Long(9))
+    release(namespace_obj)
+    if folder == 0 { return false }
+
+    let calendar_name = auto_string(folder, "Name") ?? ""
+    let calendar_name = if calendar_name.is_empty() { "Calendar" } else { calendar_name }
+    let items = auto_method(folder, "Items", AutoArg.Empty)
+    release(folder)
+    if items == 0 { return false }
+    let _ = auto_put_bool(items, "IncludeRecurrences", true)
+    auto_do(items, "Sort", AutoArg.Text("[Start]"))
+
+    let start_local = SystemTime {}
+    let end_local = SystemTime {}
+    if !local_day_range(now_utc, span_days, mut start_local, mut end_local) {
+        release(items)
+        return false
+    }
+    // shortcut: Outlook Restrict dates use the user's short date/time format, which Outlook normally accepts;
+    // switch to a DASL query if a locale rejects it.
+    let filter = "[Start] >= '${outlook_date_text(start_local)}' AND [Start] < '${outlook_date_text(end_local)}'"
+    let restricted = auto_method(items, "Restrict", AutoArg.Text(filter))
+    release(items)
+    if restricted == 0 { return false }
+
+    let count = auto_long(restricted, "Count") ?? 0
+    if count <= 0 {
+        out.clear()
+        release(restricted)
+        return true
+    }
+    let limit = std.num.min(count.to_i64(), 500).to_i32()
+    for i in 1..=limit.to_i64() {
+        let item = auto_method(restricted, "Item", AutoArg.Long(i.to_i32()))
+        if item == 0 { continue }
+        if outlook_read_item(item, calendar_name) is .Some(event) { out.push(event) }
+        release(item)
+    }
+    release(restricted)
+    true
+}
+
+priv fn outlook_read_item(item: u64, calendar_name: str) -> Option<nanocast.calendar.Event> needs { Win, Com } {
+    let canceled = false
+    if auto_long(item, "MeetingStatus") is .Some(status) {
+        if status == 5 || status == 7 { canceled = true }
+    }
+    if canceled { return .None }
+    let start_date = auto_date(item, "Start") ?? return .None
+    let end_date = auto_date(item, "End") ?? return .None
+    let .Some((start_local, start)) = date_to_local_and_unix(start_date) else { return .None }
+    let .Some((end_local, end)) = date_to_local_and_unix(end_date) else { return .None }
+    let event = nanocast.calendar.Event {
+        local_start: start_local
+        local_end: end_local
+        start
+        end: std.f64.max(start, end)
+    }
+    let subject = auto_string(item, "Subject") ?? ""
+    event.title = if subject.is_empty() { "(No Title)" } else { subject }
+    event.location = auto_string(item, "Location") ?? ""
+    event.all_day = auto_bool(item, "AllDayEvent") ?? false
+    if auto_long(item, "ResponseStatus") is .Some(response) {
+        event.declined = response == 4
+    }
+    let body = auto_string(item, "Body") ?? ""
+    let online = auto_string(item, "OnlineMeetingLink") ?? ""
+    let entry_id = auto_string(item, "EntryID") ?? ""
+    event.calendar_name = calendar_name.clone()
+    let stem = if entry_id.is_empty() { event.title.clone() } else { entry_id.clone() }
+    event.id = "${stem}|${std.f64.round(event.start).to_i64()}"
+    event.link = nanocast.calendar.detect([online, event.location.clone(), body])
+    .Some(event)
+}
+
+// --- date and time helpers ----------------------------------------------------------------------
+
+priv fn system_time_to_ticks(st: SystemTime) -> i64 needs { Win } {
+    let ticks: u64 = 0
+    if Win.to_ticks(st, mut ticks) == 0 { return 0 }
+    ticks.to_i64()
+}
+
+priv fn ticks_to_unix(ticks: i64) -> f64 {
+    (ticks - CALSRC_FILE_TIME_EPOCH).to_f64() / CALSRC_TICKS_PER_SECOND
+}
+
+priv fn system_time_from_unix(utc: f64, mut out: SystemTime) -> bool needs { Win } {
+    let ticks = (utc * CALSRC_TICKS_PER_SECOND).round().to_i64() + CALSRC_FILE_TIME_EPOCH
+    if ticks < 0 { return false }
+    Win.to_system_time([ticks.to_u64()], mut out) != 0
+}
+
+priv fn local_civil_from_unix(utc: f64) -> nanocast.dates.Civil needs { Win } {
+    let universal = SystemTime {}
+    if !system_time_from_unix(utc, mut universal) { return nanocast.dates.Civil {} }
+    let local = SystemTime {}
+    let converted = Win.local_from_utc(0, universal, mut local) != 0
+    let chosen = if converted { local } else { universal }
+    nanocast.dates.Civil {
+        year: chosen.year.to_i32()
+        month: chosen.month.to_i32()
+        day: chosen.day.to_i32()
+        hour: chosen.hour.to_i32()
+        minute: chosen.minute.to_i32()
+        second: chosen.second.to_i32()
+    }
+}
+
+priv fn local_day_range(now_utc: f64, span_days: i32, mut start_local: SystemTime, mut end_local: SystemTime)
+    -> bool needs { Win } {
+    let now_utc_st = SystemTime {}
+    if !system_time_from_unix(now_utc, mut now_utc_st) { return false }
+    let local_now = SystemTime {}
+    if Win.local_from_utc(0, now_utc_st, mut local_now) == 0 { return false }
+    start_local = SystemTime {
+        year: local_now.year
+        month: local_now.month
+        day: local_now.day
+    }
+    let start_file = system_time_to_ticks(start_local)
+    if start_file <= 0 { return false }
+    let end_file = start_file + span_days.to_i64() * 24 * 60 * 60 * 10_000_000
+    Win.to_system_time([end_file.to_u64()], mut end_local) != 0
+}
+
+priv fn local_system_time_to_unix(local: SystemTime, mut utc: f64) -> bool needs { Win } {
+    let universal = SystemTime {}
+    if Win.utc_from_local(0, local, mut universal) == 0 { return false }
+    utc = ticks_to_unix(system_time_to_ticks(universal))
+    true
+}
+
+priv fn outlook_date_text(st: SystemTime) -> str needs { Win } {
+    let date: Vec<u16> = Vec.filled(64, 0)
+    let time: Vec<u16> = Vec.filled(64, 0)
+    let _ = Win.format_date(0, 0, st, 0, mut date, 64, 0)
+    let _ = Win.format_time(0, 0, st, 0, mut time, 64)
+    "${until_nul(date)} ${until_nul(time)}"
+}
+
+priv fn date_to_local_and_unix(date: f64) -> Option<(nanocast.dates.Civil, f64)> needs { Win } {
+    let st = SystemTime {}
+    if Win.variant_time_to_system_time(date, mut st) == 0 { return .None }
+    let local = nanocast.dates.Civil {
+        year: st.year.to_i32()
+        month: st.month.to_i32()
+        day: st.day.to_i32()
+        hour: st.hour.to_i32()
+        minute: st.minute.to_i32()
+        second: st.second.to_i32()
+    }
+    let utc: f64 = 0.0
+    if !local_system_time_to_unix(st, mut utc) {
+        .Some((local, (date - 25569.0) * 86400.0))
+    } else {
+        .Some((local, utc))
+    }
+}

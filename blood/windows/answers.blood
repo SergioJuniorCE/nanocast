@@ -1,0 +1,280 @@
+// Currency and weather answers in the root search, with their caches and cache file.
+// Port of localCurrency through answerWeather in main.cpp; parsing and formatting live in the shared modules.
+namespace nanocast.windows
+
+const ANS_CACHE_BYTES: u64 = 64 * 1024
+const ANS_LOCALE_SINTLSYMBOL: u32 = 0x15
+const ANS_LOCALE_IMEASURE: u32 = 0x0D
+const ANS_WEATHER_CACHE_LIMIT: u64 = 32
+const ANS_WEATHER_SUCCESS_TTL_MS: u64 = 600_000
+const ANS_WEATHER_FAILURE_TTL_MS: u64 = 15_000
+
+pub struct CurrencyState {
+    /// %APPDATA%\NanoCast\currency-rates.txt
+    pub path: str = ""
+    /// The user's regional currency, e.g. "EUR"; empty when Windows does not name one.
+    pub local_code: str = ""
+    pub on: bool = true
+    pub loaded: bool = false
+    pub offline: bool = false
+    pub rates: nanocast.currency.Rates = nanocast.currency.Rates {}
+    pub busy: bool = false
+}
+
+pub struct WeatherEntry {
+    pub current: nanocast.weather.Current = nanocast.weather.Current {}
+    pub expires: u64 = 0
+}
+
+pub struct WeatherState {
+    pub cache: Map<str, WeatherEntry> = Map.new()
+    pub busy: bool = false
+}
+
+pub struct Answers {
+    pub currency: CurrencyState = CurrencyState {}
+    pub weather: WeatherState = WeatherState {}
+    pub note: str = ""
+    /// Label for the answer card's chip, such as "Current weather" or "US Dollar".
+    pub unit: str = ""
+}
+
+pub struct WeatherJob {
+    pub key: str = ""
+    pub location: str = ""
+}
+
+pub struct WeatherDone {
+    pub key: str = ""
+    pub current: nanocast.weather.Current = nanocast.weather.Current {}
+}
+
+pub struct CurrencyFetchDone {
+    pub ok: bool = false
+    pub now: i64 = 0
+    pub rates: nanocast.currency.Rates = nanocast.currency.Rates {}
+}
+
+/// The root search's answer: weather, then dates, then the calculator, then currency.
+pub fn Launcher.answer_for(mut launcher: Launcher, query: str) -> Option<nanocast.calc.Answer> needs { Win, nanocast.dates.ZoneRules, std.sys.Clock } {
+    launcher.answers.note = ""
+    launcher.answers.unit = ""
+    if query.is_empty() { return .None }
+    if nanocast.weather.parse_query(query) is .Some(request) {
+        launcher.answers.unit = "Current weather"
+        launcher.answers.note = "wttr.in"
+        let key = nanocast.fold.string(request.location)
+        if launcher.answers.weather.lookup(key) is .Some(current) {
+            if current.conditions.is_empty() {
+                return .Some(nanocast.calc.Answer { display: "Weather unavailable", copy: "" })
+            }
+            let copy = "${current.location}: ${current.conditions}"
+            return .Some(nanocast.calc.Answer { display: current.conditions.clone(), copy })
+        }
+        if !launcher.answers.weather.busy {
+            launcher.answers.weather.busy = true
+            launcher.jobs.push(.Weather(WeatherJob { key, location: request.location }))
+        }
+        if launcher.answers.weather.busy {
+            return .Some(nanocast.calc.Answer { display: "Fetching weather...", copy: "" })
+        }
+        return .Some(nanocast.calc.Answer { display: "Weather unavailable", copy: "" })
+    }
+    let date = nanocast.dates.evaluate(query, date_context(now()))
+    if date.is_some() { return date }
+    let calc = nanocast.calc.evaluate(query)
+    if calc.is_some() { return calc }
+    if launcher.answers.currency.on {
+        let local = launcher.answers.local_currency()
+        if nanocast.currency.parse(query, local) is .Some(money) {
+            let result = launcher.answer_currency(money.amount, money.from, money.to)
+            for def in nanocast.currency.DEFS {
+                if money.to == def.code { launcher.answers.unit = def.name.clone() }
+            }
+            return .Some(result)
+        }
+    }
+    .None
+}
+
+/// Looks up `key`'s weather; an expired entry is as good as absent.
+pub fn WeatherState.lookup(weather: WeatherState, key: str) -> Option<nanocast.weather.Current> needs { Win } {
+    let entry = weather.cache.get_cloned(key) ?? return .None
+    if Win.ticks() >= entry.expires { return .None }
+    .Some(entry.current)
+}
+
+/// Remembers a weather answer for its success or failure ttl; a full cache starts over.
+pub fn WeatherState.finish(mut weather: WeatherState, key: str, move current: nanocast.weather.Current) needs { Win } {
+    let ttl = if current.conditions.is_empty() { ANS_WEATHER_FAILURE_TTL_MS } else { ANS_WEATHER_SUCCESS_TTL_MS }
+    if weather.cache.len() >= ANS_WEATHER_CACHE_LIMIT { weather.cache = Map.new() }
+    weather.cache.insert(key.clone(), WeatherEntry { current, expires: Win.ticks() + ttl })
+}
+
+/// The regional currency from Windows' international symbol, e.g. "USD", or "" when it is not a 3-letter code.
+pub fn Answers.local_currency(mut answers: Answers) -> str needs { Win } {
+    if !answers.currency.local_code.is_empty() { return answers.currency.local_code.clone() }
+    let code: Vec<u16> = Vec.filled(16, 0)
+    if Win.locale_info(.None, ANS_LOCALE_SINTLSYMBOL, mut code, 16) > 0 {
+        let out = ""
+        for i in 0..16 {
+            let unit = code[i]
+            if unit == 0 { break }
+            let upper: u16 = if unit >= 'a' && unit <= 'z' { unit - 32 } else { unit }
+            if upper < 'A' || upper > 'Z' {
+                answers.currency.local_code = ""
+                return ""
+            }
+            out.push_scalar(upper.to_u32())
+        }
+        if out.len() == 3 { answers.currency.local_code = out } else { return "" }
+    }
+    answers.currency.local_code.clone()
+}
+
+priv fn ans_today_iso() -> str needs { Win } {
+    let st = SystemTime {}
+    Win.local_time(mut st)
+    let out = ""
+    ans_push_padded(mut out, st.year.to_u64(), 4)
+    out.push("-")
+    ans_push_padded(mut out, st.month.to_u64(), 2)
+    out.push("-")
+    ans_push_padded(mut out, st.day.to_u64(), 2)
+    out
+}
+
+priv fn ans_push_padded(mut out: str, value: u64, width: u64) {
+    let digits = "$value"
+    if digits.len() < width { for _ in 0..width - digits.len() { out.push("0") } }
+    out.push(digits)
+}
+
+priv fn ans_unix_now() -> i64 needs { std.sys.Clock } {
+    std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000_000)
+}
+
+/// Reads the cache file, capped at the first 64 KB as the C++ reader is.
+pub fn read_currency_cache(path: str) -> nanocast.currency.Rates needs { Win } {
+    if path.is_empty() { return nanocast.currency.Rates {} }
+    let file = Win.create_file(wide(path), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0)
+    if file == INVALID_HANDLE { return nanocast.currency.Rates {} }
+    let bytes: Vec<u8> = []
+    let ok = true
+    loop {
+        if bytes.len() >= ANS_CACHE_BYTES { break }
+        let chunk: [u8; 4096] = [0; 4096]
+        let got: u32 = 0
+        if Win.read_file(file, mut chunk, 4096, mut got, 0) == 0 {
+            ok = false
+            break
+        }
+        if got == 0 { break }
+        for i in 0..got.to_u64() { bytes.push(chunk[i]) }
+    }
+    let _ = Win.close_handle(file)
+    if !ok { return nanocast.currency.Rates {} }
+    nanocast.currency.parse_cache(std.text.from_utf8_lossy(bytes)) ?? nanocast.currency.Rates {}
+}
+
+pub fn write_currency_cache(path: str, rates: nanocast.currency.Rates) needs { Win } {
+    if path.is_empty() { return }
+    let text = nanocast.currency.serialize_rates(rates)
+    let bytes = std.bytes.of_str(text)
+    let file = Win.create_file(wide(path), GENERIC_WRITE, 0, 0, CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL, 0)
+    if file == INVALID_HANDLE { return }
+    let wrote: u32 = 0
+    let _ = Win.write_file(file, bytes, bytes.len().to_u32(), mut wrote, 0)
+    let _ = Win.close_handle(file)
+}
+
+priv fn Launcher.answer_currency(mut launcher: Launcher, amount: f64, from: str, to: str) -> nanocast.calc.Answer needs { Win, std.sys.Clock } {
+    if !launcher.answers.currency.loaded {
+        launcher.answers.currency.loaded = true
+        launcher.answers.currency.rates = read_currency_cache(launcher.answers.currency.path)
+        if !launcher.answers.currency.rates.usable() && launcher.answers.currency.rates.checked > 0 {
+            launcher.answers.currency.offline = true
+        }
+    }
+    if nanocast.currency.fetch_due(launcher.answers.currency.rates.checked, ans_unix_now())
+        && !launcher.answers.currency.busy {
+        launcher.answers.currency.busy = true
+        launcher.jobs.push(.Currency)
+    }
+    if !launcher.answers.currency.rates.usable() {
+        launcher.answers.note = "Currency"
+        if launcher.answers.currency.busy {
+            return nanocast.calc.Answer { display: "Fetching rates...", copy: "" }
+        }
+        return nanocast.calc.Answer { display: "Exchange rates unavailable — check your connection.", copy: "" }
+    }
+    let output = launcher.answers.currency.rates.convert(amount, from, to)
+    if output is .None {
+        let missing = if launcher.answers.currency.rates.rate_for(from).is_none() { from } else { to }
+        launcher.answers.note = "Currency"
+        return nanocast.calc.Answer { display: "No exchange rate for $missing.", copy: "" }
+    }
+    launcher.answers.note = nanocast.currency.rate_note(launcher.answers.currency.rates.date,
+        launcher.answers.currency.offline, ans_today_iso())
+    nanocast.currency.money_result(output ?? 0.0, to)
+}
+
+/// Builds the answer card's left and right labels and note once an answer is copyable.
+pub fn Launcher.set_answer_card(mut launcher: Launcher, query: str) needs { Win } {
+    let .Some(answer) = launcher.answer else { return }
+    if answer.copy.is_empty() { return }
+    let typed = query.clone()
+    let typed_label = "Expression"
+    if nanocast.weather.parse_query(query) is .Some(request) {
+        let current = launcher.answers.weather.lookup(nanocast.fold.string(request.location))
+        let local = request.location.is_empty()
+        let fallback = if local { "Local weather" } else { request.location.clone() }
+        if current is .Some(weather) {
+            if !weather.conditions.is_empty() { typed = weather.location.clone() } else { typed = fallback }
+        } else {
+            typed = fallback
+        }
+        typed_label = if local { "Approximate location by IP" } else { "Location" }
+    }
+    let answer_label = launcher.answers.unit.clone()
+    if answer_label.is_empty() { answer_label = "Answer" }
+    launcher.palette.card = .Some(Card {
+        typed
+        typed_label
+        answer: answer.display.clone()
+        answer_label
+        note: launcher.answers.note.clone()
+    })
+}
+
+/// Runs the currency fetch on a worker; the attempt time is taken when it finishes, as in C++.
+pub fn run_currency_job() -> CurrencyFetchDone needs { Win, std.sys.Clock } {
+    let done = CurrencyFetchDone {}
+    let response = http_fetch(HttpRequest { url: nanocast.currency.ECB_URL.clone() })
+    if response.status == 200 {
+        if nanocast.currency.parse_ecb_xml(std.text.from_utf8_lossy(response.body)) is .Some(rates) {
+            done.ok = true
+            done.rates = rates
+        }
+    }
+    done.now = ans_unix_now()
+    done
+}
+
+/// Runs the weather fetch on a worker, picking Fahrenheit from the user's measurement system.
+pub fn run_weather_job(job: WeatherJob) -> WeatherDone needs { Win } {
+    let measure: Vec<u16> = Vec.filled(4, 0)
+    let _ = Win.locale_info(.None, ANS_LOCALE_IMEASURE, mut measure, 4)
+    let one: u16 = '1'
+    let fahrenheit = measure[0] == one
+    let request = nanocast.weather.Query { location: job.location.clone() }
+    let response = http_fetch(HttpRequest { url: nanocast.weather.url(request, fahrenheit), max_bytes: 1024 })
+    let current = if response.status == 200 {
+        nanocast.weather.parse(std.text.from_utf8_lossy(response.body))
+    } else {
+        nanocast.weather.Current {}
+    }
+    WeatherDone { key: job.key.clone(), current }
+}

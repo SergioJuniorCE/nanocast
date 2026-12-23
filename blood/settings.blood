@@ -1,0 +1,383 @@
+// Port of src/settings.h: Settings window logic. Reads and edits settings.ini as text, preserving comments and
+// unknown keys, and validates editable values. Pure logic plus small file helpers; the window lives in settingsui.h.
+// AGPL-3.0, as Tinycast.
+namespace nanocast.settings
+
+// The C++ code names ai::Provider from src/ai.h; another module ports ai.h, so this file keeps its own copy of
+// the two-variant provider enum to stay independent of it.
+@derive(Copy, Eq)
+pub enum Provider { OpenAICompatible, Anthropic }
+
+pub fn provider_id(provider: Provider) -> str {
+    if provider == .Anthropic { "anthropic" } else { "openai-compatible" }
+}
+
+pub fn parse_provider(value: str) -> Provider {
+    let v = std.text.lower(nanocast.userlists.trim(value))
+    if v == "anthropic" || v == "claude" { .Anthropic } else { .OpenAICompatible }
+}
+
+pub struct Values {
+    pub hotkey: str = ""
+    pub clipboard_hotkey: str = ""
+    pub uninstall_key: str = "Delete"
+    pub check_updates: bool = false
+    pub confirm_system_commands: bool = true
+    pub snippet_keywords: bool = false
+    pub clipboard_history: bool = true
+    pub extensions_enabled: bool = false
+    pub quick_actions_enabled: bool = false
+    pub camera_enabled: bool = false
+    pub mcp_enabled: bool = false
+    pub dictation_enabled: bool = false
+    pub dictation_language: str = ""
+    pub ai_enabled: bool = false
+    pub ai_provider: Provider = .OpenAICompatible
+    pub ai_model: str = ""
+    pub ai_base_url: str = ""
+    pub sync_enabled: bool = false
+    pub sync_folder: str = ""
+}
+
+/// First value for a key in a section, whether or not it is empty; `None` when the key is absent.
+pub fn lookup(text: str, section: str, key: str) -> Option<str> {
+    nanocast.ini.find(text, section, key)
+}
+
+pub fn truthy(value: str) -> bool {
+    let v = std.text.lower(nanocast.userlists.trim(value))
+    v == "1" || v == "on" || v == "true" || v == "yes"
+}
+
+pub fn normalize(v: Values) -> Values {
+    Values {
+        hotkey: nanocast.userlists.trim(v.hotkey),
+        clipboard_hotkey: nanocast.userlists.trim(v.clipboard_hotkey),
+        uninstall_key: nanocast.userlists.trim(v.uninstall_key),
+        check_updates: v.check_updates,
+        confirm_system_commands: v.confirm_system_commands,
+        snippet_keywords: v.snippet_keywords,
+        clipboard_history: v.clipboard_history,
+        extensions_enabled: v.extensions_enabled,
+        quick_actions_enabled: v.quick_actions_enabled,
+        camera_enabled: v.camera_enabled,
+        mcp_enabled: v.mcp_enabled,
+        dictation_enabled: v.dictation_enabled,
+        dictation_language: nanocast.userlists.trim(v.dictation_language),
+        ai_enabled: v.ai_enabled,
+        ai_provider: v.ai_provider,
+        ai_model: nanocast.userlists.trim(v.ai_model),
+        ai_base_url: nanocast.userlists.trim(v.ai_base_url),
+        sync_enabled: v.sync_enabled,
+        sync_folder: nanocast.userlists.trim(v.sync_folder),
+    }
+}
+
+pub fn load(text: str) -> Values {
+    let v = Values {}
+    v.hotkey = nanocast.userlists.trim(lookup(text, "General", "hotkey") ?? "")
+    v.clipboard_hotkey = nanocast.userlists.trim(lookup(text, "General", "clipboardHotkey") ?? "")
+    if lookup(text, "General", "uninstallKey") is .Some(found) {
+        v.uninstall_key = nanocast.userlists.trim(found)
+    }
+    v.check_updates = flag(text, "General", "checkUpdates")
+    if lookup(text, "General", "confirmSystemCommands") is .Some(found) {
+        let s = std.text.lower(nanocast.userlists.trim(found))
+        v.confirm_system_commands = s.is_empty() || (s != "0" && s != "off" && s != "false" && s != "no")
+    }
+    v.snippet_keywords = flag(text, "General", "snippetKeywords")
+    if lookup(text, "General", "clipboardHistory") is .Some(found) {
+        v.clipboard_history = !std.text.eq_fold(nanocast.userlists.trim(found), "off")
+    }
+    v.sync_enabled = flag(text, "General", "syncEnabled")
+    v.sync_folder = nanocast.userlists.trim(lookup(text, "General", "syncFolder") ?? "")
+    v.extensions_enabled = flag(text, "Extensions", "enabled")
+    v.quick_actions_enabled = flag(text, "QuickActions", "enabled")
+    v.camera_enabled = flag(text, "Camera", "enabled")
+    v.mcp_enabled = flag(text, "MCP", "enabled")
+    v.dictation_enabled = flag(text, "Dictation", "enabled")
+    v.dictation_language = nanocast.userlists.trim(lookup(text, "Dictation", "language") ?? "")
+    v.ai_enabled = flag(text, "AI", "enabled")
+    if lookup(text, "AI", "provider") is .Some(found) {
+        v.ai_provider = parse_provider(found)
+    }
+    v.ai_model = nanocast.userlists.trim(lookup(text, "AI", "model") ?? "")
+    v.ai_base_url = nanocast.userlists.trim(lookup(text, "AI", "baseUrl") ?? "")
+    if v.ai_base_url.is_empty() { v.ai_base_url = nanocast.userlists.trim(lookup(text, "AI", "base_url") ?? "") }
+    v
+}
+
+priv fn flag(text: str, section: str, key: str) -> bool {
+    if lookup(text, section, key) is .Some(found) { truthy(found) } else { false }
+}
+
+priv struct SettingsField { section: str, key: str }
+
+priv fn settings_set_text(mut parts: Vec<str>, field: SettingsField, before: str, after: str) -> bool {
+    if before == after { return false }
+    nanocast.ini.set(mut parts, field.section, field.key, after)
+    true
+}
+
+priv fn settings_set_flag(mut parts: Vec<str>, field: SettingsField, before: bool, after: bool) -> bool {
+    if before == after { return false }
+    nanocast.ini.set(mut parts, field.section, field.key, if after { "1" } else { "0" })
+    true
+}
+
+pub struct ApplyResult {
+    pub text: str
+    pub changed: bool
+}
+
+/// Applies only fields that differ from `original` onto `existing`, keeping comments and unknown keys.
+pub fn apply(existing: str, original: Values, updated: Values) -> ApplyResult {
+    let before = normalize(original)
+    let after = normalize(updated)
+    let parts = nanocast.ini.lines(existing)
+    let changed = false
+    if settings_set_text(mut parts, SettingsField { section: "General", key: "hotkey" }, before.hotkey,
+        after.hotkey) {
+        changed = true
+    }
+    if settings_set_text(mut parts, SettingsField { section: "General", key: "clipboardHotkey" },
+        before.clipboard_hotkey, after.clipboard_hotkey) {
+        changed = true
+    }
+    if settings_set_text(mut parts, SettingsField { section: "General", key: "uninstallKey" },
+        before.uninstall_key, after.uninstall_key) {
+        changed = true
+    }
+    if settings_set_flag(mut parts, SettingsField { section: "General", key: "checkUpdates" },
+        before.check_updates, after.check_updates) {
+        changed = true
+    }
+    if settings_set_flag(mut parts, SettingsField { section: "General", key: "confirmSystemCommands" },
+        before.confirm_system_commands, after.confirm_system_commands) {
+        changed = true
+    }
+    if settings_set_flag(mut parts, SettingsField { section: "General", key: "snippetKeywords" },
+        before.snippet_keywords, after.snippet_keywords) {
+        changed = true
+    }
+    if before.clipboard_history != after.clipboard_history {
+        nanocast.ini.set(mut parts, "General", "clipboardHistory", if after.clipboard_history { "on" } else { "off" })
+        changed = true
+    }
+    if settings_set_flag(mut parts, SettingsField { section: "General", key: "syncEnabled" },
+        before.sync_enabled, after.sync_enabled) {
+        changed = true
+    }
+    if settings_set_text(mut parts, SettingsField { section: "General", key: "syncFolder" },
+        before.sync_folder, after.sync_folder) {
+        changed = true
+    }
+    if settings_set_flag(mut parts, SettingsField { section: "Extensions", key: "enabled" },
+        before.extensions_enabled, after.extensions_enabled) {
+        changed = true
+    }
+    if settings_set_flag(mut parts, SettingsField { section: "QuickActions", key: "enabled" },
+        before.quick_actions_enabled, after.quick_actions_enabled) {
+        changed = true
+    }
+    if settings_set_flag(mut parts, SettingsField { section: "Camera", key: "enabled" },
+        before.camera_enabled, after.camera_enabled) {
+        changed = true
+    }
+    if settings_set_flag(mut parts, SettingsField { section: "MCP", key: "enabled" },
+        before.mcp_enabled, after.mcp_enabled) {
+        changed = true
+    }
+    if settings_set_flag(mut parts, SettingsField { section: "Dictation", key: "enabled" },
+        before.dictation_enabled, after.dictation_enabled) {
+        changed = true
+    }
+    if settings_set_text(mut parts, SettingsField { section: "Dictation", key: "language" },
+        before.dictation_language, after.dictation_language) {
+        changed = true
+    }
+    if settings_set_flag(mut parts, SettingsField { section: "AI", key: "enabled" },
+        before.ai_enabled, after.ai_enabled) {
+        changed = true
+    }
+    if before.ai_provider != after.ai_provider {
+        nanocast.ini.set(mut parts, "AI", "provider", provider_id(after.ai_provider))
+        changed = true
+    }
+    if settings_set_text(mut parts, SettingsField { section: "AI", key: "model" }, before.ai_model,
+        after.ai_model) {
+        changed = true
+    }
+    let has_base_url = lookup(existing, "AI", "baseUrl").is_some()
+    let has_legacy_base_url = lookup(existing, "AI", "base_url").is_some()
+    let base_key = if !has_base_url && has_legacy_base_url { "base_url" } else { "baseUrl" }
+    if settings_set_text(mut parts, SettingsField { section: "AI", key: base_key }, before.ai_base_url,
+        after.ai_base_url) {
+        changed = true
+    }
+    ApplyResult { text: if changed { nanocast.ini.join(parts) } else { existing.clone() }, changed }
+}
+
+pub struct Issues {
+    pub hotkey: str = ""
+    pub clipboard_hotkey: str = ""
+    pub uninstall_key: str = ""
+    pub ai_base_url: str = ""
+}
+
+pub fn Issues.ok(issues: Issues) -> bool {
+    issues.hotkey.is_empty() && issues.clipboard_hotkey.is_empty() && issues.uninstall_key.is_empty()
+        && issues.ai_base_url.is_empty()
+}
+
+pub fn validate(values: Values) -> Issues {
+    let v = normalize(values)
+    let issues = Issues {}
+    let launcher: Option<nanocast.hotkey.Hotkey> =
+        if v.hotkey.is_empty() { .None } else { nanocast.hotkey.parse(v.hotkey) }
+    let clipboard: Option<nanocast.hotkey.Hotkey> =
+        if v.clipboard_hotkey.is_empty() { .None } else { nanocast.hotkey.parse(v.clipboard_hotkey) }
+    if !v.hotkey.is_empty() && launcher.is_none() && !nanocast.hotkey.win_only(v.hotkey) {
+        issues.hotkey = "Not a hotkey NanoCast can read."
+    }
+    if !v.clipboard_hotkey.is_empty() && clipboard.is_none() {
+        issues.clipboard_hotkey = "Not a hotkey NanoCast can read."
+    }
+    if v.clipboard_history && launcher is .Some(l) && clipboard is .Some(c)
+        && l.mods == c.mods && l.vk == c.vk {
+        issues.hotkey = "Already used by Clipboard History."
+        issues.clipboard_hotkey = "Already used by the launcher hotkey."
+    }
+    if !v.uninstall_key.is_empty() && nanocast.hotkey.parse(v.uninstall_key).is_none() {
+        issues.uninstall_key = "Not a key NanoCast can read."
+    }
+    if !v.ai_base_url.is_empty() {
+        let error = settings_base_url_error(v.ai_base_url)
+        if !error.is_empty() { issues.ai_base_url = error }
+    }
+    issues
+}
+
+priv fn settings_base_url_error(raw: str) -> str {
+    if raw.is_empty() || raw.len() >= 4096 { return "Enter a valid provider base URL." }
+    let url = try { std.url.parse(raw)? } catch {
+        std.Malformed { .. } => return "Enter a valid provider base URL.",
+    }
+    let origin = std.url.Url.origin(url)
+    if origin.starts_with("https://") { return "" }
+    if !origin.starts_with("http://") { return "Enter a valid provider base URL." }
+    let rest = origin[7..]
+    let host: str = if rest.starts_with("[") {
+        let close = rest.find("]") ?? rest.len()
+        rest[1..close].clone()
+    } else {
+        let colon = rest.find(":") ?? rest.len()
+        rest[0..colon].clone()
+    }
+    if host.is_empty() { return "Enter a valid provider base URL." }
+    if std.text.eq_fold(host, "localhost") || host == "127.0.0.1" || host == "::1" { return "" }
+    "Remote AI providers require an HTTPS base URL."
+}
+
+// Win32 virtual-key codes (winuser.h).
+priv const SETTINGS_VK_SHIFT: u32 = 0x10
+priv const SETTINGS_VK_CONTROL: u32 = 0x11
+priv const SETTINGS_VK_MENU: u32 = 0x12
+priv const SETTINGS_VK_SPACE: u32 = 0x20
+priv const SETTINGS_VK_TAB: u32 = 0x09
+priv const SETTINGS_VK_RETURN: u32 = 0x0D
+priv const SETTINGS_VK_ESCAPE: u32 = 0x1B
+priv const SETTINGS_VK_BACK: u32 = 0x08
+priv const SETTINGS_VK_INSERT: u32 = 0x2D
+priv const SETTINGS_VK_DELETE: u32 = 0x2E
+priv const SETTINGS_VK_HOME: u32 = 0x24
+priv const SETTINGS_VK_END: u32 = 0x23
+priv const SETTINGS_VK_PRIOR: u32 = 0x21
+priv const SETTINGS_VK_NEXT: u32 = 0x22
+priv const SETTINGS_VK_UP: u32 = 0x26
+priv const SETTINGS_VK_DOWN: u32 = 0x28
+priv const SETTINGS_VK_LEFT: u32 = 0x25
+priv const SETTINGS_VK_RIGHT: u32 = 0x27
+priv const SETTINGS_VK_LWIN: u32 = 0x5B
+priv const SETTINGS_VK_RWIN: u32 = 0x5C
+priv const SETTINGS_VK_APPS: u32 = 0x5D
+priv const SETTINGS_VK_LSHIFT: u32 = 0xA0
+priv const SETTINGS_VK_RSHIFT: u32 = 0xA1
+priv const SETTINGS_VK_LCONTROL: u32 = 0xA2
+priv const SETTINGS_VK_RCONTROL: u32 = 0xA3
+priv const SETTINGS_VK_LMENU: u32 = 0xA4
+priv const SETTINGS_VK_RMENU: u32 = 0xA5
+priv const SETTINGS_VK_F1: u32 = 0x70
+priv const SETTINGS_VK_F24: u32 = 0x87
+
+/// Canonical text that hotkey::parse reads back; empty when the key can't be named.
+// shortcut: a printable key outside A-Z, 0-9 and F1-F24 needs MapVirtualKeyW on Windows.
+pub fn format_hotkey(mods: u32, vk: u32) -> str {
+    if vk == 0 { return "" }
+    if vk == SETTINGS_VK_CONTROL || vk == SETTINGS_VK_LCONTROL || vk == SETTINGS_VK_RCONTROL
+        || vk == SETTINGS_VK_MENU || vk == SETTINGS_VK_LMENU || vk == SETTINGS_VK_RMENU
+        || vk == SETTINGS_VK_SHIFT || vk == SETTINGS_VK_LSHIFT || vk == SETTINGS_VK_RSHIFT
+        || vk == SETTINGS_VK_LWIN || vk == SETTINGS_VK_RWIN || vk == SETTINGS_VK_APPS {
+        return ""
+    }
+    let key = ""
+    if vk == SETTINGS_VK_SPACE {
+        key = "Space"
+    } else if vk == SETTINGS_VK_TAB {
+        key = "Tab"
+    } else if vk == SETTINGS_VK_RETURN {
+        key = "Enter"
+    } else if vk == SETTINGS_VK_ESCAPE {
+        key = "Esc"
+    } else if vk == SETTINGS_VK_BACK {
+        key = "Backspace"
+    } else if vk == SETTINGS_VK_INSERT {
+        key = "Insert"
+    } else if vk == SETTINGS_VK_DELETE {
+        key = "Delete"
+    } else if vk == SETTINGS_VK_HOME {
+        key = "Home"
+    } else if vk == SETTINGS_VK_END {
+        key = "End"
+    } else if vk == SETTINGS_VK_PRIOR {
+        key = "PageUp"
+    } else if vk == SETTINGS_VK_NEXT {
+        key = "PageDown"
+    } else if vk == SETTINGS_VK_UP {
+        key = "Up"
+    } else if vk == SETTINGS_VK_DOWN {
+        key = "Down"
+    } else if vk == SETTINGS_VK_LEFT {
+        key = "Left"
+    } else if vk == SETTINGS_VK_RIGHT {
+        key = "Right"
+    } else if (vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9') {
+        key = std.text.from_scalar(vk)
+    } else if vk >= SETTINGS_VK_F1 && vk <= SETTINGS_VK_F24 {
+        key = "F"
+        key.push_u64((vk - SETTINGS_VK_F1 + 1).to_u64())
+    }
+    if key.is_empty() { return "" }
+    let out = ""
+    if (mods & nanocast.hotkey.MOD_CONTROL) != 0 { out.push("Ctrl+") }
+    if (mods & nanocast.hotkey.MOD_ALT) != 0 { out.push("Alt+") }
+    if (mods & nanocast.hotkey.MOD_SHIFT) != 0 { out.push("Shift+") }
+    if (mods & nanocast.hotkey.MOD_WIN) != 0 { out.push("Win+") }
+    out.push(key)
+    if nanocast.hotkey.parse(out).is_some() { out } else { "" }
+}
+
+pub struct ReadText {
+    pub exists: bool = false
+    pub text: str = ""
+}
+
+pub fn read_text(path: str) -> ReadText needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return ReadText { exists: false, text: "" } }
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => return ReadText { exists: true, text: "" },
+    }
+    if bytes.len() > 16 * 1024 * 1024 { return ReadText { exists: true, text: "" } }
+    ReadText { exists: true, text: nanocast.ini.decode(bytes) }
+}

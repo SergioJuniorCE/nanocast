@@ -1,0 +1,217 @@
+// Port of src/camera.h: pure frame/geometry logic, error mapping and photo file naming.
+// AGPL-3.0, as Tinycast. WIC PNG encoding and the Win32 save/create-directory calls stay with the Windows port.
+namespace nanocast.camera
+
+/// 32-bit RGB delivered by Media Foundation is BGRX in memory, like a 32bpp BI_RGB DIB.
+/// Frames here are tightly packed, top-down BGRA with alpha set to 255 so GDI and WIC can both use them.
+pub struct Frame {
+    pub width: i32 = 0
+    pub height: i32 = 0
+    pub bgra: Vec<u8> = []
+}
+
+@derive(Copy, Eq)
+pub enum Status { Ok, NoCamera, Denied, InUse, Failed }
+
+pub const S_OK: u32 = 0
+pub const E_ACCESSDENIED: u32 = 0x80070005
+pub const E_FAIL: u32 = 0x80004005
+pub const ERROR_ACCESS_DENIED: u32 = 5
+pub const ERROR_SHARING_VIOLATION: u32 = 32
+pub const ERROR_BUSY: u32 = 170
+pub const MF_E_NO_CAPTURE_DEVICES_AVAILABLE: u32 = 0xC00DABE0
+pub const MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED: u32 = 0xC00DABF0
+pub const MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED: u32 = 0xC00DABF1
+pub const MF_E_VIDEO_DEVICE_LOCKED: u32 = 0xC00DABF2
+
+pub fn hresult_from_win32(code: u32) -> u32 {
+    if code >= 0x80000000 { code } else if code == 0 { 0 } else { 0x80070000 | (code & 0xFFFF) }
+}
+
+pub fn classify(hr: u32) -> Status {
+    if (hr & 0x80000000) == 0 { return .Ok }
+    if hr == E_ACCESSDENIED || hr == hresult_from_win32(ERROR_ACCESS_DENIED) { return .Denied }
+    match hr {
+        MF_E_NO_CAPTURE_DEVICES_AVAILABLE => .NoCamera
+        MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED | MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED
+            | MF_E_VIDEO_DEVICE_LOCKED | 0x80070020 | 0x800700AA => .InUse
+        _ => .Failed
+    }
+}
+
+pub fn message(status: Status) -> str {
+    match status {
+        Status.Ok => "Starting camera..."
+        Status.NoCamera => "No camera found."
+        Status.Denied => "NanoCast has no access to the camera.\n\nTurn on camera access for desktop apps in Settings > Privacy & security > Camera."
+        Status.InUse => "The camera is in use by another app."
+        Status.Failed => "Couldn't start the camera."
+    }
+}
+
+/// `src` is the whole buffer: rows run with `stride`, and a negative stride means the top row sits last.
+/// Output is top-down BGRA with a tightly packed positive stride.
+pub fn convert_to_frame(src: [u8], width: i32, height: i32, stride: i32, mirror: bool) -> Option<Frame> {
+    if width <= 0 || height <= 0 || stride == 0 || width > 16384 || height > 16384 { return .None }
+    let abs_stride: i64 = if stride < 0 { -stride.to_i64() } else { stride.to_i64() }
+    let row_bytes = width.to_u64() * 4
+    if abs_stride.to_u64() < row_bytes { return .None }
+    let total = row_bytes * height.to_u64()
+    if total > (256 << 20) { return .None }
+    let needed = (height - 1).to_u64() * abs_stride.to_u64() + row_bytes
+    if src.len() < needed { return .None }
+    let bgra: Vec<u8> = []
+    bgra.resize_u8(total, 0)
+    for y in 0..height.to_u64() {
+        let row_offset = if stride > 0 {
+            y * abs_stride.to_u64()
+        } else {
+            (height.to_u64() - 1 - y) * abs_stride.to_u64()
+        }
+        let dst = y * row_bytes
+        for x in 0..width.to_u64() {
+            let source_x = if mirror { width.to_u64() - 1 - x } else { x }
+            let from = row_offset + source_x * 4
+            let to = dst + x * 4
+            bgra[to] = src[from]
+            bgra[to + 1] = src[from + 1]
+            bgra[to + 2] = src[from + 2]
+            bgra[to + 3] = 255
+        }
+    }
+    return .Some(Frame { width, height, bgra })
+}
+
+pub fn mirror_frame(mut frame: Frame) {
+    if frame.width <= 0 || frame.height <= 0
+        || frame.bgra.len() != frame.width.to_u64() * frame.height.to_u64() * 4 { return }
+    let row_bytes = frame.width.to_u64() * 4
+    for y in 0..frame.height.to_u64() {
+        let row = y * row_bytes
+        for x in 0..frame.width.to_u64() / 2 {
+            let a = row + x * 4
+            let b = row + (frame.width.to_u64() - 1 - x) * 4
+            for c in 0..4u64 {
+                let tmp = frame.bgra[a + c]
+                frame.bgra[a + c] = frame.bgra[b + c]
+                frame.bgra[b + c] = tmp
+            }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Rect {
+    pub left: i32 = 0
+    pub top: i32 = 0
+    pub right: i32 = 0
+    pub bottom: i32 = 0
+}
+
+/// Centered rectangle that fits the image inside the area without cropping.
+pub fn aspect_fit_rect(image_w: i32, image_h: i32, area_w: i32, area_h: i32) -> Rect {
+    if image_w <= 0 || image_h <= 0 || area_w <= 0 || area_h <= 0 { return Rect {} }
+    let w: i64 = area_w.to_i64()
+    let h: i64 = area_w.to_i64() * image_h.to_i64() / image_w.to_i64()
+    if h > area_h.to_i64() {
+        h = area_h.to_i64()
+        w = area_h.to_i64() * image_w.to_i64() / image_h.to_i64()
+    }
+    if w < 1 { w = 1 }
+    if h < 1 { h = 1 }
+    let left = (area_w.to_i64() - w) / 2
+    let top = (area_h.to_i64() - h) / 2
+    Rect { left: left.to_i32(), top: top.to_i32(), right: (left + w).to_i32(), bottom: (top + h).to_i32() }
+}
+
+@derive(Copy, Eq)
+pub struct FrameSize {
+    pub width: i32 = 0
+    pub height: i32 = 0
+}
+
+/// Picks the highest-resolution candidate for a still photo; invalid sizes are ignored.
+pub fn largest_frame(sizes: [FrameSize]) -> FrameSize {
+    let best = FrameSize {}
+    let best_area: i64 = 0
+    for size in sizes {
+        if size.width <= 0 || size.height <= 0 { continue }
+        let area = size.width.to_i64() * size.height.to_i64()
+        if area > best_area || (area == best_area && (size.width > best.width
+            || (size.width == best.width && size.height > best.height))) {
+            best = size
+            best_area = area
+        }
+    }
+    best
+}
+
+@derive(Copy, Eq)
+pub struct PhotoTime {
+    pub year: u32 = 0
+    pub month: u32 = 0
+    pub day: u32 = 0
+    pub hour: u32 = 0
+    pub minute: u32 = 0
+    pub second: u32 = 0
+}
+
+pub fn photo_file_name(when: PhotoTime, suffix: i32 = 0) -> str {
+    let out = "Camera-"
+    std.text.push_u64_pad_start(mut out, when.year.to_u64(), 4, std.text.Char('0'))
+    std.text.push_u64_pad_start(mut out, when.month.to_u64(), 2, std.text.Char('0'))
+    std.text.push_u64_pad_start(mut out, when.day.to_u64(), 2, std.text.Char('0'))
+    out.push("-")
+    std.text.push_u64_pad_start(mut out, when.hour.to_u64(), 2, std.text.Char('0'))
+    std.text.push_u64_pad_start(mut out, when.minute.to_u64(), 2, std.text.Char('0'))
+    std.text.push_u64_pad_start(mut out, when.second.to_u64(), 2, std.text.Char('0'))
+    if suffix > 0 {
+        out.push("-")
+        std.text.push_i64(mut out, suffix.to_i64())
+    }
+    out.push(".png")
+    out
+}
+
+priv fn cam_space(c: u32) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0B || c == 0x0C
+}
+
+pub fn trim(text: view str) -> str {
+    let a: u64 = 0
+    let b = text.len()
+    while a < b && cam_space(text.byte(a).to_u32()) { a += 1 }
+    while b > a && cam_space(text.byte(b - 1).to_u32()) { b -= 1 }
+    text[a..b].clone()
+}
+
+pub fn bool_value(value: str) -> bool {
+    let v = trim(value)
+    let lower_text = ""
+    for c in v.chars() {
+        let unit: u32 = c
+        lower_text.push_scalar(if unit >= 'A' && unit <= 'Z' { unit + 32 } else { unit })
+    }
+    lower_text == "1" || lower_text == "on" || lower_text == "true" || lower_text == "yes"
+}
+
+/// [Camera] section as GetPrivateProfileSectionW returns it; enabled=0/absent leaves the feature off.
+pub fn enabled_from_section(section: str) -> bool {
+    let at: u64 = 0
+    while at < section.len() {
+        let end = at
+        while end < section.len() && section.byte(end) != 0 { end += 1 }
+        let line = section[at..end]
+        at = end + 1
+        let eq = line.find("=") ?? line.len()
+        if eq == line.len() { continue }
+        let key = ""
+        let raw_key = trim(line[0..eq])
+        for c in raw_key.chars() {
+            let unit: u32 = c
+            key.push_scalar(if unit >= 'A' && unit <= 'Z' { unit + 32 } else { unit })
+        }
+        if key == "enabled" { return bool_value(line[eq + 1..line.len()]) }
+    }
+    false
+}

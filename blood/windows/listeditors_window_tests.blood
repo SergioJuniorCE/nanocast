@@ -1,0 +1,24 @@
+// Pure text decisions of the list editor window.
+namespace nanocast.windows
+
+test "tab texts switch between aliases and quicklinks" {
+    let aliases = listeditors_tab_text(.Aliases)
+    assert aliases.first_column == "Alias"
+    assert aliases.second_column == "Target"
+    assert aliases.name_label == "&Alias:"
+    assert aliases.target_label == "&Target:"
+    assert aliases.hint == "Target: app name, app ID, or command ID (for example nanocast:clipboard)."
+    let links = listeditors_tab_text(.Quicklinks)
+    assert links.first_column == "Name"
+    assert links.second_column == "URL or path"
+    assert links.name_label == "&Name:"
+    assert links.target_label == "&URL or path:"
+    assert links.hint == "{query}: typed text, {clipboard}: clipboard, {date}: today's date."
+}
+
+test "targets sort case-blind and keep one of each" {
+    let sorted = listeditors_sorted_targets(["beta", "Alpha", "alpha", "gamma"])
+    assert sorted == ["Alpha", "beta", "gamma"]
+    let folded = listeditors_sorted_targets(["b", "A", "a"])
+    assert folded == ["A", "b"]
+}

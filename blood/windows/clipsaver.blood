@@ -1,0 +1,57 @@
+// Writing clipboard.bin on the timer worker, keeping the newest save from being overwritten by an older one.
+namespace nanocast.windows
+
+const REPLACE_EXISTING: u32 = 1
+
+/// Serial numbers for saves: `next` starts a write, and `commit` only writes it while it is still newest.
+pub shareable service ClipSaver {
+    fn next() -> u64;
+    /// Protects and writes `plain` when `serial` is the latest serial, wiping `plain` either way.
+    fn commit(serial: u64, path: str, mut plain: Vec<u8>) -> bool;
+}
+
+pub layer ClipSaver.Live: ClipSaver needs { Win, nanocast.clipboard.Protector } {
+    let latest: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn next() -> u64 {
+        std.sync.Shared.with_mutex<u64, u64>(latest, |mut current: u64| -> u64 {
+            current += 1
+            current
+        })
+    }
+
+    fn commit(serial: u64, path: str, mut plain: Vec<u8>) -> bool {
+        let ok = std.sync.Shared.with_mutex<u64, bool>(latest, |mut current: u64| -> bool {
+            if serial != current { return false }
+            let sealed: Option<Vec<u8>> = try {
+                .Some(nanocast.clipboard.Protector.protect(plain)?)
+            } catch {
+                nanocast.clipboard.CipherError { .. } => .None
+            }
+            if sealed is .Some(bytes) { write_clip_file(path, bytes) } else { false }
+        })
+        std.Vec.zeroize(mut plain)
+        ok
+    }
+}
+
+/// Writes `data` through `path.tmp` and replaces `path`, as clip::writeBytesAtomic does.
+pub fn write_clip_file(path: str, data: [u8]) -> bool needs { Win } {
+    if path.is_empty() || data.len() > MAX_DWORD { return false }
+    let tmp = "$path.tmp"
+    let handle = Win.create_file(wide(tmp), GENERIC_WRITE, 0, 0, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, 0)
+    let written: u32 = 0
+    let wrote = handle != INVALID_HANDLE
+        && (data.is_empty() || (Win.write_file(handle, data, data.len().to_u32(), mut written, 0) != 0
+            && written == data.len().to_u32()))
+    if handle != INVALID_HANDLE { let _ = Win.close_handle(handle) }
+    if !wrote {
+        let _ = Win.delete_file(wide(tmp))
+        return false
+    }
+    if Win.move_file_ex(wide(tmp), wide(path), REPLACE_EXISTING) == 0 {
+        let _ = Win.delete_file(wide(tmp))
+        return false
+    }
+    true
+}

@@ -1,0 +1,132 @@
+// Port of src/deeplink.h: nanocast:// deeplinks, URL parsing with UTF-8 percent-decoding.
+// AGPL-3.0, as Tinycast.
+namespace nanocast.deeplink
+
+pub const MAX_LENGTH: u64 = 32768
+const SCHEME_LEN: u64 = 11
+
+@derive(Copy, Eq)
+pub enum LinkKind { Open, Command, App }
+
+pub struct Link {
+    pub kind: LinkKind = .Open
+    /// Command ID ("nanocast:clipboard") or app ID / name.
+    pub target: str = ""
+    /// For Kind::Open.
+    pub query: str = ""
+}
+
+priv fn hex_digit(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        .Some(c - '0')
+    } else if c >= 'a' && c <= 'f' {
+        .Some(c - 'a' + 10)
+    } else if c >= 'A' && c <= 'F' {
+        .Some(c - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+// Percent-decodes to UTF-8 bytes and rejects malformed UTF-8 rather than passing it through half-decoded.
+priv fn percent_decode(input: str) -> Option<str> {
+    if input.len() > MAX_LENGTH { return .None }
+    let bytes = std.bytes.Bytes.with_capacity(input.len())
+    let i: u64 = 0
+    while i < input.len() {
+        let c = input.byte(i)
+        if c == '%' {
+            if i + 2 >= input.len() { return .None }
+            let .Some(hi) = hex_digit(input.byte(i + 1)) else { return .None }
+            let .Some(lo) = hex_digit(input.byte(i + 2)) else { return .None }
+            let b: u8 = hi * 16 + lo
+            // Never hand a NUL into a registry or edit buffer.
+            if b == 0 { return .None }
+            bytes.push_byte(b)
+            i += 3
+        } else if c == 0 {
+            return .None
+        } else {
+            bytes.push_byte(c)
+            i += 1
+        }
+        if bytes.len() > MAX_LENGTH { return .None }
+    }
+    if bytes.is_empty() { return .Some("") }
+    try {
+        .Some(std.bytes.Bytes.into_str(move bytes)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn starts_with_scheme(url: str) -> bool {
+    if url.len() < SCHEME_LEN { return false }
+    for i in 0..SCHEME_LEN {
+        let c = url.byte(i)
+        if c >= 0x80 { return false }
+        if std.text.ascii_lower(c) != "nanocast://".byte(i) { return false }
+    }
+    true
+}
+
+priv fn starts_with_fold(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() { return false }
+    if !s.is_char_boundary(prefix.len()) { return false }
+    std.text.eq_fold(s[0..prefix.len()].clone(), prefix)
+}
+
+// Forms: nanocast://commands/<command-id>, nanocast://open?query=<text>, nanocast://apps/<id or name>,
+// and the bare nanocast:// which opens the launcher like upstream's empty link.
+pub fn parse(url: str) -> Option<Link> {
+    if url.len() > MAX_LENGTH || !starts_with_scheme(url) { return .None }
+    let rest_full = url[SCHEME_LEN..].clone()
+    let hash = rest_full.find("#") ?? rest_full.len()
+    let rest = if hash < rest_full.len() { rest_full[0..hash].clone() } else { rest_full }
+    let qpos = rest.find("?") ?? rest.len()
+    let before = if qpos < rest.len() { rest[0..qpos].clone() } else { rest.clone() }
+    let query_string = if qpos < rest.len() { rest[qpos + 1..].clone() } else { "" }
+    let slash = before.find("/") ?? before.len()
+    let host_raw = if slash < before.len() { before[0..slash].clone() } else { before.clone() }
+    let path_raw = if slash < before.len() { before[slash + 1..].clone() } else { "" }
+
+    let .Some(host) = percent_decode(host_raw) else { return .None }
+    let .Some(path) = percent_decode(path_raw) else { return .None }
+
+    if (host.is_empty() && path.is_empty()) || std.text.eq_fold(host, "open") {
+        if !path.is_empty() { return .None }
+        let link = Link {}
+        let parts = query_string.split("&")
+        for part in parts {
+            if part.is_empty() { continue }
+            let eq = part.find("=") ?? part.len()
+            let raw_key = if eq < part.len() { part[0..eq].clone() } else { part.clone() }
+            let raw_val = if eq < part.len() { part[eq + 1..].clone() } else { "" }
+            let .Some(key) = percent_decode(raw_key) else { return .None }
+            let .Some(val) = percent_decode(raw_val) else { return .None }
+            if std.text.eq_fold(key, "query") { link.query = val }
+        }
+        return .Some(link)
+    }
+    if std.text.eq_fold(host, "commands") {
+        if path.is_empty() { return .None }
+        let already_scoped = (path.len() >= 9 && starts_with_fold(path, "nanocast:"))
+            || (path.len() >= 7 && starts_with_fold(path, "layout:"))
+            || (path.len() >= 5 && starts_with_fold(path, "room:"))
+        let target = if already_scoped { path } else { "nanocast:$path" }
+        return .Some(Link { kind: .Command, target, query: "" })
+    }
+    if std.text.eq_fold(host, "apps") {
+        if path.is_empty() { return .None }
+        return .Some(Link { kind: .App, target: path, query: "" })
+    }
+    .None
+}
+
+// HKCU\Software\Classes\nanocast\shell\open\command wants the exe quoted and "%1" separate.
+pub fn open_command(exe: str) -> str {
+    let out: str = "\""
+    out.push(exe)
+    out.push("\" \"%1\"")
+    out
+}

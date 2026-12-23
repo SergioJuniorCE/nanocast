@@ -1,0 +1,46 @@
+// Deep links: the nanocast:// protocol handler, handing links between copies, quitting a running copy, and the Run
+// registry entry. Port of registerProtocol, quitRunningInstance, linkArgument/openLink target resolution and
+// startsAtLogin/setStartAtLogin callers in main.cpp. AGPL-3.0, as Tinycast.
+namespace nanocast.windows
+
+const LINK_RRF_SZ: u32 = 0x2
+const LINK_REG_SZ: u32 = 1
+const PROTOCOL_KEY: str = "Software\\Classes\\nanocast"
+const PROTOCOL_COMMAND_KEY: str = "Software\\Classes\\nanocast\\shell\\open\\command"
+
+/// Per-user protocol handler, like the HKCU Run key: no admin needed and Settings shows it under NanoCast.
+pub fn register_protocol() needs { Win } {
+    let exe = current_exe_path()
+    if exe.is_empty() { return }
+    let command = nanocast.deeplink.open_command(exe)
+    let key = wide(PROTOCOL_KEY)
+    let command_key = wide(PROTOCOL_COMMAND_KEY)
+    let value_name = wide("")
+    let current: Vec<u16> = Vec.filled(2048, 0)
+    let current_size: u32 = 4096
+    let has_command = Win.reg_get_wide(CURRENT_USER, command_key, value_name, LINK_RRF_SZ, 0, mut current, mut current_size) == 0
+    let marker: Vec<u16> = Vec.filled(8, 0)
+    let marker_size: u32 = 16
+    let has_protocol = Win.reg_get_wide(CURRENT_USER, key, wide("URL Protocol"), LINK_RRF_SZ, 0, mut marker, mut marker_size) == 0
+    if has_command && has_protocol && std.text.eq_fold(until_nul(current), command) { return }
+    let title = wide("NanoCast Protocol")
+    let _ = Win.reg_set_wide(CURRENT_USER, key, value_name, LINK_REG_SZ, title, title.len().to_u32() * 2)
+    let blank = wide("")
+    let _ = Win.reg_set_wide(CURRENT_USER, key, wide("URL Protocol"), LINK_REG_SZ, blank, blank.len().to_u32() * 2)
+    let icon_text = "\"$exe\",0"
+    let icon = wide(icon_text)
+    let _ = Win.reg_set_wide(CURRENT_USER, key, wide("DefaultIcon"), LINK_REG_SZ, icon, icon.len().to_u32() * 2)
+    let command_text = wide(command)
+    let _ = Win.reg_set_wide(CURRENT_USER, command_key, value_name, LINK_REG_SZ, command_text, command_text.len().to_u32() * 2)
+}
+
+/// Installer helper: asks the running copy to use its normal tray Quit path and waits for it to exit.
+pub fn quit_running(class_name: str) needs { Win } {
+    let target = Win.find_window(wide(class_name), 0)
+    if target == 0 { return }
+    let _ = Win.post(target, WM_COMMAND, 2, 0)
+    for _ in 0..100u64 {
+        if Win.is_window(target) == 0 { return }
+        Win.sleep(50)
+    }
+}

@@ -1,0 +1,30 @@
+// Port of src/notes.h (Tinycast), AGPL-3.0 as Tinycast.
+// Which Markdown markers stay visible under the caret.
+namespace nanocast.notes
+
+pub fn revealed_lines(selection: Range, md: Markdown, focused: bool) -> Vec<bool> {
+    let count = md.lines.len()
+    let revealed = Vec.filled<bool>(count, false)
+    if !focused || selection.location < 0 || selection.location > md.units.len().to_i64() {
+        return revealed
+    }
+    let (first, last) = md.line_indexes(selection)
+    if first >= last { return revealed }
+    let i = first
+    while i < last && i < count.to_i64() {
+        revealed[i.to_u64()] = true
+        i += 1
+    }
+    let low = first
+    let high = last - 1
+    for block in md.fence_blocks {
+        if block.1 < low || block.0 > high { continue }
+        if block.0 >= 0 && block.0 < count.to_i64() { revealed[block.0.to_u64()] = true }
+        if block.1 >= 0 && block.1 < count.to_i64() { revealed[block.1.to_u64()] = true }
+    }
+    revealed
+}
+
+pub fn hides_marker(line: Line, revealed: bool) -> bool {
+    line.marker_range.is_some() && (!revealed || line.kind is .Bullet)
+}

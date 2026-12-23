@@ -1,0 +1,9 @@
+namespace nanocast.windows
+
+test "MCP search folds case and finds substrings" {
+    assert mcp_contains("Echo text", "")
+    assert mcp_contains("Echo text", "echo")
+    assert mcp_contains("Echo text", "TEXT")
+    assert !mcp_contains("Echo text", "fail")
+    assert !mcp_contains("", "x")
+}

@@ -1,0 +1,94 @@
+// tests/system_test.cpp, case for case (the Win32 handler checks stay with the Windows port).
+namespace nanocast.system
+
+priv fn nearly(a: f64, b: f64) -> bool { (a - b).abs() < 1e-9 }
+
+priv fn has_action(id: str) -> bool {
+    for a in ACTIONS {
+        if a.id.clone() == id { return true }
+    }
+    false
+}
+
+priv fn destructive(id: str) -> bool {
+    id == "nanocast:shut-down" || id == "nanocast:restart" || id == "nanocast:sign-out"
+        || id == "nanocast:empty-recycle-bin"
+}
+
+test "confirmSystemCommands is on unless explicitly turned off" {
+    assert confirm_enabled("")
+    assert confirm_enabled("   ")
+    assert confirm_enabled("1")
+    assert confirm_enabled("on")
+    assert !confirm_enabled("0")
+    assert !confirm_enabled("off")
+    assert !confirm_enabled(" OFF ")
+    assert !confirm_enabled("False")
+    assert !confirm_enabled("no")
+}
+
+test "dark-mode theme flips between light and dark" {
+    assert flipped_theme(0) == 1
+    assert flipped_theme(1) == 0
+    assert flipped_theme(2) == 0
+}
+
+test "VolumeLevel steps 20 steps of 5% from the nearest line" {
+    assert nearly(volume_clamped(-1.0), 0.0)
+    assert nearly(volume_clamped(2.0), 1.0)
+    assert nearly(volume_clamped(0.4), 0.4)
+    assert nearly(volume_stepped(0.5, true), 0.55)
+    assert nearly(volume_stepped(0.5, false), 0.45)
+    assert nearly(volume_stepped(0.0, false), 0.0)
+    assert nearly(volume_stepped(0.0, true), 0.05)
+    assert nearly(volume_stepped(1.0, true), 1.0)
+    assert nearly(volume_stepped(0.02, true), 0.05)  // 0.4 rounds to 0, then up one
+    assert nearly(volume_stepped(0.52, true), 0.55)  // 10.4 rounds to 10, then up one
+    assert nearly(volume_stepped(0.53, false), 0.5)  // 10.6 rounds to 11, then down one
+}
+
+test "command catalog has unique keys and known ids" {
+    assert ACTIONS.len() == 14
+    for i in 0..ACTIONS.len() {
+        assert !ACTIONS[i].name.is_empty()
+        assert !ACTIONS[i].id.is_empty()
+        assert ACTIONS[i].id.clone().starts_with("nanocast:")
+        for j in i + 1..ACTIONS.len() {
+            assert ACTIONS[i].id.clone() != ACTIONS[j].id.clone()
+            assert ACTIONS[i].name.clone() != ACTIONS[j].name.clone()
+        }
+    }
+    assert has_action("nanocast:lock-screen")
+    assert has_action("nanocast:sleep")
+    assert has_action("nanocast:hibernate")
+    assert has_action("nanocast:empty-recycle-bin")
+    assert has_action("nanocast:show-desktop")
+    assert has_action("nanocast:toggle-mute")
+    assert has_action("nanocast:volume-up")
+    assert has_action("nanocast:volume-down")
+    assert has_action("nanocast:toggle-dark-mode")
+    assert has_action("nanocast:open-windows-settings")
+    assert has_action("nanocast:turn-off-display")
+}
+
+test "only destructive actions confirm and each has copy" {
+    for a in ACTIONS {
+        assert a.confirms == destructive(a.id)
+        if a.confirms {
+            assert a.confirm_title is .Some(t) && !t.is_empty()
+            assert a.confirm_message is .Some(m) && !m.is_empty()
+        } else {
+            assert a.confirm_title.is_none() && a.confirm_message.is_none()
+        }
+    }
+}
+
+test "confirmation state defaults on and is switchable" {
+    let confirm = Confirm {}
+    confirm.set(true)
+    assert confirm.enabled
+    confirm.set(confirm_enabled("0"))
+    assert !confirm.enabled
+    confirm.set(confirm_enabled("1"))
+    assert confirm.enabled
+}

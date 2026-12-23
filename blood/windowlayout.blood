@@ -1,0 +1,373 @@
+// Window management: pure rect math ported from Tinycast's WindowPlacementEngine, plus bounded per-window
+// restore memory. AGPL-3.0, as Tinycast.
+// shortcut: no gap setting, repeat cycling, fullscreen toggle or spaces; add them with
+// the matching WindowPlacementEngine / WindowActionMemory features when the launcher exposes settings for them.
+namespace nanocast.windowlayout
+
+@derive(Copy, Eq)
+pub struct Rect {
+    pub left: i32 = 0
+    pub top: i32 = 0
+    pub right: i32 = 0
+    pub bottom: i32 = 0
+}
+
+pub fn width(r: Rect) -> i32 { r.right - r.left }
+pub fn height(r: Rect) -> i32 { r.bottom - r.top }
+
+pub fn intersect(a: Rect, b: Rect) -> Rect {
+    let r = Rect {
+        left: std.num.max(a.left, b.left)
+        top: std.num.max(a.top, b.top)
+        right: std.num.min(a.right, b.right)
+        bottom: std.num.min(a.bottom, b.bottom)
+    }
+    if r.right > r.left && r.bottom > r.top { r } else { Rect {} }
+}
+
+pub fn contains(r: Rect, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+// Keeps `frame` inside `box` unresized; an oversized window pins its leading edge.
+pub fn clamped(frame: Rect, box: Rect) -> Rect {
+    let max_x = std.num.max(box.left, box.right - width(frame))
+    let max_y = std.num.max(box.top, box.bottom - height(frame))
+    let x = std.num.min(std.num.max(frame.left, box.left), max_x)
+    let y = std.num.min(std.num.max(frame.top, box.top), max_y)
+    Rect { left: x, top: y, right: x + width(frame), bottom: y + height(frame) }
+}
+
+priv fn wl_round_i32(x: f64) -> i32 { std.f64.round(x).to_i32() }
+
+pub fn rounded(left: f64, top: f64, right: f64, bottom: f64) -> Rect {
+    let l = wl_round_i32(left)
+    let t = wl_round_i32(top)
+    let r = wl_round_i32(right)
+    let b = wl_round_i32(bottom)
+    Rect { left: l, top: t, right: std.num.max(l, r), bottom: std.num.max(t, b) }
+}
+
+// Gap between tiled windows: finite and positive, capped at a tenth of the shorter side.
+pub fn sanitized_gap(gap: f64, visible: Rect) -> f64 {
+    let w = width(visible)
+    let h = height(visible)
+    if !std.f64.is_finite(gap) || gap <= 0.0 || w <= 0 || h <= 0 { return 0.0 }
+    std.f64.min(gap, std.num.min(w, h).to_f64() / 10.0)
+}
+
+pub fn canvas(visible: Rect, gap: f64) -> Rect {
+    let g = sanitized_gap(gap, visible)
+    rounded(visible.left.to_f64() + g, visible.top.to_f64() + g, visible.right.to_f64() - g,
+            visible.bottom.to_f64() - g)
+}
+
+@derive(Copy, Eq)
+pub struct Screen {
+    pub id: u64 = 0
+    pub frame: Rect = Rect {}
+    pub work: Rect = Rect {}
+}
+
+@derive(Copy, Eq)
+pub enum Command {
+    LeftHalf
+    RightHalf
+    TopHalf
+    BottomHalf
+    TopLeftQuarter
+    TopRightQuarter
+    BottomLeftQuarter
+    BottomRightQuarter
+    FirstThird
+    CenterThird
+    LastThird
+    Maximize
+    AlmostMaximize
+    Center
+    ReasonableSize
+    NextDisplay
+    PreviousDisplay
+    Restore
+}
+
+@derive(Copy)
+pub struct Placement {
+    pub rect: Rect = Rect {}
+    pub screen_id: u64 = 0
+    pub tile: Option<Command> = .None
+}
+
+@derive(Copy)
+pub struct Input {
+    pub command: Command
+    pub frame: Rect
+    pub screens: [Screen]
+    pub restore: Option<Rect> = .None
+    pub last_tile: Option<Command> = .None
+}
+
+// The display a window lives on: most overlapping area wins, else the one holding its centre.
+pub fn screen_containing(frame: Rect, screens: [Screen]) -> Option<Screen> {
+    if screens.is_empty() { return .None }
+    let best: Option<Screen> = .None
+    let best_area: i64 = 0
+    for s in screens {
+        let o = intersect(s.frame, frame)
+        let area = width(o).to_i64() * height(o).to_i64()
+        if area > best_area {
+            best = .Some(s)
+            best_area = area
+        }
+    }
+    if best.is_some() { return best }
+    let cx = frame.left + width(frame) / 2
+    let cy = frame.top + height(frame) / 2
+    for s in screens {
+        if contains(s.frame, cx, cy) { return .Some(s) }
+    }
+    .Some(screens[0])
+}
+
+@derive(Copy)
+pub struct Fractions {
+    pub x0: f64 = 0.0
+    pub x1: f64 = 1.0
+    pub y0: f64 = 0.0
+    pub y1: f64 = 1.0
+}
+
+pub fn transposed(f: Fractions) -> Fractions {
+    Fractions { x0: f.y0, x1: f.y1, y0: f.x0, y1: f.x1 }
+}
+
+// Upstream names thirds by order rather than side, so a portrait display stacks them top to bottom.
+pub fn follows_long_side(c: Command) -> bool {
+    c == .FirstThird || c == .CenterThird || c == .LastThird
+}
+
+pub fn tile_fractions(c: Command) -> Option<Fractions> {
+    let third = 1.0 / 3.0
+    let two_thirds = 2.0 / 3.0
+    match c {
+        .LeftHalf => .Some(Fractions { x0: 0.0, x1: 0.5, y0: 0.0, y1: 1.0 })
+        .RightHalf => .Some(Fractions { x0: 0.5, x1: 1.0, y0: 0.0, y1: 1.0 })
+        .TopHalf => .Some(Fractions { x0: 0.0, x1: 1.0, y0: 0.0, y1: 0.5 })
+        .BottomHalf => .Some(Fractions { x0: 0.0, x1: 1.0, y0: 0.5, y1: 1.0 })
+        .TopLeftQuarter => .Some(Fractions { x0: 0.0, x1: 0.5, y0: 0.0, y1: 0.5 })
+        .TopRightQuarter => .Some(Fractions { x0: 0.5, x1: 1.0, y0: 0.0, y1: 0.5 })
+        .BottomLeftQuarter => .Some(Fractions { x0: 0.0, x1: 0.5, y0: 0.5, y1: 1.0 })
+        .BottomRightQuarter => .Some(Fractions { x0: 0.5, x1: 1.0, y0: 0.5, y1: 1.0 })
+        .FirstThird => .Some(Fractions { x0: 0.0, x1: third, y0: 0.0, y1: 1.0 })
+        .CenterThird => .Some(Fractions { x0: third, x1: two_thirds, y0: 0.0, y1: 1.0 })
+        .LastThird => .Some(Fractions { x0: two_thirds, x1: 1.0, y0: 0.0, y1: 1.0 })
+        _ => .None
+    }
+}
+
+pub fn is_tile(c: Command) -> bool { tile_fractions(c).is_some() }
+
+pub fn tile(work: Rect, f: Fractions) -> Rect {
+    let w = width(work).to_f64()
+    let h = height(work).to_f64()
+    let left = work.left.to_f64() + f.x0 * w
+    let right = work.left.to_f64() + f.x1 * w
+    let top = work.top.to_f64() + f.y0 * h
+    let bottom = work.top.to_f64() + f.y1 * h
+    rounded(left, top, right, bottom)
+}
+
+// Centres a size in `box`, clamped unresized so an oversized window pins its leading edge.
+pub fn centered(box: Rect, w: f64, h: f64) -> Rect {
+    let left0 = box.left.to_f64() + (width(box).to_f64() - w) / 2.0
+    let top0 = box.top.to_f64() + (height(box).to_f64() - h) / 2.0
+    let max_left = std.f64.max(box.left.to_f64(), box.right.to_f64() - w)
+    let max_top = std.f64.max(box.top.to_f64(), box.bottom.to_f64() - h)
+    let left = std.f64.min(std.f64.max(left0, box.left.to_f64()), max_left)
+    let top = std.f64.min(std.f64.max(top0, box.top.to_f64()), max_top)
+    rounded(left, top, left + w, top + h)
+}
+
+pub fn ordered(screens: [Screen]) -> Vec<Screen> {
+    let out: Vec<Screen> = []
+    for s in screens { out.push(s) }
+    out.sort_by { a, b =>
+        if a.frame.left != b.frame.left { a.frame.left.cmp(b.frame.left) } else { a.frame.top.cmp(b.frame.top) }
+    }
+    out
+}
+
+pub fn moved(in: Input, host: Screen, destination: Screen) -> Placement {
+    if in.last_tile is .Some(last) {
+        if tile_fractions(last) is .Some(base) {
+            let f = if height(destination.frame) > width(destination.frame) { transposed(base) } else { base }
+            return Placement { rect: tile(destination.work, f), screen_id: destination.id, tile: in.last_tile }
+        }
+    }
+    if width(host.work) <= 0 || height(host.work) <= 0 {
+        return Placement { rect: in.frame, screen_id: destination.id, tile: .None }
+    }
+    let sw = width(host.work).to_f64()
+    let sh = height(host.work).to_f64()
+    let tw = width(destination.work).to_f64()
+    let th = height(destination.work).to_f64()
+    let relative_x = (in.frame.left - host.work.left).to_f64() / sw
+    let relative_y = (in.frame.top - host.work.top).to_f64() / sh
+    let w = std.f64.min(tw, width(in.frame).to_f64() / sw * tw)
+    let h = std.f64.min(th, height(in.frame).to_f64() / sh * th)
+    let left0 = destination.work.left.to_f64() + relative_x * tw
+    let top0 = destination.work.top.to_f64() + relative_y * th
+    let max_left = std.f64.max(destination.work.left.to_f64(), destination.work.right.to_f64() - w)
+    let max_top = std.f64.max(destination.work.top.to_f64(), destination.work.bottom.to_f64() - h)
+    let left = std.f64.min(std.f64.max(left0, destination.work.left.to_f64()), max_left)
+    let top = std.f64.min(std.f64.max(top0, destination.work.top.to_f64()), max_top)
+    Placement { rect: rounded(left, top, left + w, top + h), screen_id: destination.id, tile: .None }
+}
+
+pub fn placement(in: Input) -> Option<Placement> {
+    if in.screens.is_empty() { return .None }
+    if in.command == .Restore {
+        let .Some(saved) = in.restore else { return .None }
+        let host = screen_containing(saved, in.screens)?
+        let overlap = intersect(host.work, saved)
+        let stranded = width(overlap) < 40 || height(overlap) < 40
+        let frame = if stranded {
+            centered(host.work, width(saved).to_f64(), height(saved).to_f64())
+        } else {
+            saved
+        }
+        return .Some(Placement { rect: frame, screen_id: host.id, tile: .None })
+    }
+    let host = screen_containing(in.frame, in.screens)?
+    if width(host.work) <= 0 || height(host.work) <= 0 { return .None }
+    if in.command == .NextDisplay || in.command == .PreviousDisplay {
+        let strip = ordered(in.screens)
+        if strip.len() <= 1 { return .None }
+        let found: i64 = -1
+        for i in 0..strip.len() {
+            if strip[i].id == host.id {
+                found = i.to_i64()
+                break
+            }
+        }
+        if found < 0 { return .None }
+        let index = found.to_u64()
+        let next = if in.command == .NextDisplay {
+            (index + 1) % strip.len()
+        } else {
+            (index + strip.len() - 1) % strip.len()
+        }
+        return .Some(moved(in, host, strip[next]))
+    }
+    if tile_fractions(in.command) is .Some(base) {
+        let f = if follows_long_side(in.command) && height(host.frame) > width(host.frame) {
+            transposed(base)
+        } else {
+            base
+        }
+        return .Some(Placement { rect: tile(host.work, f), screen_id: host.id, tile: .Some(in.command) })
+    }
+    match in.command {
+        .Maximize => .Some(Placement { rect: host.work, screen_id: host.id, tile: .None })
+        .AlmostMaximize => .Some(Placement {
+            rect: centered(host.work, width(host.work).to_f64() * 0.9, height(host.work).to_f64() * 0.9)
+            screen_id: host.id
+            tile: .None
+        })
+        .ReasonableSize => .Some(Placement {
+            rect: centered(host.work, std.f64.min(width(host.work).to_f64() * 0.6, 1025.0),
+                           std.f64.min(height(host.work).to_f64() * 0.6, 900.0))
+            screen_id: host.id
+            tile: .None
+        })
+        .Center => .Some(Placement {
+            rect: centered(host.work, std.num.min(width(in.frame), width(host.work)).to_f64(),
+                           std.num.min(height(in.frame), height(host.work)).to_f64())
+            screen_id: host.id
+            tile: .None
+        })
+        _ => .None
+    }
+}
+
+// DwmGetWindowAttribute's extended frame bounds omit the invisible resize borders GetWindowRect
+// includes; shift the target by those margins so the visible window lines up flush.
+pub fn window_rect_for(visible_target: Rect, window_rect: Rect, extended_bounds: Rect) -> Rect {
+    let margin_left = extended_bounds.left - window_rect.left
+    let margin_top = extended_bounds.top - window_rect.top
+    let margin_right = window_rect.right - extended_bounds.right
+    let margin_bottom = window_rect.bottom - extended_bounds.bottom
+    Rect {
+        left: visible_target.left - margin_left
+        top: visible_target.top - margin_top
+        right: visible_target.right + margin_right
+        bottom: visible_target.bottom + margin_bottom
+    }
+}
+
+pub const DRIFT_TOLERANCE: i32 = 2
+
+pub fn approximately_equal(a: Rect, b: Rect, tolerance: i32 = DRIFT_TOLERANCE) -> bool {
+    std.i32.abs(a.left - b.left) <= tolerance && std.i32.abs(a.top - b.top) <= tolerance && std.i32.abs(a.right - b.right) <= tolerance && std.i32.abs(a.bottom - b.bottom) <= tolerance
+}
+
+// Per-window restore point and last tile. Bounded LRU, oldest evicted first.
+@derive(Copy)
+pub struct Record {
+    pub restore: Rect = Rect {}
+    pub applied: Rect = Rect {}
+    pub tile: Option<Command> = .None
+}
+
+pub struct Memory<K: std.Eq + std.Clone> {
+    priv capacity: u64
+    priv entries: Vec<(K, Record)>
+}
+
+pub fn Memory.new<K: std.Eq + std.Clone>(capacity: u64 = 64) -> Memory<K> {
+    Memory { capacity, entries: [] }
+}
+
+pub fn Memory.find<K: std.Eq + std.Clone>(m: Memory<K>, key: K) -> Option<Record> {
+    for entry in m.entries {
+        if entry.0 == key { return .Some(entry.1) }
+    }
+    .None
+}
+
+priv fn wl_drop_entry<K: std.Eq + std.Clone>(mut entries: Vec<(K, Record)>, i: u64) {
+    let n = entries.len()
+    let k = i
+    while k + 1 < n {
+        entries.swap(k, k + 1)
+        k += 1
+    }
+    entries.truncate(n - 1)
+}
+
+pub fn Memory.commit<K: std.Eq + std.Clone>(mut m: Memory<K>, key: K, restore: Rect, applied: Rect,
+                                            tile: Option<Command>) {
+    let i: u64 = 0
+    while i < m.entries.len() {
+        if m.entries[i].0 == key {
+            wl_drop_entry(mut m.entries, i)
+            break
+        }
+        i += 1
+    }
+    m.entries.push((key.clone(), Record { restore, applied, tile }))
+    if m.entries.len() > m.capacity { wl_drop_entry(mut m.entries, 0) }
+}
+
+pub fn Memory.forget<K: std.Eq + std.Clone>(mut m: Memory<K>, key: K) {
+    let i: u64 = 0
+    while i < m.entries.len() {
+        if m.entries[i].0 == key {
+            wl_drop_entry(mut m.entries, i)
+            return
+        }
+        i += 1
+    }
+}
+
+pub fn Memory.size<K: std.Eq + std.Clone>(m: Memory<K>) -> u64 { m.entries.len() }

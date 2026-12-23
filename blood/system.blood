@@ -1,0 +1,97 @@
+// Port of src/system.h: Windows system commands, ported from Tinycast's Features/SystemActions.
+// Pure logic: which commands confirm, dark-mode flip, volume grid, and the command catalog.
+// AGPL-3.0, as Tinycast.
+namespace nanocast.system
+
+priv fn is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == 11 || b == 12 || b == '\r'
+}
+
+/// [General] confirmSystemCommands: default on; 0/off/false/no skips destructive confirmations.
+pub fn confirm_enabled(value: str) -> bool {
+    let a: u64 = 0
+    while a < value.len() && is_space(value.byte(a)) { a += 1 }
+    let b: u64 = value.len()
+    while b > a && is_space(value.byte(b - 1)) { b -= 1 }
+    if a == b { return true }
+    let v = std.text.ascii_lower_str(value[a..b].clone())
+    v != "0" && v != "off" && v != "false" && v != "no"
+}
+
+pub fn always() -> bool { true }
+
+/// Registry AppsUseLightTheme / SystemUsesLightTheme: 1 is light, 0 is dark.
+pub fn flipped_theme(light_theme: u32) -> u32 { if light_theme != 0 { 0 } else { 1 } }
+
+/// Port of upstream VolumeLevel: 20 steps of 5%, measured from the nearest line to the current level.
+pub const VOLUME_STEPS: u32 = 20
+pub const VOLUME_STEP: f64 = 1.0 / 20.0
+
+pub fn volume_clamped(level: f64) -> f64 {
+    let lower = if level < 0.0 { 0.0 } else { level }
+    if lower > 1.0 { 1.0 } else { lower }
+}
+
+pub fn volume_stepped(level: f64, up: bool) -> f64 {
+    let line = std.f64.round(volume_clamped(level) * 20.0) + if up { 1.0 } else { -1.0 }
+    volume_clamped(line / 20.0)
+}
+
+// The run and enabled handler pointers call Win32/COM and stay with the Windows port.
+pub struct Action {
+    pub name: str
+    pub id: str
+    /// Destructive actions ask first unless confirmSystemCommands=0.
+    pub confirms: bool = false
+    pub confirm_title: Option<str> = .None
+    pub confirm_message: Option<str> = .None
+}
+
+pub const ACTIONS: [Action; 14] = [
+    Action { name: "Lock Screen", id: "nanocast:lock-screen" },
+    Action { name: "Sleep", id: "nanocast:sleep" },
+    Action { name: "Hibernate", id: "nanocast:hibernate" },
+    Action {
+        name: "Shut Down",
+        id: "nanocast:shut-down",
+        confirms: true,
+        confirm_title: .Some("Shut down this PC?"),
+        confirm_message: .Some("Applications with unsaved changes may ask you to save."),
+    },
+    Action {
+        name: "Restart",
+        id: "nanocast:restart",
+        confirms: true,
+        confirm_title: .Some("Restart this PC?"),
+        confirm_message: .Some("Applications with unsaved changes may ask you to save."),
+    },
+    Action {
+        name: "Sign Out",
+        id: "nanocast:sign-out",
+        confirms: true,
+        confirm_title: .Some("Sign out now?"),
+        confirm_message: .Some("Applications with unsaved changes may ask you to save."),
+    },
+    Action {
+        name: "Empty Recycle Bin",
+        id: "nanocast:empty-recycle-bin",
+        confirms: true,
+        confirm_title: .Some("Empty Recycle Bin?"),
+        confirm_message: .Some("The items in the Recycle Bin will be permanently deleted."),
+    },
+    Action { name: "Show Desktop", id: "nanocast:show-desktop" },
+    Action { name: "Toggle Mute", id: "nanocast:toggle-mute" },
+    Action { name: "Turn Volume Up", id: "nanocast:volume-up" },
+    Action { name: "Turn Volume Down", id: "nanocast:volume-down" },
+    Action { name: "Toggle Dark Mode", id: "nanocast:toggle-dark-mode" },
+    Action { name: "Open Windows Settings", id: "nanocast:open-windows-settings" },
+    Action { name: "Turn Off Display", id: "nanocast:turn-off-display" },
+]
+
+/// Confirmation state, default on and switchable from settings.ini.
+@derive(Copy)
+pub struct Confirm {
+    pub enabled: bool = true
+}
+
+pub fn Confirm.set(mut c: Confirm, on: bool) { c.enabled = on }

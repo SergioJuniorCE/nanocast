@@ -1,0 +1,282 @@
+// The parking ledger: windows NanoCast moved off screen so it can bring them back after a crash,
+// plus learned minimum window sizes.
+namespace nanocast.rooms
+
+@derive(Eq)
+pub struct LedgerEntry {
+    pub hwnd: u64 = 0
+    pub hidden: bool = false
+    pub state: i32 = 0  // 0 normal, 1 maximized, 2 minimized
+    pub app: str = ""
+    pub app_id: str = ""
+    pub app_name: str = ""
+    pub title: str = ""
+    pub frame: nanocast.windowlayout.Rect = nanocast.windowlayout.Rect {}
+}
+
+pub fn write_ledger(entries_in: [LedgerEntry]) -> str {
+    let entries: Vec<LedgerEntry> = Vec.with_capacity(entries_in.len())
+    for e in entries_in { entries.push(e.clone()) }
+    entries.sort_by { a, b =>
+        if a.hwnd != b.hwnd {
+            a.hwnd.cmp(b.hwnd)
+        } else if a.hidden == b.hidden {
+            .Equal
+        } else if !a.hidden {
+            .Less
+        } else {
+            .Greater
+        }
+    }
+    let out = "; NanoCast room parking ledger. Written before a window moves or hides.\n"
+    out.push("; kind=parked|hidden; state=0 normal, 1 maximized, 2 minimized.\n")
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let kind = if e.hidden { "hidden" } else { "parked" }
+        out.push("\n[${i + 1}]\n")
+        out.push("hwnd=${e.hwnd}\n")
+        out.push("kind=${kind}\n")
+        out.push("state=${e.state}\n")
+        if !e.app.is_empty() { out.push("app=${nanocast.layouts.one_line(e.app)}\n") }
+        if !e.app_id.is_empty() { out.push("appId=${nanocast.layouts.one_line(e.app_id)}\n") }
+        if !e.app_name.is_empty() { out.push("appName=${nanocast.layouts.one_line(e.app_name)}\n") }
+        if !e.title.is_empty() { out.push("title=${nanocast.layouts.one_line(e.title)}\n") }
+        out.push("frame=${e.frame.left},${e.frame.top},${e.frame.right},${e.frame.bottom}\n")
+    }
+    out
+}
+
+priv struct RoomsLedgerBuilder {
+    entry: LedgerEntry
+    has_frame: bool
+}
+
+priv fn ledger_frame_value(value: str) -> Option<nanocast.windowlayout.Rect> {
+    let parts = nanocast.layouts.comma_fields(value)
+    if parts.len() != 4 { return .None }
+    let .Some(left) = nanocast.layouts.parse_int(parts[0]) else { return .None }
+    let .Some(top) = nanocast.layouts.parse_int(parts[1]) else { return .None }
+    let .Some(right) = nanocast.layouts.parse_int(parts[2]) else { return .None }
+    let .Some(bottom) = nanocast.layouts.parse_int(parts[3]) else { return .None }
+    .Some(nanocast.windowlayout.Rect { left, top, right, bottom })
+}
+
+pub fn parse_ledger(input: str) -> Vec<LedgerEntry> {
+    let raw: Vec<RoomsLedgerBuilder> = []
+    let current: i64 = -1
+    let pos: u64 = if input.starts_with("\u{FEFF}") { 3 } else { 0 }
+    while pos < input.len() {
+        let end = pos
+        while end < input.len() && input.byte(end) != '\n' && input.byte(end) != '\r' { end += 1 }
+        let line = nanocast.layouts.trim(input[pos..end])
+        let last = end >= input.len()
+        pos = end
+        if !last {
+            pos = end + 1
+            if input.byte(end) == '\r' && pos < input.len() && input.byte(pos) == '\n' { pos += 1 }
+        }
+        if line.is_empty() || line.byte(0) == ';' || line.byte(0) == '#' {
+            if last { break }
+            continue
+        }
+        if line.len() >= 2 && line.byte(0) == '[' && line.byte(line.len() - 1) == ']' {
+            raw.push(RoomsLedgerBuilder { entry: LedgerEntry {}, has_frame: false })
+            current = (raw.len() - 1).to_i64()
+            continue
+        }
+        if current < 0 { continue }
+        let eq = line.find("=") ?? line.len()
+        if eq >= line.len() { continue }
+        let key = nanocast.layouts.trim(line[..eq])
+        let value = nanocast.layouts.trim(line[eq + 1..])
+        if rooms_has_nul(value) { continue }
+        let ci = current.to_u64()
+        if std.text.eq_fold(key, "hwnd") {
+            let parsed: Option<u64> = try {
+                .Some(std.num.parse_u64(value)?)
+            } catch {
+                std.Malformed { .. } => .None
+                std.Overflow { .. } => .None
+            }
+            if parsed is .Some(v) { raw[ci].entry.hwnd = v }
+        } else if std.text.eq_fold(key, "kind") {
+            raw[ci].entry.hidden = std.text.eq_fold(value, "hidden")
+        } else if std.text.eq_fold(key, "state") {
+            if nanocast.layouts.parse_int(value) is .Some(v) && v >= 0 && v <= 2 {
+                raw[ci].entry.state = v
+            }
+        } else if std.text.eq_fold(key, "app") {
+            raw[ci].entry.app = value
+        } else if std.text.eq_fold(key, "appId") {
+            raw[ci].entry.app_id = value
+        } else if std.text.eq_fold(key, "appName") {
+            raw[ci].entry.app_name = value
+        } else if std.text.eq_fold(key, "title") {
+            raw[ci].entry.title = value
+        } else if std.text.eq_fold(key, "frame") {
+            if ledger_frame_value(value) is .Some(frame) {
+                raw[ci].entry.frame = frame
+                raw[ci].has_frame = true
+            }
+        }
+    }
+    let out: Vec<LedgerEntry> = []
+    let seen: Set<(u64, bool)> = Set.new()
+    for b in move raw {
+        let has_frame = b.has_frame
+        let e = b.entry
+        if e.hwnd == 0 || !seen.insert((e.hwnd, e.hidden)) { continue }
+        if e.app.is_empty() && e.app_id.is_empty() { continue }
+        if !e.hidden && (!has_frame || e.frame.right <= e.frame.left || e.frame.bottom <= e.frame.top) {
+            continue
+        }
+        e.app = nanocast.layouts.one_line(e.app)
+        e.app_id = nanocast.layouts.one_line(e.app_id)
+        e.app_name = nanocast.layouts.one_line(e.app_name)
+        e.title = nanocast.layouts.one_line(e.title)
+        if e.app_name.is_empty() {
+            e.app_name = if e.app.is_empty() { e.app_id.clone() } else { e.app.clone() }
+        }
+        out.push(e)
+    }
+    out
+}
+
+pub struct Ledger {
+    pub entries: Vec<LedgerEntry> = []
+}
+
+pub fn Ledger.find(l: Ledger, hwnd: u64, hidden: bool) -> Option<LedgerEntry> {
+    for e in l.entries {
+        if e.hwnd == hwnd && e.hidden == hidden { return .Some(e.clone()) }
+    }
+    .None
+}
+
+pub fn Ledger.record(mut l: Ledger, entry: LedgerEntry, path: str) -> bool needs { std.sys.Fs } {
+    // Parking a parked window again keeps its first way back, not the parked frame.
+    let exists = false
+    for e in l.entries {
+        if e.hwnd == entry.hwnd && e.hidden == entry.hidden { exists = true }
+    }
+    if !exists { l.entries.push(entry.clone()) }
+    Ledger.save(l, path)
+}
+
+pub fn Ledger.forget(mut l: Ledger, ids: [u64], path: str) needs { std.sys.Fs } {
+    let before = l.entries.len()
+    let kept: Vec<LedgerEntry> = []
+    for i in 0..l.entries.len() {
+        let e = l.entries[i]
+        let drop = false
+        for id in ids {
+            if e.hwnd == id { drop = true }
+        }
+        if !drop { kept.push(e.clone()) }
+    }
+    l.entries = move kept
+    if l.entries.len() != before { let _ = Ledger.save(l, path) }
+}
+
+pub fn Ledger.save(l: Ledger, path: str) -> bool needs { std.sys.Fs } {
+    nanocast.layouts.write_text_file(path, write_ledger(l.entries))
+}
+
+pub fn Ledger.load(path: str) -> Ledger needs { std.sys.Fs } {
+    Ledger { entries: parse_ledger(nanocast.layouts.read_text_file(path)) }
+}
+
+// ---- Learned minimum sizes ---------------------------------------------------
+
+pub struct MinimumStore {
+    pub sizes: Map<str, Size> = Map.new<str, Size>()
+}
+
+pub fn MinimumStore.size_for(s: MinimumStore, key: str) -> Size {
+    s.sizes.lookup(key) ?? Size {}
+}
+
+// True when `size` raised what was known: only then is laying the room out again worth it.
+pub fn MinimumStore.learn(mut s: MinimumStore, size: Size, key: str) -> bool {
+    let width = std.num.max(0i32, size.width)
+    let height = std.num.max(0i32, size.height)
+    let known = s.sizes.lookup(key) ?? Size {}
+    let raised = Size {
+        width: std.num.max(known.width, width)
+        height: std.num.max(known.height, height)
+    }
+    if raised == known { return false }
+    s.sizes.insert(key.clone(), raised)
+    true
+}
+
+pub fn MinimumStore.serialize(s: MinimumStore) -> str {
+    let out = "; NanoCast room minimum window sizes learned by trying.\n"
+    let pairs: Vec<(str, Size)> = []
+    s.sizes.for_each { key, size => pairs.push((key.clone(), size)) }
+    pairs.sort_by { a, b => a.0.cmp(b.0) }
+    let index: u64 = 1
+    for pair in pairs {
+        out.push("\n[${index}]\n")
+        out.push("key=${nanocast.layouts.one_line(pair.0)}\n")
+        out.push("width=${pair.1.width}\n")
+        out.push("height=${pair.1.height}\n")
+        index += 1
+    }
+    out
+}
+
+pub fn MinimumStore.parse(input: str) -> MinimumStore {
+    let store = MinimumStore {}
+    let key = ""
+    let width: i32 = 0
+    let height: i32 = 0
+    let pos: u64 = if input.starts_with("\u{FEFF}") { 3 } else { 0 }
+    while pos < input.len() {
+        let end = pos
+        while end < input.len() && input.byte(end) != '\n' && input.byte(end) != '\r' { end += 1 }
+        let line = nanocast.layouts.trim(input[pos..end])
+        let last = end >= input.len()
+        pos = end
+        if !last {
+            pos = end + 1
+            if input.byte(end) == '\r' && pos < input.len() && input.byte(pos) == '\n' { pos += 1 }
+        }
+        if line.is_empty() || line.byte(0) == ';' || line.byte(0) == '#' {
+            if last { break }
+            continue
+        }
+        if line.len() >= 2 && line.byte(0) == '[' && line.byte(line.len() - 1) == ']' {
+            if !key.is_empty() && (width > 0 || height > 0) {
+                store.sizes.insert(key.clone(), Size { width, height })
+            }
+            key = ""
+            width = 0
+            height = 0
+            continue
+        }
+        let eq = line.find("=") ?? line.len()
+        if eq >= line.len() { continue }
+        let k = nanocast.layouts.trim(line[..eq])
+        let v = nanocast.layouts.trim(line[eq + 1..])
+        if std.text.eq_fold(k, "key") {
+            key = nanocast.layouts.one_line(v)
+        } else if std.text.eq_fold(k, "width") {
+            if nanocast.layouts.parse_int(v) is .Some(value) { width = value }
+        } else if std.text.eq_fold(k, "height") {
+            if nanocast.layouts.parse_int(v) is .Some(value) { height = value }
+        }
+    }
+    if !key.is_empty() && (width > 0 || height > 0) {
+        store.sizes.insert(key.clone(), Size { width, height })
+    }
+    store
+}
+
+pub fn MinimumStore.save(s: MinimumStore, path: str) -> bool needs { std.sys.Fs } {
+    nanocast.layouts.write_text_file(path, s.serialize())
+}
+
+pub fn MinimumStore.load(path: str) -> MinimumStore needs { std.sys.Fs } {
+    MinimumStore.parse(nanocast.layouts.read_text_file(path))
+}

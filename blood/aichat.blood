@@ -1,0 +1,544 @@
+// Port of src/aichat.h: saved conversations and Markdown styling spans. AGPL-3.0, as Tinycast.
+// One JSON file per conversation under the chats directory.
+namespace nanocast.aichat
+
+pub struct ToolCall {
+    pub id: str = ""
+    pub name: str = ""
+    pub arguments: str = ""
+}
+
+pub struct Message {
+    /// "user", "assistant" or "tool".
+    pub role: str = ""
+    pub text: str = ""
+    /// "complete", "streaming", "stopped" by the user or "failed".
+    pub state: str = ""
+    pub tool_calls: Vec<ToolCall> = []
+    /// Tool result: id of the call it answers.
+    pub tool_call_id: str = ""
+    /// Tool result: display name.
+    pub tool_name: str = ""
+    pub tool_error: bool = false
+}
+
+pub struct Conversation {
+    pub id: str = ""
+    pub title: str = ""
+    pub created: i64 = 0
+    pub updated: i64 = 0
+    pub messages: Vec<Message> = []
+}
+
+pub fn valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn chat_is_space_unit(c: u32) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0B || c == 0x0C
+        || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A)
+        || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+priv fn chat_fold_space(text: str) -> str {
+    let folded = ""
+    let space = false
+    for c in text.chars() {
+        let unit: u32 = c
+        if chat_is_space_unit(unit) {
+            space = !folded.is_empty()
+            continue
+        }
+        if space { folded.push(" ") }
+        space = false
+        folded.push_scalar(unit)
+    }
+    folded
+}
+
+priv fn chat_char_count(text: str) -> u64 {
+    let count: u64 = 0
+    for _ in text.chars() { count += 1 }
+    count
+}
+
+priv fn chat_prefix_chars(text: str, limit: u64) -> str {
+    let out = ""
+    let count: u64 = 0
+    for c in text.chars() {
+        if count >= limit { break }
+        let unit: u32 = c
+        out.push_scalar(unit)
+        count += 1
+    }
+    out
+}
+
+/// First line folded to one line, at most 60 characters, as upstream names a new conversation.
+pub fn title_from(text: str) -> str {
+    let trimmed = nanocast.userlists.trim(text)
+    let folded = chat_fold_space(trimmed)
+    if folded.is_empty() { return "New Chat" }
+    if chat_char_count(folded) > 60 {
+        let out = chat_prefix_chars(folded, 59)
+        out.push("\u{2026}")
+        return out
+    }
+    folded
+}
+
+pub fn display_title(c: Conversation) -> str {
+    if c.title.is_empty() { "New Chat" } else { c.title.clone() }
+}
+
+pub fn conversation_json(c: Conversation) -> str {
+    let root = nanocast.json.object()
+    root.set("id", nanocast.json.text(c.id))
+    root.set("title", nanocast.json.text(c.title))
+    root.set("created", nanocast.json.Json.Int(c.created))
+    root.set("updated", nanocast.json.Json.Int(c.updated))
+    let messages = nanocast.json.list()
+    for m in c.messages {
+        let item = nanocast.json.object()
+        item.set("role", nanocast.json.text(m.role))
+        item.set("text", nanocast.json.text(m.text))
+        item.set("state", nanocast.json.text(m.state))
+        if !m.tool_calls.is_empty() {
+            let calls = nanocast.json.list()
+            for call in m.tool_calls {
+                let entry = nanocast.json.object()
+                entry.set("id", nanocast.json.text(call.id))
+                entry.set("name", nanocast.json.text(call.name))
+                entry.set("arguments", nanocast.json.text(call.arguments))
+                calls.push(entry)
+            }
+            item.set("toolCalls", calls)
+        }
+        if !m.tool_call_id.is_empty() { item.set("toolCallId", nanocast.json.text(m.tool_call_id)) }
+        if !m.tool_name.is_empty() { item.set("toolName", nanocast.json.text(m.tool_name)) }
+        if m.tool_error { item.set("toolError", nanocast.json.Json.Bool(true)) }
+        messages.push(item)
+    }
+    root.set("messages", messages)
+    let out = nanocast.json.dump_pretty(root)
+    out.push("\n")
+    out
+}
+
+pub fn parse_conversation(text: str) -> Option<Conversation> {
+    let body = text.strip_prefix("\u{FEFF}") ?? text.clone()
+    let root = match nanocast.json.parse(body) {
+        .Some(value) => value
+        .None => return .None,
+    }
+    if !root.is_object() { return .None }
+    let id_node = root.get("id") ?? return .None
+    let title_node = root.get("title") ?? return .None
+    let created_node = root.get("created") ?? return .None
+    let updated_node = root.get("updated") ?? return .None
+    let messages_node = root.get("messages") ?? return .None
+    let id = id_node.as_text() ?? return .None
+    let title = title_node.as_text() ?? return .None
+    if !valid_id(id) { return .None }
+    if !messages_node.is_list() { return .None }
+    let out_messages: Vec<Message> = []
+    for item in messages_node.items() {
+        if !item.is_object() { return .None }
+        let role = (item.get("role") ?? return .None).as_text() ?? return .None
+        if role != "user" && role != "assistant" && role != "tool" { return .None }
+        let msg_text = (item.get("text") ?? return .None).as_text() ?? return .None
+        let state = if item.get("state") is .Some(s) { s.as_text() ?? "complete" } else { "complete" }
+        let msg = Message { role, text: msg_text, state }
+        if item.get("toolCalls") is .Some(calls_node) {
+            if !calls_node.is_list() { return .None }
+            for entry in calls_node.items() {
+                if !entry.is_object() { return .None }
+                let call_id = (entry.get("id") ?? return .None).as_text() ?? return .None
+                let name = (entry.get("name") ?? return .None).as_text() ?? return .None
+                let arguments = (entry.get("arguments") ?? return .None).as_text() ?? return .None
+                msg.tool_calls.push(ToolCall { id: call_id, name, arguments })
+            }
+        }
+        if item.get("toolCallId") is .Some(v) {
+            if v.as_text() is .Some(s) { msg.tool_call_id = s }
+        }
+        if item.get("toolName") is .Some(v) {
+            if v.as_text() is .Some(s) { msg.tool_name = s }
+        }
+        if item.get("toolError") is .Some(v) {
+            if v.as_bool() is .Some(b) { msg.tool_error = b }
+        }
+        out_messages.push(msg)
+    }
+    .Some(Conversation {
+        id
+        title
+        created: created_node.as_int() ?? 0
+        updated: updated_node.as_int() ?? 0
+        messages: out_messages
+    })
+}
+
+// ---- Storage --------------------------------------------------------------
+
+pub fn ensure_directory(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    try {
+        std.sys.Fs.make_dir_all(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn read_file_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let max_size: u64 = 32 << 20
+    let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return .None }
+    if st.len > max_size { return .None }
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    if bytes.len() > max_size { return .None }
+    .Some(bytes)
+}
+
+pub fn write_file_atomic(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_atomic(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn chat_path(dir: str, id: str) -> str {
+    std.path.join(dir, "${id}.json")
+}
+
+pub fn save_conversation(dir: str, c: Conversation) -> bool needs { std.sys.Fs } {
+    if !valid_id(c.id) || !ensure_directory(dir) { return false }
+    let text = conversation_json(c)
+    let bytes = std.bytes.of_str(text)
+    write_file_atomic(chat_path(dir, c.id), bytes.view_of())
+}
+
+pub fn load_conversation(dir: str, id: str) -> Option<Conversation> needs { std.sys.Fs } {
+    if !valid_id(id) { return .None }
+    let bytes = read_file_bytes(chat_path(dir, id)) ?? return .None
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    let c = parse_conversation(text) ?? return .None
+    if c.id != id { return .None }
+    .Some(c)
+}
+
+pub fn list_conversations(dir: str) -> Vec<Conversation> needs { std.sys.Fs } {
+    let out: Vec<Conversation> = []
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out }
+    for entry in entries {
+        if !(entry.kind is .File) { continue }
+        let name = entry.name.clone()
+        if name.len() <= 5 || !name.ends_with(".json") { continue }
+        let id = name[0..name.len() - 5].clone()
+        if load_conversation(dir, id) is .Some(c) { out.push(c) }
+    }
+    out.sort_by { a, b =>
+        if a.updated != b.updated { b.updated.cmp(a.updated) } else { b.id.cmp(a.id) }
+    }
+    out
+}
+
+pub fn delete_conversation(dir: str, id: str) -> bool needs { std.sys.Fs } {
+    if !valid_id(id) { return false }
+    let path = chat_path(dir, id)
+    let removed = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+    if removed { return true }
+    !(std.sys.Fs.exists(path) ?? true)
+}
+
+/// One-line transcript preview: whitespace folded, long text cut with an ellipsis.
+pub fn compact_preview(text: str, max_chars: u64) -> str {
+    let trimmed = nanocast.userlists.trim(text)
+    let folded = chat_fold_space(trimmed)
+    if chat_char_count(folded) > max_chars {
+        let keep: u64 = if max_chars > 0 { max_chars - 1 } else { 0 }
+        let out = chat_prefix_chars(folded, keep)
+        out.push("\u{2026}")
+        return out
+    }
+    folded
+}
+
+// ---- Markdown styling spans ----------------------------------------------
+// Ranges index the normalized LF text. Renderers merge overlapping spans into per-character styles.
+
+@derive(Copy)
+pub struct Span {
+    pub start: u64 = 0
+    pub end: u64 = 0
+    pub bold: bool = false
+    pub italic: bool = false
+    pub mono: bool = false
+    pub code_block: bool = false
+    /// Markdown syntax to hide (or dim) in the rendered transcript.
+    pub marker: bool = false
+    /// 1..6 for a heading.
+    pub heading: i32 = 0
+    /// 1-based list nesting level.
+    pub list: i32 = 0
+}
+
+@derive(Copy)
+priv struct ChatStyle {
+    bold: bool = false
+    italic: bool = false
+    mono: bool = false
+    code_block: bool = false
+    marker: bool = false
+    heading: i32 = 0
+    list: i32 = 0
+}
+
+priv fn chat_add_span(mut spans: Vec<Span>, start: u64, end: u64, style: ChatStyle) {
+    if end <= start { return }
+    spans.push(Span {
+        start
+        end
+        bold: style.bold
+        italic: style.italic
+        mono: style.mono
+        code_block: style.code_block
+        marker: style.marker
+        heading: style.heading
+        list: style.list
+    })
+}
+
+priv fn chat_is_inline_space(c: u32) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0B || c == 0x0C
+}
+
+priv fn chat_units(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in text.chars() {
+        let unit: u32 = c
+        out.push(unit)
+    }
+    out
+}
+
+priv fn chat_scan_inline(units: [u32], start: u64, end: u64, mut spans: Vec<Span>, depth: u64) {
+    if depth > 4 { return }
+    let i = start
+    while i < end {
+        let c = units[i]
+        if c == '`' {
+            let run: u64 = 1
+            while i + run < end && units[i + run] == '`' { run += 1 }
+            let close = i + run
+            let matched = false
+            while close + run <= end {
+                if units[close] == '`' {
+                    let close_run: u64 = 1
+                    while close + close_run < end && units[close + close_run] == '`' { close_run += 1 }
+                    if close_run == run {
+                        chat_add_span(mut spans, i, i + run, ChatStyle { mono: true, marker: true })
+                        chat_add_span(mut spans, i + run, close, ChatStyle { mono: true })
+                        chat_add_span(mut spans, close, close + run, ChatStyle { mono: true, marker: true })
+                        i = close + run
+                        matched = true
+                        break
+                    }
+                    close += close_run
+                } else {
+                    close += 1
+                }
+            }
+            if matched { continue }
+            i += 1
+            continue
+        }
+        if (c == '*' || c == '_') && i + 1 < end {
+            let double_marker = units[i + 1] == c
+            let len: u64 = if double_marker { 2 } else { 1 }
+            let content_start = i + len
+            if content_start < end && !chat_is_inline_space(units[content_start]) {
+                let close = content_start
+                let found: Option<u64> = .None
+                while close < end {
+                    if units[close] == c {
+                        if double_marker {
+                            if close + 1 < end && units[close + 1] == c {
+                                found = .Some(close)
+                                break
+                            }
+                        } else if close == content_start || units[close - 1] != c {
+                            if close + 1 >= end || units[close + 1] != c {
+                                found = .Some(close)
+                                break
+                            }
+                        }
+                    }
+                    close += 1
+                }
+                if found is .Some(found_at) && found_at > content_start {
+                    for k in 0..len {
+                        chat_add_span(mut spans, i + k, i + k + 1, ChatStyle { marker: true })
+                        chat_add_span(mut spans, found_at + k, found_at + k + 1, ChatStyle { marker: true })
+                    }
+                    if double_marker {
+                        chat_add_span(mut spans, content_start, found_at, ChatStyle { bold: true })
+                    } else {
+                        chat_add_span(mut spans, content_start, found_at, ChatStyle { italic: true })
+                    }
+                    chat_scan_inline(units, content_start, found_at, mut spans, depth + 1)
+                    i = found_at + len
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+pub fn markdown_spans(text: str) -> Vec<Span> {
+    let spans: Vec<Span> = []
+    let units = chat_units(text)
+    let n = units.len()
+    let in_code = false
+    let line_start: u64 = 0
+    while line_start <= n {
+        let found: Option<u64> = .None
+        let scan = line_start
+        while scan < n {
+            if units[scan] == '\n' {
+                found = .Some(scan)
+                break
+            }
+            scan += 1
+        }
+        let has_newline = found.is_some()
+        let line_end = found ?? n
+        let line_after = if has_newline { line_end + 1 } else { n }
+        let span_end = if has_newline { line_after } else { line_end }
+        let first = line_start
+        while first < line_end && (units[first] == ' ' || units[first] == '\t') { first += 1 }
+        let last = line_end
+        while last > first && (units[last - 1] == ' ' || units[last - 1] == '\t') { last -= 1 }
+        let fenced = false
+        if last - first >= 3 && (units[first] == '`' || units[first] == '~') {
+            let ch = units[first]
+            let run: u64 = 0
+            while first + run < last && units[first + run] == ch { run += 1 }
+            if run >= 3 { fenced = true }
+        }
+        if in_code {
+            if fenced {
+                chat_add_span(mut spans, line_start, span_end,
+                    ChatStyle { mono: true, code_block: true, marker: true })
+                in_code = false
+            } else {
+                chat_add_span(mut spans, line_start, span_end, ChatStyle { mono: true, code_block: true })
+            }
+            line_start = line_after
+            if line_start >= n && !has_newline { break }
+            continue
+        }
+        if fenced {
+            chat_add_span(mut spans, line_start, span_end,
+                ChatStyle { mono: true, code_block: true, marker: true })
+            in_code = true
+            line_start = line_after
+            if line_start >= n && !has_newline { break }
+            continue
+        }
+        if first < last {
+            // Heading: up to three leading spaces, 1-6 hashes, then space or end of line.
+            let h = first
+            while h < last && h - first < 3 && units[h] == '#' { h += 1 }
+            let hashes = h - first
+            if hashes >= 1 && hashes <= 6 && (h == last || units[h] == ' ' || units[h] == '\t') {
+                let content_start = h
+                while content_start < last && (units[content_start] == ' ' || units[content_start] == '\t') {
+                    content_start += 1
+                }
+                chat_add_span(mut spans, line_start, line_end,
+                    ChatStyle { bold: true, heading: hashes.to_i32() })
+                chat_add_span(mut spans, line_start, content_start,
+                    ChatStyle { bold: true, marker: true, heading: hashes.to_i32() })
+                chat_scan_inline(units, content_start, line_end, mut spans, 0)
+                line_start = line_after
+                if line_start >= n && !has_newline { break }
+                continue
+            }
+            // Horizontal rule.
+            let rule = true
+            let count: u64 = 0
+            let rule_char: u32 = 0
+            for k in first..last {
+                let ch = units[k]
+                if ch == ' ' { continue }
+                if ch != '-' && ch != '*' && ch != '_' {
+                    rule = false
+                    break
+                }
+                if rule_char == 0 { rule_char = ch }
+                if ch != rule_char {
+                    rule = false
+                    break
+                }
+                count += 1
+            }
+            if rule && count >= 3 {
+                chat_add_span(mut spans, line_start, line_end, ChatStyle { marker: true })
+                line_start = line_after
+                if line_start >= n && !has_newline { break }
+                continue
+            }
+            // Block quote.
+            if units[first] == '>' {
+                let content_start = first + 1
+                if content_start < last && units[content_start] == ' ' { content_start += 1 }
+                chat_add_span(mut spans, line_start, line_end, ChatStyle { italic: true })
+                chat_add_span(mut spans, line_start, content_start, ChatStyle { italic: true, marker: true })
+                chat_scan_inline(units, content_start, line_end, mut spans, 0)
+                line_start = line_after
+                if line_start >= n && !has_newline { break }
+                continue
+            }
+            // List item: -, *, + or N. / N) followed by a space.
+            let marker_end: Option<u64> = .None
+            let first_ch = units[first]
+            if first + 1 < last && (first_ch == '-' || first_ch == '*' || first_ch == '+')
+                && (units[first + 1] == ' ' || units[first + 1] == '\t') {
+                marker_end = .Some(first + 1)
+            } else if first < last && first_ch >= '0' && first_ch <= '9' {
+                let k = first
+                while k < last && units[k] >= '0' && units[k] <= '9' { k += 1 }
+                if k + 1 < last && (units[k] == '.' || units[k] == ')')
+                    && (units[k + 1] == ' ' || units[k + 1] == '\t') {
+                    marker_end = .Some(k + 1)
+                }
+            }
+            if marker_end is .Some(end_marker) {
+                let indent = ((first - line_start) / 2 + 1).to_i32()
+                chat_add_span(mut spans, line_start, line_end, ChatStyle { list: indent })
+                let content_start = end_marker
+                while content_start < last && (units[content_start] == ' ' || units[content_start] == '\t') {
+                    content_start += 1
+                }
+                chat_scan_inline(units, content_start, line_end, mut spans, 0)
+                line_start = line_after
+                if line_start >= n && !has_newline { break }
+                continue
+            }
+            chat_scan_inline(units, first, last, mut spans, 0)
+        }
+        line_start = line_after
+        if line_start >= n && !has_newline { break }
+    }
+    spans
+}

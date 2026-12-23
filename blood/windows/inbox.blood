@@ -1,0 +1,172 @@
+// The palette's window procedure. Blood code that C calls may use the Win32 calls and nothing else: no files, clock or
+// tasks. So this only answers what Windows needs answered at once, and leaves the rest for the main loop, which
+// has all of them. Posted messages (keys, timers, hotkeys, mouse) never get here: the loop takes them first.
+namespace nanocast.windows
+
+/// Posted by the window procedure when it has left something in the inbox: messages Windows sends while the
+/// loop waits run without waking it.
+pub const WM_INBOX: u32 = 0x8001
+/// Posted by the tray icon; `lparam` is the mouse message.
+pub const WM_TRAY: u32 = 0x8003
+/// `dwData` of the message that hands a deep link to the running copy: "TLNK".
+pub const LINK_DATA: u64 = 0x544C4E4B
+
+/// A sent message, for the main loop.
+pub struct Event {
+    pub id: u32
+    pub wparam: u64
+    pub lparam: i64
+    /// A deep link, for WM_COPYDATA.
+    pub text: str = ""
+}
+
+/// What the window procedure shares with the main loop. The window carries its box handle as user data.
+pub struct Inbox {
+    pub events: Vec<Event> = []
+    /// The finished picture of the palette, which WM_PAINT copies to the screen.
+    pub picture: u64 = 0
+    pub width: i32 = 0
+    pub height: i32 = 0
+    pub background: u64 = 0
+    pub background_color: u32 = 0
+    pub text_color: u32 = 0
+    /// Explorer broadcasts this when it restarts, having dropped the tray icon.
+    pub taskbar_created: u32 = 0
+}
+
+const USER_DATA: i32 = -21
+const SOURCE_COPY: u32 = 0x00CC0020
+/// COPYDATASTRUCT: the tag, the byte count, then the address.
+const COPY_DATA_BYTES: u64 = 24
+
+pub fn attach_inbox(hwnd: u64, move inbox: Inbox) -> u64 needs { Win } {
+    let handle = std.hot.box_new(move inbox)
+    let _ = Win.set_window_long(hwnd, USER_DATA, handle)
+    handle
+}
+
+/// What was sent since the last call.
+pub fn take_events(handle: u64) -> Vec<Event> {
+    let inbox = std.hot.box_take<Inbox>(handle)
+    let events = inbox.events
+    inbox.events = []
+    std.hot.box_put(handle, move inbox)
+    events
+}
+
+/// Forgets the edits the program itself has just made to the search box.
+pub fn drop_edits(handle: u64) {
+    let inbox = std.hot.box_take<Inbox>(handle)
+    let kept: Vec<Event> = []
+    for event in inbox.events {
+        if event.id != WM_COMMAND || event.wparam >> 16 != EN_CHANGE.to_u64() { kept.push(event.clone()) }
+    }
+    inbox.events = move kept
+    std.hot.box_put(handle, move inbox)
+}
+
+/// Changes the search box's background and returns the brush it had.
+pub fn change_background(handle: u64, brush: u64, color: u32) -> u64 {
+    let inbox = std.hot.box_take<Inbox>(handle)
+    let old = inbox.background
+    inbox.background = brush
+    inbox.background_color = color
+    std.hot.box_put(handle, move inbox)
+    old
+}
+
+pub fn set_picture(handle: u64, picture: u64, size: Size) {
+    let inbox = std.hot.box_take<Inbox>(handle)
+    inbox.picture = picture
+    inbox.width = size.cx
+    inbox.height = size.cy
+    std.hot.box_put(handle, move inbox)
+}
+
+@c_fn("nanocast_window_proc")
+pub fn window_proc(hwnd: u64, id: u32, wparam: u64, lparam: i64) -> i64 needs { Win } {
+    let handle = Win.window_long(hwnd, USER_DATA)
+    if handle == 0 { return Win.default_proc(hwnd, id, wparam, lparam) }
+    match id {
+        WM_PAINT => {
+            paint_picture(hwnd, handle)
+            0
+        }
+        WM_ERASEBKGND => 1
+        WM_CTLCOLOREDIT => {
+            let inbox = std.hot.box_take<Inbox>(handle)
+            let brush = inbox.background
+            let _ = Win.text_color(wparam, inbox.text_color)
+            let _ = Win.back_color(wparam, inbox.background_color)
+            std.hot.box_put(handle, move inbox)
+            brush.to_i64()
+        }
+        // The last few are posted, and get here only while a menu or message box runs its own loop.
+        WM_ACTIVATE | WM_COMMAND | WM_DPICHANGED | WM_HOTKEY | WM_DONE | WM_TRAY | WM_TIMER
+            | WM_CLIPBOARDUPDATE | WM_SYNC_WAKE | WM_CHAT_DELTA | WM_CHAT_DONE | WM_CHAT_TOOLS_READY | WM_CHAT_TOOL_DONE
+            | WM_EXT_EVENT | WM_FORM_KEY => {
+            leave(hwnd, handle, Event { id, wparam, lparam })
+            0
+        }
+        // Windows may end NanoCast as soon as it answers the message that follows, so it saves on this one.
+        WM_QUERYENDSESSION => {
+            leave(hwnd, handle, Event { id, wparam, lparam })
+            1
+        }
+        WM_COPYDATA => {
+            let link = copied_link(lparam.to_u64())
+            if link.is_empty() { return 0 }
+            leave(hwnd, handle, Event { id, wparam, lparam: 0, text: link })
+            1
+        }
+        WM_DESTROY => {
+            leave(hwnd, handle, Event { id, wparam, lparam })
+            Win.quit(0)
+            0
+        }
+        _ => {
+            if id == taskbar_message(handle) {
+                leave(hwnd, handle, Event { id, wparam, lparam })
+                return 0
+            }
+            Win.default_proc(hwnd, id, wparam, lparam)
+        }
+    }
+}
+
+priv fn taskbar_message(handle: u64) -> u32 {
+    let inbox = std.hot.box_take<Inbox>(handle)
+    let id = inbox.taskbar_created
+    std.hot.box_put(handle, move inbox)
+    // Zero would match WM_NULL.
+    if id == 0 { std.u32.MAX } else { id }
+}
+
+priv fn leave(hwnd: u64, handle: u64, move event: Event) needs { Win } {
+    let inbox = std.hot.box_take<Inbox>(handle)
+    inbox.events.push(move event)
+    std.hot.box_put(handle, move inbox)
+    let _ = Win.post(hwnd, WM_INBOX, 0, 0)
+}
+
+priv fn paint_picture(hwnd: u64, handle: u64) needs { Win } {
+    let inbox = std.hot.box_take<Inbox>(handle)
+    let picture = inbox.picture
+    let width = inbox.width
+    let height = inbox.height
+    std.hot.box_put(handle, move inbox)
+    let info = PaintInfo {}
+    let dc = Win.begin_paint(hwnd, mut info)
+    if picture != 0 { let _ = Win.blit(dc, 0, 0, width, height, picture, 0, 0, SOURCE_COPY) }
+    let _ = Win.end_paint(hwnd, info)
+}
+
+/// The deep link another copy of NanoCast sent, or "" for anything else.
+priv fn copied_link(at: u64) -> str needs { Win } {
+    if at == 0 || word_at(at) != LINK_DATA { return "" }
+    let bytes = word_at(at + 8) & 0xFFFF_FFFF
+    let text = word_at(at + COPY_DATA_BYTES - 8)
+    if text == 0 || bytes < 2 || bytes > nanocast.deeplink.MAX_LENGTH * 2 { return "" }
+    let units: Vec<u16> = [half_at(text + i * 2) for i in 0..bytes / 2]
+    until_nul(units)
+}

@@ -1,0 +1,1510 @@
+// The Settings window: sidebar pages of grouped rows that edit settings.ini in place through settings.blood.
+// Port of src/settingsui.h and applySettings' setters in main.cpp. AGPL-3.0, as Tinycast.
+namespace nanocast.windows
+
+/// Where the open Settings window lives.
+@derive(Copy)
+pub struct SettingsUi {
+    pub hwnd: u64 = 0
+    pub box: u64 = 0
+    pub inbox: u64 = 0
+}
+
+const SETTINGS_CLASS: str = "NanoCastSettings"
+const SETTINGS_TITLE: str = "NanoCast Settings"
+
+// Window size in DIPs: the tallest page (AI) fits without scrolling.
+const SETTINGS_CLIENT_W: i32 = 820
+const SETTINGS_CLIENT_H: i32 = 668
+const SETTINGS_SIDEBAR_W: i32 = 212
+const SETTINGS_ROW_H: i32 = 60
+const SETTINGS_FOOTER_H: i32 = 64
+
+const SETTINGS_PAGE_GENERAL: i32 = 0
+const SETTINGS_PAGE_HOTKEYS: i32 = 1
+const SETTINGS_PAGE_FEATURES: i32 = 2
+const SETTINGS_PAGE_AI: i32 = 3
+const SETTINGS_PAGE_ADVANCED: i32 = 4
+const SETTINGS_PAGE_COUNT: i32 = 5
+
+const SETTINGS_ID_SIDEBAR: u64 = 100
+const SETTINGS_ID_START_LOGIN: u64 = 101
+const SETTINGS_ID_HOTKEY_LABEL: u64 = 102
+const SETTINGS_ID_HOTKEY_EDIT: u64 = 103
+const SETTINGS_ID_HOTKEY_CLEAR: u64 = 104
+const SETTINGS_ID_CLIP_LABEL: u64 = 105
+const SETTINGS_ID_CLIP_EDIT: u64 = 106
+const SETTINGS_ID_CLIP_CLEAR: u64 = 107
+const SETTINGS_ID_UNINSTALL_LABEL: u64 = 108
+const SETTINGS_ID_UNINSTALL_EDIT: u64 = 109
+const SETTINGS_ID_UNINSTALL_CLEAR: u64 = 110
+const SETTINGS_ID_CHECK_UPDATES: u64 = 111
+const SETTINGS_ID_CONFIRM_SYSTEM: u64 = 112
+const SETTINGS_ID_SNIPPET_KEYWORDS: u64 = 113
+const SETTINGS_ID_CLIPBOARD_HISTORY: u64 = 114
+const SETTINGS_ID_ERR_HOTKEY: u64 = 115
+const SETTINGS_ID_ERR_CLIP: u64 = 116
+const SETTINGS_ID_ERR_UNINSTALL: u64 = 117
+const SETTINGS_ID_EXTENSIONS: u64 = 120
+const SETTINGS_ID_QUICK_ACTIONS: u64 = 121
+const SETTINGS_ID_AI_ENABLED: u64 = 122
+const SETTINGS_ID_PROVIDER_LABEL: u64 = 123
+const SETTINGS_ID_PROVIDER: u64 = 124
+const SETTINGS_ID_MODEL_LABEL: u64 = 125
+const SETTINGS_ID_MODEL: u64 = 126
+const SETTINGS_ID_BASE_URL_LABEL: u64 = 127
+const SETTINGS_ID_BASE_URL: u64 = 128
+const SETTINGS_ID_SET_API_KEY: u64 = 129
+const SETTINGS_ID_MCP_ENABLED: u64 = 131
+const SETTINGS_ID_OPEN_MCP: u64 = 132
+const SETTINGS_ID_DICTATION: u64 = 133
+const SETTINGS_ID_LANGUAGE_LABEL: u64 = 134
+const SETTINGS_ID_LANGUAGE: u64 = 135
+const SETTINGS_ID_CAMERA: u64 = 136
+const SETTINGS_ID_SYNC_ENABLED: u64 = 137
+const SETTINGS_ID_SYNC_BROWSE: u64 = 138
+const SETTINGS_ID_SYNC_FOLDER: u64 = 139
+const SETTINGS_ID_OPEN_INI: u64 = 140
+const SETTINGS_ID_OPEN_DATA: u64 = 141
+const SETTINGS_ID_NOTE: u64 = 142
+const SETTINGS_ID_ERR_BASE_URL: u64 = 143
+const SETTINGS_ID_EDIT_ALIASES: u64 = 144
+const SETTINGS_ID_EDIT_QUICKLINKS: u64 = 145
+const SETTINGS_ID_SYNC_FOLDER_LABEL: u64 = 146
+const SETTINGS_ID_SHOW_WELCOME: u64 = 147
+const SETTINGS_ID_SPEECH_PACK: u64 = 148
+
+@derive(Copy, Eq)
+pub enum SettingsRowKind { Toggle, Field, Keycap, Combo, Button }
+
+pub struct SettingsRow {
+    pub kind: SettingsRowKind = .Toggle
+    pub ctl: u64 = 0
+    pub label: u64 = 0
+    pub extra: u64 = 0
+    pub err: u64 = 0
+    pub title: str = ""
+    pub desc: str = ""
+    pub ctl_w: i32 = 0
+    pub extra_w: i32 = 0
+    pub rc: Rect = Rect {}
+    pub title_rc: Rect = Rect {}
+    pub desc_rc: Rect = Rect {}
+}
+
+pub struct SettingsSection {
+    pub title: str = ""
+    pub rows: Vec<SettingsRow> = []
+    pub card: Rect = Rect {}
+    pub header: Rect = Rect {}
+}
+
+pub struct SettingsPage {
+    pub name: str = ""
+    pub icon: str = ""
+    pub sections: Vec<SettingsSection> = []
+    pub note: u64 = 0
+}
+
+pub struct SettingsState {
+    pub hwnd: u64 = 0
+    pub sidebar: u64 = 0
+    pub start_login: u64 = 0
+    pub hotkey_label: u64 = 0
+    pub hotkey: u64 = 0
+    pub hotkey_clear: u64 = 0
+    pub clip_label: u64 = 0
+    pub clip_hotkey: u64 = 0
+    pub clip_clear: u64 = 0
+    pub uninstall_label: u64 = 0
+    pub uninstall_key: u64 = 0
+    pub uninstall_clear: u64 = 0
+    pub check_updates: u64 = 0
+    pub confirm_system: u64 = 0
+    pub snippet_keywords: u64 = 0
+    pub clipboard_history: u64 = 0
+    pub err_hotkey: u64 = 0
+    pub err_clip: u64 = 0
+    pub err_uninstall: u64 = 0
+    pub extensions: u64 = 0
+    pub quick_actions: u64 = 0
+    pub ai_enabled: u64 = 0
+    pub provider_label: u64 = 0
+    pub ai_provider: u64 = 0
+    pub model_label: u64 = 0
+    pub ai_model: u64 = 0
+    pub base_url_label: u64 = 0
+    pub ai_base_url: u64 = 0
+    pub set_api_key: u64 = 0
+    pub err_base_url: u64 = 0
+    pub mcp_enabled: u64 = 0
+    pub open_mcp: u64 = 0
+    pub dictation: u64 = 0
+    pub language_label: u64 = 0
+    pub dictation_language: u64 = 0
+    pub speech_pack: u64 = 0
+    pub camera: u64 = 0
+    pub sync_enabled: u64 = 0
+    pub sync_folder_label: u64 = 0
+    pub sync_folder: u64 = 0
+    pub sync_browse: u64 = 0
+    pub open_ini: u64 = 0
+    pub open_data: u64 = 0
+    pub edit_aliases: u64 = 0
+    pub edit_quicklinks: u64 = 0
+    pub show_welcome: u64 = 0
+    pub note: u64 = 0
+    pub ok: u64 = 0
+    pub cancel: u64 = 0
+    pub fonts: UiFonts = UiFonts {}
+    pub faces: Faces = Faces { text: "", display: "", icons: "", sparkle: "" }
+    pub dpi: i32 = 96
+    pub tab_index: i32 = 0
+    pub start_at_login: bool = false
+    pub languages: Vec<nanocast.dictation.Language> = []
+    pub updating_languages: bool = false
+    pub available_speech: Option<Vec<str>> = .None
+    pub pack_description: str = ""
+    pub install: nanocast.speechpacks.Installation = nanocast.speechpacks.Installation {}
+    pub loaded: nanocast.settings.Values = nanocast.settings.Values {}
+    pub pages: Vec<SettingsPage> = []
+    pub buttons: Vec<UiButton> = []
+    pub fields: Vec<UiField> = []
+    pub all: Vec<u64> = []
+    pub focus: u64 = 0
+}
+
+const ERROR_CANCELLED: u32 = 1223
+/// On the palette's window.
+pub const SPEECH_TIMER: u64 = 14
+const SPEECH_TIMER_MS: u32 = 1000
+
+const SETTINGS_ICON_GENERAL: str = "\u{E713}"
+const SETTINGS_ICON_HOTKEYS: str = "\u{E765}"
+const SETTINGS_ICON_FEATURES: str = "\u{E71D}"
+const SETTINGS_ICON_AI: str = "\u{E8F2}"
+const SETTINGS_ICON_ADVANCED: str = "\u{E90F}"
+
+// ---- Pages and controls ----
+
+priv fn settings_add_control(mut state: SettingsState, cls: str, text: str, style: u32, id: u64) -> u64 needs { Win } {
+    let ctl = add_child(state.hwnd, cls, text, style, id)
+    if ctl != 0 {
+        set_control_font(ctl, state.fonts.body)
+        state.all.push(ctl)
+    }
+    ctl
+}
+
+priv fn settings_toggle(mut state: SettingsState, id: u64, text: str, desc: str) -> u64 needs { Win } {
+    let ctl = settings_add_control(mut state, "BUTTON", text, UI_TABSTOP | UI_BS_OWNERDRAW, id)
+    add_button(mut state.buttons, ctl, .Toggle, desc)
+    ctl
+}
+
+priv fn settings_label(mut state: SettingsState, id: u64, text: str) -> u64 needs { Win } {
+    settings_add_control(mut state, "STATIC", text, 0, id)
+}
+
+priv fn settings_edit(mut state: SettingsState, id: u64, cue: str) -> u64 needs { Win } {
+    let ctl = settings_add_control(mut state, "EDIT", "", UI_TABSTOP | UI_ES_AUTOHSCROLL, id)
+    if ctl != 0 && !cue.is_empty() { set_cue(ctl, cue) }
+    ctl
+}
+
+priv fn settings_button(mut state: SettingsState, id: u64, text: str) -> u64 needs { Win } {
+    let ctl = settings_add_control(mut state, "BUTTON", text, UI_TABSTOP | UI_BS_OWNERDRAW, id)
+    add_button(mut state.buttons, ctl, .Push, "")
+    ctl
+}
+
+priv fn settings_error(mut state: SettingsState, id: u64) -> u64 needs { Win } {
+    let ctl = settings_add_control(mut state, "STATIC", "", UI_SS_ENDELLIPSIS, id)
+    if ctl != 0 {
+        set_control_font(ctl, state.fonts.small)
+        set_tone(ctl, 2)
+    }
+    ctl
+}
+
+priv fn settings_section(mut sections: Vec<SettingsSection>, title: str) {
+    sections.push(SettingsSection { title: title.clone() })
+}
+
+priv fn settings_add_row(mut sections: Vec<SettingsSection>, move row: SettingsRow) {
+    if sections.is_empty() { return }
+    sections[sections.len() - 1].rows.push(row)
+}
+
+priv fn settings_field_row(kind: SettingsRowKind, label: u64, ctl: u64, ctl_w: i32, desc: str, extra: u64,
+                           extra_w: i32, err: u64) -> SettingsRow {
+    SettingsRow {
+        kind, label, ctl, ctl_w, desc: desc.clone(), extra, extra_w, err
+    }
+}
+
+priv fn settings_button_row(title: str, desc: str, ctl: u64, ctl_w: i32) -> SettingsRow {
+    SettingsRow { kind: .Button, title: title.clone(), desc: desc.clone(), ctl, ctl_w }
+}
+
+priv fn settings_create_controls(mut state: SettingsState) needs { Win } {
+    state.sidebar = add_child(state.hwnd, "LISTBOX", "Settings pages",
+        UI_VISIBLE | UI_TABSTOP | UI_LBS_NOTIFY | UI_LBS_OWNERDRAWFIXED | UI_LBS_HASSTRINGS | UI_LBS_NOINTEGRALHEIGHT,
+        SETTINGS_ID_SIDEBAR)
+    if state.sidebar != 0 {
+        set_control_font(state.sidebar, state.fonts.body)
+        state.all.push(state.sidebar)
+        let _ = Win.send(state.sidebar, LB_SETITEMHEIGHT, 0, scaled(36, state.dpi).to_i64())
+    }
+
+    let general: Vec<SettingsSection> = []
+    settings_section(mut general, "Startup")
+    state.start_login = settings_toggle(mut state, SETTINGS_ID_START_LOGIN, "&Start at login",
+        "Open NanoCast in the background when you sign in.")
+    settings_add_row(mut general, move SettingsRow { kind: .Toggle, ctl: state.start_login })
+    state.check_updates = settings_toggle(mut state, SETTINGS_ID_CHECK_UPDATES, "&Check for updates automatically",
+        "Download a newer release from GitHub (twice a day) and install it on quit or next launch.")
+    settings_add_row(mut general, move SettingsRow { kind: .Toggle, ctl: state.check_updates })
+    settings_section(mut general, "Behavior")
+    state.confirm_system = settings_toggle(mut state, SETTINGS_ID_CONFIRM_SYSTEM, "Confirm before &system commands",
+        "Ask before Shut Down, Restart, Sign Out and Empty Recycle Bin.")
+    settings_add_row(mut general, move SettingsRow { kind: .Toggle, ctl: state.confirm_system })
+    state.snippet_keywords = settings_toggle(mut state, SETTINGS_ID_SNIPPET_KEYWORDS, "Expand snippet &keywords while typing",
+        "Type a snippet's keyword in any app to paste its text.")
+    settings_add_row(mut general, move SettingsRow { kind: .Toggle, ctl: state.snippet_keywords })
+    state.clipboard_history = settings_toggle(mut state, SETTINGS_ID_CLIPBOARD_HISTORY, "&Record clipboard history",
+        "Keep what you copy so you can search and paste it later.")
+    settings_add_row(mut general, move SettingsRow { kind: .Toggle, ctl: state.clipboard_history })
+    settings_section(mut general, "Setup")
+    state.show_welcome = settings_button(mut state, SETTINGS_ID_SHOW_WELCOME, "Show &welcome screen")
+    settings_add_row(mut general, move settings_button_row("Welcome screen",
+        "Revisit setup for the hotkey, launch at login and importing from Raycast.", state.show_welcome, 168))
+    let general_page = SettingsPage { name: "General", icon: SETTINGS_ICON_GENERAL.clone(), sections: move general }
+
+    let hotkeys: Vec<SettingsSection> = []
+    settings_section(mut hotkeys, "Shortcuts")
+    state.hotkey_label = settings_label(mut state, SETTINGS_ID_HOTKEY_LABEL, "&Launcher hotkey")
+    state.hotkey = settings_add_control(mut state, "EDIT", "", UI_TABSTOP | UI_ES_AUTOHSCROLL, SETTINGS_ID_HOTKEY_EDIT)
+    state.hotkey_clear = settings_button(mut state, SETTINGS_ID_HOTKEY_CLEAR, "Clear")
+    state.err_hotkey = settings_error(mut state, SETTINGS_ID_ERR_HOTKEY)
+    settings_add_row(mut hotkeys, move settings_field_row(.Keycap, state.hotkey_label, state.hotkey, 210,
+        "Win alone replaces Start. Ctrl+Esc opens Start.", state.hotkey_clear, 68, state.err_hotkey))
+    state.clip_label = settings_label(mut state, SETTINGS_ID_CLIP_LABEL, "&Clipboard hotkey")
+    state.clip_hotkey = settings_add_control(mut state, "EDIT", "", UI_TABSTOP | UI_ES_AUTOHSCROLL, SETTINGS_ID_CLIP_EDIT)
+    state.clip_clear = settings_button(mut state, SETTINGS_ID_CLIP_CLEAR, "Clear")
+    state.err_clip = settings_error(mut state, SETTINGS_ID_ERR_CLIP)
+    settings_add_row(mut hotkeys, move settings_field_row(.Keycap, state.clip_label, state.clip_hotkey, 210,
+        "Opens Clipboard History directly.", state.clip_clear, 68, state.err_clip))
+    state.uninstall_label = settings_label(mut state, SETTINGS_ID_UNINSTALL_LABEL, "Un&install key")
+    state.uninstall_key = settings_add_control(mut state, "EDIT", "", UI_TABSTOP | UI_ES_AUTOHSCROLL,
+        SETTINGS_ID_UNINSTALL_EDIT)
+    state.uninstall_clear = settings_button(mut state, SETTINGS_ID_UNINSTALL_CLEAR, "Clear")
+    state.err_uninstall = settings_error(mut state, SETTINGS_ID_ERR_UNINSTALL)
+    settings_add_row(mut hotkeys, move settings_field_row(.Keycap, state.uninstall_label, state.uninstall_key, 210,
+        "Uninstalls the selected app (asks first).", state.uninstall_clear, 68, state.err_uninstall))
+    let hotkeys_page = SettingsPage { name: "Hotkeys", icon: SETTINGS_ICON_HOTKEYS.clone(), sections: move hotkeys }
+
+    let features: Vec<SettingsSection> = []
+    settings_section(mut features, "Commands")
+    state.extensions = settings_toggle(mut state, SETTINGS_ID_EXTENSIONS, "Enable &Extensions",
+        "Run installed Raycast extensions.")
+    settings_add_row(mut features, move SettingsRow { kind: .Toggle, ctl: state.extensions })
+    state.quick_actions = settings_toggle(mut state, SETTINGS_ID_QUICK_ACTIONS, "Enable &Quick actions",
+        "Act on the text selected in the previous app.")
+    settings_add_row(mut features, move SettingsRow { kind: .Toggle, ctl: state.quick_actions })
+    state.camera = settings_toggle(mut state, SETTINGS_ID_CAMERA, "Enable &Camera",
+        "Live webcam preview; take a photo to the clipboard.")
+    settings_add_row(mut features, move SettingsRow { kind: .Toggle, ctl: state.camera })
+    settings_section(mut features, "Dictation")
+    state.dictation = settings_toggle(mut state, SETTINGS_ID_DICTATION, "Enable &Dictation",
+        "Speak to type, with Windows speech recognition.")
+    settings_add_row(mut features, move SettingsRow { kind: .Toggle, ctl: state.dictation })
+    state.language_label = settings_label(mut state, SETTINGS_ID_LANGUAGE_LABEL, "&Language")
+    state.dictation_language = settings_add_control(mut state, "COMBOBOX", "",
+        UI_TABSTOP | UI_CBS_DROPDOWN | UI_CBS_AUTOHSCROLL | UI_CBS_OWNERDRAWFIXED | UI_CBS_HASSTRINGS | UI_WS_VSCROLL,
+        SETTINGS_ID_LANGUAGE)
+    if state.dictation_language != 0 {
+        set_control_font(state.dictation_language, state.fonts.body)
+        combo_field(state.dictation_language, UI_CARD)
+    }
+    settings_add_row(mut features, move settings_field_row(.Combo, state.language_label, state.dictation_language, 240,
+        "Search by name or language code.", 0, 0, 0))
+    state.speech_pack = settings_button(mut state, SETTINGS_ID_SPEECH_PACK, "Install")
+    settings_add_row(mut features, move settings_button_row("Speech pack", "", state.speech_pack, 136))
+    let features_page = SettingsPage { name: "Features", icon: SETTINGS_ICON_FEATURES.clone(), sections: move features }
+
+    let ai: Vec<SettingsSection> = []
+    settings_section(mut ai, "Model")
+    state.ai_enabled = settings_toggle(mut state, SETTINGS_ID_AI_ENABLED, "Enable &AI",
+        "Chat with a model and run AI quick actions.")
+    settings_add_row(mut ai, move SettingsRow { kind: .Toggle, ctl: state.ai_enabled })
+    state.provider_label = settings_label(mut state, SETTINGS_ID_PROVIDER_LABEL, "&Provider")
+    state.ai_provider = settings_add_control(mut state, "COMBOBOX", "",
+        UI_TABSTOP | UI_CBS_DROPDOWNLIST | UI_CBS_OWNERDRAWFIXED | UI_CBS_HASSTRINGS | UI_WS_VSCROLL, SETTINGS_ID_PROVIDER)
+    if state.ai_provider != 0 {
+        set_control_font(state.ai_provider, state.fonts.body)
+        let _ = Win.send_text(state.ai_provider, CB_ADDSTRING, 0, wide("OpenAI-compatible"))
+        let _ = Win.send_text(state.ai_provider, CB_ADDSTRING, 0, wide("Anthropic"))
+        let _ = Win.send(state.ai_provider, CB_SETCURSEL, 0, 0)
+        combo_field(state.ai_provider, UI_CARD)
+    }
+    settings_add_row(mut ai, move settings_field_row(.Combo, state.provider_label, state.ai_provider, 240,
+        "Anthropic, or any OpenAI-compatible API.", 0, 0, 0))
+    state.model_label = settings_label(mut state, SETTINGS_ID_MODEL_LABEL, "&Model")
+    state.ai_model = settings_edit(mut state, SETTINGS_ID_MODEL, "gpt-4o-mini")
+    settings_add_row(mut ai, move settings_field_row(.Field, state.model_label, state.ai_model, 240,
+        "The model name your provider expects.", 0, 0, 0))
+    state.base_url_label = settings_label(mut state, SETTINGS_ID_BASE_URL_LABEL, "&Base URL")
+    state.ai_base_url = settings_edit(mut state, SETTINGS_ID_BASE_URL, "")
+    state.err_base_url = settings_error(mut state, SETTINGS_ID_ERR_BASE_URL)
+    settings_add_row(mut ai, move settings_field_row(.Field, state.base_url_label, state.ai_base_url, 300,
+        "Empty uses the provider's default.", 0, 0, state.err_base_url))
+    state.set_api_key = settings_button(mut state, SETTINGS_ID_SET_API_KEY, "Set API &key...")
+    settings_add_row(mut ai, move settings_button_row("API key",
+        "Stored encrypted with Windows DPAPI, never in settings.ini.", state.set_api_key, 128))
+    settings_section(mut ai, "Tools")
+    state.mcp_enabled = settings_toggle(mut state, SETTINGS_ID_MCP_ENABLED, "Enable &MCP servers",
+        "Servers run only when you connect one.")
+    settings_add_row(mut ai, move SettingsRow { kind: .Toggle, ctl: state.mcp_enabled })
+    state.open_mcp = settings_button(mut state, SETTINGS_ID_OPEN_MCP, "Open mcp.&json")
+    settings_add_row(mut ai, move settings_button_row("Server list",
+        "mcp.json, in Claude Desktop's mcpServers format.", state.open_mcp, 128))
+    let ai_page = SettingsPage { name: "AI", icon: SETTINGS_ICON_AI.clone(), sections: move ai }
+
+    let advanced: Vec<SettingsSection> = []
+    settings_section(mut advanced, "Sync")
+    state.sync_enabled = settings_toggle(mut state, SETTINGS_ID_SYNC_ENABLED, "Enable &Sync",
+        "Keep PCs in step through a synced folder.")
+    settings_add_row(mut advanced, move SettingsRow { kind: .Toggle, ctl: state.sync_enabled })
+    state.sync_folder_label = settings_label(mut state, SETTINGS_ID_SYNC_FOLDER_LABEL, "Sync &folder")
+    state.sync_folder = settings_edit(mut state, SETTINGS_ID_SYNC_FOLDER, "Choose a folder")
+    state.sync_browse = settings_button(mut state, SETTINGS_ID_SYNC_BROWSE, "&Browse...")
+    settings_add_row(mut advanced, move settings_field_row(.Field, state.sync_folder_label, state.sync_folder, 200,
+        "OneDrive, Dropbox or similar.", state.sync_browse, 92, 0))
+    settings_section(mut advanced, "Files")
+    state.open_ini = settings_button(mut state, SETTINGS_ID_OPEN_INI, "Open settings.&ini")
+    settings_add_row(mut advanced, move settings_button_row("Settings file", "Every option, with comments that explain it.",
+        state.open_ini, 144))
+    state.open_data = settings_button(mut state, SETTINGS_ID_OPEN_DATA, "Open &data folder")
+    settings_add_row(mut advanced, move settings_button_row("Data folder", "Snippets, notes, chats and extensions.",
+        state.open_data, 144))
+    state.edit_aliases = settings_button(mut state, SETTINGS_ID_EDIT_ALIASES, "Edit &aliases...")
+    settings_add_row(mut advanced, move settings_button_row("Aliases", "Short names for apps and commands.",
+        state.edit_aliases, 144))
+    state.edit_quicklinks = settings_button(mut state, SETTINGS_ID_EDIT_QUICKLINKS, "Edit &quicklinks...")
+    settings_add_row(mut advanced, move settings_button_row("Quicklinks", "Links and paths that open from the launcher.",
+        state.edit_quicklinks, 144))
+    state.note = settings_add_control(mut state, "STATIC",
+        "Favorites, custom commands and per-command hotkeys are edited in settings.ini for now.", 0, SETTINGS_ID_NOTE)
+    if state.note != 0 {
+        set_control_font(state.note, state.fonts.small)
+        set_tone(state.note, 1)
+    }
+    let advanced_page = SettingsPage { name: "Advanced", icon: SETTINGS_ICON_ADVANCED.clone(),
+        sections: move advanced, note: state.note }
+
+    state.pages = [general_page, hotkeys_page, features_page, ai_page, advanced_page]
+    if state.sidebar != 0 {
+        for page in state.pages {
+            let _ = Win.send_text(state.sidebar, LB_ADDSTRING, 0, wide(page.name))
+        }
+    }
+
+    // Dialog buttons.
+    state.ok = settings_add_control(mut state, "BUTTON", "OK", UI_VISIBLE | UI_TABSTOP | UI_BS_OWNERDRAW, 1)
+    add_button(mut state.buttons, state.ok, .Primary, "")
+    state.cancel = settings_add_control(mut state, "BUTTON", "Cancel", UI_VISIBLE | UI_TABSTOP | UI_BS_OWNERDRAW, 2)
+    add_button(mut state.buttons, state.cancel, .Push, "")
+
+    for edit in [state.hotkey, state.clip_hotkey, state.uninstall_key] {
+        keycap_field(edit, UI_CARD)
+    }
+    // What an empty field means, matching applySettings in main.cpp.
+    set_cue(state.hotkey, "Alt+Space (or Ctrl+Alt+Space if taken)")
+    set_cue(state.clip_hotkey, "None")
+    set_cue(state.uninstall_key, "Off")
+}
+
+// ---- Languages and the speech pack ----
+
+priv fn settings_language_choices(mut result: Vec<nanocast.dictation.Language>, tag: str) needs { Win } {
+    let native: Vec<u16> = Vec.filled(128, 0)
+    let native_len = Win.locale_info(.Some(wide(tag)), 3, mut native, 128)
+    let native_text = if native_len > 1 {
+        std.utf16.utf16_to_utf8_lossy(native[0..(native_len - 1).to_u64()])
+    } else {
+        tag.clone()
+    }
+    let english: Vec<u16> = Vec.filled(128, 0)
+    let english_len = Win.locale_info(.Some(wide(tag)), 9, mut english, 128)
+    let english_text = if english_len > 1 {
+        std.utf16.utf16_to_utf8_lossy(english[0..(english_len - 1).to_u64()])
+    } else {
+        ""
+    }
+    result.push(nanocast.dictation.Language { tag: tag.clone(), label: native_text, english: english_text })
+}
+
+pub fn settings_language_list(saved: str) -> Vec<nanocast.dictation.Language> needs { Win } {
+    let result: Vec<nanocast.dictation.Language> = [
+        nanocast.dictation.Language { tag: "", label: "Windows default", english: "" },
+    ]
+    for tag in nanocast.dictation.SPEECH_LOCALES { settings_language_choices(mut result, tag) }
+    for language in result {
+        if std.text.eq_fold(language.tag, saved) { return result }
+    }
+    settings_language_choices(mut result, saved)
+    result
+}
+
+pub fn settings_language_matches(language: nanocast.dictation.Language, query: str) -> bool {
+    let q = std.text.lower(query)
+    if q.is_empty() { return true }
+    if !language.label.is_empty() && std.text.lower(language.label).contains(q) { return true }
+    if !language.english.is_empty() && std.text.lower(language.english).contains(q) { return true }
+    !language.tag.is_empty() && std.text.lower(language.tag).contains(q)
+}
+
+priv fn settings_show_languages(mut state: SettingsState, filtering: bool) needs { Win } {
+    let combo = state.dictation_language
+    if combo == 0 { return }
+    let count = Win.send(combo, CB_GETCOUNT, 0, 0)
+    if !filtering && count == state.languages.len().to_i64() { return }
+    let text = window_text(combo)
+    let caret = Win.send(combo, CB_GETEDITSEL, 0, 0)
+    state.updating_languages = true
+    let _ = Win.send(combo, CB_RESETCONTENT, 0, 0)
+    for language in state.languages {
+        if !filtering || settings_language_matches(language, text) {
+            let _ = Win.send_text(combo, CB_ADDSTRING, 0, wide(language.label))
+        }
+    }
+    if filtering {
+        let entries = Win.send(combo, CB_GETCOUNT, 0, 0)
+        let _ = Win.send(combo, CB_SHOWDROPDOWN, if entries > 0 { 1 } else { 0 }, 0)
+    }
+    let selected = if filtering {
+        CB_ERR
+    } else {
+        Win.send_text(combo, CB_FINDSTRINGEXACT, std.u64.MAX, wide(text))
+    }
+    if selected == CB_ERR {
+        set_text(combo, text)
+    } else {
+        let _ = Win.send(combo, CB_SETCURSEL, selected.to_u64(), 0)
+    }
+    let _ = Win.send(combo, CB_SETEDITSEL, 0, caret)
+    state.updating_languages = false
+}
+
+priv fn settings_language_tag(state: SettingsState) -> str needs { Win } {
+    let text = nanocast.userlists.trim(window_text(state.dictation_language))
+    for language in state.languages {
+        if std.text.eq_fold(language.label, text) { return language.tag.clone() }
+    }
+    text
+}
+
+priv fn settings_default_base_url(provider: nanocast.settings.Provider) -> str {
+    if provider == .Anthropic { "https://api.anthropic.com" } else { "https://api.openai.com/v1" }
+}
+
+priv fn settings_update_base_url_cue(state: SettingsState) needs { Win } {
+    if state.ai_base_url == 0 || state.ai_provider == 0 { return }
+    let selected = Win.send(state.ai_provider, CB_GETCURSEL, 0, 0)
+    let provider = if selected == 1 { nanocast.settings.Provider.Anthropic } else {
+        nanocast.settings.Provider.OpenAICompatible
+    }
+    set_cue(state.ai_base_url, settings_default_base_url(provider))
+}
+
+priv fn settings_hex_u32(value: u32) -> str {
+    let out = "0x"
+    let i: i32 = 7
+    while i >= 0 {
+        let nibble = (value >> (i * 4).to_u32()) & 0xF
+        let c: u8 = if nibble < 10 { '0' + nibble.to_u8() } else { 'A' + (nibble - 10).to_u8() }
+        out.push_scalar(c.to_u32())
+        i -= 1
+    }
+    out
+}
+
+priv fn settings_speech_status(mut state: SettingsState, label: str, description: str, enabled: bool) needs { Win } {
+    state.pack_description = description.clone()
+    set_text(state.speech_pack, label)
+    enable_control(state.speech_pack, enabled)
+    let _ = Win.invalidate(state.hwnd, 0, 0)
+}
+
+priv fn settings_update_speech_pack(mut state: SettingsState, refresh: bool) needs { Win, Com } {
+    if refresh { state.available_speech = speech_available() }
+    let tag = settings_language_tag(state)
+    let status = nanocast.speechpacks.Installation.status_for(state.install, tag, state.available_speech)
+    match status {
+        .Ready => settings_speech_status(mut state, "Installed", "Ready for dictation.", false)
+        .Installed => settings_speech_status(mut state, "Installed", "Windows confirmed installation.", false)
+        .Installing => settings_speech_status(mut state, "Installing...",
+            "Installing ${state.install.tag} from Windows Update.", false)
+        .RestartRequired => settings_speech_status(mut state, "Restart needed",
+            "Restart Windows to finish installation.", false)
+        .Failed => settings_speech_status(mut state, "Retry install",
+            "Windows Update failed (${settings_hex_u32(state.install.result)}).", true)
+        .Unknown => {
+            if tag.is_empty() {
+                settings_speech_status(mut state, "Default", "Uses the Windows speech language.", false)
+            } else if state.available_speech is .None {
+                settings_speech_status(mut state, "Retry", "Could not check Windows speech languages.", true)
+            } else if nanocast.dictation.speech_capability(tag).is_empty() {
+                settings_speech_status(mut state, "Install", "Select a supported language above.", false)
+            } else {
+                settings_speech_status(mut state, "Install",
+                    "Download from Windows Update as administrator.", true)
+            }
+        }
+    }
+}
+
+// ---- Filling and collecting controls ----
+
+priv fn settings_fill_controls(mut state: SettingsState, v: nanocast.settings.Values) needs { Win } {
+    set_button_checked(mut state.buttons, state.start_login, state.start_at_login)
+    set_text(state.hotkey, v.hotkey)
+    set_text(state.clip_hotkey, v.clipboard_hotkey)
+    set_text(state.uninstall_key, v.uninstall_key)
+    set_button_checked(mut state.buttons, state.check_updates, v.check_updates)
+    set_button_checked(mut state.buttons, state.confirm_system, v.confirm_system_commands)
+    set_button_checked(mut state.buttons, state.snippet_keywords, v.snippet_keywords)
+    set_button_checked(mut state.buttons, state.clipboard_history, v.clipboard_history)
+    set_button_checked(mut state.buttons, state.extensions, v.extensions_enabled)
+    set_button_checked(mut state.buttons, state.quick_actions, v.quick_actions_enabled)
+    set_button_checked(mut state.buttons, state.ai_enabled, v.ai_enabled)
+    let provider_sel: u64 = if v.ai_provider == .Anthropic { 1 } else { 0 }
+    let _ = Win.send(state.ai_provider, CB_SETCURSEL, provider_sel, 0)
+    set_text(state.ai_model, v.ai_model)
+    set_text(state.ai_base_url, v.ai_base_url)
+    set_button_checked(mut state.buttons, state.mcp_enabled, v.mcp_enabled)
+    set_button_checked(mut state.buttons, state.dictation, v.dictation_enabled)
+    state.languages = settings_language_list(v.dictation_language)
+    settings_show_languages(mut state, false)
+    for i in 0..state.languages.len() {
+        if std.text.eq_fold(state.languages[i].tag, v.dictation_language) {
+            let _ = Win.send(state.dictation_language, CB_SETCURSEL, i, 0)
+        }
+    }
+    set_button_checked(mut state.buttons, state.camera, v.camera_enabled)
+    set_button_checked(mut state.buttons, state.sync_enabled, v.sync_enabled)
+    set_text(state.sync_folder, v.sync_folder)
+    settings_update_base_url_cue(state)
+}
+
+priv fn settings_collect_controls(state: SettingsState) -> nanocast.settings.Values needs { Win } {
+    let v = nanocast.settings.Values {}
+    v.hotkey = window_text(state.hotkey)
+    v.clipboard_hotkey = window_text(state.clip_hotkey)
+    v.uninstall_key = window_text(state.uninstall_key)
+    v.check_updates = button_checked(state.buttons, state.check_updates)
+    v.confirm_system_commands = button_checked(state.buttons, state.confirm_system)
+    v.snippet_keywords = button_checked(state.buttons, state.snippet_keywords)
+    v.clipboard_history = button_checked(state.buttons, state.clipboard_history)
+    v.extensions_enabled = button_checked(state.buttons, state.extensions)
+    v.quick_actions_enabled = button_checked(state.buttons, state.quick_actions)
+    v.ai_enabled = button_checked(state.buttons, state.ai_enabled)
+    v.ai_provider = if Win.send(state.ai_provider, CB_GETCURSEL, 0, 0) == 1 {
+        nanocast.settings.Provider.Anthropic
+    } else {
+        nanocast.settings.Provider.OpenAICompatible
+    }
+    v.ai_model = window_text(state.ai_model)
+    v.ai_base_url = window_text(state.ai_base_url)
+    v.mcp_enabled = button_checked(state.buttons, state.mcp_enabled)
+    v.dictation_enabled = button_checked(state.buttons, state.dictation)
+    v.dictation_language = settings_language_tag(state)
+    v.camera_enabled = button_checked(state.buttons, state.camera)
+    v.sync_enabled = button_checked(state.buttons, state.sync_enabled)
+    v.sync_folder = window_text(state.sync_folder)
+    nanocast.settings.normalize(v)
+}
+
+// ---- Page visibility and layout ----
+
+priv fn settings_show_page(mut state: SettingsState, index: i32) needs { Win, Com } {
+    if index < 0 || index >= state.pages.len().to_i32() { return }
+    state.tab_index = index
+    if index == SETTINGS_PAGE_FEATURES { settings_update_speech_pack(mut state, true) }
+    for i in 0..state.pages.len() {
+        let active = i.to_i32() == index
+        let page = state.pages[i].clone()
+        for section in page.sections {
+            for row in section.rows {
+                show_control(row.ctl, active)
+                show_control(row.label, active)
+                show_control(row.extra, active)
+                if row.err != 0 {
+                    show_control(row.err, active && Win.window_text_length(row.err) > 0)
+                }
+            }
+        }
+        show_control(page.note, active)
+    }
+    let _ = Win.invalidate(state.hwnd, 0, 0)
+}
+
+priv fn settings_select_tab(mut state: SettingsState, index: i32) needs { Win, Com } {
+    let _ = Win.send(state.sidebar, LB_SETCURSEL, index.to_u64(), 0)
+    settings_show_page(mut state, index)
+}
+
+priv fn settings_layout(mut state: SettingsState) needs { Win } {
+    if state.hwnd == 0 || state.sidebar == 0 || state.ok == 0 || state.cancel == 0 { return }
+    let client = Rect {}
+    let _ = Win.client_rect(state.hwnd, mut client)
+    let dpi = state.dpi
+    let side = scaled(SETTINGS_SIDEBAR_W, dpi)
+    let _ = Win.move_window(state.sidebar, scaled(10, dpi), scaled(14, dpi), side - scaled(20, dpi),
+        std.num.max(0, client.bottom - scaled(28, dpi)), 1)
+    let _ = Win.send(state.sidebar, LB_SETITEMHEIGHT, 0, scaled(36, dpi).to_i64())
+
+    let footer_top = client.bottom - scaled(SETTINGS_FOOTER_H, dpi)
+    let button_w = scaled(96, dpi)
+    let button_h = scaled(32, dpi)
+    let right = client.right - scaled(32, dpi)
+    let button_y = footer_top + (scaled(SETTINGS_FOOTER_H, dpi) - button_h) / 2
+    let _ = Win.move_window(state.cancel, right - button_w, button_y, button_w, button_h, 1)
+    let _ = Win.move_window(state.ok, right - button_w * 2 - scaled(8, dpi), button_y, button_w, button_h, 1)
+
+    let lh = window_line_height(state.hwnd, state.fonts.body)
+    let dh = window_line_height(state.hwnd, state.fonts.small)
+    let left = side + scaled(32, dpi)
+    let width = std.num.max(scaled(300, dpi), client.right - left - scaled(32, dpi))
+    let field_h = scaled(32, dpi)
+    let inner = scaled(16, dpi)
+    let pages = move state.pages
+    state.pages = []
+    for p in 0..pages.len() {
+        let y = scaled(68, dpi)
+        for s in 0..pages[p].sections.len() {
+            pages[p].sections[s].header = Rect { left: left + scaled(2, dpi), top: y, right: left + width,
+                bottom: y + scaled(30, dpi) }
+            y += scaled(30, dpi)
+            let top = y
+            for r in 0..pages[p].sections[s].rows.len() {
+                let row_ctl = pages[p].sections[s].rows[r].ctl
+                let row_kind = pages[p].sections[s].rows[r].kind
+                let row_label = pages[p].sections[s].rows[r].label
+                let row_extra = pages[p].sections[s].rows[r].extra
+                let row_err = pages[p].sections[s].rows[r].err
+                let row_ctl_w = pages[p].sections[s].rows[r].ctl_w
+                let row_extra_w = pages[p].sections[s].rows[r].extra_w
+                let row_rc = Rect { left, top: y, right: left + width, bottom: y + scaled(SETTINGS_ROW_H, dpi) }
+                let cy = y + scaled(SETTINGS_ROW_H, dpi) / 2
+                pages[p].sections[s].rows[r].rc = row_rc
+                if row_kind == .Toggle {
+                    let _ = Win.move_window(row_ctl, left + inner, y + scaled(4, dpi), width - inner * 2,
+                        scaled(SETTINGS_ROW_H, dpi) - scaled(8, dpi), 1)
+                    y += scaled(SETTINGS_ROW_H, dpi)
+                    continue
+                }
+                let edge = left + width - inner
+                if row_extra != 0 {
+                    let ew = scaled(row_extra_w, dpi)
+                    let _ = Win.move_window(row_extra, edge - ew, cy - field_h / 2, ew, field_h, 1)
+                    edge -= ew + scaled(8, dpi)
+                }
+                let field = Rect { left: edge - scaled(row_ctl_w, dpi), top: cy - field_h / 2, right: edge,
+                    bottom: cy - field_h / 2 + field_h }
+                if row_kind == .Keycap {
+                    place_keycap(row_ctl, field, dpi)
+                } else if row_kind == .Combo {
+                    place_combo(row_ctl, field, dpi, scaled(120, dpi))
+                    // Windows selects an editable combo's text when it is resized; keep that for the one being typed in.
+                    if Win.get_parent(Win.get_focus()) != row_ctl { let _ = Win.send(row_ctl, CB_SETEDITSEL, 0, 0) }
+                } else if row_kind == .Field {
+                    place_field(mut state.fields, row_ctl, field, scaled(10, dpi), -1)
+                } else {
+                    let _ = Win.move_window(row_ctl, field.left, field.top, field.right - field.left,
+                        field.bottom - field.top, 1)
+                }
+                let text_w = std.num.max(0, field.left - scaled(20, dpi) - (left + inner))
+                let text_top = cy - (lh + scaled(3, dpi) + dh) / 2
+                let title_rc = Rect { left: left + inner, top: text_top, right: left + inner + text_w,
+                    bottom: text_top + lh }
+                let desc_rc = Rect { left: left + inner, top: text_top + lh + scaled(3, dpi),
+                    right: left + inner + text_w, bottom: text_top + lh + scaled(3, dpi) + dh }
+                pages[p].sections[s].rows[r].title_rc = title_rc
+                pages[p].sections[s].rows[r].desc_rc = desc_rc
+                if row_label != 0 {
+                    let _ = Win.move_window(row_label, title_rc.left, title_rc.top, text_w, lh, 1)
+                }
+                if row_err != 0 {
+                    let _ = Win.move_window(row_err, desc_rc.left, desc_rc.top, text_w, dh, 1)
+                }
+                y += scaled(SETTINGS_ROW_H, dpi)
+            }
+            pages[p].sections[s].card = Rect { left, top, right: left + width, bottom: y }
+            y += scaled(20, dpi)
+        }
+        let note = pages[p].note
+        if note != 0 {
+            let _ = Win.move_window(note, left + scaled(2, dpi), y - scaled(8, dpi), width, scaled(40, dpi), 1)
+        }
+    }
+    state.pages = move pages
+    let _ = Win.invalidate(state.hwnd, 0, 0)
+}
+
+priv fn settings_apply_fonts(mut state: SettingsState) needs { Win } {
+    free_ui_fonts(state.fonts)
+    let faces = state.faces.clone()
+    state.fonts = make_settings_fonts(state.dpi, faces)
+    for child in state.all { set_control_font(child, state.fonts.body) }
+    for page in state.pages {
+        for section in page.sections {
+            for row in section.rows {
+                if row.err != 0 { set_control_font(row.err, state.fonts.small) }
+            }
+        }
+        if page.note != 0 { set_control_font(page.note, state.fonts.small) }
+    }
+}
+
+// ---- Validation and saving ----
+
+priv fn settings_set_error(mut state: SettingsState, label: u64, text: str) needs { Win } {
+    if label == 0 { return }
+    set_text(label, text)
+    let on_page = false
+    if state.tab_index >= 0 && state.tab_index < state.pages.len().to_i32() {
+        let page = state.pages[state.tab_index.to_u64()].clone()
+        for section in page.sections {
+            for row in section.rows {
+                if row.err == label { on_page = true }
+            }
+        }
+    }
+    show_control(label, on_page && !text.is_empty())
+}
+
+priv fn settings_focus_error(mut state: SettingsState, hotkey: str, clip: str, uninstall: str) needs { Win } {
+    if !hotkey.is_empty() {
+        let _ = Win.set_focus(state.hotkey)
+    } else if !clip.is_empty() {
+        let _ = Win.set_focus(state.clip_hotkey)
+    } else if !uninstall.is_empty() {
+        let _ = Win.set_focus(state.uninstall_key)
+    } else {
+        let _ = Win.set_focus(state.ai_base_url)
+    }
+}
+
+priv fn settings_repaint_capture_fields(box: u64) needs { Win } {
+    if box == 0 { return }
+    let state = std.hot.box_take<SettingsState>(box)
+    let hotkey = state.hotkey
+    let clip = state.clip_hotkey
+    let uninstall = state.uninstall_key
+    std.hot.box_put(box, move state)
+    let _ = Win.invalidate(hotkey, 0, 1)
+    let _ = Win.invalidate(clip, 0, 1)
+    let _ = Win.invalidate(uninstall, 0, 1)
+}
+
+priv fn settings_show_issues(box: u64, mut launcher: Launcher, draft: nanocast.settings.Values) -> bool needs { Win, Com } {
+    let state = std.hot.box_take<SettingsState>(box)
+    let issues = nanocast.settings.validate(draft)
+    if issues.ok() {
+        if !draft.hotkey.is_empty() && !launcher.hotkey_free(draft.hotkey) {
+            issues.hotkey = "That hotkey is taken by another app."
+        }
+        if draft.clipboard_history && !draft.clipboard_hotkey.is_empty() && !launcher.hotkey_free(draft.clipboard_hotkey) {
+            issues.clipboard_hotkey = "That hotkey is taken by another app."
+        }
+    }
+    let ok = issues.ok()
+    if !ok {
+        if !issues.hotkey.is_empty() || !issues.clipboard_hotkey.is_empty() || !issues.uninstall_key.is_empty() {
+            settings_select_tab(mut state, SETTINGS_PAGE_HOTKEYS)
+        } else {
+            settings_select_tab(mut state, SETTINGS_PAGE_AI)
+        }
+    }
+    settings_set_error(mut state, state.err_hotkey, issues.hotkey)
+    settings_set_error(mut state, state.err_clip, issues.clipboard_hotkey)
+    settings_set_error(mut state, state.err_uninstall, issues.uninstall_key)
+    settings_set_error(mut state, state.err_base_url, issues.ai_base_url)
+    if !ok { settings_focus_error(mut state, issues.hotkey, issues.clipboard_hotkey, issues.uninstall_key) }
+    std.hot.box_put(box, move state)
+    ok
+}
+
+priv fn settings_bad_locale(box: u64, draft: nanocast.settings.Values) -> bool needs { Win, Com } {
+    let state = std.hot.box_take<SettingsState>(box)
+    let bad = !draft.dictation_language.is_empty() && draft.dictation_language != state.loaded.dictation_language
+        && (!draft.dictation_language.contains("-") || Win.is_valid_locale_name(wide(draft.dictation_language)) == 0)
+    if bad {
+        settings_select_tab(mut state, SETTINGS_PAGE_FEATURES)
+        let _ = Win.set_focus(state.dictation_language)
+    }
+    std.hot.box_put(box, move state)
+    bad
+}
+
+/// Saves settings.ini and applies the change to the running launcher. Returns true when the dialog may close.
+pub fn Launcher.settings_commit(mut launcher: Launcher) -> bool needs { App } {
+    let box = launcher.settings_window.box
+    if box == 0 { return false }
+    let state = std.hot.box_take<SettingsState>(box)
+    let draft = settings_collect_controls(state)
+    std.hot.box_put(box, move state)
+    if settings_bad_locale(box, draft) {
+        let _ = Win.message_box(launcher.settings_window.hwnd, wide("Select a dictation language from the list."),
+            wide("NanoCast"), UI_MSG_ICONINFO)
+        return false
+    }
+    if !settings_show_issues(box, mut launcher, draft) { return false }
+
+    let state = std.hot.box_take<SettingsState>(box)
+    let loaded = state.loaded.clone()
+    let login_now = button_checked(state.buttons, state.start_login)
+    let login_was = state.start_at_login
+    std.hot.box_put(box, move state)
+
+    let path = launcher.paths.settings.clone()
+    let changed = false
+    if !path.is_empty() {
+        let latest = nanocast.settings.read_text(path)
+        let result = nanocast.settings.apply(latest.text, loaded, draft)
+        if result.changed {
+            if !nanocast.listeditors.write_settings_text(path, result.text) {
+                let _ = Win.message_box(launcher.settings_window.hwnd, wide("Couldn't write settings.ini."),
+                    wide("NanoCast"), UI_MSG_ICONERROR)
+                return false
+            }
+            changed = true
+        }
+    }
+    if login_now != login_was {
+        set_start_at_login(login_now)
+        let state = std.hot.box_take<SettingsState>(box)
+        state.start_at_login = login_now
+        std.hot.box_put(box, move state)
+    }
+    {
+        let state = std.hot.box_take<SettingsState>(box)
+        state.loaded = draft.clone()
+        std.hot.box_put(box, move state)
+    }
+    if changed { launcher.read_settings() }
+    true
+}
+
+// ---- Painting ----
+
+priv fn settings_paint(state: SettingsState, dc: u64) needs { Win } {
+    let client = Rect {}
+    let _ = Win.client_rect(state.hwnd, mut client)
+    let canvas = Canvas { dc, dpi: state.dpi, fonts: Fonts {} }
+    let dpi = state.dpi
+    canvas.fill(client, UI_BG)
+    let side = scaled(SETTINGS_SIDEBAR_W, dpi)
+    canvas.fill(Rect { left: 0, top: 0, right: side, bottom: client.bottom }, UI_SIDEBAR)
+    canvas.fill(Rect { left: side - 1, top: 0, right: side, bottom: client.bottom }, UI_DIVIDER)
+    let footer_top = client.bottom - scaled(SETTINGS_FOOTER_H, dpi)
+    canvas.fill(Rect { left: side, top: footer_top, right: client.right, bottom: footer_top + 1 }, UI_DIVIDER)
+    if state.tab_index < 0 || state.tab_index >= state.pages.len().to_i32() { return }
+    let page = state.pages[state.tab_index.to_u64()].clone()
+    let left = side + scaled(32, dpi)
+    ui_text(canvas, page.name, Rect { left, top: scaled(18, dpi), right: client.right - scaled(32, dpi),
+        bottom: scaled(58, dpi) }, UI_TEXT, state.fonts.title,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+    for section in page.sections {
+        let header = section.header
+        header.bottom -= scaled(8, dpi)
+        ui_text(canvas, section.title, header, UI_SUB, state.fonts.header,
+            DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_NOPREFIX)
+        ui_shape(canvas, section.card, scaled(10, dpi), UI_CARD, UI_CARD_EDGE, std.num.max(1, scaled(1, dpi)))
+        for i in 0..section.rows.len() {
+            let row = section.rows[i]
+            if i > 0 {
+                canvas.fill(Rect { left: row.rc.left + scaled(16, dpi), top: row.rc.top,
+                    right: row.rc.right - scaled(16, dpi), bottom: row.rc.top + 1 }, UI_CARD_EDGE)
+            }
+            if row.kind == .Toggle { continue }
+            if !row.title.is_empty() {
+                ui_text(canvas, row.title, row.title_rc, UI_TEXT, state.fonts.body,
+                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX)
+            }
+            if row.ctl == state.speech_pack {
+                if !state.pack_description.is_empty() {
+                    ui_text(canvas, state.pack_description, row.desc_rc, UI_SUB, state.fonts.small,
+                        DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX)
+                }
+            } else if !row.desc.is_empty() {
+                ui_text(canvas, row.desc, row.desc_rc, UI_SUB, state.fonts.small,
+                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX)
+            }
+        }
+    }
+    paint_fields(canvas, state.fields, dpi)
+}
+
+// ---- Window procedure ----
+
+pub fn read_draw_item(at: u64) -> DrawItem needs { Win } {
+    DrawItem {
+        kind: u32_at(at)
+        id: u32_at(at + 4)
+        item_id: u32_at(at + 8)
+        action: u32_at(at + 12)
+        state: u32_at(at + 16)
+        item: word_at(at + 24)
+        dc: word_at(at + 32)
+        area: Rect { left: i32_at(at + 40), top: i32_at(at + 44), right: i32_at(at + 48), bottom: i32_at(at + 52) }
+        data: word_at(at + 56)
+    }
+}
+
+priv fn settings_draw_item(handle: u64, lparam: i64) needs { Win } {
+    let di = read_draw_item(lparam.to_u64())
+    // The main loop may hold the state while Windows draws from inside one of its calls: draw a little later then.
+    let .Some(state) = std.hot.try_box_take<SettingsState>(handle) else {
+        let _ = Win.invalidate(di.item, 0, 0)
+        return
+    }
+    let dpi = state.dpi
+    let canvas = Canvas { dc: di.dc, dpi, fonts: Fonts {} }
+    if di.kind == ODT_BUTTON {
+        let at = button_index(state.buttons, di.item)
+        if at >= 0 {
+            let button = state.buttons[at.to_u64()].clone()
+            let surface = if di.item == state.ok || di.item == state.cancel { UI_BG } else { UI_CARD }
+            paint_button(canvas, di.area, di.item, button.kind, button.checked, button.desc, di.state, surface, dpi)
+        }
+    } else if di.kind == ODT_COMBOBOX {
+        paint_list_item(di, UI_FIELD, dpi, 0, "")
+    } else if di.kind == ODT_LISTBOX {
+        if di.item == state.sidebar {
+            let icon_font: u64 = 0
+            let icon = if di.item_id < state.pages.len().to_u32() {
+                icon_font = state.fonts.icon
+                state.pages[di.item_id.to_u64()].icon.clone()
+            } else {
+                ""
+            }
+            paint_list_item(di, UI_SIDEBAR, dpi, icon_font, icon)
+        } else {
+            paint_list_item(di, UI_BG, dpi, 0, "")
+        }
+    }
+    std.hot.box_put(handle, move state)
+}
+
+@c_fn("nanocast_settings_proc")
+pub fn settings_proc(hwnd: u64, message: u32, wparam: u64, lparam: i64) -> i64 needs { Win } {
+    let handle = Win.window_long(hwnd, UI_USER_DATA)
+    if handle == 0 { return Win.default_proc(hwnd, message, wparam, lparam) }
+    match message {
+        WM_PAINT => {
+            let info = PaintInfo {}
+            let dc = Win.begin_paint(hwnd, mut info)
+            let held = std.hot.try_box_take<SettingsState>(handle)
+            let drawn = held.is_some()
+            if held is .Some(state) {
+                let client = Rect {}
+                let _ = Win.client_rect(hwnd, mut client)
+                let buffer = back_buffer(dc, client)
+                settings_paint(state, buffer.dc)
+                show_buffer(buffer, client)
+                std.hot.box_put(handle, move state)
+            }
+            let _ = Win.end_paint(hwnd, info)
+            if !drawn { let _ = Win.invalidate(hwnd, 0, 0) }
+            0
+        }
+        WM_ERASEBKGND => 1
+        WM_CTLCOLORSTATIC => {
+            let ctl = lparam.to_u64()
+            let parent = Win.get_parent(ctl)
+            let in_field = std.text.eq_fold(class_name(ctl), "Edit")
+                || std.text.eq_fold(class_name(parent), "ComboBox")
+            let tone = Win.window_long(ctl, UI_USER_DATA)
+            let _ = Win.text_color(wparam, if in_field { UI_SUB } else { tone_color(tone) })
+            let is_note = Win.window_long(ctl, UI_CONTROL_ID) == SETTINGS_ID_NOTE
+            let bg = if in_field { ui_mix(UI_CARD, UI_FIELD, 40) } else if is_note { UI_BG } else { UI_CARD }
+            let _ = Win.back_color(wparam, bg)
+            let _ = Win.brush_color(wparam, bg)
+            Win.stock(STOCK_DC_BRUSH).to_i64()
+        }
+        WM_CTLCOLOREDIT => {
+            let _ = Win.text_color(wparam, UI_TEXT)
+            let _ = Win.back_color(wparam, UI_FIELD)
+            let _ = Win.brush_color(wparam, UI_FIELD)
+            Win.stock(STOCK_DC_BRUSH).to_i64()
+        }
+        WM_CTLCOLORLISTBOX => {
+            let sidebar = Win.window_long(lparam.to_u64(), UI_CONTROL_ID) == SETTINGS_ID_SIDEBAR
+            let bg = if sidebar { UI_SIDEBAR } else { UI_FIELD }
+            let _ = Win.text_color(wparam, UI_TEXT)
+            let _ = Win.back_color(wparam, bg)
+            let _ = Win.brush_color(wparam, bg)
+            Win.stock(STOCK_DC_BRUSH).to_i64()
+        }
+        WM_CTLCOLORBTN => {
+            let _ = Win.brush_color(wparam, UI_BG)
+            Win.stock(STOCK_DC_BRUSH).to_i64()
+        }
+        WM_DRAWITEM => {
+            settings_draw_item(handle, lparam)
+            1
+        }
+        WM_GETMINMAXINFO => {
+            let dpi = Win.window_dpi(hwnd).to_i32()
+            let area = Rect { left: 0, top: 0, right: scaled(SETTINGS_CLIENT_W, dpi) - scaled(80, dpi),
+                bottom: scaled(SETTINGS_CLIENT_H, dpi) }
+            let _ = Win.adjust_window_rect(mut area, UI_OVERLAPPED_WINDOW, 0, UI_EX_APPWINDOW, dpi.to_u32())
+            write_i32(lparam.to_u64() + 24, area.right - area.left)
+            write_i32(lparam.to_u64() + 28, area.bottom - area.top)
+            0
+        }
+        WM_DPICHANGED => {
+            let at = lparam.to_u64()
+            let left = i32_at(at)
+            let top = i32_at(at + 4)
+            let right = i32_at(at + 8)
+            let bottom = i32_at(at + 12)
+            let _ = Win.position(hwnd, 0, left, top, right - left, bottom - top, 4 | 0x10)
+            window_events_leave(hwnd, Event { id: message, wparam, lparam: 0 })
+            0
+        }
+        WM_SIZE | WM_CLOSE | WM_ACTIVATE => {
+            window_events_leave(hwnd, Event { id: message, wparam, lparam })
+            0
+        }
+        WM_COMMAND => {
+            window_events_leave(hwnd, Event { id: message, wparam, lparam })
+            0
+        }
+        WM_NOTIFY => 0
+        WM_DESTROY => {
+            window_events_drop(hwnd)
+            let state = std.hot.box_into_inner<SettingsState>(handle)
+            free_ui_fonts(state.fonts)
+            0
+        }
+        _ => Win.default_proc(hwnd, message, wparam, lparam)
+    }
+}
+
+// ---- Opening and closing ----
+
+pub fn Launcher.open_settings(mut launcher: Launcher) needs { App } {
+    let existing = launcher.settings_window.hwnd
+    if existing != 0 && Win.is_window(existing) != 0 {
+        if Win.is_minimized(existing) != 0 { let _ = Win.show_window(existing, UI_SW_RESTORE) }
+        let _ = Win.show_window(existing, UI_SW_SHOWNORMAL)
+        let _ = Win.set_foreground(existing)
+        return
+    }
+    launcher.settings_window = SettingsUi {}
+    let (monitor, dpi, work) = cursor_monitor()
+    register_window_class(wide(SETTINGS_CLASS), Win.settings_proc())
+    let client = Rect { left: 0, top: 0, right: scaled(SETTINGS_CLIENT_W, dpi), bottom: scaled(SETTINGS_CLIENT_H, dpi) }
+    let adjusted = client
+    let _ = Win.adjust_window_rect(mut adjusted, UI_OVERLAPPED_WINDOW, 0, UI_EX_APPWINDOW, dpi.to_u32())
+    let width = adjusted.right - adjusted.left
+    let height = adjusted.bottom - adjusted.top
+    let (x, y) = center_rect(work, width, height)
+    let hwnd = Win.create_window(UI_EX_APPWINDOW, wide(SETTINGS_CLASS), wide(SETTINGS_TITLE),
+        UI_OVERLAPPED_WINDOW | UI_CLIP_CHILDREN, x, y, width, height, 0, 0, Win.module(.None), 0)
+    if hwnd == 0 { return }
+    ai_dark_frame(hwnd)
+    let state = SettingsState { hwnd, dpi, faces: launcher.palette.faces.clone(), install: launcher.speech.state.clone() }
+    state.start_at_login = starts_at_login()
+    let read = nanocast.settings.read_text(launcher.paths.settings)
+    state.loaded = nanocast.settings.load(read.text)
+    state.fonts = make_settings_fonts(dpi, state.faces.clone())
+    settings_create_controls(mut state)
+    settings_fill_controls(mut state, state.loaded.clone())
+    state.dpi = dpi
+    settings_layout(mut state)
+    settings_select_tab(mut state, SETTINGS_PAGE_GENERAL)
+    let box = std.hot.box_new<SettingsState>(move state)
+    let inbox = window_events_new()
+    let _ = Win.set_window_long(hwnd, UI_USER_DATA, box)
+    window_events_attach(hwnd, inbox)
+    launcher.settings_window = SettingsUi { hwnd, box, inbox }
+    let _ = Win.show_window(hwnd, UI_SW_SHOWNORMAL)
+    let _ = Win.set_foreground(hwnd)
+    let focus = launcher.settings_window.box
+    let state = std.hot.box_take<SettingsState>(focus)
+    let first = state.start_login
+    std.hot.box_put(focus, move state)
+    let _ = Win.set_focus(first)
+}
+
+/// The speech pack button: asks Windows again, or starts the installer, which asks for an administrator.
+priv fn Launcher.install_speech_pack(mut launcher: Launcher) needs { Win, Com } {
+    let box = launcher.settings_window.box
+    let state = std.hot.box_take<SettingsState>(box)
+    let tag = settings_language_tag(state)
+    let status = state.install.status_for(tag, state.available_speech)
+    let ask = status == .Installing || (state.available_speech is .None && status == .Unknown)
+    let button = state.speech_pack
+    std.hot.box_put(box, move state)
+    if ask {
+        launcher.show_speech_pack(true)
+        return
+    }
+    if Win.is_window_enabled(button) == 0 { return }
+    let owner = launcher.settings_window.hwnd
+    let error = launcher.speech.start(owner, tag)
+    if error == 0 {
+        let _ = Win.set_timer(launcher.palette.window, SPEECH_TIMER, SPEECH_TIMER_MS, 0)
+    } else if error != ERROR_CANCELLED {
+        let _ = Win.message_box(owner, wide("Could not start the Windows speech pack installer."), wide("NanoCast"), MB_ICONERROR)
+    }
+    launcher.show_speech_pack(false)
+}
+
+/// Shows what is known of the speech pack while the window is open.
+priv fn Launcher.show_speech_pack(mut launcher: Launcher, refresh: bool) needs { Win, Com } {
+    let box = launcher.settings_window.box
+    if box == 0 { return }
+    let state = std.hot.box_take<SettingsState>(box)
+    state.install = launcher.speech.state.clone()
+    settings_update_speech_pack(mut state, refresh)
+    std.hot.box_put(box, move state)
+}
+
+/// Whether the installer has ended, asked each second, also after the window closed.
+pub fn Launcher.check_speech_pack(mut launcher: Launcher) needs { Win, Com } {
+    let _ = launcher.speech.poll()
+    if !launcher.speech.installing() { let _ = Win.kill_timer(launcher.palette.window, SPEECH_TIMER) }
+    launcher.show_speech_pack(true)
+}
+
+pub fn Launcher.close_settings(mut launcher: Launcher) needs { Win } {
+    let hwnd = launcher.settings_window.hwnd
+    if hwnd == 0 { return }
+    let _ = Win.destroy_window(hwnd)
+    launcher.settings_window = SettingsUi {}
+}
+
+/// Keeps the Win-key hook on while the launcher hotkey edit has the focus.
+pub fn Launcher.sync_win_capture(mut launcher: Launcher) needs { Win } {
+    let capture: u64 = 0
+    let box = launcher.settings_window.box
+    if box != 0 && launcher.settings_window.hwnd != 0 && Win.is_window(launcher.settings_window.hwnd) != 0 {
+        let state = std.hot.box_take<SettingsState>(box)
+        let edit = state.hotkey
+        let focus = Win.get_focus()
+        if focus != 0 && focus == edit { capture = edit }
+        std.hot.box_put(box, move state)
+    }
+    if capture != launcher.win_capture {
+        launcher.capture_win_key(capture)
+    }
+}
+
+// ---- Events from the window procedure ----
+
+priv fn settings_is_capture_edit(box: u64, hwnd: u64) -> bool {
+    if box == 0 || hwnd == 0 { return false }
+    let state = std.hot.box_take<SettingsState>(box)
+    let matches = hwnd == state.hotkey || hwnd == state.clip_hotkey || hwnd == state.uninstall_key
+    std.hot.box_put(box, move state)
+    matches
+}
+
+priv fn settings_is_hotkey_edit(box: u64, hwnd: u64) -> bool {
+    if box == 0 || hwnd == 0 { return false }
+    let state = std.hot.box_take<SettingsState>(box)
+    let matches = hwnd == state.hotkey
+    std.hot.box_put(box, move state)
+    matches
+}
+
+priv fn settings_capture_key(edit: u64, vk: u64) needs { Win } {
+    let muts: u32 = 0
+    if Win.key_state(UI_KEY_CONTROL) < 0 { muts |= nanocast.hotkey.MOD_CONTROL }
+    if Win.key_state(UI_KEY_MENU) < 0 { muts |= nanocast.hotkey.MOD_ALT }
+    if Win.key_state(UI_KEY_SHIFT) < 0 { muts |= nanocast.hotkey.MOD_SHIFT }
+    if Win.key_state(UI_KEY_LWIN) < 0 || Win.key_state(UI_KEY_RWIN) < 0 { muts |= nanocast.hotkey.MOD_WIN }
+    let text = nanocast.settings.format_hotkey(muts, vk.to_u32())
+    if text.is_empty() { return }
+    set_text(edit, text)
+    let end = wide(text).len().to_i64() - 1
+    let _ = Win.send(edit, EM_SETSEL, end.to_u64(), end)
+}
+
+priv fn settings_press_enter(mut launcher: Launcher) needs { Win } {
+    let box = launcher.settings_window.box
+    if box == 0 { return }
+    let state = std.hot.box_take<SettingsState>(box)
+    let buttons = state.buttons.clone()
+    let hwnd = state.hwnd
+    std.hot.box_put(box, move state)
+    if !press_enter(buttons, hwnd) {
+        let _ = Win.send(hwnd, WM_COMMAND, 1, 0)
+    }
+}
+
+pub fn Launcher.settings_key(mut launcher: Launcher, message: Message) -> bool needs { Win, Com } {
+    let hwnd = launcher.settings_window.hwnd
+    if hwnd == 0 { return false }
+    if message.hwnd != hwnd && Win.is_child(hwnd, message.hwnd) == 0 { return false }
+    let box = launcher.settings_window.box
+    if message.id == WM_INBOX { return true }
+    if message.id == WM_CAPTURE_WIN {
+        if settings_is_hotkey_edit(box, message.hwnd) && Win.get_focus() == message.hwnd {
+            set_text(message.hwnd, "Win")
+            let end = wide("Win").len().to_i64() - 1
+            let _ = Win.send(message.hwnd, EM_SETSEL, end.to_u64(), end)
+        }
+        return true
+    }
+    if (message.id == WM_KEYDOWN || message.id == WM_SYSKEYDOWN) && settings_is_capture_edit(box, message.hwnd)
+        && message.wparam != VK_TAB && message.wparam != VK_ESCAPE {
+        settings_capture_key(message.hwnd, message.wparam)
+        return true
+    }
+    if message.id == WM_CHAR || message.id == WM_PASTE || message.id == WM_CUT || message.id == WM_CLEAR {
+        if settings_is_capture_edit(box, message.hwnd) { return true }
+    }
+    if message.id == WM_KEYDOWN {
+        let focus = Win.get_focus()
+        if Win.key_state(VK_CONTROL) < 0 && (message.wparam == VK_TAB || message.wparam == VK_NEXT
+            || message.wparam == VK_PRIOR) {
+            let back = message.wparam == VK_PRIOR || (message.wparam == VK_TAB && Win.key_state(UI_KEY_SHIFT) < 0)
+            let state = std.hot.box_take<SettingsState>(box)
+            let tab = state.tab_index
+            std.hot.box_put(box, move state)
+            let next = (tab + (if back { SETTINGS_PAGE_COUNT - 1 } else { 1 })) % SETTINGS_PAGE_COUNT
+            let state = std.hot.box_take<SettingsState>(box)
+            settings_select_tab(mut state, next)
+            std.hot.box_put(box, move state)
+            return true
+        }
+        if std.text.eq_fold(class_name(focus), "ComboBox")
+            && Win.send(focus, UI_CB_GETDROPPEDSTATE, 0, 0) != 0
+            && (message.wparam == VK_RETURN || message.wparam == VK_ESCAPE) {
+            return false
+        }
+        if message.wparam == VK_TAB {
+            focus_step(hwnd, Win.key_state(UI_KEY_SHIFT) < 0)
+            return true
+        }
+        if message.wparam == VK_RETURN {
+            settings_press_enter(mut launcher)
+            return true
+        }
+        if message.wparam == VK_ESCAPE {
+            launcher.close_settings()
+            return true
+        }
+    }
+    if (message.id == WM_SYSKEYDOWN || message.id == WM_KEYDOWN) && Win.key_state(UI_KEY_MENU) < 0 {
+        let vk = message.wparam.to_u32()
+        if vk >= 65 && vk <= 90 {
+            if press_mnemonic(hwnd, vk) { return true }
+        }
+    }
+    false
+}
+
+priv fn settings_language_changed(box: u64, code: u32) needs { Win, Com } {
+    let state = std.hot.box_take<SettingsState>(box)
+    if state.updating_languages {
+        std.hot.box_put(box, move state)
+        return
+    }
+    if code == CBN_EDITCHANGE { settings_show_languages(mut state, true) }
+    if code == CBN_DROPDOWN { settings_show_languages(mut state, false) }
+    if code == CBN_EDITCHANGE || code == CBN_SELCHANGE || code == CBN_CLOSEUP {
+        settings_update_speech_pack(mut state, false)
+    }
+    std.hot.box_put(box, move state)
+}
+
+priv fn settings_click_toggle(box: u64, hwnd: u64) needs { Win } {
+    let state = std.hot.box_take<SettingsState>(box)
+    let _ = flip_button(mut state.buttons, hwnd)
+    std.hot.box_put(box, move state)
+}
+
+priv fn settings_click_clear(box: u64, id: u32) needs { Win } {
+    let state = std.hot.box_take<SettingsState>(box)
+    let target = match id {
+        104 => state.hotkey
+        107 => state.clip_hotkey
+        _ => state.uninstall_key
+    }
+    std.hot.box_put(box, move state)
+    set_text(target, "")
+    let _ = Win.set_focus(target)
+}
+
+priv fn settings_set_sync_folder(box: u64, chosen: str) needs { Win } {
+    let state = std.hot.box_take<SettingsState>(box)
+    set_text(state.sync_folder, chosen)
+    set_button_checked(mut state.buttons, state.sync_enabled, true)
+    std.hot.box_put(box, move state)
+}
+
+pub fn Launcher.settings_event(mut launcher: Launcher, event: Event) needs { App } {
+    let box = launcher.settings_window.box
+    if box == 0 { return }
+    if event.id == WM_CLOSE {
+        launcher.close_settings()
+        return
+    }
+    if event.id == WM_SIZE {
+        let state = std.hot.box_take<SettingsState>(box)
+        settings_layout(mut state)
+        std.hot.box_put(box, move state)
+        return
+    }
+    if event.id == WM_ACTIVATE {
+        if event.wparam & 0xFFFF != 0 {
+            let state = std.hot.box_take<SettingsState>(box)
+            if state.tab_index == SETTINGS_PAGE_FEATURES { settings_update_speech_pack(mut state, true) }
+            std.hot.box_put(box, move state)
+        }
+        return
+    }
+    if event.id == WM_DPICHANGED {
+        let dpi = (event.wparam >> 16).to_i32()
+        let state = std.hot.box_take<SettingsState>(box)
+        if dpi != state.dpi {
+            state.dpi = dpi
+            settings_apply_fonts(mut state)
+            settings_layout(mut state)
+        }
+        std.hot.box_put(box, move state)
+        return
+    }
+    if event.id != WM_COMMAND { return }
+    let id = event.wparam & 0xFFFF
+    let code = (event.wparam >> 16) & 0xFFFF
+    let ctl = event.lparam.to_u64()
+    if id == 1 {
+        let saved = launcher.settings_commit()
+        if saved {
+            launcher.close_settings()
+        } else {
+            settings_repaint_capture_fields(box)
+        }
+        return
+    }
+    if id == 2 {
+        launcher.close_settings()
+        return
+    }
+    if id == SETTINGS_ID_SIDEBAR {
+        if code == LBN_SELCHANGE {
+            let state = std.hot.box_take<SettingsState>(box)
+            let index = Win.send(state.sidebar, LB_GETCURSEL, 0, 0).to_i32()
+            if index >= 0 && index < SETTINGS_PAGE_COUNT {
+                settings_select_tab(mut state, index)
+            }
+            std.hot.box_put(box, move state)
+        }
+        return
+    }
+    if id == SETTINGS_ID_LANGUAGE {
+        settings_language_changed(box, code.to_u32())
+        return
+    }
+    if code == BN_CLICKED {
+        match id {
+            SETTINGS_ID_SPEECH_PACK => {
+                launcher.install_speech_pack()
+                return
+            }
+            SETTINGS_ID_HOTKEY_CLEAR | SETTINGS_ID_CLIP_CLEAR | SETTINGS_ID_UNINSTALL_CLEAR => {
+                settings_click_clear(box, id.to_u32())
+                return
+            }
+            SETTINGS_ID_SET_API_KEY => {
+                if launcher.settings_commit() { launcher.prompt_api_key() }
+                return
+            }
+            SETTINGS_ID_OPEN_MCP => {
+                let path = "${launcher.paths.folder}\\mcp.json"
+                let exists = std.sys.Fs.exists(path) ?? false
+                if !exists {
+                    let _ = try {
+                        std.sys.Fs.write_atomic(path, std.bytes.of_str("{\n  \"mcpServers\": {}\n}\n"))?
+                        true
+                    } catch { std.sys.IoError { .. } => false }
+                }
+                let _ = Win.shell_execute(launcher.settings_window.hwnd, .None, wide(path), 0, 0, UI_SW_SHOWNORMAL)
+                return
+            }
+            SETTINGS_ID_SYNC_BROWSE => {
+                let owner = launcher.settings_window.hwnd
+                if choose_folder(owner) is .Some(chosen) {
+                    settings_set_sync_folder(box, chosen)
+                }
+                return
+            }
+            SETTINGS_ID_OPEN_INI => {
+                let path = launcher.paths.settings.clone()
+                if !path.is_empty() {
+                    let _ = Win.shell_execute(launcher.settings_window.hwnd, .None, wide(path), 0, 0, UI_SW_SHOWNORMAL)
+                }
+                return
+            }
+            SETTINGS_ID_OPEN_DATA => {
+                let folder = launcher.paths.folder.clone()
+                if !folder.is_empty() {
+                    let _ = Win.shell_execute(launcher.settings_window.hwnd, .None, wide(folder), 0, 0, UI_SW_SHOWNORMAL)
+                }
+                return
+            }
+            SETTINGS_ID_EDIT_ALIASES => {
+                let owner = launcher.settings_window.hwnd
+                launcher.open_listeditors(owner, .Aliases)
+                return
+            }
+            SETTINGS_ID_EDIT_QUICKLINKS => {
+                let owner = launcher.settings_window.hwnd
+                launcher.open_listeditors(owner, .Quicklinks)
+                return
+            }
+            SETTINGS_ID_SHOW_WELCOME => {
+                launcher.open_onboarding()
+                return
+            }
+            _ => {}
+        }
+        let state = std.hot.box_take<SettingsState>(box)
+        let at = button_index(state.buttons, ctl)
+        let is_toggle = at >= 0 && state.buttons[at.to_u64()].kind == .Toggle
+        if is_toggle {
+            let _ = flip_button(mut state.buttons, ctl)
+        }
+        std.hot.box_put(box, move state)
+        return
+    }
+    if id == SETTINGS_ID_PROVIDER && code == CBN_SELCHANGE {
+        let state = std.hot.box_take<SettingsState>(box)
+        settings_update_base_url_cue(state)
+        std.hot.box_put(box, move state)
+        return
+    }
+}
+
+/// Lets the main loop take the Settings window's queued messages.
+pub fn Launcher.drain_settings(mut launcher: Launcher) needs { App } {
+    if launcher.settings_window.box == 0 { return }
+    if Win.is_window(launcher.settings_window.hwnd) == 0 {
+        launcher.settings_window = SettingsUi {}
+        return
+    }
+    let events = window_events_take(launcher.settings_window.inbox)
+    for event in events {
+        if launcher.settings_window.box == 0 { return }
+        launcher.settings_event(event)
+    }
+}

@@ -1,0 +1,59 @@
+// tests/userlists_test.cpp, case for case.
+namespace nanocast.userlists
+
+priv fn userlists_test_section(lines: [str]) -> str {
+    let s: str = ""
+    for line in lines {
+        s.push(line)
+        s.push_scalar(0)
+    }
+    s
+}
+
+priv struct UserlistsTestApp {
+    name: str
+    id: str
+}
+
+impl Named for UserlistsTestApp {
+    fn app_id(x: Self) -> str { x.id.clone() }
+    fn app_name(x: Self) -> str { x.name.clone() }
+}
+
+test "parse skips blanks, comments and malformed lines" {
+    let entries = parse(" vs = Visual Studio Code \n; comment\n# comment\nbroken\nempty=\n=blank\n= \nkey=a=b\n")
+    assert entries.len() == 2
+    assert entries[0].first == "vs" && entries[0].second == "Visual Studio Code"
+    assert entries[1].first == "key" && entries[1].second == "a=b"
+    assert parse("").is_empty()
+}
+
+test "aliases accept NUL-separated sections" {
+    let aliases = parse_aliases(userlists_test_section(["vs=Visual Studio Code", "calc = Calculator"]))
+    assert aliases.len() == 2
+    assert aliases[0].name == "vs" && aliases[0].target == "Visual Studio Code"
+    assert aliases[1].name == "calc" && aliases[1].target == "Calculator"
+}
+
+test "favorites keep numeric key order, not file order" {
+    let favorites = parse_favorites(userlists_test_section([
+        "10=Calculator", "nope=Ignored", "0=Ignored", "2=Visual Studio Code", "1=Terminal",
+    ]))
+    let want: Vec<str> = ["Terminal", "Visual Studio Code", "Calculator"]
+    assert favorites == want
+    assert parse_favorites("").is_empty()
+}
+
+test "resolve matches ID first and names case-insensitively" {
+    let apps: Vec<UserlistsTestApp> = [
+        UserlistsTestApp { name: "Visual Studio Code", id: "code.id" },
+        UserlistsTestApp { name: "Calculator", id: "calc.id" },
+    ]
+    assert resolve(apps, "CODE.ID") == .Some(0)
+    assert resolve(apps, "visual studio code") == .Some(0)
+    assert resolve(apps, "Calculator") == .Some(1)
+    assert resolve(apps, "missing") == .None
+    assert matches(apps[0], "code.id")
+    assert matches(apps[0], "Visual Studio Code")
+    assert !matches(apps[0], "Calculator")
+}

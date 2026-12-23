@@ -1,0 +1,988 @@
+// Port of src/dates.h date grammar, facts and named moments from Tinycast.
+// AGPL-3.0, as Tinycast. Pure except the injected ZoneRules service and the Context's now/locale.
+namespace nanocast.dates
+
+priv const D_SIG_DIGIT: u64 = 1
+priv const D_SIG_UNTIL: u64 = 2
+priv const D_SIG_SINCE: u64 = 4
+priv const D_SIG_ARITHMETIC: u64 = 8
+priv const D_SIG_FROM_AGO: u64 = 16
+priv const D_SIG_IN: u64 = 32
+priv const D_SIG_AT: u64 = 64
+priv const D_SIG_NEXT_OR_LAST: u64 = 128
+priv const D_SIG_TIMESTAMP: u64 = 256
+priv const D_SIG_MOMENT: u64 = 512
+priv const D_SIG_DAY_NAME: u64 = 1024
+priv const D_SIG_SPAN: u64 = 2048
+priv const D_SIG_SYNONYM: u64 = 4096
+
+priv fn d_keyword_signals(query: str) -> u64 {
+    let signals: u64 = 0
+    let words = d_words_of(query)
+    for index in 0..words.len() {
+        let word = words[index]
+        let is_first = index == 0
+        let is_last = index + 1 == words.len()
+        if (word == "till" || word == "until" || word == "til") && !is_first && !is_last {
+            signals |= D_SIG_UNTIL
+        } else if word == "since" && !is_first && !is_last {
+            signals |= D_SIG_SINCE
+        } else if (word == "+" || word == "-") && !is_first && !is_last {
+            signals |= D_SIG_ARITHMETIC
+        } else if (word == "from" || word == "after" || word == "before") && !is_first && !is_last {
+            signals |= D_SIG_FROM_AGO
+        } else if (word == "to" || word == "through" || word == "between") && !is_last {
+            signals |= D_SIG_SPAN
+        } else if word == "ago" && !is_first {
+            signals |= D_SIG_FROM_AGO
+        } else if word == "in" && !is_first && !is_last {
+            signals |= D_SIG_IN
+        } else if word == "at" && !is_first && !is_last {
+            signals |= D_SIG_AT
+        } else if word == "new" {
+            if index + 1 < words.len() && words[index + 1].starts_with("year") { signals |= D_SIG_MOMENT }
+        } else if (word == "next" || word == "last" || word == "this") && is_first {
+            signals |= D_SIG_NEXT_OR_LAST
+        } else if word == "previous" {
+            signals |= D_SIG_SYNONYM
+            if is_first { signals |= D_SIG_NEXT_OR_LAST }
+        } else if word == "midday" {
+            signals |= D_SIG_SYNONYM | D_SIG_MOMENT
+        } else if word == "unix" || word == "timestamp" {
+            signals |= D_SIG_TIMESTAMP | D_SIG_MOMENT
+        } else if (word == "date" || word == "iso" || word == "iso8601") && is_last && index > 0
+            && words[index - 1] == "to" {
+            signals |= D_SIG_TIMESTAMP
+        }
+        let dots: i32 = 0
+        let dashes: i32 = 0
+        for c in word.chars() {
+            let u: u32 = c
+            if u >= '0' && u <= '9' { signals |= D_SIG_DIGIT }
+            if u == '.' { dots += 1 }
+            if u == '-' { dashes += 1 }
+            if u == ':' || u == '/' { signals |= D_SIG_MOMENT }
+        }
+        if dots >= 2 {
+            signals |= D_SIG_DAY_NAME | D_SIG_MOMENT
+            if word.ends_with(".m.") { signals |= D_SIG_SYNONYM }
+        }
+        if dashes >= 2 { signals |= D_SIG_MOMENT }
+        let i: u64 = 0
+        while i < word.len() {
+            while i < word.len() && !(word.byte(i) >= 'a' && word.byte(i) <= 'z') { i += 1 }
+            let start = i
+            while i < word.len() && word.byte(i) >= 'a' && word.byte(i) <= 'z' { i += 1 }
+            if i == start { continue }
+            let name = word[start..i].clone()
+            if d_month_by_name(name) != 0 { signals |= D_SIG_DAY_NAME | D_SIG_MOMENT }
+            if d_weekday_by_name(name) != 0 { signals |= D_SIG_MOMENT }
+            if name == "now" || name == "today" || name == "tomorrow" || name == "yesterday"
+                || name == "noon" || name == "midnight" || name == "am" || name == "pm" {
+                signals |= D_SIG_MOMENT
+            } else if d_is_holiday_signal_word(name) {
+                signals |= D_SIG_MOMENT
+            }
+        }
+    }
+    signals
+}
+
+priv fn d_canonical_words(query: str) -> str {
+    let text = query.replace("a.m.", "am").replace("p.m.", "pm")
+    let words = d_words_of(text)
+    for i in 0..words.len() {
+        if words[i] == "previous" {
+            words[i] = "last"
+        } else if words[i] == "midday" {
+            words[i] = "noon"
+        }
+    }
+    d_join_all(words, " ")
+}
+
+priv fn d_from_now(query: str) -> str {
+    if !query.starts_with("in ") { return query.clone() }
+    let rest = query[3..].clone()
+    if d_parse_durations(rest) is .None { return query.clone() }
+    "$rest from now"
+}
+
+priv fn d_has_letter(s: str) -> bool {
+    for c in s.chars() {
+        if std.text.is_alphabetic(c) { return true }
+    }
+    false
+}
+
+priv struct SplitTerm {
+    pub term: str
+    pub op: u32 = 0
+    pub remainder: str = ""
+}
+
+priv fn d_split_term(text: str) -> SplitTerm {
+    let plus = d_find(text, " + ")
+    let minus = d_find(text, " - ")
+    let at: Option<u64> = .None
+    let op: u32 = 0
+    if plus is .Some(p) && minus is .Some(m) {
+        if p < m {
+            at = plus
+            op = '+'
+        } else {
+            at = minus
+            op = '-'
+        }
+    } else if plus is .Some(_) {
+        at = plus
+        op = '+'
+    } else if minus is .Some(_) {
+        at = minus
+        op = '-'
+    }
+    if at is .None { return SplitTerm { term: text.clone(), op: 0, remainder: "" } }
+    let pos = at ?? 0
+    SplitTerm { term: text[..pos].clone(), op, remainder: text[pos + 3..].clone() }
+}
+
+priv fn d_shift_by_term(moment: Moment, term: str, op: u32, zone: ZoneRef) -> Option<Moment> needs { ZoneRules } {
+    let trimmed = d_trim(term)
+    let phrase = trimmed.clone()
+    let number = d_parse_double_full(trimmed)
+    if number is .Some(_) {
+        phrase = "$trimmed${if moment.has_time { " hours" } else { " days" }}"
+    }
+    let durations = d_parse_durations(phrase)?
+    d_shift_moment(moment, durations, if op == '-' { -1 } else { 1 }, zone)
+}
+
+priv fn d_apply_shifts(first_op: u32, tail: str, base: Moment, zone: ZoneRef) -> Option<Moment> needs { ZoneRules } {
+    let moment = base
+    let op = first_op
+    let rest = tail.clone()
+    loop {
+        let piece = d_split_term(rest)
+        let shifted = d_shift_by_term(moment, piece.term, op, zone)?
+        moment = shifted
+        if piece.op == 0 { return .Some(moment) }
+        op = piece.op
+        rest = piece.remainder.clone()
+    }
+}
+
+priv fn d_shifted_moment(source: str, now: f64, zone: ZoneRef) -> Option<Moment> needs { ZoneRules } {
+    let piece = d_split_term(source)
+    let moment = d_parse_moment(piece.term, now, zone, .Nearest)?
+    if piece.op == 0 { return .Some(moment) }
+    d_apply_shifts(piece.op, piece.remainder, moment, zone)
+}
+
+priv fn d_parse_timestamp_query(phrase: str, now: f64, zone: ZoneRef, ctx: Context)
+    -> Option<nanocast.calc.Answer> needs { ZoneRules } {
+    let query = phrase.clone()
+    let mut_query = query.clone()
+    if query == "current timestamp" || query == "current unix timestamp" || query == "new timestamp" {
+        mut_query = "now to unix"
+    }
+    let to_at = d_rfind(mut_query, " to ")
+    if to_at is .Some(at) {
+        let target = mut_query[at + 4..].clone()
+        if target == "iso" || target == "iso8601" {
+            let moment = d_shifted_moment(mut_query[..at].clone(), now, zone)?
+            let local = d_to_local(moment.utc, zone)?
+            let offset = d_offset_seconds(moment.utc, zone)
+            let text = d_iso_with_offset(local, offset)
+            return .Some(d_make_result(text, text))
+        }
+        let scale = d_timestamp_scale(target)
+        if scale is .Some(scale_value) {
+            let moment = d_shifted_moment(mut_query[..at].clone(), now, zone)?
+            let timestamp = moment.utc * scale_value
+            let rounded = std.f64.round(timestamp)
+            let tolerance = 1e-6 * scale_value
+            let whole = if (timestamp - rounded).abs() <= tolerance { rounded } else { std.f64.floor(timestamp) }
+            if !std.f64.is_finite(whole) || whole < -9.0e18 || whole > 9.0e18 { return .None }
+            let value = whole.to_i64()
+            let text = "$value"
+            return .Some(d_make_result(nanocast.calc.grouped(text), text))
+        }
+    }
+    let mut_source = mut_query.clone()
+    let mut_asked_date = false
+    if mut_source.ends_with(" to date") {
+        mut_source = mut_source[..mut_source.len() - 8].clone()
+        mut_asked_date = true
+    }
+    if mut_asked_date {
+        let seconds = d_parse_double_full(mut_source)
+        if seconds is .Some(s) {
+            if s.abs() >= 1e11 {
+                mut_source = "unix $mut_source ms"
+            } else {
+                mut_source = "unix $mut_source"
+            }
+        }
+    }
+    if d_parse_iso_instant(mut_source) is .None && d_epoch_date(mut_source) is .None { return .None }
+    let moment = d_parse_moment(mut_source, now, zone, .Nearest)?
+    d_moment_result(moment, zone, ctx)
+}
+
+priv fn d_parse_day_and_month(phrase: str, now: f64, zone: ZoneRef, bias: Bias) -> Option<Moment> needs { ZoneRules } {
+    let text = if phrase.ends_with(".") { phrase[..phrase.len() - 1].clone() } else { phrase.clone() }
+    let sep: u8 = if d_find(text, "/") is .Some(_) { '/' } else { '.' }
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..=text.len() {
+        if i == text.len() || text.byte(i) == sep {
+            parts.push(text[start..i].clone())
+            start = i + 1
+        }
+    }
+    if parts.len() != 2 { return .None }
+    if parts[0].is_empty() || parts[0].len() > 2 || parts[1].is_empty() || parts[1].len() > 2 { return .None }
+    let day = d_parse_int_full(parts[0])?
+    let month = d_parse_int_full(parts[1])?
+    d_month_day_moment(month, day, now, zone, bias)
+}
+
+priv fn d_parse_interval_query(query: str, connector: str, past: bool, now: f64, zone: ZoneRef, ctx: Context)
+    -> Option<nanocast.calc.Answer> needs { ZoneRules } {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    while true {
+        let at = d_find_from(query, connector, start)
+        if at is .None {
+            parts.push(query[start..].clone())
+            break
+        }
+        let pos = at ?? 0
+        parts.push(query[start..pos].clone())
+        start = pos + connector.len()
+    }
+    if parts.len() != 2 { return .None }
+    let unit = d_duration_unit(parts[0])?
+    let bias: Bias = if past { .Past } else { .Future }
+    let first = d_parse_moment(parts[1], now, zone, bias)
+    let parsed: Option<Moment> = if first is .Some(_) { first } else { d_parse_day_and_month(parts[1], now, zone, bias) }
+    let moment = parsed?
+    let start_moment = if past { moment } else { Moment { utc: now, has_time: false } }
+    let end_moment = if past { Moment { utc: now, has_time: false } } else { moment }
+    let value: f64 = if !d_dur_unit_sub_day(unit) {
+        let s = d_to_local(start_moment.utc, zone)?
+        let e = d_to_local(end_moment.utc, zone)?
+        let days = (d_days_from_civil(date_of(e)) - d_days_from_civil(date_of(s))).to_f64()
+        if unit.kind == .Week { days / 7.0 } else { days }
+    } else {
+        (end_moment.utc - start_moment.utc) / unit.seconds
+    }
+    let word = if value.abs() == 1.0 { d_dur_unit_singular(unit) } else { d_dur_unit_plural(unit) }
+    let text = d_number_with_suffix(value, " $word")
+    .Some(d_make_result(text, text))
+}
+
+priv fn d_difference_result(start: Moment, end: Moment, zone: ZoneRef) -> Option<nanocast.calc.Answer> needs { ZoneRules } {
+    if start.has_time || end.has_time {
+        let text = d_timespan_text(end.utc - start.utc)
+        return .Some(d_make_result(text, text))
+    }
+    let s = d_to_local(start.utc, zone)?
+    let e = d_to_local(end.utc, zone)?
+    let days = d_days_from_civil(date_of(e)) - d_days_from_civil(date_of(s))
+    let text = if std.i64.abs(days) == 1 { "$days day" } else { "$days days" }
+    .Some(d_make_result(text, text))
+}
+
+priv struct TargetUnit {
+    pub seconds: f64 = 0.0
+    pub short_name: str = ""
+}
+
+priv fn d_target_unit_by_name(name: str) -> Option<TargetUnit> {
+    let n = d_trim(name)
+    if n == "s" || n == "sec" || n == "secs" || n == "second" || n == "seconds" {
+        return .Some(TargetUnit { seconds: 1.0, short_name: "s" })
+    }
+    if n == "min" || n == "mins" || n == "minute" || n == "minutes" {
+        return .Some(TargetUnit { seconds: 60.0, short_name: "min" })
+    }
+    if n == "h" || n == "hr" || n == "hrs" || n == "hour" || n == "hours" {
+        return .Some(TargetUnit { seconds: 3600.0, short_name: "hr" })
+    }
+    if n == "d" || n == "day" || n == "days" {
+        return .Some(TargetUnit { seconds: 86400.0, short_name: "day" })
+    }
+    if n == "wk" || n == "week" || n == "weeks" {
+        return .Some(TargetUnit { seconds: 604800.0, short_name: "wk" })
+    }
+    .None
+}
+
+priv fn d_parse_arithmetic_query(query: str, now: f64, zone: ZoneRef, ctx: Context)
+    -> Option<nanocast.calc.Answer> needs { ZoneRules } {
+    let mut_expression = query.clone()
+    let target_unit: Option<TargetUnit> = .None
+    for connector in [" to ", " in "] {
+        let at = d_rfind(mut_expression, connector)
+        if at is .None { continue }
+        let pos = at ?? 0
+        let candidate = d_target_unit_by_name(mut_expression[pos + connector.len()..].clone())
+        if candidate.is_some() {
+            target_unit = candidate
+            mut_expression = mut_expression[..pos].clone()
+            break
+        }
+    }
+    let left_split = d_split_term(mut_expression)
+    if left_split.op == 0 { return .None }
+    let op = left_split.op
+    let left = left_split.term
+    let right = left_split.remainder
+    let tail_split = d_split_term(right)
+    let first_term = tail_split.term
+    let shifts = d_parse_durations(first_term) is .Some(_) || d_parse_double_full(first_term) is .Some(_)
+    let base_bias: Bias = if shifts { .Nearest } else { .Future }
+    let base_opt = d_parse_moment(left, now, zone, base_bias)?
+    let base = base_opt
+    let mut_base = base
+    if !shifts && base.has_time {
+        mut_base = d_parse_moment(left, now, zone, .Nearest)?
+    }
+    if target_unit is .None {
+        let shifted = d_apply_shifts(op, right, mut_base, zone)
+        if shifted is .Some(shifted_moment) { return d_moment_result(shifted_moment, zone, ctx) }
+    }
+    let guard = op == '-' && (target_unit.is_some() || mut_base.has_time || d_has_letter(left) || d_has_letter(right)
+        || d_find(left, "-") is .Some(_) || d_is_dotted_date(d_atomize(left)))
+    if !guard { return .None }
+    let other_bias: Bias = if mut_base.has_time { .Nearest } else { .Future }
+    let other = d_parse_moment(first_term, now, zone, other_bias)?
+    let mut_end = mut_base
+    if tail_split.op != 0 {
+        mut_end = d_apply_shifts(tail_split.op, tail_split.remainder, mut_base, zone)?
+    }
+    if target_unit is .Some(unit) {
+        let value = (mut_end.utc - other.utc) / unit.seconds
+        let text = d_number_with_suffix(value, " ${unit.short_name}")
+        return .Some(d_make_result(text, text))
+    }
+    d_difference_result(other, mut_end, zone)
+}
+
+priv fn d_parse_weekday_in_query(query: str, now: f64, zone: ZoneRef, ctx: Context)
+    -> Option<nanocast.calc.Answer> needs { ZoneRules } {
+    let at = d_find(query, " in ")?
+    let head = d_trim(query[..at].clone())
+    let wanted = d_weekday_by_name(head)
+    if wanted == 0 { return .None }
+    let durations = d_parse_durations(query[at + 4..].clone())?
+    if durations.len() != 1 { return .None }
+    let duration = durations[0]
+    if d_dur_sub_day(duration) || duration.kind == .BusinessDays { return .None }
+    let local = d_to_local(now, zone)?
+    let today = Moment { utc: d_epoch_from_civil(civil_at(date_of(local))), has_time: false }
+    let landing = d_shift_moment(today, durations, 1, zone)?
+    let landing_local = d_to_local(landing.utc, zone)?
+    let week = d_week_start(date_of(landing_local))
+    let result = d_add_days(week, (wanted - 1).to_i64())?
+    let moment = d_moment_at(result, false, zone)?
+    d_moment_result(moment, zone, ctx)
+}
+
+priv fn d_parse_offset_query(query: str, now: f64, zone: ZoneRef, ctx: Context)
+    -> Option<nanocast.calc.Answer> needs { ZoneRules } {
+    let duration_text: str = ""
+    let anchor_text: str = ""
+    let mut_duration_text = duration_text
+    let mut_anchor_text = anchor_text
+    let mut_sign: i32 = 1
+    let mut_found = false
+    let connectors: [(str, i32); 3] = [(" from ", 1), (" after ", 1), (" before ", -1)]
+    for c in connectors {
+        let at = d_find(query, c.0)
+        if at is .Some(pos) {
+            mut_duration_text = query[..pos].clone()
+            mut_anchor_text = query[pos + c.0.len()..].clone()
+            mut_sign = c.1
+            mut_found = true
+            break
+        }
+    }
+    if !mut_found && query.ends_with(" ago") {
+        mut_duration_text = query[..query.len() - 4].clone()
+        mut_anchor_text = ""
+        mut_sign = -1
+        mut_found = true
+    }
+    if !mut_found { return .None }
+    let durations = d_parse_durations(mut_duration_text)?
+    let mut_sub_day = false
+    for d in durations {
+        if d_dur_sub_day(d) { mut_sub_day = true }
+    }
+    let anchor_phrase = if mut_anchor_text.is_empty() {
+        if mut_sub_day { "now" } else { "today" }
+    } else {
+        mut_anchor_text.clone()
+    }
+    let anchor = d_parse_moment(anchor_phrase, now, zone, .Future)?
+    let shifted = d_shift_moment(anchor, durations, mut_sign, zone)?
+    let mut_shifted = shifted
+    mut_shifted.has_time = mut_shifted.has_time && (mut_sub_day || anchor_phrase != "now")
+    d_moment_result(mut_shifted, zone, ctx)
+}
+
+@derive(Copy)
+priv struct SpanUnit {
+    pub workdays: bool = false
+    pub dur: DurUnit = DurUnit {}
+}
+
+priv fn d_span_unit_by_name(name: str) -> Option<SpanUnit> {
+    let compact: str = ""
+    for c in name.chars() {
+        let u: u32 = c
+        if u != ' ' { compact.push_scalar(u) }
+    }
+    if d_business_day_phrase(compact) { return .Some(SpanUnit { workdays: true, dur: DurUnit {} }) }
+    if d_find(name, " ") is .Some(_) { return .None }
+    let unit = d_duration_unit(name)
+    if unit is .Some(u) { return .Some(SpanUnit { workdays: false, dur: u }) }
+    .None
+}
+
+priv struct SpanEnds {
+    pub start: str
+    pub end: str
+    pub inclusive: bool = false
+}
+
+priv fn d_split_two(text: str, sep: str) -> Option<(str, str)> {
+    let at = d_find(text, sep)?
+    if d_find_from(text, sep, at + sep.len()) is .Some(_) { return .None }
+    .Some((text[..at].clone(), text[at + sep.len()..].clone()))
+}
+
+priv fn d_span_ends_of(phrase: str, led: bool) -> Option<SpanEnds> {
+    if phrase.starts_with("between ") {
+        let pair = d_split_two(phrase[8..].clone(), " and ")
+        if pair is .Some(p) { return .Some(SpanEnds { start: p.0.clone(), end: p.1.clone(), inclusive: false }) }
+    }
+    if phrase.starts_with("from ") {
+        let rest = phrase[5..].clone()
+        let pair_to = d_split_two(rest, " to ")
+        if pair_to is .Some(p) { return .Some(SpanEnds { start: p.0.clone(), end: p.1.clone(), inclusive: false }) }
+        let pair_thru = d_split_two(rest, " through ")
+        if pair_thru is .Some(p) { return .Some(SpanEnds { start: p.0.clone(), end: p.1.clone(), inclusive: true }) }
+    }
+    if led { return .None }
+    let pair_thru = d_split_two(phrase, " through ")
+    if pair_thru is .Some(p) { return .Some(SpanEnds { start: p.0.clone(), end: p.1.clone(), inclusive: true }) }
+    let pair_to = d_split_two(phrase, " to ")
+    if pair_to is .Some(p) { return .Some(SpanEnds { start: p.0.clone(), end: p.1.clone(), inclusive: false }) }
+    .None
+}
+
+priv fn d_is_bare_clock(phrase: str) -> bool {
+    let atoms = d_atomize(phrase)
+    if atoms.len() == 1 {
+        if atoms[0] == "noon" || atoms[0] == "midnight" { return true }
+        return d_find(atoms[0], ":") is .Some(_) && d_parse_clock_atom(atoms[0]) is .Some(_)
+    }
+    if atoms.len() == 2 {
+        return (atoms[1] == "am" || atoms[1] == "pm") && d_parse_clock_atom(atoms[0]) is .Some(_)
+    }
+    false
+}
+
+priv fn d_parse_span_query(query: str, now: f64, zone: ZoneRef, ctx: Context)
+    -> Option<nanocast.calc.Answer> needs { ZoneRules } {
+    let mut_phrase = query.clone()
+    let midpoint = mut_phrase.starts_with("halfway ") || mut_phrase.starts_with("midpoint ")
+    if midpoint {
+        let space = d_find(mut_phrase, " ")
+        if space is .Some(at) { mut_phrase = mut_phrase[at + 1..].clone() }
+    }
+    let whole = !midpoint && mut_phrase.starts_with("whole ")
+    if whole { mut_phrase = mut_phrase[6..].clone() }
+    let unit: Option<SpanUnit> = .None
+    let mut_unit = unit
+    let mut_led = false
+    let in_at = d_rfind(mut_phrase, " in ")
+    if in_at is .Some(at) {
+        let named = d_span_unit_by_name(mut_phrase[at + 4..].clone())
+        if named is .Some(n) {
+            mut_unit = named
+            mut_phrase = mut_phrase[..at].clone()
+            let _ = n
+        }
+    }
+    if mut_unit is .None {
+        let space = d_find(mut_phrase, " ")
+        if space is .Some(at) {
+            let named = d_span_unit_by_name(mut_phrase[..at].clone())
+            if named is .Some(n) {
+                mut_unit = named
+                mut_led = true
+                mut_phrase = mut_phrase[at + 1..].clone()
+                let _ = n
+            }
+        }
+    }
+    let ends = d_span_ends_of(mut_phrase, mut_led)?
+    let start_opt = d_parse_moment(ends.start, now, zone, .Nearest)
+    let end_opt = d_parse_moment(ends.end, now, zone, .Nearest)
+    let start0 = start_opt?
+    let end0 = end_opt?
+    let mut_start = start0
+    let mut_end = end0
+    let combined = "${ends.start}${ends.end}"
+    if mut_unit is .None && !mut_start.has_time && !mut_end.has_time && !d_has_letter(combined)
+        && d_find(combined, "-") is .None && !d_is_dotted_date(d_atomize(ends.start)) {
+        return .None
+    }
+    if d_is_bare_clock(ends.start) && d_is_bare_clock(ends.end) {
+        let s_local = d_to_local(mut_start.utc, zone)?
+        let e_local = d_to_local(mut_end.utc, zone)?
+        let now_local = d_to_local(now, zone)?
+        let today = date_of(now_local)
+        let opening = d_from_local(civil_at(today, s_local.hour, s_local.minute), zone)?
+        let mut_closing = d_from_local(civil_at(today, e_local.hour, e_local.minute), zone)?
+        if mut_closing <= opening {
+            let next_date = d_add_days(today, 1)?
+            mut_closing = d_from_local(civil_at(next_date, e_local.hour, e_local.minute), zone)?
+        }
+        mut_start = Moment { utc: opening, has_time: true }
+        mut_end = Moment { utc: mut_closing, has_time: true }
+    }
+    if midpoint {
+        if mut_unit.is_some() || ends.inclusive { return .None }
+        let has_time = mut_start.has_time || mut_end.has_time
+        if has_time {
+            let middle = Moment { utc: mut_start.utc + (mut_end.utc - mut_start.utc) / 2.0, has_time: true }
+            return d_moment_result(middle, zone, ctx)
+        }
+        let s_local = d_to_local(mut_start.utc, zone)?
+        let e_local = d_to_local(mut_end.utc, zone)?
+        let days = (d_days_from_civil(date_of(e_local)) - d_days_from_civil(date_of(s_local))).to_f64()
+        let middle_date = d_add_days(date_of(s_local), std.f64.round(days / 2.0).to_i64())?
+        let middle = d_moment_at(middle_date, false, zone)?
+        return d_moment_result(middle, zone, ctx)
+    }
+    if ends.inclusive && !mut_start.has_time && !mut_end.has_time {
+        let one_day: [Dur; 1] = [Dur { count: 1, kind: .Days }]
+        let shifted = d_shift_moment(mut_end, one_day, 1, zone)?
+        mut_end = Moment { utc: shifted.utc, has_time: false }
+    }
+    if whole && mut_unit.is_none() { return .None }
+    if mut_unit is .None { return d_difference_result(mut_start, mut_end, zone) }
+    let unit_value = mut_unit ?? SpanUnit {}
+    let s_local = d_to_local(mut_start.utc, zone)?
+    let e_local = d_to_local(mut_end.utc, zone)?
+    let sd = date_of(s_local)
+    let ed = date_of(e_local)
+    if unit_value.workdays {
+        let count = d_business_days_between(sd, ed)?
+        let text = d_number_with_suffix(count.to_f64(), if std.i32.abs(count) == 1 { " workday" } else { " workdays" })
+        return .Some(d_make_result(text, text))
+    }
+    let measured: f64 = if d_dur_unit_sub_day(unit_value.dur) {
+        (mut_end.utc - mut_start.utc) / unit_value.dur.seconds
+    } else {
+        let days = (d_days_from_civil(ed) - d_days_from_civil(sd)).to_f64()
+        if unit_value.dur.kind == .Week { days / 7.0 } else { days }
+    }
+    let value = if whole { std.f64.trunc(measured) } else { measured }
+    let word = if value.abs() == 1.0 { d_dur_unit_singular(unit_value.dur) } else { d_dur_unit_plural(unit_value.dur) }
+    let text = d_number_with_suffix(value, " $word")
+    .Some(d_make_result(text, text))
+}
+
+priv fn d_has_any_holiday_year(lowered: str) -> bool { d_holiday_year(lowered) is .Some(_) }
+
+priv fn d_names_boundary(query: str) -> bool {
+    (query.starts_with("end ") || query.starts_with("start ") || query.starts_with("beginning "))
+        && d_parse_boundary(query) is .Some(_)
+}
+
+priv fn d_bare_moment_query(query: str, now: f64, zone: ZoneRef, ctx: Context)
+    -> Option<nanocast.calc.Answer> needs { ZoneRules } {
+    let moment = d_parse_moment(query, now, zone, .Nearest)?
+    d_moment_result(moment, zone, ctx)
+}
+
+priv fn d_evaluate_date_time(raw: str, ctx: Context, home: ZoneRef) -> Option<nanocast.calc.Answer> needs { ZoneRules } {
+    let echo = d_trim(raw)
+    let now = ctx.now
+    let lowered0 = d_lower_text(echo)
+    let no_apostrophes = d_without_apostrophes(lowered0)
+    let mut_lowered = d_from_now(no_apostrophes)
+    if mut_lowered.is_empty() { return .None }
+    let signals = d_keyword_signals(mut_lowered)
+    if (signals & D_SIG_SYNONYM) != 0 { mut_lowered = d_canonical_words(mut_lowered) }
+    let has_digit = (signals & D_SIG_DIGIT) != 0
+    let has_until = (signals & D_SIG_UNTIL) != 0
+    let has_since = (signals & D_SIG_SINCE) != 0
+    let has_arith = (signals & D_SIG_ARITHMETIC) != 0 && (signals & D_SIG_MOMENT) != 0
+    let has_from_ago = (signals & D_SIG_FROM_AGO) != 0
+    let has_in = (signals & D_SIG_IN) != 0
+    let has_timestamp = (signals & D_SIG_TIMESTAMP) != 0
+    let has_span = (signals & D_SIG_SPAN) != 0 && (signals & D_SIG_MOMENT) != 0
+    let is_bare_moment = (signals & D_SIG_AT) != 0 || (signals & D_SIG_NEXT_OR_LAST) != 0
+        || (has_digit && (signals & D_SIG_MOMENT) != 0 && d_has_any_holiday_year(mut_lowered))
+        || (has_digit && (signals & D_SIG_DAY_NAME) != 0 && d_names_a_day(mut_lowered))
+        || d_looks_like_iso(mut_lowered) || d_names_boundary(mut_lowered)
+    if !(has_until || has_since || has_arith || has_from_ago || has_in || is_bare_moment || has_timestamp || has_span) {
+        return .None
+    }
+    let query = d_join_all(d_words_of(mut_lowered), " ")
+    if has_timestamp || (query.ends_with(" to date") && d_looks_like_iso(query)) {
+        let result = d_parse_timestamp_query(query, now, home, ctx)
+        if result is .Some(answer) { return result }
+    }
+    if has_until {
+        for c in [" until ", " till ", " til "] {
+            if d_find(query, c) is .Some(_) {
+                let result = d_parse_interval_query(query, c, false, now, home, ctx)
+                if result is .Some(answer) { return result }
+                break
+            }
+        }
+    }
+    if has_since {
+        let result = d_parse_interval_query(query, " since ", true, now, home, ctx)
+        if result is .Some(answer) { return result }
+    }
+    if has_arith {
+        let result = d_parse_arithmetic_query(query, now, home, ctx)
+        if result is .Some(answer) { return result }
+    }
+    if has_span {
+        let result = d_parse_span_query(query, now, home, ctx)
+        if result is .Some(answer) { return result }
+    }
+    if has_from_ago {
+        let result = d_parse_offset_query(query, now, home, ctx)
+        if result is .Some(answer) { return result }
+    }
+    if has_in {
+        let result = d_parse_weekday_in_query(query, now, home, ctx)
+        if result is .Some(answer) { return result }
+    }
+    if is_bare_moment {
+        let result = d_bare_moment_query(query, now, home, ctx)
+        if result is .Some(answer) { return result }
+    }
+    .None
+}
+
+// --- Date facts (CalcDateFacts) -----------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum PeriodUnit { Seconds, Minutes, Hours, Days, Weeks, Workdays }
+
+priv fn d_period_unit_by_name(w: str) -> Option<PeriodUnit> {
+    if w == "seconds" || w == "second" { return .Some(.Seconds) }
+    if w == "minutes" || w == "minute" || w == "mins" { return .Some(.Minutes) }
+    if w == "hours" || w == "hour" || w == "hrs" { return .Some(.Hours) }
+    if w == "days" || w == "day" { return .Some(.Days) }
+    if w == "weeks" || w == "week" { return .Some(.Weeks) }
+    if w == "workdays" || w == "workday" || w == "weekdays" || w == "businessdays" { return .Some(.Workdays) }
+    .None
+}
+
+priv fn d_week_year_of(d: Date) -> i32 {
+    let y = d.y
+    if d < d_week_start(Date { y, m: 1, d: 1 }) { return y - 1 }
+    if d >= d_week_start(Date { y: y + 1, m: 1, d: 1 }) { return y + 1 }
+    y
+}
+
+priv fn d_weeks_in_week_year(y: i32) -> i32 {
+    ((d_days_from_civil(d_week_start(Date { y: y + 1, m: 1, d: 1 }))
+        - d_days_from_civil(d_week_start(Date { y, m: 1, d: 1 }))) / 7).to_i32()
+}
+
+priv fn d_evaluate_date_facts(raw: str, ctx: Context, zone: ZoneRef)
+    -> Option<nanocast.calc.Answer> needs { ZoneRules } {
+    if raw.len() > 64 || d_find(raw, " ") is .None { return .None }
+    let starters = "wdabchmsWDABCHMS"
+    if !raw.is_empty() {
+        let first: u32 = std.text.decode_char(raw, 0).c
+        let mut_found = false
+        for c in starters.chars() {
+            let u: u32 = c
+            if u == first { mut_found = true }
+        }
+        if !mut_found { return .None }
+    }
+    let query = d_join_all(d_words_of(d_lower_text(raw)), " ")
+    let now_local: Option<Civil> = .None
+    let mut_now_local = now_local
+    let mut_today = Date {}
+
+    // Counts over a period: "hours left in today", "days in february", "workdays in this month".
+    {
+        let words = d_words_of(query)
+        if words.len() >= 3 {
+            let unit = d_period_unit_by_name(words[0])
+            if unit is .Some(unit_value) {
+                let mut_at: u64 = 1
+                let remaining = words[mut_at] == "left" || words[mut_at] == "remaining"
+                if remaining { mut_at += 1 }
+                if mut_at + 1 < words.len() && words[mut_at] == "in" {
+                    if mut_now_local is .None {
+                        mut_now_local = d_to_local(ctx.now, zone)
+                        if mut_now_local is .None { return .None }
+                        let local = mut_now_local ?? Civil {}
+                        mut_today = date_of(local)
+                    }
+                    let local_now = mut_now_local ?? Civil {}
+                    let phrase = d_join_words(words, mut_at + 1, words.len(), " ")
+                    let start: Option<Date> = .None
+                    let end: Option<Date> = .None
+                    let mut_start = start
+                    let mut_end = end
+                    if phrase == "the year" || phrase == "this year" || phrase == "year" {
+                        mut_start = .Some(Date { y: local_now.year, m: 1, d: 1 })
+                        mut_end = .Some(Date { y: local_now.year + 1, m: 1, d: 1 })
+                    } else if phrase == "the month" || phrase == "this month" || phrase == "month" {
+                        mut_start = .Some(Date { y: local_now.year, m: local_now.month, d: 1 })
+                        mut_end = d_add_months(Date { y: local_now.year, m: local_now.month, d: 1 }, 1)
+                    } else if phrase == "today" || phrase == "the day" {
+                        mut_start = .Some(mut_today)
+                        mut_end = d_add_days(mut_today, 1)
+                    } else if phrase.len() == 4 && d_all_digits(phrase) {
+                        let year = d_parse_int_full(phrase)
+                        if year is .Some(y) {
+                            mut_start = .Some(Date { y, m: 1, d: 1 })
+                            mut_end = .Some(Date { y: y + 1, m: 1, d: 1 })
+                        }
+                    }
+                    if mut_start is .None || mut_end is .None {
+                        let first = d_parse_moment("1 $phrase", ctx.now, zone, .Nearest)
+                        if first is .Some(first_moment) {
+                            let first_local = d_to_local(first_moment.utc, zone)
+                            if first_local is .Some(fl) {
+                                let s = Date { y: fl.year, m: fl.month, d: 1 }
+                                mut_start = .Some(s)
+                                let next = d_add_months(s, 1)
+                                if next is .Some(n) { mut_end = .Some(n) }
+                            }
+                        }
+                    }
+                    if mut_start is .Some(start_date) && mut_end is .Some(end_date) {
+                        let counts_days = unit_value == .Days || unit_value == .Weeks || unit_value == .Workdays
+                        let mut_valid = true
+                        let mut_count_start = start_date
+                        if remaining {
+                            let end_instant = d_epoch_from_civil(civil_at(end_date))
+                            if ctx.now >= end_instant {
+                                mut_valid = false
+                            } else if counts_days {
+                                let tomorrow = d_add_days(mut_today, 1)
+                                if tomorrow is .None {
+                                    mut_valid = false
+                                } else {
+                                    mut_count_start = tomorrow ?? start_date
+                                }
+                            } else {
+                                mut_count_start = mut_today
+                            }
+                        }
+                        if mut_valid {
+                            let mut_value: f64 = 0.0
+                            if unit_value == .Seconds || unit_value == .Minutes || unit_value == .Hours {
+                                let factor: f64 = if unit_value == .Seconds { 1.0 }
+                                    else if unit_value == .Minutes { 60.0 } else { 3600.0 }
+                                let start_instant = if remaining { ctx.now } else { d_epoch_from_civil(civil_at(start_date)) }
+                                let end_instant = d_epoch_from_civil(civil_at(end_date))
+                                mut_value = (end_instant - start_instant) / factor
+                                if mut_value < 0.0 { mut_value = 0.0 }
+                            } else {
+                                let mut_days = (d_days_from_civil(end_date) - d_days_from_civil(mut_count_start)).to_f64()
+                                if mut_days < 0.0 { mut_days = 0.0 }
+                                if unit_value == .Workdays {
+                                    let count = d_business_days_between(mut_count_start, end_date)?
+                                    mut_value = count.to_f64()
+                                } else {
+                                    mut_value = if unit_value == .Weeks { mut_days / 7.0 } else { mut_days }
+                                }
+                            }
+                            let singular = if unit_value == .Seconds { "second" }
+                                else if unit_value == .Minutes { "minute" }
+                                else if unit_value == .Hours { "hour" }
+                                else if unit_value == .Days { "day" }
+                                else if unit_value == .Weeks { "week" } else { "workday" }
+                            let suffix = if mut_value == 1.0 { " $singular" } else { " ${singular}s" }
+                            let text = d_number_with_suffix(mut_value, suffix)
+                            return .Some(d_make_result(text, text))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if query.starts_with("week ") {
+        let words = d_words_of(query)
+        if words.len() == 2 || words.len() == 3 {
+            if mut_now_local is .None {
+                mut_now_local = d_to_local(ctx.now, zone)
+                if mut_now_local is .None { return .None }
+                let local = mut_now_local ?? Civil {}
+                mut_today = date_of(local)
+            }
+            let mut_week: i32 = 0
+            let mut_year = d_week_year_of(mut_today)
+            let parsed_week = d_parse_int_full(words[1])
+            if parsed_week is .Some(w) { mut_week = w }
+            let year_ok = if words.len() == 2 {
+                true
+            } else {
+                let parsed_year = d_parse_int_full(words[2])
+                if parsed_year is .Some(y) {
+                    mut_year = y
+                    y >= 1 && y <= 9999
+                } else {
+                    false
+                }
+            }
+            if parsed_week is .Some(_) && mut_week >= 1 && mut_week <= 53 && year_ok {
+                if mut_week <= d_weeks_in_week_year(mut_year) {
+                    let start = d_add_days(d_week_start(Date { y: mut_year, m: 1, d: 1 }), ((mut_week - 1) * 7).to_i64())
+                    if start is .Some(start_date) {
+                        let end = d_add_days(start_date, 6)
+                        if end is .Some(end_date) {
+                            let sc = civil_at(start_date)
+                            let ec = civil_at(end_date)
+                            let display = "${d_locale_date_format(sc, "ddd, d MMM", ctx)} - ${d_locale_date_format(ec, "ddd, d MMM yyyy", ctx)}"
+                            let copy = "${d_iso_date(start_date)} - ${d_iso_date(end_date)}"
+                            return .Some(d_make_result(display, copy))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let phrases: [FactPhrase; 22] = [
+        FactPhrase { phrase: "what day of the year is it", fact: 1 },
+        FactPhrase { phrase: "what day of year is it", fact: 1 },
+        FactPhrase { phrase: "what week number is it", fact: 0 },
+        FactPhrase { phrase: "what week of the year is it", fact: 0 },
+        FactPhrase { phrase: "what week is it", fact: 0 },
+        FactPhrase { phrase: "current week number", fact: 0 },
+        FactPhrase { phrase: "week of the year", fact: 0 },
+        FactPhrase { phrase: "week of year", fact: 0 },
+        FactPhrase { phrase: "week of the month", fact: 4 },
+        FactPhrase { phrase: "week of month", fact: 4 },
+        FactPhrase { phrase: "day of the month", fact: 5 },
+        FactPhrase { phrase: "day of month", fact: 5 },
+        FactPhrase { phrase: "day of the year", fact: 1 },
+        FactPhrase { phrase: "day of the week", fact: 3 },
+        FactPhrase { phrase: "week number", fact: 0 },
+        FactPhrase { phrase: "day of year", fact: 1 },
+        FactPhrase { phrase: "day number", fact: 1 },
+        FactPhrase { phrase: "weekday", fact: 3 },
+        FactPhrase { phrase: "born on", fact: 2 },
+        FactPhrase { phrase: "born", fact: 2 },
+        FactPhrase { phrase: "age of", fact: 2 },
+        FactPhrase { phrase: "age", fact: 2 },
+    ]
+    let mut_fact: i32 = -1
+    let mut_phrase_len: u64 = 0
+    for p in phrases {
+        let phrase = p.phrase
+        if query == phrase || (query.len() > phrase.len() && query.starts_with(phrase) && query.byte(phrase.len()) == ' ') {
+            mut_fact = p.fact
+            mut_phrase_len = phrase.len()
+            break
+        }
+    }
+    if mut_fact < 0 { return .None }
+    if mut_now_local is .None {
+        mut_now_local = d_to_local(ctx.now, zone)
+        if mut_now_local is .None { return .None }
+        let local = mut_now_local ?? Civil {}
+        mut_today = date_of(local)
+    }
+    let mut_rest = d_trim(query[mut_phrase_len..].clone())
+    if mut_fact != 2 {
+        for lead in ["of ", "for ", "on "] {
+            if mut_rest.starts_with(lead) {
+                mut_rest = mut_rest[lead.len()..].clone()
+                break
+            }
+        }
+    }
+    let mut_date = mut_today
+    if mut_rest.is_empty() {
+        if mut_fact == 2 { return .None }
+    } else {
+        let named = d_parse_moment(mut_rest, ctx.now, zone, .Nearest)
+        let named_local: Option<Civil> = if named is .Some(m) { d_to_local(m.utc, zone) } else { .None }
+        if named_local is .None { return .None }
+        let nl = named_local ?? Civil {}
+        mut_date = date_of(nl)
+    }
+    if mut_fact == 3 {
+        let name = d_weekday_name(civil_at(mut_date), ctx)
+        return .Some(d_make_result(name, name))
+    }
+    if mut_fact == 2 {
+        let mut_run: i32 = 0
+        let writes_year: bool = for c in mut_rest.chars() {
+            let u: u32 = c
+            mut_run = if u >= '0' && u <= '9' { mut_run + 1 } else { 0 }
+            if mut_run == 4 { break true }
+        } else { false }
+        if !writes_year || mut_date > mut_today { return .None }
+        let mut_years = mut_today.y - mut_date.y
+        if mut_today.m < mut_date.m || (mut_today.m == mut_date.m && mut_today.d < mut_date.d) { mut_years -= 1 }
+        let suffix = if mut_years == 1 { " year" } else { " years" }
+        let text = d_number_with_suffix(mut_years.to_f64(), suffix)
+        return .Some(d_make_result(text, text))
+    }
+    let mut_value: i32 = 0
+    if mut_fact == 0 {
+        mut_value = d_week_of_year(mut_date)
+    } else if mut_fact == 1 {
+        mut_value = d_day_of_year(mut_date)
+    } else if mut_fact == 4 {
+        let first = Date { y: mut_date.y, m: mut_date.m, d: 1 }
+        mut_value = (d_day_of_year(mut_date) - 1 + d_weekday(first) - 1) / 7 + 1
+    } else {
+        mut_value = mut_date.d
+    }
+    let text = d_number_with_suffix(mut_value.to_f64(), "")
+    .Some(d_make_result(text, text))
+}
+
+priv struct FactPhrase {
+    pub phrase: str
+    pub fact: i32
+}
+
+// --- Named single moments -----------------------------------------------------------------------------------
+
+priv fn d_evaluate_named_moment(raw: str, ctx: Context, home: ZoneRef)
+    -> Option<nanocast.calc.Answer> needs { ZoneRules } {
+    for c in raw.chars() {
+        let u: u32 = c
+        if !((u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z')) { return .None }
+    }
+    let lowered = d_lower_text(raw)
+    if lowered == "now" || lowered == "today" || lowered == "tomorrow" || lowered == "yesterday" {
+        let moment = d_parse_moment(lowered, ctx.now, home, .Nearest)?
+        return d_moment_result(moment, home, ctx)
+    }
+    if lowered == "time" {
+        let local = d_to_local(ctx.now, home)?
+        let display = d_clock_locale(local, false, ctx)
+        let copy = d_iso_time(local, false)
+        return .Some(d_make_result(display, copy))
+    }
+    .None
+}

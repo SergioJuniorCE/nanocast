@@ -1,0 +1,515 @@
+// WinHTTP: the Http service of nanocast.ai, cancellable streaming, its timeouts, no redirects and
+// TLS 1.2+. Port of the WinHTTP half of src/ai.h. AGPL-3.0, as Tinycast.
+namespace nanocast.windows
+
+const AI_HTTP_ACCESS_AUTOMATIC: u32 = 4
+const AI_HTTP_ACCESS_DEFAULT: u32 = 0
+pub const AI_HTTP_SCHEME_HTTP: u32 = 1
+pub const AI_HTTP_SCHEME_HTTPS: u32 = 2
+const AI_HTTP_FLAG_SECURE: u32 = 0x0080_0000
+const AI_HTTP_QUERY_STATUS: u32 = 19 | 0x2000_0000
+const AI_HTTP_QUERY_CUSTOM: u32 = 0xFFFF
+const AI_HTTP_OPTION_TLS: u32 = 84
+const AI_HTTP_OPTION_REDIRECT: u32 = 88
+const AI_HTTP_REDIRECT_NEVER: u32 = 0
+const AI_HTTP_TLS_12: u32 = 0x800
+const AI_HTTP_TLS_13: u32 = 0x2000
+const AI_HTTP_ERR_TIMEOUT: u32 = 12002
+const AI_HTTP_ERR_NAME: u32 = 12007
+const AI_HTTP_ERR_CONNECT: u32 = 12029
+const AI_HTTP_ERR_CONNECTION: u32 = 12030
+const AI_HTTP_GMEM_ZERO: u32 = 0x0040
+const AI_HTTP_HOST_ROOM: u64 = 256
+const AI_HTTP_PATH_ROOM: u64 = 2048
+const AI_HTTP_EXTRA_ROOM: u64 = 1024
+const AI_HTTP_READ_CHUNK: u32 = 8192
+const AI_HTTP_ERROR_BODY: u64 = 8000
+const AI_HTTP_RETRY_ROOM: u64 = 64
+const AI_HTTP_SESSION_BYTES: u64 = 32
+const AI_HTTP_SESSION_REQUEST: u64 = 0
+const AI_HTTP_SESSION_CONNECT: u64 = 8
+const AI_HTTP_SESSION_HANDLE: u64 = 16
+const AI_HTTP_SESSION_CANCEL: u64 = 24
+const AI_HTTP_CANCEL_FLAG: u64 = 0
+const AI_HTTP_CANCEL_REQUEST: u64 = 8
+const AI_HTTP_CANCEL_REFS: u64 = 16
+/// A CRITICAL_SECTION is 40 bytes on 64-bit Windows; the cell gives it 48.
+const AI_HTTP_CANCEL_SECTION: u64 = 24
+const AI_HTTP_CANCEL_BYTES: u64 = 72
+
+/// Only HTTPS, or plain HTTP to a loopback host.
+pub fn ai_plain_http_allowed(scheme: u32, host: str) -> bool {
+    if scheme == AI_HTTP_SCHEME_HTTPS { return true }
+    if scheme != AI_HTTP_SCHEME_HTTP { return false }
+    nanocast.ai.is_loopback_host(host)
+}
+
+priv fn ai_http_load(address: u64) -> u64 needs { Win } { word_at(address) }
+
+priv fn ai_http_store(address: u64, value: u64) needs { Win } {
+    let bytes: [u8; 8] = [
+        value.to_u8(), (value >> 8).to_u8(), (value >> 16).to_u8(), (value >> 24).to_u8(),
+        (value >> 32).to_u8(), (value >> 40).to_u8(), (value >> 48).to_u8(), (value >> 56).to_u8(),
+    ]
+    let _ = Win.copy_bytes_out(address, bytes, 8)
+}
+
+/// A cancellable request cell shared by the main loop and a worker. Two references: one for each.
+pub fn ai_stream_new() -> u64 needs { Win } {
+    let cell = Win.global_alloc(AI_HTTP_GMEM_ZERO, AI_HTTP_CANCEL_BYTES)
+    if cell == 0 { return 0 }
+    Win.init_critical(cell + AI_HTTP_CANCEL_SECTION)
+    ai_http_store(cell + AI_HTTP_CANCEL_REFS, 2)
+    cell
+}
+
+/// Ends the request promptly: the waiting read fails as soon as its handle closes.
+pub fn ai_stream_cancel(cell: u64) needs { Win } {
+    if cell == 0 { return }
+    let section = cell + AI_HTTP_CANCEL_SECTION
+    Win.enter_critical(section)
+    ai_http_store(cell + AI_HTTP_CANCEL_FLAG, 1)
+    let request = ai_http_load(cell + AI_HTTP_CANCEL_REQUEST)
+    ai_http_store(cell + AI_HTTP_CANCEL_REQUEST, 0)
+    Win.leave_critical(section)
+    if request != 0 { let _ = Win.http_close(request) }
+}
+
+pub fn ai_stream_cancelled(cell: u64) -> bool needs { Win } {
+    if cell == 0 { return false }
+    let section = cell + AI_HTTP_CANCEL_SECTION
+    Win.enter_critical(section)
+    let flag = ai_http_load(cell + AI_HTTP_CANCEL_FLAG)
+    Win.leave_critical(section)
+    flag != 0
+}
+
+pub fn ai_stream_release(cell: u64) needs { Win } {
+    if cell == 0 { return }
+    let section = cell + AI_HTTP_CANCEL_SECTION
+    Win.enter_critical(section)
+    let refs = ai_http_load(cell + AI_HTTP_CANCEL_REFS)
+    if refs > 1 {
+        ai_http_store(cell + AI_HTTP_CANCEL_REFS, refs - 1)
+        Win.leave_critical(section)
+        return
+    }
+    Win.leave_critical(section)
+    Win.delete_critical(section)
+    let _ = Win.global_free(cell)
+}
+
+priv fn ai_http_failure(code: u32) -> nanocast.ai.HttpFailure {
+    if code == AI_HTTP_ERR_TIMEOUT { return .TimedOut }
+    if code == AI_HTTP_ERR_NAME || code == AI_HTTP_ERR_CONNECT || code == AI_HTTP_ERR_CONNECTION {
+        return .Unreachable
+    }
+    .Failed
+}
+
+priv fn ai_http_close_published(request: u64, cancel: u64) needs { Win } {
+    if cancel != 0 {
+        let section = cancel + AI_HTTP_CANCEL_SECTION
+        Win.enter_critical(section)
+        let held = ai_http_load(cancel + AI_HTTP_CANCEL_REQUEST)
+        ai_http_store(cancel + AI_HTTP_CANCEL_REQUEST, 0)
+        Win.leave_critical(section)
+        if held != 0 { let _ = Win.http_close(held) }
+    } else if request != 0 {
+        let _ = Win.http_close(request)
+    }
+}
+
+/// Closes a request that is already in the cancel cell, and what it was opened from.
+priv fn ai_http_abandon(request: u64, cancel: u64, connect: u64, session: u64) needs { Win } {
+    ai_http_close_published(request, cancel)
+    let _ = Win.http_close(connect)
+    let _ = Win.http_close(session)
+}
+
+priv fn ai_http_open(cancel: u64, request: nanocast.ai.HttpRequest) -> nanocast.ai.HttpOpen needs { Win } {
+    let url = nanocast.userlists.trim(request.url)
+    if url.is_empty() || url.len() >= 4096 { return .Failed(.Failed) }
+    let host_buf: Vec<u16> = Vec.filled(AI_HTTP_HOST_ROOM, 0)
+    let path_buf: Vec<u16> = Vec.filled(AI_HTTP_PATH_ROOM, 0)
+    let extra_buf: Vec<u16> = Vec.filled(AI_HTTP_EXTRA_ROOM, 0)
+    let parts = UrlComponents {
+        host_name: Win.address(host_buf, 0, 0)
+        host_name_length: AI_HTTP_HOST_ROOM.to_u32()
+        url_path: Win.address(path_buf, 0, 0)
+        url_path_length: AI_HTTP_PATH_ROOM.to_u32()
+        extra_info: Win.address(extra_buf, 0, 0)
+        extra_info_length: AI_HTTP_EXTRA_ROOM.to_u32()
+    }
+    let url_units = wide(url)
+    if Win.crack_url(url_units, 0, 0, mut parts) == 0 { return .Failed(.Failed) }
+    let host = until_nul(host_buf)
+    // The check uses WinHttpCrackUrl's own scheme and host, before anything is opened or sent.
+    if !ai_plain_http_allowed(parts.scheme_kind, host) { return .Failed(.Failed) }
+    let path = until_nul(path_buf)
+    let extra = until_nul(extra_buf)
+    let target = path.clone()
+    target.push(extra)
+    if target.is_empty() { target.push("/") }
+    let port: u32 = if parts.port != 0 {
+        parts.port.to_u32()
+    } else if parts.scheme_kind == AI_HTTP_SCHEME_HTTPS {
+        443
+    } else {
+        80
+    }
+    let seconds = if request.timeout_seconds == 0 { 60u32 } else { request.timeout_seconds }
+    let agent = wide(nanocast.ai.USER_AGENT)
+    let session = Win.http_open(agent, AI_HTTP_ACCESS_AUTOMATIC, .None, .None, 0)
+    if session == 0 { session = Win.http_open(agent, AI_HTTP_ACCESS_DEFAULT, .None, .None, 0) }
+    if session == 0 { return .Failed(.Unreachable) }
+    let _ = Win.http_set_timeouts(session, 10000, 10000, 20000, seconds.to_i32() * 1000)
+    let host_units = wide(host)
+    let connect = Win.http_connect(session, host_units, port, 0)
+    if connect == 0 {
+        let code = Win.last_error()
+        let _ = Win.http_close(session)
+        return .Failed(ai_http_failure(code))
+    }
+    let verb = wide("POST")
+    let target_units = wide(target)
+    let secure = if parts.scheme_kind == AI_HTTP_SCHEME_HTTPS { AI_HTTP_FLAG_SECURE } else { 0 }
+    let handle = Win.http_open_request(connect, verb, target_units, .None, .None, 0, secure)
+    if handle == 0 {
+        let code = Win.last_error()
+        let _ = Win.http_close(connect)
+        let _ = Win.http_close(session)
+        return .Failed(ai_http_failure(code))
+    }
+    // A redirect must never carry an API key to another host.
+    let redirect = AI_HTTP_REDIRECT_NEVER
+    if Win.http_set_option(handle, AI_HTTP_OPTION_REDIRECT, mut redirect, 4) == 0 {
+        let _ = Win.http_close(handle)
+        let _ = Win.http_close(connect)
+        let _ = Win.http_close(session)
+        return .Failed(.Failed)
+    }
+    if parts.scheme_kind == AI_HTTP_SCHEME_HTTPS {
+        let both = AI_HTTP_TLS_12 | AI_HTTP_TLS_13
+        if Win.http_set_option(handle, AI_HTTP_OPTION_TLS, mut both, 4) == 0 {
+            let tls12 = AI_HTTP_TLS_12
+            let _ = Win.http_set_option(handle, AI_HTTP_OPTION_TLS, mut tls12, 4)
+        }
+    }
+    let headers = ""
+    for header in request.headers {
+        headers.push(header.name)
+        headers.push(": ")
+        headers.push(header.value)
+        headers.push("\r\n")
+    }
+    let header_units = wide(headers)
+    let body_units = std.bytes.of_str(request.body)
+    if cancel != 0 {
+        let section = cancel + AI_HTTP_CANCEL_SECTION
+        Win.enter_critical(section)
+        if ai_http_load(cancel + AI_HTTP_CANCEL_FLAG) != 0 {
+            Win.leave_critical(section)
+            let _ = Win.http_close(handle)
+            let _ = Win.http_close(connect)
+            let _ = Win.http_close(session)
+            return .Failed(.Failed)
+        }
+        ai_http_store(cancel + AI_HTTP_CANCEL_REQUEST, handle)
+        Win.leave_critical(section)
+    }
+    let sent = Win.http_send_bytes(handle, .Some(header_units), header_units.len().to_u32() - 1, body_units, body_units.len().to_u32(),
+        body_units.len().to_u32(), 0)
+    if sent == 0 {
+        let code = Win.last_error()
+        ai_http_abandon(handle, cancel, connect, session)
+        return .Failed(ai_http_failure(code))
+    }
+    let received = Win.http_receive(handle, 0)
+    if received == 0 {
+        let code = Win.last_error()
+        ai_http_abandon(handle, cancel, connect, session)
+        return .Failed(ai_http_failure(code))
+    }
+    let status: u32 = 0
+    let status_size: u32 = 4
+    let _ = Win.http_query_status(handle, AI_HTTP_QUERY_STATUS, 0, mut status, mut status_size, 0)
+    let response_headers: Vec<nanocast.ai.HttpHeader> = []
+    let retry_name = wide("Retry-After")
+    let retry_buf: Vec<u16> = Vec.filled(AI_HTTP_RETRY_ROOM, 0)
+    let retry_size: u32 = (AI_HTTP_RETRY_ROOM * 2).to_u32()
+    if Win.http_query_header(handle, AI_HTTP_QUERY_CUSTOM, retry_name, mut retry_buf, mut retry_size, 0) != 0 {
+        response_headers.push(nanocast.ai.HttpHeader { name: "Retry-After", value: until_nul(retry_buf) })
+    }
+    let block = Win.global_alloc(AI_HTTP_GMEM_ZERO, AI_HTTP_SESSION_BYTES)
+    if block == 0 {
+        ai_http_abandon(handle, cancel, connect, session)
+        return .Failed(.Failed)
+    }
+    ai_http_store(block + AI_HTTP_SESSION_REQUEST, handle)
+    ai_http_store(block + AI_HTTP_SESSION_CONNECT, connect)
+    ai_http_store(block + AI_HTTP_SESSION_HANDLE, session)
+    ai_http_store(block + AI_HTTP_SESSION_CANCEL, cancel)
+    .Opened(nanocast.ai.HttpSession { id: block, status: status.to_u16(), headers: response_headers })
+}
+
+/// One chunk of the response body, or why it ended.
+pub fn ai_http_read_chunk(session: u64) -> nanocast.ai.HttpChunk needs { Win } {
+    if session == 0 { return .End }
+    let request = ai_http_load(session + AI_HTTP_SESSION_REQUEST)
+    if request == 0 { return .End }
+    let available: u32 = 0
+    if Win.http_data_available(request, mut available) == 0 {
+        let code = Win.last_error()
+        if code == AI_HTTP_ERR_TIMEOUT { return .TimedOut }
+        return .Lost
+    }
+    if available == 0 { return .End }
+    let want = std.num.min(available, AI_HTTP_READ_CHUNK)
+    let buffer: Vec<u8> = Vec.filled(want.to_u64(), 0)
+    let got: u32 = 0
+    if Win.http_read(request, mut buffer, want, mut got) == 0 {
+        let code = Win.last_error()
+        if code == AI_HTTP_ERR_TIMEOUT { return .TimedOut }
+        return .Lost
+    }
+    if got == 0 { return .End }
+    .Data(buffer[0..got.to_u64()].to_vec())
+}
+
+pub fn ai_http_close_session(session: u64) needs { Win } {
+    if session == 0 { return }
+    let request = ai_http_load(session + AI_HTTP_SESSION_REQUEST)
+    let connect = ai_http_load(session + AI_HTTP_SESSION_CONNECT)
+    let handle = ai_http_load(session + AI_HTTP_SESSION_HANDLE)
+    let cancel = ai_http_load(session + AI_HTTP_SESSION_CANCEL)
+    ai_http_close_published(request, cancel)
+    if connect != 0 { let _ = Win.http_close(connect) }
+    if handle != 0 { let _ = Win.http_close(handle) }
+    let _ = Win.global_free(session)
+}
+
+/// The Http service of nanocast.ai over WinHTTP. Plain HTTP is allowed only to a loopback host and
+/// redirects are never followed.
+pub layer AiHttp: nanocast.ai.Http needs { Win } {
+    fn post(request: nanocast.ai.HttpRequest) -> nanocast.ai.HttpOpen { ai_http_open(0, request) }
+    fn read(session: u64) -> nanocast.ai.HttpChunk { ai_http_read_chunk(session) }
+    fn close(session: u64) { ai_http_close_session(session) }
+}
+
+/// Where streaming results go: a window, the message numbers and the generation they belong to.
+@derive(Copy)
+pub struct AiStreamTarget {
+    pub window: u64 = 0
+    pub delta_message: u32 = 0
+    pub done_message: u32 = 0
+    pub generation: u64 = 0
+}
+
+pub struct AiStreamDelta {
+    pub generation: u64 = 0
+    pub text: str = ""
+}
+
+pub struct AiStreamDone {
+    pub generation: u64 = 0
+    pub error: str = ""
+    pub tool_calls: Vec<nanocast.ai.ToolCall> = []
+}
+
+pub struct AiStreamText {
+    pub error: str = ""
+    pub text: str = ""
+    pub tool_calls: Vec<nanocast.ai.ToolCall> = []
+}
+
+@derive(Copy)
+priv enum AiStreamMode {
+    Post(AiStreamTarget)
+    Collect
+}
+
+priv fn ai_stream_headers(config: nanocast.ai.Config) -> Vec<nanocast.ai.HttpHeader> {
+    let headers: Vec<nanocast.ai.HttpHeader> = [
+        nanocast.ai.HttpHeader { name: "Content-Type", value: "application/json" },
+        nanocast.ai.HttpHeader { name: "Accept", value: "text/event-stream" },
+    ]
+    if config.provider == .Anthropic {
+        if !config.api_key.is_empty() {
+            headers.push(nanocast.ai.HttpHeader { name: "x-api-key", value: config.api_key.clone() })
+        }
+        headers.push(nanocast.ai.HttpHeader { name: "anthropic-version", value: "2023-06-01" })
+    } else if !config.api_key.is_empty() {
+        let bearer = "Bearer "
+        bearer.push(config.api_key)
+        headers.push(nanocast.ai.HttpHeader { name: "Authorization", value: bearer })
+    }
+    headers
+}
+
+priv fn ai_stream_post_delta(target: AiStreamTarget, move text: str) needs { Win } {
+    let handle = std.hot.box_new_shared<AiStreamDelta>(AiStreamDelta { generation: target.generation, text })
+    if Win.post(target.window, target.delta_message, 0, handle.to_i64()) == 0 {
+        let _ = std.hot.try_box_drop<AiStreamDelta>(handle)
+    }
+}
+
+priv fn ai_stream_post_done(target: AiStreamTarget, move error: str, move calls: Vec<nanocast.ai.ToolCall>) needs { Win } {
+    let handle = std.hot.box_new_shared<AiStreamDone>(AiStreamDone {
+        generation: target.generation, error, tool_calls: calls })
+    if Win.post(target.window, target.done_message, 0, handle.to_i64()) == 0 {
+        let _ = std.hot.try_box_drop<AiStreamDone>(handle)
+    }
+}
+
+priv fn ai_stream_finish(cancel: u64, mode: AiStreamMode, error: str, move text: str,
+    move calls: Vec<nanocast.ai.ToolCall>) -> AiStreamText needs { Win } {
+    let message = if ai_stream_cancelled(cancel) { nanocast.ai.CANCELLED.clone() } else { error.clone() }
+    match mode {
+        AiStreamMode.Post(target) => ai_stream_post_done(target, message.clone(), calls.clone())
+        AiStreamMode.Collect => ()
+    }
+    AiStreamText { error: message, text, tool_calls: calls }
+}
+
+priv fn ai_stream_emit(mode: AiStreamMode, cancel: u64, mut text: str, move delta: str) needs { Win } {
+    if ai_stream_cancelled(cancel) { return }
+    match mode {
+        AiStreamMode.Post(target) => ai_stream_post_delta(target, move delta)
+        AiStreamMode.Collect => text.push(delta)
+    }
+}
+
+priv fn ai_stream_core(cancel: u64, config: nanocast.ai.Config, request: nanocast.ai.Request,
+    mode: AiStreamMode) -> AiStreamText needs { Win } {
+    let req = request.clone()
+    if nanocast.userlists.trim(req.model).is_empty() { req.model = config.model.clone() }
+    let none: Vec<nanocast.ai.ToolCall> = []
+    if !config.enabled {
+        return ai_stream_finish(cancel, mode, "AI is turned off. Set enabled=1 under [AI] in settings.ini.", "", none)
+    }
+    if nanocast.userlists.trim(req.model).is_empty() {
+        return ai_stream_finish(cancel, mode, "No AI model is set. Add model= under [AI] in settings.ini.", "", none)
+    }
+    let url = nanocast.ai.endpoint_url(config.provider, config.base_url)
+    match nanocast.ai.crack_endpoint(url) {
+        .Ok(_) => {}
+        .Err(message) => return ai_stream_finish(cancel, mode, message, "", none)
+    }
+    let body = nanocast.ai.request_body(config.provider, req)
+    if body.len() > nanocast.ai.MAX_REQUEST_BYTES {
+        return ai_stream_finish(cancel, mode, "The AI request is too large.", "", none)
+    }
+    let http_request = nanocast.ai.HttpRequest { url: url.clone(), headers: ai_stream_headers(config), body,
+        timeout_seconds: 60 }
+    let session = match ai_http_open(cancel, http_request) {
+        .Opened(value) => value
+        .Failed(_) => return ai_stream_finish(cancel, mode, "The provider could not be reached.", "", none)
+    }
+    if session.status != 200 {
+        let error_body = std.bytes.Bytes.new()
+        while error_body.len() < AI_HTTP_ERROR_BODY && !ai_stream_cancelled(cancel) {
+            match ai_http_read_chunk(session.id) {
+                .Data(chunk) => {
+                    if chunk.is_empty() { break }
+                    let room = AI_HTTP_ERROR_BODY - error_body.len()
+                    let take = std.num.min(chunk.len(), room)
+                    error_body.push_bytes(chunk.view_of()[0..take])
+                    if take < chunk.len() { break }
+                }
+                .End => break
+                .TimedOut => break
+                .Lost => break
+            }
+        }
+        let retry = nanocast.ai.header_value(session.headers, "Retry-After") ?? ""
+        ai_http_close_session(session.id)
+        let said = std.text.from_utf8_lossy(error_body.view_of())
+        let message = nanocast.ai.status_description(session.status.to_i32(), retry, said, config.api_key)
+        return ai_stream_finish(cancel, mode, message, "", none)
+    }
+    let decoder = nanocast.ai.Decoder.new(config.provider, config.api_key)
+    let failed = false
+    let error_text = ""
+    let text = ""
+    while !failed && !decoder.is_terminal() && !ai_stream_cancelled(cancel) {
+        match ai_http_read_chunk(session.id) {
+            .Data(chunk) => {
+                if chunk.is_empty() { break }
+                let deltas: Vec<str> = []
+                match decoder.feed(chunk.view_of(), mut deltas) {
+                    .Ok(()) => {
+                        for delta in move deltas { ai_stream_emit(mode, cancel, mut text, move delta) }
+                    }
+                    .Err(message) => {
+                        failed = true
+                        error_text = message
+                    }
+                }
+                if failed || decoder.is_terminal() { break }
+            }
+            .End => break
+            .TimedOut => {
+                failed = true
+                error_text = "The network connection was lost."
+                break
+            }
+            .Lost => {
+                failed = true
+                error_text = "The network connection was lost."
+                break
+            }
+        }
+    }
+    if !failed && !ai_stream_cancelled(cancel) && !decoder.is_terminal() {
+        let deltas: Vec<str> = []
+        match decoder.finish(mut deltas) {
+            .Ok(()) => {
+                for delta in move deltas { ai_stream_emit(mode, cancel, mut text, move delta) }
+                if !decoder.is_terminal() {
+                    failed = true
+                    error_text = "The connection closed before the response completed."
+                }
+            }
+            .Err(message) => {
+                failed = true
+                error_text = message
+            }
+        }
+    }
+    let calls: Vec<nanocast.ai.ToolCall> = if failed || ai_stream_cancelled(cancel) { [] } else {
+        decoder.tool_calls()
+    }
+    ai_http_close_session(session.id)
+    ai_stream_finish(cancel, mode, if failed { error_text } else { "" }, text, calls)
+}
+
+/// Streams one request and posts each delta and the completion to `target` as boxed messages.
+pub fn ai_stream_to(cancel: u64, config: nanocast.ai.Config, request: nanocast.ai.Request,
+    target: AiStreamTarget) needs { Win } {
+    let _ = ai_stream_core(cancel, config, request, AiStreamMode.Post(target))
+}
+
+/// Runs one request on the calling thread, collecting its text.
+pub fn ai_stream_collect(cancel: u64, config: nanocast.ai.Config,
+    request: nanocast.ai.Request) -> AiStreamText needs { Win } {
+    ai_stream_core(cancel, config, request, AiStreamMode.Collect)
+}
+
+pub struct AiTransformResult {
+    pub ok: bool = false
+    pub text: str = ""
+    pub error: str = ""
+}
+
+/// Runs instructions and text through the configured provider. `cancel` is a cell from
+/// ai_stream_new(); this consumes its worker reference, while the caller keeps the other to call
+/// ai_stream_cancel() while it runs and ai_stream_release() afterwards.
+pub fn ai_transform(config: nanocast.ai.Config, instructions: str, text: str, cancel: u64) -> AiTransformResult needs { Win } {
+    let request = nanocast.ai.Request {}
+    request.system = instructions.clone()
+    request.messages.push(nanocast.ai.Message { role: "user", text: text.clone() })
+    let out = ai_stream_collect(cancel, config, request)
+    ai_stream_release(cancel)
+    AiTransformResult { ok: out.error.is_empty(), text: out.text, error: out.error }
+}

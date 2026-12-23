@@ -1,0 +1,70 @@
+// Which open windows the switcher offers, and how they are searched.
+// AGPL-3.0, as Tinycast. Windows are snapshot by main.cpp; the rules stay pure here.
+namespace nanocast.windowlist
+
+// The facts Alt+Tab and the taskbar use to decide whether a top-level window belongs in the list.
+@derive(Copy, Eq)
+pub struct Facts {
+    pub visible: bool = false
+    pub cloaked: bool = false     // on another virtual desktop, or a suspended UWP frame
+    pub tool_window: bool = false // WS_EX_TOOLWINDOW
+    pub app_window: bool = false  // WS_EX_APPWINDOW overrides toolWindow
+    pub owned: bool = false       // an owned dialog or popup, or not the root owner's last active popup
+    pub has_title: bool = false
+    pub is_self: bool = false     // NanoCast's own window
+}
+
+pub fn eligible(f: Facts) -> bool {
+    f.visible && !f.cloaked && (!f.tool_window || f.app_window) && !f.owned && f.has_title && !f.is_self
+}
+
+pub struct Item {
+    pub title: str
+    pub app: str
+    pub title_text: nanocast.matching.SearchText
+    pub app_text: nanocast.matching.SearchText
+}
+
+pub fn make_item(title: str, app: str) -> Item {
+    let title_text = nanocast.matching.text(title)
+    let app_text = nanocast.matching.text(app)
+    Item { title: title.clone(), app: app.clone(), title_text, app_text }
+}
+
+// Upstream's resultLimit, and ties keep the incoming (Z-order) position.
+pub const MAX_RESULTS: u64 = 200
+
+// Items must expose title_text and app_text; an empty query keeps the snapshot's recency order.
+pub fn search(items: [Item], query: nanocast.matching.SearchText) -> Vec<u64> {
+    let found: Vec<u64> = []
+    if query.units.is_empty() {
+        for i in 0..items.len() {
+            if found.len() >= MAX_RESULTS { break }
+            found.push(i)
+        }
+        return found
+    }
+    let length = query.units.len()
+    let scored: Vec<(i64, u64)> = []
+    for i in 0..items.len() {
+        let title = nanocast.matching.find(query, items[i].title_text)
+        let app = nanocast.matching.find(query, items[i].app_text)
+        let score: i64 = std.i64.MIN
+        let hit = false
+        if title is .Some(o) && nanocast.matching.accepts(o, length) {
+            hit = true
+            score = std.num.max(score, o.value())
+        }
+        if app is .Some(o) && nanocast.matching.accepts(o, length) {
+            hit = true
+            score = std.num.max(score, o.value())
+        }
+        if hit { scored.push((score, i)) }
+    }
+    scored.sort_by { a, b => b.0.cmp(a.0) }
+    for i in 0..scored.len() {
+        if found.len() >= MAX_RESULTS { break }
+        found.push(scored[i].1)
+    }
+    found
+}

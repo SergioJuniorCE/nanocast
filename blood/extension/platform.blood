@@ -1,0 +1,169 @@
+// Win32 file, path and process helpers for the extension helper. Port of the helpers in extmain.cpp.
+namespace nanocast.extension
+
+pub fn wide(text: str) -> Vec<u16> {
+    let units = std.utf16.utf8_to_utf16(text)
+    units.push(0)
+    units
+}
+
+pub fn str_from_wide(units: [u16]) -> str {
+    let end: u64 = 0
+    while end < units.len() && units[end] != 0 { end += 1 }
+    std.utf16.utf16_to_utf8_lossy(units[0..end])
+}
+
+priv fn half_at(at: u64) -> u16 needs { Win } {
+    let bytes: [u8; 2] = [0; 2]
+    let _ = Win.copy(mut bytes, at, 2)
+    bytes[0].to_u16() | bytes[1].to_u16() << 8
+}
+
+priv fn word_at(at: u64) -> u64 needs { Win } {
+    let bytes: [u8; 8] = [0; 8]
+    let _ = Win.copy(mut bytes, at, 8)
+    let word: u64 = 0
+    for i in 0..8 { word |= bytes[i].to_u64() << (i * 8) }
+    word
+}
+
+priv fn wide_ptr_text(at: u64) -> str needs { Win } {
+    if at == 0 { return "" }
+    let units: Vec<u16> = []
+    let i: u64 = 0
+    loop {
+        let unit = half_at(at + i * 2)
+        if unit == 0 { break }
+        units.push(unit)
+        i += 1
+    }
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+pub fn command_line_args() -> Vec<str> needs { Win } {
+    let line = Win.get_command_line()
+    if line == 0 { return [] }
+    let count: i32 = 0
+    let argv = Win.command_line_to_argv(line, mut count)
+    if argv == 0 { return [] }
+    let out: Vec<str> = []
+    for i in 0..count.to_u64() {
+        out.push(wide_ptr_text(word_at(argv + i * 8)))
+    }
+    let _ = Win.local_free(argv)
+    out
+}
+
+pub fn bytes_from_ptr(ptr: u64, len: u64) -> Vec<u8> needs { Win } {
+    let out: Vec<u8> = Vec.filled(len, 0)
+    if ptr != 0 && len > 0 { let _ = Win.copy(mut out, ptr, len) }
+    out
+}
+
+pub fn str_from_ptr(ptr: u64, len: u64) -> str needs { Win } {
+    std.text.from_utf8_lossy(bytes_from_ptr(ptr, len))
+}
+
+// The sandbox's normalized-path rule: same folder, or under it across a backslash boundary.
+// Windows paths compare case-blind; the C runtime's C locale folds ASCII only.
+pub fn path_prefix_match(full_path: str, full_root: str) -> bool {
+    if full_root.is_empty() || full_path.len() < full_root.len() { return false }
+    for i in 0..full_root.len() {
+        let a = full_path.byte(i)
+        let b = full_root.byte(i)
+        let al = if a >= 'A' && a <= 'Z' { a + 32 } else { a }
+        let bl = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if al != bl { return false }
+    }
+    full_path.len() == full_root.len() || full_path.byte(full_root.len()) == '\\'
+}
+
+/// GetFullPathNameW resolution, or none when Windows refuses the path.
+pub fn normalize_path(input: str) -> Option<str> needs { Win } {
+    if input.is_empty() { return .None }
+    let source = wide(input)
+    let needed = Win.get_full_path_name(source, 0, 0, 0)
+    if needed == 0 { return .None }
+    let buffer: Vec<u16> = Vec.filled(needed.to_u64(), 0)
+    let written = Win.get_full_path_name(source, needed, Win.buffer_address(mut buffer, 0, 0), 0)
+    if written == 0 || written >= needed { return .None }
+    .Some(str_from_wide(buffer[0..written.to_u64()]))
+}
+
+pub fn path_inside(path: str, root: str) -> bool needs { Win } {
+    if root.is_empty() { return false }
+    let full_path = normalize_path(path) ?? return false
+    let full_root = normalize_path(root) ?? return false
+    path_prefix_match(full_path, full_root)
+}
+
+pub fn allowed_file_path(path: str, extension_dir: str, support_dir: str) -> bool needs { Win } {
+    path_inside(path, extension_dir) || path_inside(path, support_dir)
+}
+
+/// Mirrors createDirectories: one CreateDirectoryW per prefix ending in a separator, then the path itself.
+pub fn create_directories(path: str) needs { Win } {
+    if path.is_empty() { return }
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c != '\\' && c != '/' { continue }
+        if i == 2 && path.len() > 2 && path.byte(1) == ':' { continue }
+        if i == 0 { continue }
+        let _ = Win.create_directory(wide(path[0..i]), 0)
+    }
+    let _ = Win.create_directory(wide(path), 0)
+}
+
+priv fn read_file_handle(handle: u64, size: u64) -> Option<Vec<u8>> needs { Win } {
+    let bytes: Vec<u8> = Vec.filled(size, 0)
+    let length = bytes.len().to_u32()
+    let read: u32 = 0
+    let ok = bytes.is_empty()
+        || (Win.read_file(handle, mut bytes, length, mut read, 0) != 0
+            && read.to_u64() == bytes.len())
+    if !ok { return .None }
+    .Some(bytes)
+}
+
+/// Reads a file of at most `limit` bytes, mirroring readTextFileUtf8 / readStateFile.
+pub fn read_file_bounded(path: str, limit: u64) -> Option<Vec<u8>> needs { Win } {
+    let handle = Win.create_file(wide(path), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, 0,
+        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0)
+    if handle == INVALID_HANDLE_VALUE { return .None }
+    let size: i64 = 0
+    if Win.get_file_size_ex(handle, mut size) == 0 || size < 0 || size.to_u64() > limit {
+        let _ = Win.close_handle(handle)
+        return .None
+    }
+    let bytes = read_file_handle(handle, size.to_u64())
+    let _ = Win.close_handle(handle)
+    bytes
+}
+
+pub fn read_state_file(path: str) -> Vec<u8> needs { Win } {
+    if path.is_empty() { return [] }
+    read_file_bounded(path, 8 << 20) ?? []
+}
+
+pub fn write_state_file(path: str, bytes: [u8]) -> bool needs { Win } {
+    if path.is_empty() { return false }
+    let slash: i64 = -1
+    let last = path.len()
+    for i in 0..last {
+        let c = path.byte(last - 1 - i)
+        if c == '\\' || c == '/' {
+            slash = (last - 1 - i).to_i64()
+            break
+        }
+    }
+    if slash >= 0 { create_directories(path[0..slash.to_u64()]) }
+    let handle = Win.create_file(wide(path), GENERIC_WRITE, FILE_SHARE_READ, 0, CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL, 0)
+    if handle == INVALID_HANDLE_VALUE { return false }
+    let written: u32 = 0
+    let ok = bytes.is_empty()
+        || (Win.write_file(handle, bytes, bytes.len().to_u32(), mut written, 0) != 0
+            && written.to_u64() == bytes.len())
+    let _ = Win.close_handle(handle)
+    ok
+}

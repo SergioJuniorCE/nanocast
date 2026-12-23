@@ -1,0 +1,66 @@
+// tests/windowlist_test.cpp, case for case.
+namespace nanocast.windowlist
+
+priv fn winlist_open() -> Facts {
+    Facts { visible: true, has_title: true }
+}
+
+test "eligible windows" {
+    assert eligible(winlist_open())
+
+    let f = winlist_open()
+    f.visible = false
+    assert !eligible(f)
+    f = winlist_open()
+    f.cloaked = true
+    assert !eligible(f)
+    f = winlist_open()
+    f.tool_window = true
+    assert !eligible(f)
+    f.app_window = true
+    // WS_EX_APPWINDOW puts a tool window back in the list
+    assert eligible(f)
+    f = winlist_open()
+    f.owned = true
+    assert !eligible(f)
+    f = winlist_open()
+    f.has_title = false
+    assert !eligible(f)
+    f = winlist_open()
+    f.is_self = true
+    assert !eligible(f)
+}
+
+test "search keeps recency, scores and order" {
+    // Empty query: every item in recency order.
+    let items: Vec<Item> = [
+        make_item("Visual Studio Code", "Code")
+        make_item("Terminal", "Windows Terminal")
+        make_item("Browser", "Firefox")
+    ]
+    let empty = nanocast.matching.SearchText { units: [], humps: [] }
+    let want: Vec<u64> = [0, 1, 2]
+    assert search(items, empty) == want
+
+    // Title and process name both match; a better title hit leads.
+    let found_fire = search(items, nanocast.matching.text("fire"))
+    assert found_fire.len() == 1 && found_fire[0] == 2
+    let code_want: Vec<u64> = [0]
+    assert search(items, nanocast.matching.text("code")) == code_want
+    let found_term = search(items, nanocast.matching.text("terminal"))
+    assert !found_term.is_empty() && found_term[0] == 1
+    assert search(items, nanocast.matching.text("zzz")).is_empty()
+
+    // Equal scores keep the incoming order (stable sort).
+    let tied: Vec<Item> = [
+        make_item("Notes", "Notes")
+        make_item("Notes", "Notes")
+    ]
+    let tied_want: Vec<u64> = [0, 1]
+    assert search(tied, nanocast.matching.text("notes")) == tied_want
+
+    // The result list is capped at upstream's limit.
+    let many: Vec<Item> = Vec.with_capacity<Item>(250)
+    for _ in 0..250u64 { many.push(make_item("Window", "App")) }
+    assert search(many, empty).len() == MAX_RESULTS
+}

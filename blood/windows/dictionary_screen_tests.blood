@@ -1,0 +1,89 @@
+namespace nanocast.windows
+
+priv fn dict_test_put_u16(mut bytes: Vec<u8>, at: u64, value: u16) {
+    bytes[at] = (value & 0xFF).to_u8()
+    bytes[at + 1] = (value >> 8).to_u8()
+}
+
+priv fn dict_test_put_u32(mut bytes: Vec<u8>, at: u64, value: u32) {
+    bytes[at] = (value & 0xFF).to_u8()
+    bytes[at + 1] = (value >> 8 & 0xFF).to_u8()
+    bytes[at + 2] = (value >> 16 & 0xFF).to_u8()
+    bytes[at + 3] = (value >> 24 & 0xFF).to_u8()
+}
+
+priv fn dict_test_word() -> Vec<u8> {
+    let bytes: Vec<u8> = Vec.filled(63, 0)
+    bytes[0] = 'T'
+    bytes[1] = 'C'
+    bytes[2] = 'D'
+    bytes[3] = 'B'
+    dict_test_put_u32(mut bytes, 4, 2)
+    dict_test_put_u32(mut bytes, 8, 1)
+    dict_test_put_u32(mut bytes, 12, 1)
+    dict_test_put_u32(mut bytes, 16, 32)
+    dict_test_put_u32(mut bytes, 20, 40)
+    dict_test_put_u32(mut bytes, 24, 63)
+    dict_test_put_u32(mut bytes, 28, 0)
+    dict_test_put_u32(mut bytes, 32, 48)
+    dict_test_put_u16(mut bytes, 36, 3)
+    dict_test_put_u16(mut bytes, 38, 1)
+    dict_test_put_u32(mut bytes, 40, 55)
+    dict_test_put_u32(mut bytes, 44, 8)
+    bytes[48] = 'd'
+    bytes[49] = 'o'
+    bytes[50] = 'g'
+    dict_test_put_u32(mut bytes, 51, 0)
+    let definition = "a canine"
+    for i in 0..definition.len() { bytes[55 + i] = definition.byte(i) }
+    bytes
+}
+
+test "dictionary lists senses, suggestions and hints" {
+    let empty = DictionaryScreen {}
+    let missing = empty.list("")
+    assert missing.len() == 1
+    assert empty.describe(DICT_HINT).title == "Dictionary data missing: dictionary.bin is not next to nanocast.exe"
+    assert empty.open(DICT_HINT) is .Stay
+
+    let screen = DictionaryScreen {}
+    screen.data = dict_test_word()
+    let blank = screen.list("")
+    assert screen.describe(DICT_HINT).title == "Type a word to define"
+    assert blank.len() == 1
+    assert screen.open(DICT_HINT) is .Stay
+
+    let senses = screen.list("dog")
+    assert senses.len() == 1
+    match senses[0].act {
+        .Place(place) => assert place == 0
+        _ => assert false
+    }
+    let view = screen.describe(0)
+    assert view.title == "a canine" && view.detail == "noun" && view.enter == "Copy"
+    match screen.open(0) {
+        .Copy(text) => assert text == "a canine"
+        _ => assert false
+    }
+
+    let suggestions = screen.list("do")
+    assert suggestions.len() == 1
+    let place = match suggestions[0].act {
+        .Place(place) => place
+        _ => 0
+    }
+    let suggested = screen.describe(place)
+    assert suggested.title == "dog" && suggested.detail == "Word"
+    match screen.open(place) {
+        .Type(text) => assert text == "dog"
+        _ => assert false
+    }
+
+    let missing = screen.list("zzz")
+    assert missing.len() == 1
+    assert screen.describe(DICT_HINT).title == "No definition found for \"zzz\""
+
+    screen.forget()
+    assert screen.data.is_empty() && screen.word.is_empty() && screen.suggestions.is_empty()
+    assert screen.entry == 0 && screen.hint.is_empty()
+}

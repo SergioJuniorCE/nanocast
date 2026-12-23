@@ -1,0 +1,69 @@
+// Dictation source pure decisions: protocol error mapping, panel status, done results and the command gate.
+namespace nanocast.windows
+
+test "dictation errors round-trip through the protocol codes" {
+    let errors: Vec<nanocast.dictation.Error> = [
+        .None, .Cancelled, .OnlineSpeechOff, .MicrophoneDenied, .NoMicrophone, .LanguageNotInstalled, .Network,
+        .Generic,
+    ]
+    for error in errors {
+        let code = error_code(error)
+        assert error_from_code(code) is .Some(_)
+        assert (error_from_code(code) ?? .None) == error
+    }
+    assert error_from_code(8) is .None
+}
+
+test "dictation panel status follows the session phase" {
+    assert panel_status(.Starting) is .None
+    assert panel_status(.Listening) is .Some("Listening — Enter to finish, Esc to cancel")
+    assert panel_status(.Stopping) is .Some("Finishing...")
+    assert panel_status(.Finished) is .None
+    assert panel_status(.Cancelled) is .None
+    assert panel_status(.Error) is .None
+}
+
+test "dictation done matches the C++ buildDone branches" {
+    let finished = nanocast.dictation.Session { phase: .Finished, final_text: "hello" }
+    let done = dictation_done(finished, false)
+    assert done.error == .None && done.text == "hello"
+
+    let error = nanocast.dictation.Session { phase: .Error }
+    assert dictation_done(error, false).error == .Generic
+    let denied = nanocast.dictation.Session { phase: .Error, error: .MicrophoneDenied }
+    assert dictation_done(denied, false).error == .MicrophoneDenied
+
+    let cancelled = nanocast.dictation.Session { phase: .Cancelled, final_text: "lost" }
+    let done_cancel = dictation_done(cancelled, true)
+    assert done_cancel.error == .Cancelled && done_cancel.text == ""
+
+    let stopping = nanocast.dictation.Session { phase: .Stopping, final_text: "kept" }
+    let done_finish = dictation_done(stopping, true)
+    assert done_finish.error == .None && done_finish.text == "kept"
+    let done_stopped = dictation_done(stopping, false)
+    assert done_stopped.error == .Cancelled && done_stopped.text == ""
+}
+
+test "dictation integer payload is four little-endian bytes" {
+    assert dictation_int_payload([0x78, 0x56, 0x34, 0x12]) is .Some(0x12345678)
+    assert dictation_int_payload([1, 2, 3]) is .None
+    assert dictation_int_payload([]) is .None
+}
+
+test "dictation command is gated by the Dictation setting" {
+    let command = Command { name: "", id: "", does: .Dictation, gate: .Dictation }
+    let found = false
+    for item in COMMANDS {
+        if item.id == "nanocast:dictation" && item.name == "Start Dictation" && item.does is .Dictation {
+            found = true
+        }
+    }
+    assert found
+    let launcher = Launcher {
+        palette: Palette { faces: Faces { text: "", display: "", icons: "", sparkle: "" } }
+        paths: Paths {}
+    }
+    assert !command_available(launcher, command)
+    launcher.dictation.enabled = true
+    assert command_available(launcher, command)
+}
