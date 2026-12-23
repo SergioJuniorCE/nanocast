@@ -817,6 +817,17 @@ int main() {
         assert(m.snippets.size() == 1 && m.snippets[0].name == L"Old" && m.snippets[0].text == L"body");
     }
 
+    // A snippet without a header is named after its whole file name.
+    {
+        Bundle b;
+        b["snippets/meeting-notes.md"] = BundleFile{"body", 0};
+        ModelPatch patch;
+        ImportSummary summary;
+        parseSnippets(b, patch, summary);
+        assert(patch.snippets.size() == 1 && patch.snippets[0].name == L"Meeting Notes" &&
+               patch.snippets[0].text == L"body");
+    }
+
     // Settings INI editing preserves comments and unrelated keys; restoring replaces libraries.
     {
         std::wstring original =

@@ -2573,7 +2573,7 @@ inline void parseClipboard(const Bundle& bundle, ModelPatch& patch, ImportSummar
 inline void parseSnippets(const Bundle& bundle, ModelPatch& patch, ImportSummary& summary) {
     for (auto& [path, file] : bundle) {
         if (!path.starts_with("snippets/")) continue;
-        std::string name = path.substr(10);
+        std::string name = path.substr(9);
         if (name.find('/') != std::string::npos || !safeFileName(name) || name.size() < 3 ||
             _stricmp(name.c_str() + name.size() - 3, ".md") != 0)
             continue;
