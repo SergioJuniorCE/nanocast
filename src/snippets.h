@@ -112,17 +112,25 @@ inline std::vector<Snippet> parse(const std::wstring& input) {
 }
 
 // shortcut: snippets.ini is capped at 4 MB; stream or split the library if snippets ever get that large.
-inline std::vector<Snippet> load(const std::wstring& path) {
+// `ok` is false when the file is there but could not be read, so an empty list does not mean there are no snippets.
+inline std::vector<Snippet> load(const std::wstring& path, bool* ok = nullptr) {
+    if (ok) *ok = false;
     HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, 0, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return {};
+    if (f == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        if (ok) *ok = err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
+        return {};
+    }
     LARGE_INTEGER size{};
     std::string bytes;
     DWORD read = 0;
-    if (GetFileSizeEx(f, &size) && size.QuadPart > 0 && size.QuadPart <= 4 << 20) {
+    bool sized = GetFileSizeEx(f, &size);
+    if (sized && size.QuadPart > 0 && size.QuadPart <= 4 << 20) {
         bytes.resize((size_t)size.QuadPart);
         if (!ReadFile(f, bytes.data(), (DWORD)bytes.size(), &read, nullptr)) read = 0;
     }
+    if (ok) *ok = sized && read == (unsigned long long)size.QuadPart;
     CloseHandle(f);
     if (!read) return {};
     int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), (int)read, nullptr, 0);

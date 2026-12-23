@@ -1522,6 +1522,37 @@ static void saveClips(bool async = false) {
     else writeNow();
 }
 
+static bool g_forgetSyncedClips = false;  // the history was lost during a sync pass, which works on its own state
+
+static void forgetSyncedClips() {
+    if (g_syncBusy.load()) {
+        g_forgetSyncedClips = true;
+        return;
+    }
+    g_forgetSyncedClips = false;
+    sync::forgetClips(g_syncState);
+    if (sync::State saved; sync::loadState(g_dataDir, saved)) {
+        sync::forgetClips(saved);
+        sync::saveState(g_dataDir, saved);
+    }
+}
+
+// The next copy overwrites a history that cannot be read, so one that does not decrypt is set aside first, and sync is
+// told its pins were lost rather than deleted.
+static void loadClips() {
+    clip::Loaded loaded;
+    g_clips = clip::load(g_clipsPath, g_clipsDir, &loaded);
+    for (int i = 0; loaded == clip::Loaded::Busy && i < 10; ++i) {
+        Sleep(50);
+        g_clips = clip::load(g_clipsPath, g_clipsDir, &loaded);
+    }
+    g_clips.dir = g_clipsDir;
+    g_clipsDirty = false;
+    if (loaded == clip::Loaded::Busy || loaded == clip::Loaded::Damaged) forgetSyncedClips();
+    if (loaded == clip::Loaded::Damaged)
+        MoveFileExW(g_clipsPath.c_str(), (g_dataDir + L"\\clipboard-unreadable.bin").c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
 // Records the clipboard's files, text or image, unless an app marked it as private or it is NanoCast's own write.
 static void captureClipboard() {
     static UINT marker = RegisterClipboardFormatW(L"NanoCastInternal"),
@@ -6033,9 +6064,7 @@ static void restoreBackup() {
     }
     applySettings();
     g_visits = ranking::load(g_rankingPath, now());
-    g_clips = clip::load(g_clipsPath, g_clipsDir);
-    g_clips.dir = g_clipsDir;
-    g_clipsDirty = false;
+    loadClips();
     g_snippetsDirty = true;
     std::wstring text = backup::restoreSummaryText(summary);
     if (!backupDir.empty()) text += L"\n\nPrevious files were copied to:\n" + backupDir;
@@ -6537,13 +6566,16 @@ static LRESULT CALLBACK wndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         auto* done = (SyncDone*)l;
         g_syncBusy.store(false);
         g_syncState = std::move(done->state);
+        if (g_forgetSyncedClips) forgetSyncedClips();
+        if (done->pushRequested && !done->push.ok) {  // often a file in use: try again in a minute
+            g_syncDebounce.note(now());
+            SetTimer(h, kSyncPushTimer, (UINT)(sync::kDebounceSeconds * 1000), nullptr);
+        }
         if (done->pull.changed) {
             applySettings();
             g_snippetsDirty = true;
             if (done->pull.clipsChanged) {
-                g_clips = clip::load(g_clipsPath, g_clipsDir);
-                g_clips.dir = g_clipsDir;
-                g_clipsDirty = false;
+                loadClips();
             }
             g_noteCache.clear();
         }
@@ -7357,8 +7389,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmdLine, int) {
         g_clipsPath = dir + L"\\clipboard.bin";
         g_clipsDir = dir + L"\\clips";
         CreateDirectoryW(g_clipsDir.c_str(), nullptr);
-        g_clips = clip::load(g_clipsPath, g_clipsDir);
-        g_clips.dir = g_clipsDir;
+        loadClips();
         g_snippetsPath = dir + L"\\snippets.ini";
         g_layoutsPath = dir + L"\\layouts.ini";
         if (GetFileAttributesW(g_layoutsPath.c_str()) == INVALID_FILE_ATTRIBUTES) layouts::save({}, g_layoutsPath);

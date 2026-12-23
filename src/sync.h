@@ -326,7 +326,8 @@ inline std::map<std::wstring, double> itemTimes(const backup::Model& local, cons
     for (auto& note : local.notes)
         times[noteKey(note.name)] = note.mtime > 0 ? (double)note.mtime : settingsTime;
     for (auto& entry : local.clips.entries)
-        if (entry.isPinned()) times[clipKey(local.clips, entry)] = entry.pinnedAt;
+        if (entry.isPinned())
+            if (std::wstring key = clipKey(local.clips, entry); !key.empty()) times[key] = entry.pinnedAt;
     return times;
 }
 
@@ -342,13 +343,35 @@ inline void setKnown(State& state, const std::map<std::wstring, double>& times) 
     for (auto& [key, time] : times) state.known.insert(key);
 }
 
+inline bool isClipKey(const std::wstring& key) { return key.rfind(L"clip:", 0) == 0; }
+
+// A pinned text whose blob cannot be read has no key, so nobody can say which known clip it is.
+inline bool hasUnreadablePin(const clip::History& h) {
+    for (auto& entry : h.entries)
+        if (entry.isPinned() && clipKey(h, entry).empty()) return true;
+    return false;
+}
+
+// Called when the clipboard history was lost instead of cleared by the user: its pins must not count as deleted. The
+// other PCs' files are read again, which brings back the pins they have.
+inline void forgetClips(State& state) {
+    std::erase_if(state.known, isClipKey);
+    for (auto& [id, peer] : state.peers) peer.hash.clear();
+}
+
 // A key present at the last sync and gone now was deleted locally: record a tombstone, expired after 90 days.
 inline void detectLocalDeletions(const backup::Model& local, const std::wstring& dataDir, double now,
                                  const Identity& identity, State& state) {
     pruneTombstones(state.tombstones, now);
     auto times = itemTimes(local, dataDir);
+    bool unreadablePin = hasUnreadablePin(local.clips);
+    std::vector<std::wstring> unsure;
     for (auto& key : state.known) {
         if (times.count(key)) continue;
+        if (unreadablePin && isClipKey(key)) {
+            unsure.push_back(key);
+            continue;
+        }
         Tombstone t{now, identity.id};
         auto it = state.tombstones.find(key);
         if (it == state.tombstones.end() || tombstoneNewer(t, it->second)) state.tombstones[key] = t;
@@ -359,6 +382,7 @@ inline void detectLocalDeletions(const backup::Model& local, const std::wstring&
             state.tombstones.erase(it);
     }
     setKnown(state, times);
+    state.known.insert(unsure.begin(), unsure.end());
 }
 
 inline std::wstring manifestDevice(const backup::Bundle& bundle) {
@@ -384,7 +408,7 @@ inline bool push(const std::wstring& dataDir, const std::wstring& folder, const 
     }
     backup::Model model;
     std::wstring error;
-    if (!backup::gatherFromDisk(dataDir, now, false, model, error)) {
+    if (!backup::gatherFromDisk(dataDir, now, false, model, error, true)) {
         out.error = error;
         return false;
     }
@@ -879,7 +903,12 @@ inline bool applyClipChanges(const std::wstring& dataDir, const MergePlan& plan,
     std::wstring clipsPath = dataDir + L"\\clipboard.bin";
     std::wstring clipsDir = dataDir + L"\\clips";
     clip::History history;
-    if (GetFileAttributesW(clipsPath.c_str()) != INVALID_FILE_ATTRIBUTES) history = clip::load(clipsPath, clipsDir);
+    clip::Loaded loaded;
+    history = clip::load(clipsPath, clipsDir, &loaded);
+    if (loaded == clip::Loaded::Busy || loaded == clip::Loaded::Damaged) {  // saving now would drop the whole history
+        error = L"Couldn't read clipboard.bin.";
+        return false;
+    }
     history.dir = clipsDir;
     if (!plan.deleteClipKeys.empty()) {
         std::set<std::wstring> drop(plan.deleteClipKeys.begin(), plan.deleteClipKeys.end());
@@ -1019,8 +1048,8 @@ inline bool pull(const std::wstring& dataDir, const std::wstring& folder, double
     }
     backup::Model startLocal;
     std::wstring error;
-    if (!backup::gatherFromDisk(dataDir, now, false, startLocal, error)) {
-        out.error = error;
+    if (!backup::gatherFromDisk(dataDir, now, false, startLocal, error, true)) {
+        out.error = state.lastError = error;
         return false;
     }
     detectLocalDeletions(startLocal, dataDir, now, identity, state);
@@ -1067,8 +1096,8 @@ inline bool pull(const std::wstring& dataDir, const std::wstring& folder, double
         pruneTombstones(state.tombstones, now);
         double peerTime = prepared.manifest.createdAt > 0 ? prepared.manifest.createdAt : (double)mtime;
         backup::Model local;
-        if (!backup::gatherFromDisk(dataDir, now, false, local, error)) {
-            out.error = error;
+        if (!backup::gatherFromDisk(dataDir, now, false, local, error, true)) {
+            out.error = state.lastError = error;
             return false;
         }
         MergePlan plan;
@@ -1086,7 +1115,7 @@ inline bool pull(const std::wstring& dataDir, const std::wstring& folder, double
             out.mergedItems += plan.changes;
             if (!backupDir.empty()) out.backupDir = backupDir;
             backup::Model after;
-            if (backup::gatherFromDisk(dataDir, now, false, after, error)) setKnown(state, itemTimes(after, dataDir));
+            if (backup::gatherFromDisk(dataDir, now, false, after, error, true)) setKnown(state, itemTimes(after, dataDir));
         }
         PeerState entry;
         entry.hash = hash;

@@ -448,6 +448,84 @@ int main() {
         assert(stateDelA.tombstones.count(sync::snippetKey(L"SigA")) == 0);
     }
 
+    // A file that cannot be read is not a deletion: the pass stops, records nothing, and carries on once it can.
+    {
+        const double T = 4000000000.0;
+        std::wstring shared = root + L"\\shared_unread";
+        ensureDir(shared);
+        std::wstring dataR = machine(L"unreadA", L"R=https://r.example", L"[SigR]\r\n---\r\nhello\r\n===\r\n");
+        std::wstring dataS = machine(L"unreadB", L"S=https://s.example", L"");
+        std::wstring clipsR = dataR + L"\\clipboard.bin", clipsS = dataS + L"\\clipboard.bin";
+        std::wstring blobs = dataR + L"\\clips", longText(clip::kPreviewChars + 100, L'x');
+        ensureDir(blobs);
+        clip::History h;
+        h.dir = blobs;
+        assert(h.add(longText, T - 1000) && h.add(L"short pin", T - 900));
+        h.togglePin(0, T - 500);
+        h.togglePin(1, T - 400);
+        assert(h.entries[1].onDisk);
+        assert(clip::save(h, clipsR));
+        sync::Identity ir{L"pcr", L"R"}, is{L"pcs", L"S"};
+        sync::State sr, ss;
+        sync::PushResult pr;
+        assert(sync::push(dataR, shared, "test", T, ir, sr, pr));
+        assert(sync::pull(dataS, shared, T + 1, is, ss, pull) && pull.changed);
+        assert(clip::load(clipsS).entries.size() == 2);
+
+        auto refused = [&](const std::wstring& path) {
+            HANDLE lock = CreateFileW(path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                                      nullptr);
+            assert(lock != INVALID_HANDLE_VALUE);
+            auto known = sr.known;
+            assert(!sync::push(dataR, shared, "test", T + 10, ir, sr, pr) && !pr.error.empty());
+            assert(!sync::pull(dataR, shared, T + 10, ir, sr, pull) && sr.lastError == pull.error);
+            assert(sr.tombstones.empty() && sr.known == known);
+            CloseHandle(lock);
+            assert(sync::push(dataR, shared, "test", T + 20, ir, sr, pr));
+            assert(sr.tombstones.empty() && sr.known == known);
+        };
+        refused(dataR + L"\\settings.ini");
+        refused(dataR + L"\\snippets.ini");
+        refused(dataR + L"\\notes\\unreadA.md");
+        refused(clipsR);
+
+        // The blob of a pinned long text is gone: no clip is reported as deleted, and the rest still syncs.
+        std::wstring blob = clip::imagePath(blobs, h.entries[1].hash);
+        assert(MoveFileW(blob.c_str(), (blob + L".away").c_str()));
+        assert(DeleteFileW((dataR + L"\\notes\\unreadA.md").c_str()));
+        auto known = sr.known;
+        assert(sync::push(dataR, shared, "test", T + 30, ir, sr, pr));
+        assert(sr.tombstones.size() == 1 && sr.tombstones.count(sync::noteKey(L"unreadA.md")));
+        for (auto& key : known) assert(!sync::isClipKey(key) || sr.known.count(key));
+        assert(MoveFileW((blob + L".away").c_str(), blob.c_str()));
+
+        // The key is lost: a peer's change must not replace the history either.
+        std::vector<BYTE> good, garbage(200, 7), after;
+        assert(backup::readFileAll(clipsR, good));
+        assert(backup::writeFileBytesAtomic(clipsR, garbage.data(), garbage.size()));
+        clip::Loaded loaded;
+        assert(clip::load(clipsR, blobs, &loaded).entries.empty() && loaded == clip::Loaded::Damaged);
+        assert(!sync::push(dataR, shared, "test", T + 40, ir, sr, pr));
+        sync::MergePlan plan;
+        plan.deleteClipKeys.push_back(L"clip:any");
+        std::wstring clipError;
+        assert(!sync::applyClipChanges(dataR, plan, clipError) && !clipError.empty());
+        assert(backup::readFileAll(clipsR, after) && after == garbage);
+
+        // The app then forgets the pins and starts a new history: S keeps its pins, and R gets them back.
+        assert(sync::push(dataS, shared, "test", T + 45, is, ss, pr));
+        sync::forgetClips(sr);
+        clip::History fresh;
+        assert(fresh.add(L"new copy", T + 50) && clip::save(fresh, clipsR));
+        assert(sync::pull(dataR, shared, T + 60, ir, sr, pull) && pull.clipsChanged);
+        assert(clip::load(clipsR, blobs).entries.size() == 3);
+        assert(sync::push(dataR, shared, "test", T + 70, ir, sr, pr));
+        for (auto& [key, t] : sr.tombstones) assert(!sync::isClipKey(key));
+        assert(sync::pull(dataS, shared, T + 80, is, ss, pull));
+        assert(clip::load(clipsS).entries.size() == 2);
+        assert(clip::load(root + L"\\none.bin", L"", &loaded).entries.empty() && loaded == clip::Loaded::Missing);
+    }
+
     // Equal timestamps break ties by PC id, so both machines pick the same winner.
     {
         const double T = 4000000000.0;

@@ -3053,14 +3053,21 @@ inline bool copyFileIfExists(const std::wstring& source, const std::wstring& des
     return false;
 }
 
-inline std::vector<std::wstring> listDirectoryFiles(const std::wstring& dir, const wchar_t* pattern) {
+// `ok` is false when the folder could not be listed to the end; a missing folder is an empty one.
+inline std::vector<std::wstring> listDirectoryFiles(const std::wstring& dir, const wchar_t* pattern,
+                                                    bool* ok = nullptr) {
     std::vector<std::wstring> names;
     WIN32_FIND_DATAW data;
     HANDLE find = FindFirstFileW((dir + L"\\" + pattern).c_str(), &data);
-    if (find == INVALID_HANDLE_VALUE) return names;
+    if (find == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        if (ok) *ok = err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
+        return names;
+    }
     do {
         if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) names.push_back(data.cFileName);
     } while (FindNextFileW(find, &data));
+    if (ok) *ok = GetLastError() == ERROR_NO_MORE_FILES;
     FindClose(find);
     std::sort(names.begin(), names.end(), [](auto& a, auto& b) {
         int c = _wcsicmp(a.c_str(), b.c_str());
@@ -3084,8 +3091,17 @@ inline bool ensureDirectory(const std::wstring& dir) {
 }
 
 // Reads the Windows data folder into the export model. Notes and snippets are optional.
+// False only when the file is certainly not there; one that cannot be looked at now counts as present.
+inline bool mayExist(const std::wstring& path) {
+    if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) return true;
+    DWORD err = GetLastError();
+    return err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND;
+}
+
+// With `strict`, anything that is there but cannot be read is an error. Sync needs that: it takes a missing item for
+// one the user deleted, and deletes it on every other PC.
 inline bool gatherFromDisk(const std::wstring& dataDir, double now, bool includeImages, Model& model,
-                           std::wstring& error) {
+                           std::wstring& error, bool strict = false) {
     model = Model{};
     std::wstring settingsPath = dataDir + L"\\settings.ini";
     std::wstring snippetsPath = dataDir + L"\\snippets.ini";
@@ -3095,7 +3111,7 @@ inline bool gatherFromDisk(const std::wstring& dataDir, double now, bool include
     std::wstring notesDir = dataDir + L"\\notes";
     std::vector<BYTE> bytes;
     std::wstring settingsText;
-    if (GetFileAttributesW(settingsPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
+    if (mayExist(settingsPath)) {
         if (!readFileAll(settingsPath, bytes, 16u << 20)) {
             error = L"Couldn't read settings.ini.";
             return false;
@@ -3113,12 +3129,21 @@ inline bool gatherFromDisk(const std::wstring& dataDir, double now, bool include
     model.favorites = userlists::parseFavorites(iniEntriesText(iniEntries(settingsText, L"Favorites")));
     model.quicklinks = quicklinks::parse(iniEntriesText(iniEntries(settingsText, L"Quicklinks")));
     model.commands = customcommands::parseSection(iniEntriesText(iniEntries(settingsText, L"Commands")));
-    if (GetFileAttributesW(snippetsPath.c_str()) != INVALID_FILE_ATTRIBUTES)
-        model.snippets = snippets::load(snippetsPath);
+    bool ok = true;
+    model.snippets = snippets::load(snippetsPath, &ok);
+    if (strict && !ok) {
+        error = L"Couldn't read snippets.ini.";
+        return false;
+    }
     if (GetFileAttributesW(rankingPath.c_str()) != INVALID_FILE_ATTRIBUTES)
         model.ranking = ranking::load(rankingPath, now);
-    if (GetFileAttributesW(clipsPath.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        model.clips = clip::load(clipsPath, clipsDir);
+    if (mayExist(clipsPath)) {
+        clip::Loaded loaded;
+        model.clips = clip::load(clipsPath, clipsDir, &loaded);
+        if (strict && (loaded == clip::Loaded::Busy || loaded == clip::Loaded::Damaged)) {
+            error = L"Couldn't read clipboard.bin.";
+            return false;
+        }
         model.clips.dir = clipsDir;
         if (includeImages) {
             for (auto& entry : model.clips.entries) {
@@ -3128,12 +3153,21 @@ inline bool gatherFromDisk(const std::wstring& dataDir, double now, bool include
             }
         }
     }
-    if (GetFileAttributesW(notesDir.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        for (auto& rawName : listDirectoryFiles(notesDir, L"*.md")) {
+    if (mayExist(notesDir)) {
+        auto noteNames = listDirectoryFiles(notesDir, L"*.md", &ok);
+        if (strict && !ok) {
+            error = L"Couldn't read the notes folder.";
+            return false;
+        }
+        for (auto& rawName : noteNames) {
             if (rawName.size() < 3 || _wcsicmp(rawName.c_str() + rawName.size() - 3, L".md") != 0) continue;
             if (!safeWindowsFileName(rawName)) continue;
             std::wstring full = notesDir + L"\\" + rawName;
-            if (!readFileAll(full, bytes, 32u << 20)) continue;
+            if (!readFileAll(full, bytes, 32u << 20)) {
+                if (!strict) continue;
+                error = L"Couldn't read the note " + rawName + L".";
+                return false;
+            }
             int64_t mtime = 0;
             WIN32_FILE_ATTRIBUTE_DATA fad{};
             if (GetFileAttributesExW(full.c_str(), GetFileExInfoStandard, &fad)) mtime = fileTimeToUnix(fad.ftLastWriteTime);
@@ -3261,9 +3295,19 @@ inline bool applyRestoreDisk(const std::wstring& dataDir, const PreparedRestore&
     std::wstring notesDir = dataDir + L"\\notes";
     std::vector<BYTE> bytes;
     std::wstring originalSettings;
-    if (readFileAll(settingsPath, bytes, 16u << 20)) originalSettings = decodeText(bytes);
+    if (readFileAll(settingsPath, bytes, 16u << 20)) {
+        originalSettings = decodeText(bytes);
+    } else if (mayExist(settingsPath)) {  // writing now would leave only the restored part
+        error = L"Couldn't read settings.ini.";
+        return false;
+    }
     std::wstring originalSnippets;
-    if (readFileAll(snippetsPath, bytes, 4u << 20)) originalSnippets = decodeText(bytes);
+    if (readFileAll(snippetsPath, bytes, 4u << 20)) {
+        originalSnippets = decodeText(bytes);
+    } else if (mayExist(snippetsPath)) {
+        error = L"Couldn't read snippets.ini.";
+        return false;
+    }
     size_t originalSnippetsCount = current.snippets.size();
     size_t originalNotesCount = current.notes.size();
 

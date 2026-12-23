@@ -475,11 +475,26 @@ inline bool save(const History& h, const std::wstring& path) {
     return ok && writeBytesAtomic(path, enc.data(), enc.size());
 }
 
-inline History load(const std::wstring& path, const std::wstring& dir = L"") {
+// Why a history came back empty: Busy could not be read now, Damaged does not decrypt (a lost key or a broken file).
+enum class Loaded { Ok, Missing, Busy, Damaged };
+
+inline History load(const std::wstring& path, const std::wstring& dir = L"", Loaded* result = nullptr) {
+    Loaded ignored;
+    Loaded& status = result ? *result : ignored;
     std::vector<BYTE> data;
-    if (!readFileBytes(path, (64u << 20) - 1, data)) return {};
+    if (!readFileBytes(path, (64u << 20) - 1, data)) {
+        DWORD attributes = GetFileAttributesW(path.c_str()), err = GetLastError();
+        bool missing = attributes == INVALID_FILE_ATTRIBUTES &&
+                       (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND);
+        status = missing ? Loaded::Missing : Loaded::Busy;
+        return {};
+    }
     std::vector<BYTE> plain;
-    if (!unprotectData(data.data(), data.size(), plain)) return {};
+    if (!unprotectData(data.data(), data.size(), plain)) {
+        status = Loaded::Damaged;
+        return {};
+    }
+    status = Loaded::Ok;
     History h = deserialize(plain.data(), plain.size());
     SecureZeroMemory(plain.data(), plain.size());
     h.dir = dir;
