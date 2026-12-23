@@ -10,20 +10,28 @@ priv fn sync_gather(data_dir: str, now: f64) -> Result<nanocast.backup.Model, st
         .Err(message) => return .Err(message)
     }
     let snippets = std.path.join(data_dir, "snippets.ini")
-    if model.snippets.is_empty() && file_size(snippets) > 0 && nanocast.backup.read_file_all(snippets, 4 << 20).is_none() {
-        return .Err("Couldn't read snippets.ini.")
+    // Empty lists are read a second time: the first read may have failed on a file that was in use for a moment.
+    if model.snippets.is_empty() && may_exist(snippets) {
+        if nanocast.backup.read_file_all(snippets, 4 << 20).is_none() { return .Err("Couldn't read snippets.ini.") }
+        model.snippets = nanocast.snippets.load(snippets)
+        if model.snippets.is_empty() && nanocast.backup.read_file_all(snippets, 4 << 20).is_none() {
+            return .Err("Couldn't read snippets.ini.")
+        }
     }
-    let clips = std.path.join(data_dir, "clipboard.bin")
-    if model.clips.entries.is_empty() && file_size(clips) > 0 {
-        let sealed = nanocast.backup.read_file_all(clips, 64 << 20) ?? return .Err("Couldn't read clipboard.bin.")
-        let opened = try {
-            let plain = nanocast.clipboard.Protector.unprotect(sealed)?
-            std.Vec.zeroize(mut plain)
-            true
-        } catch { nanocast.clipboard.CipherError { .. } => false }
-        if !opened { return .Err("Couldn't read clipboard.bin.") }
+    if model.clips.entries.is_empty() {
+        let clips_dir = std.path.join(data_dir, "clips")
+        let (history, loaded) = nanocast.clipboard.load_checked(std.path.join(data_dir, "clipboard.bin"), clips_dir)
+        if loaded is .Busy || loaded is .Damaged { return .Err("Couldn't read clipboard.bin.") }
+        model.clips = history
+        model.clips.dir = clips_dir
     }
-    for name in nanocast.backup.list_directory_files(std.path.join(data_dir, "notes"), "*.md") {
+    let notes = std.path.join(data_dir, "notes")
+    let listed = try {
+        let _ = std.sys.Fs.list(notes)?
+        true
+    } catch { std.sys.IoError { .. } => !may_exist(notes) }
+    if !listed { return .Err("Couldn't read the notes folder.") }
+    for name in nanocast.backup.list_directory_files(notes, "*.md") {
         if !nanocast.backup.safe_windows_file_name(name) { continue }
         for note in model.notes {
             if note.name == name { break }
@@ -34,9 +42,8 @@ priv fn sync_gather(data_dir: str, now: f64) -> Result<nanocast.backup.Model, st
     .Ok(model)
 }
 
-priv fn file_size(path: str) -> u64 needs { std.sys.Fs } {
-    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return 0 }
-    st.len
+priv fn may_exist(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => true }
 }
 
 pub struct PushResult {
@@ -174,6 +181,7 @@ pub fn pull(data_dir: str, folder: str, now: f64, stamp: str, identity: Identity
         .Ok(value) => value
         .Err(message) => {
             out.error = message
+            state.last_error = out.error.clone()
             return out
         }
     }

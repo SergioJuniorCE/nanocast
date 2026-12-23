@@ -99,8 +99,9 @@ pub fn restore_prompt_text(m: nanocast.backup.Manifest) -> str {
 pub fn Launcher.reload_after_restore(mut launcher: Launcher) needs { App } {
     launcher.read_settings()
     launcher.library.visits = nanocast.ranking.load(launcher.paths.ranking, now())
-    launcher.clipboard.history = nanocast.clipboard.load(launcher.paths.clipboard, launcher.paths.clips)
-    launcher.clipboard.history.dir = launcher.paths.clips.clone()
+    let (history, clips_lost) = load_clips(launcher.paths)
+    launcher.clipboard.history = history
+    if clips_lost { launcher.forget_synced_clips() }
     launcher.clipboard.dirty = false
     launcher.clipboard.written = false
     launcher.snippets_screen.dirty = true

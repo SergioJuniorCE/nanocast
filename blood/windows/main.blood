@@ -297,8 +297,8 @@ priv fn open_launcher(move paths: Paths, class_name: str) -> Launcher needs { Ap
     let _ = set_attribute(palette.window, NO_TRANSITIONS, 1)
     palette.set_dpi(Win.window_dpi(palette.window).to_i32())
     let visits = nanocast.ranking.load(paths.ranking, now())
-    let history = nanocast.clipboard.load(paths.clipboard, paths.clips)
-    history.dir = paths.clips.clone()
+    let (history, clips_lost) = load_clips(paths)
+    if clips_lost { forget_saved_clips(paths.folder) }
     let launcher = Launcher {
         palette
         paths

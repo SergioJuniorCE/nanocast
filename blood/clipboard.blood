@@ -506,12 +506,19 @@ pub fn save(h: History, path: str) -> bool needs { std.sys.Fs, Protector } {
     if enc is .Some(data) { write_bytes_atomic(path, data) } else { false }
 }
 
-pub fn load(path: str, dir: str = "") -> History needs { std.sys.Fs, Protector } {
-    let maybe = read_file_bytes(path, (64 * 1024 * 1024) - 1)
-    if maybe is .None { return History {} }
-    let .Some(data) = maybe else { return History {} }
-    if data.is_empty() { return History {} }
-    let plain = try { Protector.unprotect(data)? } catch { CipherError { .. } => return History {} }
+pub fn load(path: str, dir: str = "") -> History needs { std.sys.Fs, Protector } { load_checked(path, dir).0 }
+
+/// Why a history came back empty: `Busy` could not be read now, `Damaged` does not decrypt (a lost key or a broken file).
+@derive(Copy)
+pub enum Loaded { Ok, Missing, Busy, Damaged }
+
+pub fn load_checked(path: str, dir: str) -> (History, Loaded) needs { std.sys.Fs, Protector } {
+    let .Some(data) = read_file_bytes(path, (64 * 1024 * 1024) - 1) else {
+        let there = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => true }
+        return (History {}, if there { .Busy } else { .Missing })
+    }
+    if data.is_empty() { return (History {}, .Damaged) }
+    let plain = try { Protector.unprotect(data)? } catch { CipherError { .. } => return (History {}, .Damaged) }
     let h = deserialize(plain)
     std.Vec.zeroize(mut plain)
     h.dir = dir.clone()
@@ -522,7 +529,7 @@ pub fn load(path: str, dir: str = "") -> History needs { std.sys.Fs, Protector }
             let _ = externalize_entry(clip_dir, mut h.entries[i])
         }
     }
-    h
+    (h, .Ok)
 }
 
 // Image blobs live encrypted in clips/<hash>.bin; only this metadata stays in the history.

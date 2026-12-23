@@ -57,7 +57,9 @@ pub fn apply_clip_changes(data_dir: str, change: ClipChange) -> Result<(), str>
     if change.is_empty() { return .Ok(()) }
     let clips_path = std.path.join(data_dir, "clipboard.bin")
     let clips_dir = std.path.join(data_dir, "clips")
-    let history = nanocast.clipboard.load(clips_path, clips_dir)
+    let (history, loaded) = nanocast.clipboard.load_checked(clips_path, clips_dir)
+    // Saving now would drop the whole history.
+    if loaded is .Busy || loaded is .Damaged { return .Err("Couldn't read clipboard.bin.") }
     history.dir = clips_dir.clone()
     match merge_clips(mut history, change) {
         .Ok(_) => ()

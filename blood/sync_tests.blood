@@ -791,6 +791,53 @@ test "files that cannot be read end the pass instead of counting as deletions" {
     }
 }
 
+test "a lost clipboard history is not a deletion, and its pins come back from the other PC" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, SyncTestRandom, SyncTestCipher } {
+        let root = "/nanocast_sync_lost"
+        let shared = std.path.join(root, "shared")
+        std.sys.Fs.make_dir_all(shared) ?? ()
+        let data_a = sync_test_machine(root, "a", "A=https://a.example", "")
+        let data_b = sync_test_machine(root, "b", "B=https://b.example", "")
+        let id_a = Identity { id: "aaa", name: "A" }
+        let id_b = Identity { id: "bbb", name: "B" }
+        let sa = State {}
+        let sb = State {}
+        let clips_a = std.path.join(data_a, "clips")
+        let file_a = std.path.join(data_a, "clipboard.bin")
+        std.sys.Fs.make_dir_all(clips_a) ?? ()
+        let long = ""
+        for _ in 0..600 { long.push("a") }
+        let history = nanocast.clipboard.History { dir: clips_a.clone() }
+        assert history.add(long, 1000.0)
+        history.toggle_pin(0, 1000.0)
+        assert nanocast.clipboard.save(history, file_a)
+        assert push(data_a, shared, "test", 1000.0, id_a, mut sa).ok
+        assert pull(data_b, shared, 1100.0, SYNC_TEST_STAMP, id_b, mut sb).error.is_empty()
+        assert push(data_b, shared, "test", 1200.0, id_b, mut sb).ok
+        let key = clip_key_material("text\n$long")
+        assert sa.known.contains(key)
+
+        // The pinned text's blob is gone: its clip is not reported as deleted.
+        std.sys.Fs.remove_tree(nanocast.clipboard.image_path(clips_a, history.entries[0].hash)) ?? ()
+        assert push(data_a, shared, "test", 1300.0, id_a, mut sa).ok
+        assert sa.tombstones.is_empty() && sa.known.contains(key)
+
+        // The whole history is lost and a new one started, as the launcher does after telling sync.
+        forget_clips(mut sa)
+        assert !sa.known.contains(key) && sa.known.contains(note_key("a.md"))
+        let fresh = nanocast.clipboard.History { dir: clips_a.clone() }
+        assert fresh.add("new copy", 1400.0)
+        assert nanocast.clipboard.save(fresh, file_a)
+        assert pull(data_a, shared, 1500.0, SYNC_TEST_STAMP, id_a, mut sa).error.is_empty()
+        assert push(data_a, shared, "test", 1600.0, id_a, mut sa).ok
+        assert sa.tombstones.is_empty()
+        assert nanocast.clipboard.load(file_a, clips_a).entries.len() == 2
+        assert pull(data_b, shared, 1700.0, SYNC_TEST_STAMP, id_b, mut sb).error.is_empty()
+        let kept = nanocast.clipboard.load(std.path.join(data_b, "clipboard.bin"), std.path.join(data_b, "clips"))
+        assert kept.entries.len() == 1 && kept.entries[0].is_pinned()
+    }
+}
+
 test "keys fold names as the C++ version does" {
     assert note_key("Plan ÉTÉ.md") == "note:plan ÉtÉ.md"
 }

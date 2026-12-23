@@ -11,6 +11,7 @@ pub const WM_SYNC_WAKE: u32 = 0x8012
 const SYNC_FOLDER_DEBOUNCE_MS: u32 = 1500
 const SYNC_WATCH_RETRY_MS: u32 = 2000
 const SYNC_PUSH_RETRY_MS: u32 = 5000
+const SYNC_PUSH_AGAIN_MS: u32 = 60_000
 const INFINITE: u32 = 0xFFFF_FFFF
 const FILE_NOTIFY_CHANGE_FILE_NAME: u32 = 0x0001
 const FILE_NOTIFY_CHANGE_DIR_NAME: u32 = 0x0002
@@ -30,6 +31,8 @@ pub struct SyncRuntime {
     pub local: nanocast.sync.LocalState = nanocast.sync.LocalState {}
     pub local_primed: bool = false
     pub busy: bool = false
+    /// The clipboard history was lost during a pass, which works on its own state.
+    pub forget_clips: bool = false
     pub watch_folder: str = ""
     pub watcher: FolderWatcher = FolderWatcher {}
 }
@@ -377,6 +380,41 @@ pub fn Launcher.sync_now(mut launcher: Launcher) needs { App } {
 
 /// The WM_SYNC_DONE branch: takes the worker's state, applies what a pull changed and reports a
 /// manual pass.
+/// The clipboard history, and whether one was there that could not be read. The next copy overwrites such a file, so one
+/// that does not decrypt is set aside first.
+pub fn load_clips(paths: Paths) -> (nanocast.clipboard.History, bool)
+    needs { Win, std.sys.Fs, nanocast.clipboard.Protector } {
+    let (history, loaded) = nanocast.clipboard.load_checked(paths.clipboard, paths.clips)
+    let tries: u32 = 0
+    while loaded is .Busy && tries < 10 {
+        Win.sleep(50)
+        let (again, result) = nanocast.clipboard.load_checked(paths.clipboard, paths.clips)
+        history = again
+        loaded = result
+        tries += 1
+    }
+    history.dir = paths.clips.clone()
+    if loaded is .Damaged {
+        let _ = Win.move_file_ex(wide(paths.clipboard), wide("${paths.folder}\\clipboard-unreadable.bin"), 1)
+    }
+    (history, loaded is .Busy || loaded is .Damaged)
+}
+
+/// Tells sync that the clipboard's pins were lost, not deleted.
+pub fn forget_saved_clips(folder: str) needs { std.sys.Fs } {
+    if nanocast.sync.load_state(folder) is .Some(saved) {
+        nanocast.sync.forget_clips(mut saved)
+        let _ = nanocast.sync.save_state(folder, saved)
+    }
+}
+
+pub fn Launcher.forget_synced_clips(mut launcher: Launcher) needs { App } {
+    launcher.sync.forget_clips = launcher.sync.busy
+    if launcher.sync.busy { return }
+    nanocast.sync.forget_clips(mut launcher.sync.state)
+    forget_saved_clips(launcher.paths.folder)
+}
+
 pub fn Launcher.finish_sync(mut launcher: Launcher, move done: SyncDone) needs { App } {
     let pull = done.pull.clone()
     let push = done.push.clone()
@@ -384,6 +422,12 @@ pub fn Launcher.finish_sync(mut launcher: Launcher, move done: SyncDone) needs {
     let manual = done.manual
     launcher.sync.busy = false
     launcher.sync.state = done.state
+    if launcher.sync.forget_clips { launcher.forget_synced_clips() }
+    if push_requested && !push.ok {
+        // Often a file in use: try again in a minute.
+        launcher.sync.debounce.note(now())
+        let _ = Win.set_timer(launcher.palette.window, SYNC_PUSH_TIMER, SYNC_PUSH_AGAIN_MS, 0)
+    }
     if pull.changed {
         launcher.read_settings()
         launcher.snippets_screen.dirty = true

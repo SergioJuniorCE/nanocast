@@ -196,7 +196,8 @@ pub fn item_times(local: nanocast.backup.Model, data_dir: str) -> Map<str, f64>
     }
     for entry in local.clips.entries {
         if entry.is_pinned() {
-            times.insert(clip_key_history(local.clips, entry), entry.pinned_at)
+            let key = clip_key_history(local.clips, entry)
+            if !key.is_empty() { times.insert(key, entry.pinned_at) }
         }
     }
     times
@@ -214,6 +215,31 @@ pub fn set_known(mut state: State, times: Map<str, f64>) {
     for key in times.keys() { state.known.insert(key.clone()) }
 }
 
+priv fn is_clip_key(key: str) -> bool { key.starts_with("clip:") }
+
+/// A pinned text whose blob cannot be read has no key, so nobody can say which known clip it is.
+priv fn has_unreadable_pin(h: nanocast.clipboard.History) -> bool
+    needs { std.sys.Fs, nanocast.clipboard.Protector } {
+    for entry in h.entries {
+        if entry.is_pinned() && clip_key_history(h, entry).is_empty() { return true }
+    }
+    false
+}
+
+/// Called when the clipboard history was lost instead of cleared by the user: its pins must not count as deleted. The
+/// other PCs' files are read again, which brings back the pins they have.
+pub fn forget_clips(mut state: State) {
+    let known: Vec<str> = []
+    for key in state.known.items_view() { known.push(key.clone()) }
+    state.known.clear()
+    for key in known { if !is_clip_key(key) { state.known.insert(key.clone()) } }
+    for id in state.peers.keys() {
+        let peer = state.peers.lookup(id.clone()) ?? continue
+        peer.hash = ""
+        state.peers.insert(id.clone(), peer)
+    }
+}
+
 // A key present at the last sync and gone now was deleted locally: record a tombstone, expired after 90 days.
 pub fn detect_local_deletions(local: nanocast.backup.Model, data_dir: str, now: f64, identity: Identity,
                               mut state: State) needs { std.sys.Fs, nanocast.clipboard.Protector } {
@@ -221,8 +247,14 @@ pub fn detect_local_deletions(local: nanocast.backup.Model, data_dir: str, now: 
     let times = item_times(local, data_dir)
     let known: Vec<str> = []
     for key in state.known.items_view() { known.push(key.clone()) }
+    let unreadable_pin = has_unreadable_pin(local.clips)
+    let unsure: Vec<str> = []
     for key in known {
         if times.lookup(key.clone()).is_some() { continue }
+        if unreadable_pin && is_clip_key(key) {
+            unsure.push(key.clone())
+            continue
+        }
         let t = Tombstone { at: now, by: identity.id.clone() }
         match state.tombstones.lookup(key.clone()) {
             .Some(existing) => if tombstone_newer(t, existing) { state.tombstones.insert(key.clone(), t) }
@@ -241,6 +273,7 @@ pub fn detect_local_deletions(local: nanocast.backup.Model, data_dir: str, now: 
         }
     }
     set_known(mut state, times)
+    for key in unsure { state.known.insert(key.clone()) }
 }
 
 pub fn manifest_device(bundle: [nanocast.backuparchive.BundleFile]) -> str {
