@@ -1,7 +1,7 @@
 /// The Windows launcher: a palette in plain Win32 and GDI over the search in `nanocast`.
 Package {
     name: "nanocast.windows"
-    version: "0.4.0"
+    version: "0.5.0"
     entry: "nanocast.windows.main"
     deps: [Dep { name: "nanocast", source: .Path { path: ".." } }]
     ffi: Ffi {

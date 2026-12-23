@@ -93,6 +93,7 @@ test "the Ctrl+K popover filters, lays out and scrolls" {
 
     // Keycaps only for what Enter and Ctrl+Enter really run.
     assert keys(Id.Open) == .Some("\u{E751}") && keys(Id.Copy) == .Some("Ctrl \u{E751}")
+    assert keys(Id.RunAsAdmin) == .Some("Ctrl Shift \u{E751}")
     assert keys(Id.CopyName).is_none() && keys(Id.Uninstall).is_none()
     assert glyph(Id.RunAsAdmin) == 0xEA18 && group(Id.Uninstall) > group(Id.CopyName)
 }

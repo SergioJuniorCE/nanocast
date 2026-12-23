@@ -211,6 +211,7 @@ pub fn keys(id: Id) -> Option<str> {
         Id.Open | Id.Paste | Id.JoinMeeting => .Some("\u{E751}")  // Return key glyph
         Id.Copy | Id.CopyMeetingLink => .Some("Ctrl \u{E751}")
         Id.NewChat => .Some("Ctrl N")
+        Id.RunAsAdmin => .Some("Ctrl Shift \u{E751}")
         _ => .None
     }
 }

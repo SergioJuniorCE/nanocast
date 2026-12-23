@@ -2,7 +2,7 @@
 /// line-delimited JSON on stdin/stdout. AGPL-3.0, as Tinycast; QuickJS is MIT (quickjs/).
 Package {
     name: "nanocast.extension"
-    version: "0.4.0"
+    version: "0.5.0"
     entry: "nanocast.extension.main"
     deps: [Dep { name: "nanocast", source: .Path { path: ".." } }]
     ffi: Ffi {

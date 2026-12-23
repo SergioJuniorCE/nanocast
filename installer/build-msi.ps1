@@ -17,7 +17,7 @@ $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $build = Join-Path $repo 'build'
 foreach ($file in @('nanocast.exe', 'nanocast-ext.exe', 'dictionary.bin')) {
     if (-not (Test-Path (Join-Path $build $file))) {
-        throw "Missing build\$file; run build.bat first."
+        throw "Missing build\$file; run blood\windows\build.ps1 and res\make-dictionary.ps1 first."
     }
 }
 

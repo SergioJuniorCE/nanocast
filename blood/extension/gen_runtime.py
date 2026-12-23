@@ -1,11 +1,4 @@
-"""Extracts the extension runtime JavaScript from the C++ header and embeds it in Blood.
-
-Run from blood/extension:
-  python3 gen_runtime.py extract ../../src/extensionsruntime.h
-  python3 gen_runtime.py embed
-"""
-import re
-import sys
+"""Embeds extension_runtime.js in Blood. Run from blood/extension: python3 gen_runtime.py"""
 
 
 def escaped(text):
@@ -33,19 +26,6 @@ def escaped(text):
     return "".join(out)
 
 
-def extract(header_path):
-    source = open(header_path, encoding="utf-8").read()
-    start = source.index("inline const char* extensionRuntimeJs()")
-    body = source[start:]
-    parts = re.findall(r'R"TCEXT\((.*?)\)TCEXT"', body, re.S)
-    if not parts:
-        raise SystemExit("no runtime raw strings found")
-    runtime = "".join(parts)
-    with open("extension_runtime.js", "wb") as f:
-        f.write(runtime.encode("utf-8"))
-    print(len(parts), "parts", len(runtime.encode("utf-8")), "bytes")
-
-
 def embed():
     runtime = open("extension_runtime.js", "rb").read().decode("utf-8")
     with open("extension_runtime_data.blood", "w", encoding="utf-8", newline="\n") as f:
@@ -59,9 +39,4 @@ def embed():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) >= 3 and sys.argv[1] == "extract":
-        extract(sys.argv[2])
-    elif len(sys.argv) >= 2 and sys.argv[1] == "embed":
-        embed()
-    else:
-        raise SystemExit(__doc__)
+    embed()

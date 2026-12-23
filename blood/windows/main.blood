@@ -124,6 +124,7 @@ priv fn start(options: Options) -> u8 needs { App, std.tasks.Tasks } {
     launcher.read_settings()
     // A copy with a folder of its own leaves what Windows knows of the installed one alone.
     if options.profile.is_empty() {
+        adopt_go_login_entry()
         // Follow the program if it moved.
         if starts_at_login() { set_start_at_login(true) }
         register_protocol()
@@ -756,6 +757,15 @@ priv fn Launcher.try_uninstall(mut launcher: Launcher, key: u64) -> bool needs {
     }
 }
 
+/// Ctrl+Shift+Enter on an app row: runs it as administrator. False on any other row.
+priv fn Launcher.run_selected_as_admin(mut launcher: Launcher) -> bool needs { App } {
+    let row = launcher.palette.selected
+    let target = launcher.action_target(row) ?? return false
+    if target.kind != nanocast.actions.Kind.App { return false }
+    launcher.run_action(row, .RunAsAdmin, target)
+    true
+}
+
 /// Acts on a key pressed in the search box, or leaves it to the box by returning false.
 priv fn Launcher.press(mut launcher: Launcher, key: u64) -> bool needs { App } {
     if launcher.extension.form_field >= 0 {
@@ -810,6 +820,10 @@ priv fn Launcher.press(mut launcher: Launcher, key: u64) -> bool needs { App } {
         }
     }
     if launcher.on_chat() && launcher.chat_press(key) { return true }
+    if key == VK_RETURN && Win.key_state(VK_CONTROL) < 0 && Win.key_state(VK_SHIFT) < 0
+        && launcher.run_selected_as_admin() {
+        return true
+    }
     let count = launcher.palette.rows.len().to_i32()
     match key {
         VK_DOWN => launcher.pick(nanocast.listview.wrap(launcher.palette.selected, 1, count))

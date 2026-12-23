@@ -218,6 +218,19 @@ pub fn starts_at_login() -> bool needs { Win } {
     approved[0] & 1 == 0
 }
 
+/// NanoCast 0.4 named its startup entry differently. Takes it over, on or off as the user left it.
+pub fn adopt_go_login_entry() needs { Win } {
+    let old = wide("dev.nanocast.app")
+    if Win.reg_exists(CURRENT_USER, wide(RUN_KEY), old, RRF_RT_REG_SZ, 0, 0, 0) != 0 { return }
+    let approved: [u8; 12] = [0; 12]
+    let approved_size: u32 = 12
+    let off = Win.reg_get_bytes(CURRENT_USER, wide(APPROVED_KEY), old, RRF_RT_REG_BINARY, 0, mut approved,
+        mut approved_size) == 0 && approved[0] & 1 != 0
+    if !off { set_start_at_login(true) }
+    let _ = Win.reg_delete(CURRENT_USER, wide(RUN_KEY), old)
+    let _ = Win.reg_delete(CURRENT_USER, wide(APPROVED_KEY), old)
+}
+
 pub fn set_start_at_login(on: bool) needs { Win } {
     let _ = Win.reg_delete(CURRENT_USER, wide(APPROVED_KEY), wide("NanoCast"))
     if !on {

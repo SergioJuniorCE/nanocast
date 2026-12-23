@@ -1,6 +1,6 @@
 """Writes blood/fold_data.blood: the search fold for every character plain ASCII lowercasing does not cover.
 
-Same rule as src/match.h on Windows: NFKD, then drop nonspacing marks and invisible format characters, then
+The rule: NFKD, then drop nonspacing marks and invisible format characters, then
 lowercase. Run from the repository root with any recent Python 3: python3 tools/gen-blood-fold.py
 """
 import sys

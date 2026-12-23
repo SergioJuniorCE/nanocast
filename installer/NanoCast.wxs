@@ -10,6 +10,9 @@
     <MajorUpgrade DowngradeErrorMessage="A newer version of NanoCast is already installed. Uninstall it before installing this version."
                   AllowSameVersionUpgrades="yes" />
     <MediaTemplate EmbedCab="yes" />
+    <!-- NanoCast 0.4 came in another kind of installer. Without this, Windows Installer keeps the
+         unversioned files it left in the folder, such as its extension helper. -->
+    <Property Id="REINSTALLMODE" Value="amus" />
 
     <Property Id="ARPHELPLINK" Value="https://github.com/SergioJuniorCE/nanocast" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/SergioJuniorCE/nanocast" />
@@ -27,6 +30,7 @@
     <Feature Id="Main" Title="NanoCast" Level="1">
       <ComponentGroupRef Id="AppFiles" />
       <ComponentRef Id="StartMenuShortcut" />
+      <ComponentRef Id="Cleanup04" />
       <ComponentRef Id="UninstallCleanup" />
     </Feature>
 
@@ -62,6 +66,14 @@
                 Target="[INSTALLFOLDER]nanocast.exe" WorkingDirectory="INSTALLFOLDER" Icon="NanoCastIcon" />
       <RemoveFolder Id="RemoveStartMenuShortcut" On="uninstall" />
       <RegistryValue Root="HKCU" Key="Software\NanoCast\Installer" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+    </Component>
+
+    <!-- What NanoCast 0.4's installer leaves behind. Its uninstaller would delete this version too. -->
+    <Component Id="Cleanup04" Directory="INSTALLFOLDER" Guid="C1B7A9D4-52E3-4F0B-9A86-3D5E8F21B07C">
+      <RemoveFile Id="Uninstaller04" Name="Uninstall.exe" On="install" />
+      <RemoveFile Id="Emoji04" Name="emoji.bin" On="install" />
+      <RemoveRegistryKey Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Uninstall\dev.nanocast.app" Action="removeOnInstall" />
+      <RegistryValue Root="HKCU" Key="Software\NanoCast\Installer" Name="Cleanup04" Type="integer" Value="1" KeyPath="yes" />
     </Component>
 
     <!-- Never creates the Run value; removes the app's "start at login" entry only on uninstall. -->

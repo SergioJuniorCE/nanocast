@@ -1,0 +1,132 @@
+# Tests NanoCast and builds the ZIP and MSI that ci.yml, daily.yml and release.yml use.
+name: Build
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Version to stamp; the one in the repository when empty
+        type: string
+        default: ''
+      name:
+        description: What the files are called, as in nanocast-<name>-x64.zip
+        type: string
+        required: true
+    secrets:
+      SIGN_PFX_BASE64:
+        required: false
+      SIGN_PFX_PASSWORD:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  # Blood 0.0.19 is released for Linux and macOS only. It writes the Windows programs as LLVM IR here,
+  # and the next job compiles and links them on Windows.
+  blood:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Blood, Clang and GTK
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld libgtk-4-dev xvfb xauth xdotool dbus-x11
+          tools/install-blood.sh "$HOME/blood"
+          echo "$HOME/blood" >> "$GITHUB_PATH"
+      - name: Set version
+        if: inputs.version != ''
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: ./tools/set-version.ps1 $env:VERSION
+      - name: Check and lint
+        working-directory: blood
+        run: |
+          for part in . windows extension linux; do
+            blood check $part
+            blood lint $part
+          done
+      - name: Test
+        working-directory: blood
+        run: |
+          blood test .
+          blood test windows
+          blood test extension
+          blood test linux
+      - name: Try the Linux launcher
+        working-directory: blood
+        run: |
+          mkdir -p ../build
+          blood build nanocast.linux.main -o ../build/nanocast-linux
+          timeout 60s dbus-run-session -- xvfb-run -a sh linux/smoke.sh ../build/nanocast-linux
+      - name: Write the Windows programs as LLVM IR
+        working-directory: blood
+        env:
+          # Without this the programs need a CPU with AVX2.
+          BLOOD_CPU: generic
+        run: |
+          blood build nanocast.windows.main --emit-ir --target x86_64-pc-windows-msvc -o ../build/ir/app
+          blood build nanocast.extension.main --emit-ir --target x86_64-pc-windows-msvc -o ../build/ir/ext
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ir
+          path: build/ir
+          retention-days: 1
+
+  windows:
+    needs: blood
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: ir
+          path: build/ir
+      - name: Set version
+        id: version
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if ($env:VERSION) { ./tools/set-version.ps1 $env:VERSION }
+          $version = [regex]::Match((Get-Content -Raw res/version.h), 'VERSION_STR "([^"]+)"').Groups[1].Value
+          # An MSI's version is numbers only.
+          "msi=$($version -replace '-.*$', '')" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+      - name: Build
+        shell: pwsh
+        run: |
+          ./blood/windows/build.ps1 -Ir build/ir
+          ./res/make-dictionary.ps1
+      # Optional Authenticode signing: set repository secrets SIGN_PFX_BASE64 and SIGN_PFX_PASSWORD.
+      - name: Package
+        shell: pwsh
+        env:
+          SIGN_PFX_BASE64: ${{ secrets.SIGN_PFX_BASE64 }}
+          SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
+          NAME: ${{ inputs.name }}
+          MSI_VERSION: ${{ steps.version.outputs.msi }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./installer/sign.ps1 -Files @('build/nanocast.exe', 'build/nanocast-ext.exe')
+          dotnet tool install --global wix --version 5.*
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $zip = "nanocast-$env:NAME-x64.zip"
+          $msi = "nanocast-$env:NAME-x64.msi"
+          Compress-Archive -Path build/nanocast.exe, build/nanocast-ext.exe, build/dictionary.bin, LICENSE, res/WORDNET-LICENSE.txt, README.md -DestinationPath "dist/$zip"
+          ./installer/build-msi.ps1 -Version $env:MSI_VERSION -OutputPath "dist/$msi"
+          ./installer/sign.ps1 -Files @("dist/$msi")
+          foreach ($file in $zip, $msi) {
+            $hash = (Get-FileHash -Algorithm SHA256 "dist/$file").Hash.ToLowerInvariant()
+            "$hash  $file" | Set-Content -Encoding ascii "dist/$file.sha256"
+          }
+      - name: Install over NanoCast 0.4.0, then uninstall
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ inputs.name }}
+        run: ./installer/test-upgrade.ps1 -Msi "dist/nanocast-$env:NAME-x64.msi"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist
