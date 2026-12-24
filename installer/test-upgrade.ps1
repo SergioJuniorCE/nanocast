@@ -42,6 +42,13 @@ Confirm 'NanoCast runs' ([bool](Get-Process nanocast -ErrorAction SilentlyContin
 $names = (Get-Item $run).Property
 Confirm 'the startup entry moved' (($names -contains 'NanoCast') -and ($names -notcontains 'dev.nanocast.app'))
 
-Invoke-Msi '/x' $package
+# An update is another package, even of the same version, and must keep the startup entry.
+$version = [regex]::Match((Get-Content -Raw "$root\res\version.h"), 'VERSION_STR "([^"-]+)').Groups[1].Value
+$update = Join-Path $env:RUNNER_TEMP 'update.msi'
+& "$PSScriptRoot\build-msi.ps1" -Version $version -OutputPath $update
+Invoke-Msi '/i' $update
+Confirm 'the startup entry survives an update' ((Get-Item $run).Property -contains 'NanoCast')
+
+Invoke-Msi '/x' $update
 Confirm 'NanoCast is uninstalled' (-not (Test-Path "$app\nanocast.exe"))
 Confirm 'its startup entry is gone' ((Get-Item $run).Property -notcontains 'NanoCast')

@@ -76,10 +76,7 @@
       <RegistryValue Root="HKCU" Key="Software\NanoCast\Installer" Name="Cleanup04" Type="integer" Value="1" KeyPath="yes" />
     </Component>
 
-    <!-- Never creates the Run value; removes the app's "start at login" entry only on uninstall. -->
     <Component Id="UninstallCleanup" Directory="INSTALLFOLDER" Guid="8AB3D6F2-A9DA-4A8B-BF56-8E1F5C7B9D94">
-      <RemoveRegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="NanoCast" />
-      <RemoveRegistryValue Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run" Name="Tinycast" />
       <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
       <RemoveFolder Id="RemoveProgramsFolder" Directory="ProgramsFolder" On="uninstall" />
       <RegistryValue Root="HKCU" Key="Software\NanoCast\Installer" Name="UninstallCleanup" Type="integer" Value="1" KeyPath="yes" />
@@ -89,6 +86,13 @@
                  Before="StopNanoCast" Sequence="execute" />
     <CustomAction Id="StopNanoCast" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec"
                   Execute="immediate" Return="check" />
+    <!-- The app writes its "start at login" entry itself. RemoveRegistryValue would delete it on every install,
+         and so on every update, instead of on uninstall. -->
+    <SetProperty Id="WixQuietExecCmdLine" Action="SetRemoveLoginEntry" Sequence="execute" Before="RemoveLoginEntry"
+                 Value="&quot;[System64Folder]reg.exe&quot; delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v NanoCast /f"
+                 Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    <CustomAction Id="RemoveLoginEntry" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec"
+                  Execute="immediate" Return="ignore" />
     <SetProperty Id="WixShellExecTarget" Value="[INSTALLFOLDER]nanocast.exe"
                  Before="LaunchNanoCast" Sequence="execute" />
     <CustomAction Id="LaunchNanoCast" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixShellExec"
@@ -96,6 +100,8 @@
 
     <InstallExecuteSequence>
       <Custom Action="StopNanoCast" Before="InstallValidate" Condition="Installed OR WIX_UPGRADE_DETECTED" />
+      <Custom Action="RemoveLoginEntry" After="InstallFinalize"
+              Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="LaunchNanoCast" After="InstallFinalize" Condition="NOT REMOVE" />
     </InstallExecuteSequence>
   </Package>
