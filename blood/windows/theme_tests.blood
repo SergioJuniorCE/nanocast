@@ -1,0 +1,23 @@
+// Pure pieces of the shared drawing.
+namespace nanocast.windows
+
+test "a blended circle keeps its outside and the alpha, and fills its middle" {
+    let pixels: Vec<u8> = Vec.filled(16 * 16 * 4, 7)
+    blend_circle(mut pixels, 16, rgb(200, 100, 50), rgb(10, 20, 30))
+    // The corner lies outside the circle.
+    assert pixels[0..4] == [7, 7, 7, 7]
+    // The middle is the fill, in BGRA.
+    let middle: u64 = (8 * 16 + 8) * 4
+    assert pixels[middle..middle + 4] == [50, 100, 200, 7]
+    // The line runs along the top.
+    let top: u64 = 8 * 4
+    assert pixels[top] > 25 && pixels[top] < 35 && pixels[top + 3] == 7
+}
+
+test "a circle's edge is blended, so it has no steps" {
+    let pixels: Vec<u8> = Vec.filled(16 * 16 * 4, 0)
+    blend_circle(mut pixels, 16, rgb(255, 255, 255), rgb(255, 255, 255))
+    let between: i32 = 0
+    for i in 0..pixels.len() / 4 { if pixels[i * 4] > 0 && pixels[i * 4] < 255 { between += 1 } }
+    assert between > 20
+}

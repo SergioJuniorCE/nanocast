@@ -612,9 +612,9 @@ pub fn Launcher.open_action_menu(mut launcher: Launcher, title: str, move entrie
     launcher.actions.pending_high = 0
     launcher.actions.fonts = make_action_fonts(launcher.palette.faces, dpi)
     let rc = Rect {}
-    let _ = Win.client_rect(launcher.palette.window, mut rc)
+    let _ = Win.client_rect(launcher.palette.pane, mut rc)
     let anchor = Point { x: rc.right - scaled(8, dpi), y: rc.bottom - scaled(FOOTER, dpi) - scaled(8, dpi) }
-    let _ = Win.client_to_screen(launcher.palette.window, mut anchor)
+    let _ = Win.client_to_screen(launcher.palette.pane, mut anchor)
     launcher.actions.anchor = anchor
     let monitor = Win.monitor_at(anchor, ACTION_NEAREST_MONITOR)
     let info = MonitorInfo {}

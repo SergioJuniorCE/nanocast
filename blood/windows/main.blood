@@ -34,6 +34,7 @@ const ABORT_IF_HUNG: u32 = 2
 const SCROLL_ROWS: i32 = 3
 
 const DARK_MODE: u32 = 20
+const PANE_CLASS: str = "NanoCastPane"
 const CORNERS: u32 = 33
 const EDGE_COLOR: u32 = 34
 const NO_TRANSITIONS: u32 = 3
@@ -293,11 +294,24 @@ priv fn open_launcher(move paths: Paths, class_name: str) -> Launcher needs { Ap
     })
     palette.edit = Win.create_window(0, wide("EDIT"), wide(""), CHILD_EDIT, 0, 0, 0, 0, palette.window, 1, instance, 0)
     let _ = Win.send(palette.edit, EM_LIMITTEXT, EDIT_LIMIT, 0)
-    let _ = set_attribute(palette.window, DARK_MODE, 1)
-    let _ = set_attribute(palette.window, CORNERS, ROUND_CORNERS)
-    palette.edge = !set_attribute(palette.window, EDGE_COLOR, COLOR_BORDER)
-    // The palette appears at once, without a fade.
-    let _ = set_attribute(palette.window, NO_TRANSITIONS, 1)
+    // Windows blurs and rounds whole windows only, so what is under the search box is a window of its own.
+    let pane_class = wide(PANE_CLASS)
+    let _ = Win.register_class(WindowClass {
+        proc: Win.pane_proc()
+        instance
+        cursor: Win.load_cursor(0, ARROW)
+        class_name: Win.address(pane_class, 0, 0)
+    })
+    palette.pane = Win.create_window(TOOL_WINDOW | TOPMOST_WINDOW, pane_class, wide(""), POPUP, 0, 0, WIDTH, WIDTH,
+        palette.window, 0, instance, 0)
+    share_inbox(palette.pane, palette.inbox)
+    for window in [palette.window, palette.pane] {
+        let _ = set_attribute(window, DARK_MODE, 1)
+        let _ = set_attribute(window, CORNERS, ROUND_CORNERS)
+        palette.edge = !set_attribute(window, EDGE_COLOR, COLOR_KEY_EDGE)
+        // The palette appears at once, without a fade.
+        let _ = set_attribute(window, NO_TRANSITIONS, 1)
+    }
     palette.set_dpi(Win.window_dpi(palette.window).to_i32())
     let visits = nanocast.ranking.load(paths.ranking, now())
     let (history, clips_lost) = load_clips(paths)
@@ -446,13 +460,15 @@ priv fn Launcher.take(mut launcher: Launcher, message: Message, answers: std.syn
             _ => false
         }
     }
-    if message.hwnd != launcher.palette.window { return false }
+    // The pane shows the lower part of the picture, and the mouse counts from its own top.
+    let above = if message.hwnd == launcher.palette.pane { launcher.palette.body_top() } else { 0 }
+    if message.hwnd != launcher.palette.window && above == 0 { return false }
     match message.id {
-        WM_MOUSEMOVE => launcher.point_at(low(message.lparam), high(message.lparam))
+        WM_MOUSEMOVE => launcher.point_at(message.hwnd, low(message.lparam), high(message.lparam) + above)
         WM_MOUSELEAVE => launcher.hover(-1)
         WM_LBUTTONDOWN => {
             let x = low(message.lparam)
-            let y = high(message.lparam)
+            let y = high(message.lparam) + above
             if launcher.palette.actions_hit(x, y) {
                 launcher.open_actions()
             } else {
@@ -921,9 +937,9 @@ priv fn Launcher.turn_wheel(mut launcher: Launcher, wparam: u64) {
     launcher.palette.dirty = true
 }
 
-priv fn Launcher.point_at(mut launcher: Launcher, x: i32, y: i32) needs { Win } {
+priv fn Launcher.point_at(mut launcher: Launcher, window: u64, x: i32, y: i32) needs { Win } {
     // Windows forgets the request once it has told of a leave, and repeating it does no harm.
-    let _ = Win.track_mouse(mut TrackMouse { flags: TRACK_LEAVE, hwnd: launcher.palette.window })
+    let _ = Win.track_mouse(mut TrackMouse { flags: TRACK_LEAVE, hwnd: window })
     launcher.hover(launcher.palette.row_at(x, y))
 }
 

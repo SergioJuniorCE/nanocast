@@ -193,7 +193,9 @@ pub fn Launcher.show(mut launcher: Launcher, screen: Screen) needs { App } {
         let lifted = std.num.max(info.work.top, info.work.bottom - launcher.palette.size.cy)
         let _ = Win.position(window, 0, left, lifted, 0, 0, NO_SIZE | NO_ORDER | NO_ACTIVATE)
     }
+    launcher.palette.place_pane()
     launcher.paint()
+    let _ = Win.show_window(launcher.palette.pane, SW_SHOWNOACTIVATE)
     let _ = Win.show_window(window, SHOW)
     let _ = Win.set_foreground(window)
     let _ = Win.set_focus(launcher.palette.edit)
@@ -243,6 +245,7 @@ priv fn Launcher.enter(mut launcher: Launcher, text: str) needs { App } {
 pub fn Launcher.hide(mut launcher: Launcher) needs { Win } {
     launcher.stop_form_edit()
     let _ = Win.show_window(launcher.palette.window, HIDE)
+    let _ = Win.show_window(launcher.palette.pane, HIDE)
     launcher.close_actions()
     launcher.forget_screens(.None)
     launcher.icons.forget()
