@@ -1,0 +1,5 @@
+/// NanoCast's platform-independent parts: search, calculator, notes, sync, backup and the rest.
+Package {
+    name: "nanocast"
+    version: "0.5.0"
+}

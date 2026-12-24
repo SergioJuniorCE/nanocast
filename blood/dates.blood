@@ -1,0 +1,23 @@
+// Port of src/dates.h: the calculator's date, duration, timestamp and time zone answers from Tinycast.
+// AGPL-3.0, as Tinycast. Pure logic: the clock is Context.now, the locale is Context.locale, the
+// home zone is Context.home, and the OS time zone database is the ZoneRules service.
+// shortcut: "to months" / "to years" unit conversions are not parsed (calendar units have no fixed
+// length), and only the time units in targetUnitByName convert a difference; add them with CalcUnits if
+// unit conversion needs it.
+namespace nanocast.dates
+
+/// The calculator's answer for a date, duration, timestamp or time zone phrase.
+pub fn evaluate(query: str, ctx: Context) -> Option<nanocast.calc.Answer> needs { ZoneRules } {
+    let trimmed = d_trim(query)
+    if trimmed.is_empty() { return .None }
+    let home = ctx.home.clone()
+    let named = d_evaluate_named_moment(trimmed, ctx, home)
+    if named is .Some(a) { return named }
+    let fact = d_evaluate_date_facts(trimmed, ctx, home)
+    if fact is .Some(a) { return fact }
+    let date = d_evaluate_date_time(trimmed, ctx, home)
+    if date is .Some(a) { return date }
+    let zone = d_evaluate_time_zone(trimmed, ctx, home)
+    if zone is .Some(a) { return zone }
+    .None
+}

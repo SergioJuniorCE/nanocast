@@ -1,0 +1,117 @@
+// tests/grid_test.cpp and tests/gridtile_test.cpp, pure arithmetic cases for case.
+namespace nanocast.grid
+
+priv fn grid_test_size_is(s: Size, w: i32, h: i32) -> bool { s.cx == w && s.cy == h }
+
+priv fn grid_test_rect_is(r: Rect, l: i32, t: i32, rr: i32, b: i32) -> bool {
+    r.left == l && r.top == t && r.right == rr && r.bottom == b
+}
+
+test "plain grid: rows of columns, partial last row" {
+    let grid = build(7, 3, { _ => false })
+    assert grid.rows.len() == 3
+    assert grid.rows[0].first == 0 && grid.rows[0].count == 3
+    assert grid.rows[1].first == 3 && grid.rows[1].count == 3
+    assert grid.rows[2].first == 6 && grid.rows[2].count == 1
+    assert grid.row_of[4] == 1 && grid.col_of[4] == 1
+    assert first_cell(grid) == .Some(0)
+
+    // Left/Right stay inside the row; Up/Down move a full row and stop at the ends.
+    assert move_selection(grid, 1, -1, 0) == 0
+    assert move_selection(grid, 1, 1, 0) == 2
+    assert move_selection(grid, 0, -1, 0) == 0
+    assert move_selection(grid, 2, 1, 0) == 2
+    assert move_selection(grid, 1, 0, 1) == 4
+    assert move_selection(grid, 4, 0, -1) == 1
+    assert move_selection(grid, 1, 0, -1) == 1
+    assert move_selection(grid, 4, 0, 1) == 7 - 1  // clamps into the partial last row
+    assert move_selection(grid, 6, 0, 1) == 6
+    assert move_selection(grid, 6, 0, -1) == 3
+    assert move_selection(grid, 1, 0, 4) == 6  // page moves stop at the last row
+}
+
+test "columns default to at least one, and sections break tile rows" {
+    let single = build(4, 0, { _ => false })
+    assert single.columns == 1 && single.rows.len() == 4
+
+    let sectioned = build(7, 2, { i => i == 0 || i == 3 })
+    assert sectioned.rows.len() == 5
+    assert sectioned.rows[0].header && sectioned.rows[0].first == 0
+    assert !sectioned.rows[1].header && sectioned.rows[1].first == 1 && sectioned.rows[1].count == 2
+    assert sectioned.rows[2].header && sectioned.rows[2].first == 3
+    assert !sectioned.rows[3].header && sectioned.rows[3].first == 4 && sectioned.rows[3].count == 2
+    assert !sectioned.rows[4].header && sectioned.rows[4].first == 6 && sectioned.rows[4].count == 1
+    assert first_cell(sectioned) == .Some(1)
+    assert sectioned.row_of[0] == -1 && sectioned.row_of[3] == -1
+    assert move_selection(sectioned, 1, 1, 0) == 2
+    assert move_selection(sectioned, 2, 1, 0) == 2  // row edge before header
+    assert move_selection(sectioned, 1, 0, 1) == 4  // skips the next header
+    assert move_selection(sectioned, 2, 0, 1) == 5
+    assert move_selection(sectioned, 5, 0, -1) == 2  // returns to same column
+    assert move_selection(sectioned, 4, 0, 1) == 6  // clamps into short row
+    assert move_selection(sectioned, 4, 0, -1) == 1
+    assert move_selection(sectioned, 0, 1, 0) == 0  // header is not selectable
+    assert move_selection(sectioned, 2, 0, 2) == 7 - 1  // two rows down past header and short row
+}
+
+test "tile size" {
+    assert grid_test_size_is(tile_size(680, 5, 96), 120, 144)  // cell + 6 gap + 18 title
+    assert grid_test_size_is(tile_size(680, 5, 96, TileOptions { subtitles: true }), 120, 160)
+    assert grid_test_size_is(tile_size(680, 3, 96), 208, 232)
+    assert grid_test_size_is(tile_size(680, 4, 96), 153, 177)
+    assert tile_size(680, 0, 96).cx == 120  // unset columns mean Raycast's default of 5
+    assert tile_size(680, 20, 96).cx == 70  // clamped to 8
+    assert tile_size(680, 1, 96).cx == 648
+    assert grid_test_size_is(tile_size(1020, 5, 144), 180, 216)  // 150%: every number scales
+    assert tile_size(10, 8, 96).cx == 0  // too narrow never goes negative
+
+    // Grid aspectRatio changes cell height; labels and the subtitle slot still follow.
+    assert grid_test_size_is(tile_size(680, 5, 96, TileOptions { aspect_ratio: 16.0 / 9.0 }), 120, 92)
+    assert grid_test_size_is(tile_size(680, 5, 96, TileOptions { subtitles: true, aspect_ratio: 16.0 / 9.0 }),
+        120, 108)
+    assert grid_test_size_is(tile_size(680, 5, 96, TileOptions { aspect_ratio: 9.0 / 16.0 }), 120, 237)
+    assert grid_test_size_is(tile_size(680, 5, 96, TileOptions { aspect_ratio: 4.0 / 3.0 }), 120, 114)
+    assert grid_test_size_is(tile_size(680, 5, 96, TileOptions { aspect_ratio: 3.0 / 2.0 }), 120, 104)
+    assert grid_test_size_is(tile_size(680, 5, 96, TileOptions { aspect_ratio: 2.0 / 3.0 }), 120, 204)
+    assert grid_test_size_is(tile_size(680, 5, 96, TileOptions { aspect_ratio: 3.0 / 4.0 }), 120, 184)
+    assert grid_test_size_is(tile_size(680, 5, 96, TileOptions { aspect_ratio: 0.0 }), 120, 144)
+    assert grid_test_size_is(tile_size(680, 5, 96, TileOptions { aspect_ratio: -2.0 }), 120, 144)
+    assert grid_test_size_is(tile_size(1020, 5, 144, TileOptions { aspect_ratio: 16.0 / 9.0 }), 180, 137)
+
+    assert cell_height(0, 1.0) == 0
+    assert cell_height(100, 0.0) == 100
+    assert cell_height(100, 16.0 / 9.0) == 56
+}
+
+test "inset pads tile content by a share of tile width" {
+    assert grid_test_size_is(content_size(120, 120, Inset.Zero), 120, 120)
+    assert grid_test_size_is(content_size(120, 120, Inset.Small), 100, 100)
+    assert grid_test_size_is(content_size(120, 120, Inset.Medium), 82, 82)
+    assert grid_test_size_is(content_size(120, 120, Inset.Large), 62, 62)
+    assert grid_test_size_is(content_size(120, 68, Inset.Small), 100, 48)
+    assert grid_test_size_is(content_size(120, 68, Inset.Medium), 82, 30)
+    assert grid_test_size_is(content_size(120, 68, Inset.Large), 62, 10)
+    assert grid_test_rect_is(content_box(Rect { left: 100, top: 50, right: 220, bottom: 170 }, Inset.Small),
+        110, 60, 210, 160)
+    assert grid_test_rect_is(content_box(Rect { left: 100, top: 50, right: 220, bottom: 170 }, Inset.Zero),
+        100, 50, 220, 170)
+}
+
+test "fit image: contain letterboxes and fill covers" {
+    let box = Rect { left: 0, top: 0, right: 100, bottom: 100 }
+    let contain = fit_image(box, 200, 100, Fit.Contain)
+    assert contain.valid && grid_test_rect_is(contain.src, 0, 0, 200, 100)
+    assert grid_test_rect_is(contain.dst, 0, 25, 100, 75)
+    let cover = fit_image(box, 200, 100, Fit.Fill)
+    assert cover.valid && grid_test_rect_is(cover.src, 0, 0, 200, 100)
+    assert grid_test_rect_is(cover.dst, -50, 0, 150, 100)
+    let wide_box = Rect { left: 0, top: 0, right: 120, bottom: 68 }
+    let contain_square = fit_image(wide_box, 100, 100, Fit.Contain)
+    assert grid_test_rect_is(contain_square.dst, 26, 0, 94, 68)
+    let cover_square = fit_image(wide_box, 100, 100, Fit.Fill)
+    assert grid_test_rect_is(cover_square.dst, 0, -26, 120, 94)
+    assert cover_square.dst.left <= wide_box.left && cover_square.dst.top <= wide_box.top
+    assert cover_square.dst.right >= wide_box.right && cover_square.dst.bottom >= wide_box.bottom
+    assert !fit_image(Rect { left: 0, top: 0, right: 0, bottom: 10 }, 100, 100, Fit.Contain).valid
+    assert !fit_image(box, 0, 100, Fit.Fill).valid
+}

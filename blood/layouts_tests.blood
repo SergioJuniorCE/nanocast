@@ -1,0 +1,333 @@
+// tests/layouts_test.cpp, case for case.
+namespace nanocast.layouts
+
+priv fn lyt_at(l: i32, t: i32, r: i32, b: i32) -> nanocast.windowlayout.Rect {
+    nanocast.windowlayout.Rect { left: l, top: t, right: r, bottom: b }
+}
+
+priv fn lyt_norm(x0: f64, y0: f64, x1: f64, y1: f64) -> NormRect {
+    NormRect { x0, y0, x1, y1 }
+}
+
+priv fn lyt_entry(app: str, app_id: str, title: str, display: str, work: nanocast.windowlayout.Rect,
+                  rect: NormRect, state: WindowState) -> Entry {
+    let e = Entry {
+        app: app.clone()
+        app_id: app_id.clone()
+        title: title.clone()
+        display: display.clone()
+        work
+        state
+    }
+    e.set_rect(rect)
+    e
+}
+
+priv fn lyt_office() -> Layout {
+    Layout {
+        name: "Office"
+        entries: [
+            lyt_entry("C:\\Program Files\\Code=1\\Code.exe", "Pkg!App", "main.cpp - Code", "\\\\.\\DISPLAY1",
+                      lyt_at(0, 0, 1920, 1040), lyt_norm(0.0, 0.0, 0.5, 1.0), .Normal)
+            lyt_entry("", "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App", "PowerShell", "\\\\.\\DISPLAY2",
+                      lyt_at(1920, 0, 3840, 1040), lyt_norm(0.25, 0.25, 0.75, 0.75), .Maximized)
+        ]
+    }
+}
+
+priv fn lyt_home() -> Layout {
+    Layout {
+        name: "Home"
+        entries: [
+            lyt_entry("C:\\Apps\\Music.exe", "", "", "\\\\.\\DISPLAY1", lyt_at(0, 40, 1920, 1040),
+                      lyt_norm(0.5, 0.5, 1.0, 1.0), .Minimized)
+        ]
+    }
+}
+
+priv fn lyt_raw() -> str {
+    let out = "\u{FEFF}; comment\r\n"
+    out.push("  [ Zeta ]  \r\n")
+    out.push("2.app=C:\\B.exe\r\n")
+    out.push("2.work=0,0,1000,1000\r\n")
+    out.push("2.rect=-1,0.2,2,0.8\r\n")
+    out.push("2.state=maximized\r\n")
+    out.push("2.title=Second\r\n")
+    out.push("1.appId=Some!App\r\n")
+    out.push("1.display=\\\\.\\DISPLAY1\r\n")
+    out.push("1.work=0,0,1000,1000\r\n")
+    out.push("1.rect=0.1,0.1,0.9,0.9\r\n")
+    out.push("bad line without equals\r\n")
+    out.push("3.app=C:\\Bad.exe\r\n")
+    out.push("4.work=0,0,1000,1000\r\n")
+    out.push("99.app=C:\\Out.exe\r\n")
+    out.push("\r\n")
+    out.push("[alpha]\r\n")
+    out.push("1.app=C:\\A.exe\r\n")
+    out.push("1.work=0,0,1000,1000\r\n")
+    out.push("\r\n")
+    out.push("[ALPHA]\r\n")
+    out.push("1.app=C:\\Dup.exe\r\n")
+    out.push("1.work=0,0,1000,1000\r\n")
+    out.push("[Empty]\r\n")
+    out.push("[Broken]\r\n")
+    out.push("1.app=C:\\X.exe\r\n")
+    out
+}
+
+test "normalize and denormalize" {
+    // Normalize/denormalize inside a work area, including negative display coordinates.
+    let work = lyt_at(0, 16, 1920, 1040)
+    let win = lyt_at(480, 272, 1440, 784)
+    let n = normalize(win, work)
+    assert (n.x0 - 0.25).abs() < 1e-9 && (n.y0 - 0.25).abs() < 1e-9
+    assert (n.x1 - 0.75).abs() < 1e-9 && (n.y1 - 0.75).abs() < 1e-9
+    assert denormalize(n, work) == win
+
+    let left_work = lyt_at(-1920, 0, 0, 1040)
+    let left_win = lyt_at(-1440, 260, -480, 780)
+    let ln = normalize(left_win, left_work)
+    assert (ln.x0 - 0.25).abs() < 1e-9 && (ln.x1 - 0.75).abs() < 1e-9
+    assert denormalize(ln, left_work) == left_win
+
+    // A stored fraction follows a resolution change on the same work area.
+    let bigger = lyt_at(0, 0, 3840, 2160)
+    assert denormalize(n, bigger) == lyt_at(960, 540, 2880, 1620)
+    let half = sanitize(lyt_norm(0.5, 0.0, 1.0, 1.0))
+    assert denormalize(half, bigger) == lyt_at(1920, 0, 3840, 2160)
+
+    // Fractions clamp into the box; degenerate frames floor at one pixel.
+    let clamped = normalize(lyt_at(-500, -100, 2500, 2000), work)
+    assert clamped == lyt_norm(0.0, 0.0, 1.0, 1.0)
+    let degenerate = sanitize(lyt_norm(2.0, -1.0, -2.0, 5.0))
+    assert degenerate == lyt_norm(0.0, 0.0, 1.0, 1.0)
+    let tiny = denormalize(lyt_norm(0.5, 0.5, 0.5, 0.5), work)
+    assert tiny.right - tiny.left >= 1 && tiny.bottom - tiny.top >= 1
+    let zero_work = lyt_at(0, 0, 0, 0)
+    assert denormalize(lyt_norm(0.0, 0.0, 1.0, 1.0), zero_work) == nanocast.windowlayout.Rect {}
+}
+
+test "displays and nearest display" {
+    // Displays: exact device and work, same device at a new resolution, same work on another device,
+    // then the nearest display by centre.
+    let displays: Vec<Display> = [
+        Display { device: "\\\\.\\DISPLAY1", work: lyt_at(0, 0, 1920, 1040) }
+        Display { device: "\\\\.\\DISPLAY2", work: lyt_at(1920, 0, 3840, 1040) }
+    ]
+    let e = lyt_entry("a.exe", "", "", "\\\\.\\DISPLAY2", lyt_at(1920, 0, 3840, 1040), NormRect {}, .Normal)
+    assert match_display(e, displays) == 1
+    // same device, resolution changed
+    e.work = lyt_at(1920, 0, 2560, 1400)
+    assert match_display(e, displays) == 1
+    // same work area, renamed device
+    e.display = "\\\\.\\DISPLAY9"
+    e.work = lyt_at(0, 0, 1920, 1040)
+    assert match_display(e, displays) == 0
+    // missing display, overlapping and nearer DISPLAY2
+    e.work = lyt_at(1600, 0, 3520, 1040)
+    assert match_display(e, displays) == 1
+    e.work = lyt_at(-2000, 0, -80, 1040)
+    assert match_display(e, displays) == 0
+    let no_displays: Vec<Display> = []
+    assert match_display(e, no_displays) == -1
+    // device names are case-blind
+    e.display = "\\\\.\\display2"
+    e.work = lyt_at(1920, 0, 3840, 1040)
+    assert match_display(e, displays) == 1
+
+    // Window to display: largest overlap, then centre, then nearest.
+    assert display_for_rect(lyt_at(1800, 100, 2200, 500), displays) == 1
+    assert display_for_rect(lyt_at(1900, 100, 2100, 500), displays) == 1
+    assert display_for_rect(lyt_at(5000, 5000, 5200, 5200), displays) == 1
+    assert display_for_rect(lyt_at(-500, 0, 100, 100), displays) == 0
+    assert display_for_rect(lyt_at(480, 272, 1440, 784), no_displays) == -1
+}
+
+test "title similarity" {
+    // Title similarity follows RoomWindowMatcher: folded, meaningful shared text.
+    assert similar_title("Report \u{2014} draft 3", "Report \u{2014} draft 4")
+    assert similar_title("Quarterly report final", "quarterly report")
+    assert similar_title("Caf\u{e9} report", "cafe report")
+    assert !similar_title("abc", "abc")
+    assert !similar_title("Notes", "Terminal")
+    // common 11 < 12
+    assert !similar_title("abcdefghijk111111111", "abcdefghijk222222222")
+}
+
+test "matching entries to live windows" {
+    // Matching: still same app identity only; exact title wins across entries, then similar, then free.
+    let work = lyt_at(0, 16, 1920, 1040)
+    let entries: Vec<Entry> = [
+        lyt_entry("C:\\Apps\\Notes.exe", "notes!App", "Report \u{2014} draft 4", "\\\\.\\DISPLAY1", work,
+                  NormRect {}, .Normal)
+        lyt_entry("C:\\Apps\\Notes.exe", "notes!App", "Report \u{2014} draft 3", "\\\\.\\DISPLAY1", work,
+                  NormRect {}, .Normal)
+        lyt_entry("C:\\Apps\\Code.exe", "", "main.cpp - Code", "\\\\.\\DISPLAY1", work, NormRect {}, .Normal)
+    ]
+    let live: Vec<LiveWindow> = [
+        // same AppUserModelID
+        LiveWindow { handle: 11, app: "D:\\Other\\notes.exe", app_id: "NOTES!APP", title: "Report \u{2014} draft 3" }
+        LiveWindow { handle: 12, app: "C:\\Apps\\Notes.exe", app_id: "different", title: "Report \u{2014} draft 4" }
+        LiveWindow { handle: 13, app: "C:\\Apps\\Notes.exe", app_id: "", title: "Untitled" }
+        LiveWindow { handle: 14, app: "c:\\apps\\code.exe", app_id: "", title: "main.cpp - Code" }
+    ]
+    let matched = match_all(entries, live)
+    let matched_want: Vec<i64> = [1, 0, 3]
+    assert matched == matched_want
+    let preclaimed: Vec<bool> = [true, true, false, false]
+    let pre = match_all_with_preclaimed(entries, live, preclaimed)
+    // exact title window claimed; falls to free window
+    assert pre[0] == 2 && pre[1] == -1 && pre[2] == 3
+
+    let one: Vec<Entry> = [entries[2].clone()]
+    let no_app: Vec<LiveWindow> = [
+        LiveWindow { handle: 1, app: "C:\\Other.exe", app_id: "", title: "main.cpp - Code" }
+    ]
+    let no_app_found = match_all(one, no_app)
+    // never crosses app identity
+    assert no_app_found[0] == -1
+    let untitled: Vec<LiveWindow> = [
+        LiveWindow { handle: 1, app: "c:\\apps\\code.exe", app_id: "", title: "Untitled" }
+    ]
+    let untitled_found = match_all(one, untitled)
+    // last pass takes any window of the app
+    assert untitled_found[0] == 0
+    assert find_window(entries[0], live) == 1
+    let used: Vec<bool> = [true, true, false, false]
+    assert find_window_with_used(entries[0], live, used) == 2
+    let used_last: Vec<bool> = [false, false, false, true]
+    assert find_window_with_used(entries[2], live, used_last) == -1
+}
+
+test "planning entries onto displays" {
+    let displays: Vec<Display> = [
+        Display { device: "\\\\.\\DISPLAY1", work: lyt_at(0, 0, 1920, 1040) }
+        Display { device: "\\\\.\\DISPLAY2", work: lyt_at(1920, 0, 3840, 1040) }
+    ]
+    // Plan: every entry resolves on the mapped display, existing windows bind, missing ones launch.
+    let layout = Layout {
+        name: "Office"
+        entries: [
+            lyt_entry("C:\\Apps\\Notes.exe", "notes!App", "Report \u{2014} draft 4", "\\\\.\\DISPLAY9",
+                      lyt_at(1920, 0, 3840, 1040), lyt_norm(0.5, 0.0, 1.0, 1.0), .Maximized)
+            lyt_entry("C:\\Apps\\Code.exe", "", "main.cpp - Code", "\\\\.\\DISPLAY1",
+                      lyt_at(0, 0, 1920, 1040), lyt_norm(0.0, 0.0, 0.5, 1.0), .Minimized)
+        ]
+    }
+    let plan_live: Vec<LiveWindow> = [
+        LiveWindow { handle: 21, app: "C:\\Apps\\Notes.exe", app_id: "notes!App", title: "Other" }
+        LiveWindow { handle: 22, app: "C:\\Apps\\Code.exe", app_id: "", title: "main.cpp - Code" }
+    ]
+    let items = plan(layout, displays, plan_live)
+    assert items.len() == 2
+    assert items[0].entry == 0 && items[0].display == 1 && items[0].live == 0
+    // right half of DISPLAY2's work area
+    assert items[0].target == lyt_at(2880, 0, 3840, 1040)
+    assert items[0].state == .Maximized
+    assert items[1].entry == 1 && items[1].display == 0 && items[1].live == 1
+    assert items[1].target == lyt_at(0, 0, 960, 1040)
+    assert items[1].state == .Minimized
+    let only_one: Vec<LiveWindow> = [plan_live[1].clone()]
+    let launch_items = plan(layout, displays, only_one)
+    assert launch_items.len() == 2 && launch_items[0].live == -1 && launch_items[1].live == 0
+    let no_displays: Vec<Display> = []
+    assert plan(layout, no_displays, plan_live).is_empty()
+}
+
+test "layouts.ini write and parse round trip" {
+    let office = lyt_office()
+    let home = lyt_home()
+    let source: Vec<Layout> = [home.clone(), office.clone()]  // parse sorts by name
+    let text = write(source)
+    let parsed = parse(text)
+    assert parsed.len() == 2
+    assert parsed[0].name == "Home" && parsed[1].name == "Office"
+    assert parsed[0].entries[0].state == .Minimized
+    assert parsed[0].entries[0].title.is_empty()
+    assert parsed[1].entries.len() == 2
+    assert parsed[1].entries[0].app == "C:\\Program Files\\Code=1\\Code.exe"
+    assert parsed[1].entries[0].app_id == "Pkg!App"
+    assert parsed[1].entries[0].title == "main.cpp - Code"
+    assert parsed[1].entries[0].work == lyt_at(0, 0, 1920, 1040)
+    assert parsed[1].entries[0].rect() == lyt_norm(0.0, 0.0, 0.5, 1.0)
+    assert parsed[1].entries[1].app.is_empty()
+    assert parsed[1].entries[1].app_id == "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"
+    assert parsed[1].entries[1].state == .Maximized
+    assert parsed[1].entries[1].rect() == lyt_norm(0.25, 0.25, 0.75, 0.75)
+    assert write(parsed) == text
+}
+
+test "hand-written layouts.ini" {
+    // Hand-written ini: comments, CRLF, BOM, missing state, bad entries dropped, clamping, duplicates.
+    let raw = lyt_raw()
+    let parsed = parse(raw)
+    assert parsed.len() == 2
+    assert parsed[0].name == "alpha" && parsed[0].entries.len() == 1
+    assert parsed[0].entries[0].app == "C:\\A.exe"
+    assert parsed[0].entries[0].state == .Normal
+    assert parsed[0].entries[0].rect() == lyt_norm(0.0, 0.0, 1.0, 1.0)
+    assert parsed[1].name == "Zeta" && parsed[1].entries.len() == 2
+    assert parsed[1].entries[0].app_id == "Some!App"
+    assert parsed[1].entries[0].title.is_empty()
+    assert parsed[1].entries[1].app == "C:\\B.exe" && parsed[1].entries[1].title == "Second"
+    assert parsed[1].entries[1].state == .Maximized
+    assert parsed[1].entries[1].work == lyt_at(0, 0, 1000, 1000)
+    assert parsed[1].entries[1].rect() == lyt_norm(0.0, 0.2, 1.0, 0.8)
+    assert parse("").is_empty()
+    assert parse("; only comments\n[NoEntries]\n").is_empty()
+    let rendered = write(parse(raw))
+    assert !rendered.contains("99.")
+}
+
+test "ids, summaries, lookup and fuzzy search" {
+    let parsed = parse(lyt_raw())
+    let office = lyt_office()
+    let home = lyt_home()
+    assert id("Office") == "layout:Office"
+    assert find_by_name(parsed, "zeta") == 1
+    assert find_by_name(parsed, "missing") == -1
+    assert find_by_id(parsed, "layout:alpha") == 0
+    assert find_by_id(parsed, "layout:ZETA") == 1
+    assert find_by_id(parsed, "nanocast:clipboard") == -1
+    assert summary(office) == "2 windows \u{00B7} 2 displays"
+    assert summary(home) == "1 windows"
+    let found = search(parsed, "")
+    let found_all: Vec<u64> = [0, 1]
+    assert found == found_all
+    let found_zet = search(parsed, "zet")
+    assert found_zet.len() == 1 && found_zet[0] == 1
+    assert search(parsed, "zzz").is_empty()
+}
+
+test "layouts file through Fs" {
+    provide { std.sys.MemFs } {
+        let all: Vec<Layout> = [lyt_home(), lyt_office()]
+        assert save(all, "layouts.ini")
+        let stored = std.sys.Fs.read_text("layouts.ini") ?? ""
+        assert stored.starts_with("\u{FEFF}")
+        let loaded = load("layouts.ini")
+        assert loaded.len() == 2
+        assert loaded[0].name == "Home" && loaded[1].name == "Office"
+        assert load("missing.ini").is_empty()
+        assert read_text_file("missing.ini").is_empty()
+        assert !write_text_file("", "x")
+    }
+}
+
+test "states and launch targets" {
+    // States parse case-blind and unknown reads as normal.
+    assert parse_state("MAXIMIZED") == .Maximized
+    assert parse_state("minimized") == .Minimized
+    assert parse_state("bogus") == .Normal
+    assert state_name(.Normal) == "normal"
+
+    // Launch target: packaged AppsFolder, classic exe path, then AppsFolder fallback.
+    let work = lyt_at(0, 16, 1920, 1040)
+    let packaged = lyt_entry("C:\\Windows\\SystemApps\\Terminal.exe", "Pkg!App", "", "", work, NormRect {}, .Normal)
+    assert launch_target(packaged) == "shell:AppsFolder\\Pkg!App"
+    let classic = lyt_entry("C:\\Apps\\Code.exe", "SomeAppId", "", "", work, NormRect {}, .Normal)
+    assert launch_target(classic) == "C:\\Apps\\Code.exe"
+    let id_only = lyt_entry("", "SomeAppId", "", "", work, NormRect {}, .Normal)
+    assert launch_target(id_only) == "shell:AppsFolder\\SomeAppId"
+    assert launch_target(Entry {}).is_empty()
+}

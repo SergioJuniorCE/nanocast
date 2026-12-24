@@ -1,0 +1,98 @@
+// Classic Win32 menus of a window: GetMenu plus its system menu as "System", and the WM_COMMAND/WM_SYSCOMMAND
+// that activates an item. Port of walkWin32, invokeWin32 and parseLabel callers in src/menusearch.h.
+// AGPL-3.0, as Tinycast.
+namespace nanocast.windows
+
+const MENU_BY_POSITION: u32 = 0x400
+const MENU_ITEM_MASK: u32 = 0x107  // MIIM_FTYPE | MIIM_STATE | MIIM_ID | MIIM_SUBMENU
+const MENU_TYPE_SEPARATOR: u32 = 0x800
+const MENU_STATE_DISABLED: u32 = 0x3
+const MENU_WM_SYSCOMMAND: u32 = 0x0112
+const MENU_WM_COMMAND: u32 = 0x0111
+
+pub struct Win32Walk {
+    pub items: Vec<nanocast.menusearch.Item> = []
+    pub has_bar: bool = false
+}
+
+/// Classic Win32 menus of a window: GetMenu, plus its system menu as "System" when there is a real menu bar.
+/// Submenus filled lazily in WM_INITMENUPOPUP look empty here; UIA handles apps whose menu bar is not an HMENU.
+// shortcut: lazy-popup menus are only listed when the app fills them without opening the menu; raise with a
+// WM_INITMENUPOPUP probe if classic apps need their dynamic entries.
+pub fn walk_win32(hwnd: u64) -> Win32Walk needs { Win } {
+    let result = Win32Walk {}
+    if hwnd == 0 || Win.is_window(hwnd) == 0 { return result }
+    let menu = Win.get_menu(hwnd)
+    if menu == 0 || Win.menu_item_count(menu) <= 0 { return result }
+    let roots: Vec<nanocast.menusearch.Node> = []
+    walk_menu(menu, 0, false, mut roots)
+    let system = Win.get_system_menu(hwnd, 0)
+    if system != 0 {
+        let children: Vec<nanocast.menusearch.Node> = []
+        walk_menu(system, 0, true, mut children)
+        if !children.is_empty() {
+            roots.push(nanocast.menusearch.Node { title: "System", has_submenu: true, children: move children })
+        }
+    }
+    result.items = nanocast.menusearch.collect_all(roots)
+    result.has_bar = true
+    result
+}
+
+priv fn walk_menu(menu: u64, depth: u64, system: bool, mut out: Vec<nanocast.menusearch.Node>) needs { Win } {
+    if menu == 0 || depth >= nanocast.menusearch.MAX_DEPTH { return }
+    let count = Win.menu_item_count(menu)
+    let i: i32 = 0
+    while i < count {
+        let info = MenuItemInfo { size: 80, mask: MENU_ITEM_MASK }
+        if Win.menu_item_info(menu, i.to_u32(), 1, mut info) != 0 && (info.kind & MENU_TYPE_SEPARATOR) == 0 {
+            let label = nanocast.menusearch.parse_label(menu_text(menu, i.to_u32()))
+            let enabled = (info.state & MENU_STATE_DISABLED) == 0
+            let node = nanocast.menusearch.Node {
+                title: label.title
+                shortcut: label.shortcut
+                enabled
+                command_id: info.id
+                system_menu: system
+                can_press: enabled
+                has_submenu: info.submenu != 0
+            }
+            if info.submenu != 0 {
+                let children: Vec<nanocast.menusearch.Node> = []
+                walk_menu(info.submenu, depth + 1, system, mut children)
+                node.children = move children
+            }
+            out.push(move node)
+        }
+        i += 1
+    }
+}
+
+priv fn menu_text(menu: u64, index: u32) -> str needs { Win } {
+    let length = Win.menu_string_length(menu, index, .None, 0, MENU_BY_POSITION)
+    if length <= 0 { return "" }
+    let units: Vec<u16> = Vec.filled((length + 1).to_u64(), 0)
+    let copied = Win.menu_string(menu, index, mut units, length + 1, MENU_BY_POSITION)
+    if copied <= 0 { return "" }
+    let limit = std.num.min(length.to_u64(), copied.to_u64())
+    let end = limit
+    let i: u64 = 0
+    while i < limit {
+        if units[i] == 0 {
+            end = i
+            break
+        }
+        i += 1
+    }
+    std.utf16.utf16_to_utf8_lossy(units[0..end])
+}
+
+pub fn invoke_win32(target: u64, system_menu: bool, command_id: u32) -> bool needs { Win } {
+    if target == 0 || Win.is_window(target) == 0 { return false }
+    if system_menu {
+        let _ = Win.post(target, MENU_WM_SYSCOMMAND, command_id.to_u64(), 0)
+        return true
+    }
+    let _ = Win.post(target, MENU_WM_COMMAND, (command_id & 0xFFFF).to_u64(), 0)
+    true
+}

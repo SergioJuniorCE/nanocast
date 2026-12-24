@@ -1,0 +1,313 @@
+// Saved window layouts: capture, the layouts screen, restore and the pending-launch timer.
+namespace nanocast.windows
+
+pub const LAYOUT_TIMER: u64 = 7
+const LAUNCH_POLL_MS: u32 = 200
+const LAUNCH_DEADLINE_MS: u64 = 10_000
+
+pub struct LayoutsScreen {
+    pub items: Vec<nanocast.layouts.Layout> = []
+}
+
+pub struct SaveLayoutScreen {
+    pub name: str = ""
+    pub draft: Option<nanocast.layouts.Layout> = .None
+}
+
+pub struct PendingLayoutWindow {
+    pub entry: nanocast.layouts.Entry = nanocast.layouts.Entry {}
+    pub target: nanocast.windowlayout.Rect = nanocast.windowlayout.Rect {}
+    pub state: nanocast.layouts.WindowState = .Normal
+}
+
+pub struct WinWindow {
+    pub hwnd: u64 = 0
+    pub live: nanocast.layouts.LiveWindow = nanocast.layouts.LiveWindow {}
+    pub frame: nanocast.windowlayout.Rect = nanocast.windowlayout.Rect {}
+    pub state: nanocast.layouts.WindowState = .Normal
+}
+
+pub fn LayoutsScreen.list(mut screen: LayoutsScreen, path: str, query: str) -> Vec<Row> needs { std.sys.Fs } {
+    if query.is_empty() { screen.items = nanocast.layouts.load(path) }
+    let places = nanocast.layouts.search(screen.items, query)
+    place_rows(places, "Layouts")
+}
+
+pub fn LayoutsScreen.describe(screen: LayoutsScreen, place: u64) -> View {
+    let layout = screen.items[place].clone()
+    View {
+        title: layout.name.clone()
+        detail: nanocast.layouts.summary(layout)
+        glyph: Glyph { code: "\u{E8A1}", tint: TINT_GREY }
+        enter: "Restore Layout"
+    }
+}
+
+pub fn SaveLayoutScreen.list(mut screen: SaveLayoutScreen, query: str) -> Vec<Row> {
+    screen.name = query.clone()
+    if query.is_empty() { [] } else { place_rows([0], "Layouts") }
+}
+
+pub fn SaveLayoutScreen.describe(screen: SaveLayoutScreen, _place: u64) -> View {
+    View {
+        title: screen.name.clone()
+        detail: "Save layout"
+        glyph: Glyph { code: "\u{E78C}", tint: TINT_GREEN }
+        enter: "Save Layout"
+    }
+}
+
+/// The open windows as a layout, in display order, each as fractions of its display's work area.
+pub fn capture_layout(name: str) -> nanocast.layouts.Layout needs { Win, Com } {
+    let layout = nanocast.layouts.Layout { name: name.clone() }
+    let displays = layout_displays()
+    if displays.is_empty() { return layout }
+    for window in snapshot_layout_windows() {
+        if layout.entries.len() >= nanocast.layouts.MAX_ENTRIES.to_u64() { break }
+        if window.live.app.is_empty() && window.live.app_id.is_empty() { continue }
+        let d = nanocast.layouts.display_for_rect(window.frame, displays)
+        if d < 0 { continue }
+        let di = d.to_u64()
+        let entry = nanocast.layouts.Entry {
+            app: nanocast.layouts.one_line(window.live.app)
+            app_id: nanocast.layouts.one_line(window.live.app_id)
+            title: nanocast.layouts.one_line(window.live.title)
+            display: displays[di].device.clone()
+            work: displays[di].work
+            state: window.state
+        }
+        entry.set_rect(nanocast.layouts.normalize(window.frame, displays[di].work))
+        layout.entries.push(move entry)
+    }
+    layout
+}
+
+pub fn snapshot_layout_windows() -> Vec<WinWindow> needs { Win, Com } {
+    let out: Vec<WinWindow> = []
+    let hwnd = Win.top_window(0)
+    for _ in 0..MOST_WINDOWS {
+        if hwnd == 0 { return out }
+        if Win.is_visible(hwnd) != 0 {
+            let cloaked: u32 = 0
+            if Win.read_attribute(hwnd, WL_CLOAKED, mut cloaked, 4) < 0 { cloaked = 0 }
+            let ex = Win.window_long(hwnd, WL_EXTENDED_STYLE)
+            let pid = window_pid(hwnd)
+            let facts = nanocast.windowlist.Facts {
+                visible: true
+                cloaked: cloaked != 0
+                tool_window: (ex & WL_TOOLWINDOW) != 0
+                app_window: (ex & WL_APPWINDOW) != 0
+                owned: wl_owned_by_another(hwnd)
+                has_title: true
+                is_self: pid == Win.this_process()
+            }
+            if nanocast.windowlist.eligible(facts) {
+                let title = title_of(hwnd)
+                if !nanocast.userlists.trim(title).is_empty() {
+                    let iconic = Win.is_minimized(hwnd) != 0
+                    let zoomed = Win.is_zoomed(hwnd) != 0
+                    let state: nanocast.layouts.WindowState = if iconic { .Minimized } else if zoomed { .Maximized } else { .Normal }
+                    let frame = visible_bounds(hwnd)
+                    let normal = if iconic || zoomed { normal_frame(hwnd, frame) } else { frame }
+                    out.push(WinWindow {
+                        hwnd
+                        live: nanocast.layouts.LiveWindow {
+                            handle: out.len().to_i64()
+                            app: program_of(hwnd)
+                            app_id: app_user_model_id(hwnd)
+                            title
+                        }
+                        frame: normal
+                        state
+                    })
+                }
+            }
+        }
+        hwnd = Win.related(hwnd, NEXT_DOWN)
+    }
+    out
+}
+
+/// Moves a window to `visible_target`, compensating invisible borders, then restores its maximized or minimized state.
+pub fn place_layout_window(hwnd: u64, visible_target: nanocast.windowlayout.Rect,
+                           state: nanocast.layouts.WindowState) needs { Win } {
+    if hwnd == 0 || Win.is_window(hwnd) == 0 { return }
+    if Win.is_minimized(hwnd) != 0 || Win.is_zoomed(hwnd) != 0 { let _ = Win.show_window(hwnd, SW_RESTORE) }
+    let window_rect = Rect {}
+    if Win.window_rect(hwnd, mut window_rect) == 0 { return }
+    let extended = extended_bounds(hwnd, window_rect)
+    let target = nanocast.windowlayout.window_rect_for(visible_target, from_win_rect(window_rect),
+                                                       from_win_rect(extended))
+    let _ = Win.position(hwnd, 0, target.left, target.top, nanocast.windowlayout.width(target),
+                         nanocast.windowlayout.height(target), WL_NO_ZORDER | WL_NO_ACTIVATE)
+    if state == .Maximized {
+        let _ = Win.show_window(hwnd, SW_MAXIMIZE)
+    } else if state == .Minimized {
+        let _ = Win.show_window(hwnd, SW_MINIMIZE)
+    }
+}
+
+pub fn launch_layout_entry(entry: nanocast.layouts.Entry) -> bool needs { Win } {
+    let target = nanocast.layouts.launch_target(entry)
+    if target.is_empty() { return false }
+    let verb = wide("open")
+    if Win.shell_execute(0, .Some(verb), wide(target), 0, 0, SW_SHOWNORMAL) > 32 { return true }
+    if target != entry.app_id && !entry.app_id.is_empty() {
+        let fallback = "shell:AppsFolder\\${entry.app_id}"
+        let verb = wide("open")
+        if Win.shell_execute(0, .Some(verb), wide(fallback), 0, 0, SW_SHOWNORMAL) > 32 { return true }
+    }
+    false
+}
+
+/// Remembers `launcher.save_layout.draft` under `raw_name`, then hides the palette.
+pub fn Launcher.save_layout_named(mut launcher: Launcher, raw_name: str) needs { Win, std.sys.Fs } {
+    let name = nanocast.layouts.trim(raw_name)
+    if name.is_empty() { return }
+    if nanocast.layouts.find_by_name(launcher.layouts.items, name) >= 0 {
+        let _ = Win.message_box(launcher.palette.window, wide("A window layout with this name already exists."),
+            wide("NanoCast"), MB_ICONWARNING)
+        let _ = Win.set_focus(launcher.palette.edit)
+        return
+    }
+    if launcher.layouts.items.len() >= nanocast.layouts.MAX_LAYOUTS {
+        let _ = Win.message_box(launcher.palette.window, wide("Too many saved window layouts."), wide("NanoCast"),
+            MB_ICONWARNING)
+        let _ = Win.set_focus(launcher.palette.edit)
+        return
+    }
+    let .Some(draft_saved) = launcher.save_layout.draft.clone() else { return }
+    let draft = draft_saved
+    draft.name = name
+    let updated = launcher.layouts.items.clone()
+    updated.push(draft)
+    updated.sort_by { a, b => nanocast.layouts.folded(a.name).cmp(nanocast.layouts.folded(b.name)) }
+    if !nanocast.layouts.save(updated, launcher.paths.layouts) {
+        let _ = Win.message_box(launcher.palette.window, wide("Could not write layouts.ini."), wide("NanoCast"),
+            MB_ICONERROR)
+        let _ = Win.set_focus(launcher.palette.edit)
+        return
+    }
+    launcher.layouts.items = move updated
+    launcher.save_layout.draft = .None
+    launcher.hide()
+}
+
+/// Captures the open windows and opens the name screen, or says there are none.
+pub fn Launcher.save_window_layout(mut launcher: Launcher) needs { App } {
+    let draft = capture_layout("")
+    if draft.entries.is_empty() {
+        let _ = Win.message_box(0, wide("NanoCast could not find any open windows to save."), wide("NanoCast"),
+            MB_ICONINFORMATION)
+        return
+    }
+    launcher.save_layout = SaveLayoutScreen { draft: .Some(draft) }
+    launcher.show(Screen.SaveLayout)
+}
+
+pub fn Launcher.run_layout(mut launcher: Launcher, index: u64) needs { Win, Com } {
+    if index >= launcher.layouts.items.len() { return }
+    let layout = launcher.layouts.items[index].clone()
+    if launcher.is_shown() { launcher.hide() }
+    launcher.restore_layout(layout)
+}
+
+pub fn Launcher.restore_layout(mut launcher: Launcher, layout: nanocast.layouts.Layout) needs { Win, Com } {
+    launcher.clear_layout_pending()
+    let displays = layout_displays()
+    if displays.is_empty() { return }
+    let windows = snapshot_layout_windows()
+    let live: Vec<nanocast.layouts.LiveWindow> = [w.live.clone() for w in windows]
+    for item in nanocast.layouts.plan(layout, displays, live) {
+        if item.entry < 0 || item.entry >= layout.entries.len().to_i64() { continue }
+        let entry = layout.entries[item.entry.to_u64()].clone()
+        if item.live >= 0 && item.live < windows.len().to_i64() {
+            let hwnd = windows[item.live.to_u64()].hwnd
+            if Win.is_window(hwnd) != 0 {
+                place_layout_window(hwnd, item.target, item.state)
+                launcher.layout_bound.push(hwnd)
+                continue
+            }
+        }
+        let already = false
+        for pending in launcher.layout_pending {
+            if nanocast.layouts.same_app(pending.entry, entry) { already = true }
+        }
+        if already || !launch_layout_entry(entry) { continue }
+        launcher.layout_pending.push(PendingLayoutWindow { entry, target: item.target, state: item.state })
+    }
+    if !launcher.layout_pending.is_empty() {
+        launcher.layout_deadline = Win.ticks() + LAUNCH_DEADLINE_MS
+        let _ = Win.set_timer(launcher.palette.window, LAYOUT_TIMER, LAUNCH_POLL_MS, 0)
+    }
+}
+
+pub fn Launcher.clear_layout_pending(mut launcher: Launcher) needs { Win } {
+    if launcher.palette.window != 0 { let _ = Win.kill_timer(launcher.palette.window, LAYOUT_TIMER) }
+    launcher.layout_pending = []
+    launcher.layout_bound = []
+}
+
+pub fn Launcher.tick_layout_pending(mut launcher: Launcher) needs { Win, Com } {
+    if launcher.layout_pending.is_empty() {
+        let _ = Win.kill_timer(launcher.palette.window, LAYOUT_TIMER)
+        return
+    }
+    if Win.ticks() >= launcher.layout_deadline {
+        launcher.clear_layout_pending()
+        return
+    }
+    let windows = snapshot_layout_windows()
+    let live: Vec<nanocast.layouts.LiveWindow> = [w.live.clone() for w in windows]
+    let used: Vec<bool> = [false for _ in windows]
+    for i in 0..windows.len() {
+        for hwnd in launcher.layout_bound {
+            if hwnd == windows[i].hwnd { used[i] = true }
+        }
+    }
+    let pending = move launcher.layout_pending
+    launcher.layout_pending = []
+    for item in pending {
+        let found = nanocast.layouts.find_window_with_used(item.entry, live, used)
+        if found < 0 {
+            launcher.layout_pending.push(item.clone())
+            continue
+        }
+        let at = found.to_u64()
+        let hwnd = windows[at].hwnd
+        place_layout_window(hwnd, item.target, item.state)
+        launcher.layout_bound.push(hwnd)
+        used[at] = true
+    }
+    if launcher.layout_pending.is_empty() {
+        let _ = Win.kill_timer(launcher.palette.window, LAYOUT_TIMER)
+        launcher.layout_bound = []
+    }
+}
+
+/// Drops the saved layout at `index`, writes layouts.ini, and redraws the screen when open.
+pub fn Launcher.delete_layout_at(mut launcher: Launcher, index: i64) needs { App } {
+    if index < 0 || index >= launcher.layouts.items.len().to_i64() { return }
+    let kept: Vec<nanocast.layouts.Layout> = []
+    for i in 0..launcher.layouts.items.len() {
+        if i != index.to_u64() { kept.push(launcher.layouts.items[i].clone()) }
+    }
+    launcher.layouts.items = move kept
+    if !nanocast.layouts.save(launcher.layouts.items, launcher.paths.layouts) {
+        let _ = Win.message_box(launcher.palette.window, wide("Could not write layouts.ini."), wide("NanoCast"),
+            MB_ICONERROR)
+    }
+    if launcher.is_shown() { launcher.find() }
+}
+
+/// What the actions menu offers on the layout at `place`.
+pub fn Launcher.layout_action_target(launcher: Launcher, place: u64) -> Option<ActionTarget> {
+    if place >= launcher.layouts.items.len() { return .None }
+    .Some(ActionTarget { kind: .Layout, title: launcher.layouts.items[place].name.clone() })
+}
+
+pub fn Launcher.layout_action(mut launcher: Launcher, place: u64, id: nanocast.actions.Id) -> Option<Next> needs { App } {
+    if id != .DeleteLayout { return .None }
+    launcher.delete_layout_at(place.to_i64())
+    .Some(.Stay)
+}

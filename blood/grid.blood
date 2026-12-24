@@ -1,0 +1,228 @@
+// Port of slate/gridview.h and the pure arithmetic of slate/gridtile.h: grid layout, 2D selection, tile
+// sizing, content insets and image fit rectangles. No GDI painting.
+// Slate header: extracted from NanoCast for Windows, licensed under the GNU AGPL-3.0 (see LICENSE).
+namespace nanocast.grid
+
+@derive(Copy)
+pub struct VisualRow {
+    pub header: bool = false
+    /// g_rows index of the header or the first tile.
+    pub first: i32 = -1
+    /// Tiles in this row when `!header`.
+    pub count: i32 = 0
+}
+
+pub struct Layout {
+    pub columns: i32 = 5
+    /// Visual rows in paint order, headers included.
+    pub rows: Vec<VisualRow> = []
+    /// Per g_rows index: VisualRow index, -1 for a header.
+    pub row_of: Vec<i32> = []
+    /// Per g_rows index: column in the row, -1 for a header.
+    pub col_of: Vec<i32> = []
+}
+
+/// Groups consecutive non-header rows into rows of `columns`, starting a fresh tile row after a header.
+pub fn build(count: i32, columns: i32, is_header: i32 -> bool) -> Layout {
+    let out = Layout { columns: if columns < 1 { 1 } else { columns } }
+    let n = std.num.max(0, count)
+    for _ in 0..n {
+        out.row_of.push(-1)
+        out.col_of.push(-1)
+    }
+    let open: i32 = -1
+    for i in 0..n {
+        if is_header(i) {
+            open = -1
+            out.rows.push(VisualRow { header: true, first: i, count: 0 })
+            continue
+        }
+        if open < 0 || out.rows[open.to_u64()].count >= out.columns {
+            out.rows.push(VisualRow { header: false, first: i, count: 0 })
+            open = out.rows.len().to_i32() - 1
+        }
+        let row_index = open.to_u64()
+        let col = out.rows[row_index].count
+        out.rows[row_index].count = col + 1
+        out.row_of[i.to_u64()] = open
+        out.col_of[i.to_u64()] = col
+    }
+    out
+}
+
+pub fn first_cell(layout: Layout) -> Option<i32> {
+    for i in 0..layout.row_of.len() {
+        if layout.row_of[i] >= 0 { return .Some(i.to_i32()) }
+    }
+    .None
+}
+
+/// Moves selection by dx columns within its row or dy grid rows, never landing on a header.
+/// Left/Right stop at the row edges; Up/Down clamp the column on a shorter row.
+pub fn move_selection(layout: Layout, sel: i32, dx: i32, dy: i32) -> i32 {
+    let count = layout.row_of.len().to_i32()
+    if sel < 0 || sel >= count { return sel }
+    let r = layout.row_of[sel.to_u64()]
+    if r < 0 { return sel }
+    let current = layout.rows[r.to_u64()]
+    let col = layout.col_of[sel.to_u64()]
+    if dx != 0 {
+        let target_col = col + dx
+        if target_col < 0 || target_col >= current.count { return sel }
+        return current.first + target_col
+    }
+    if dy != 0 {
+        let step = if dy > 0 { 1 } else { -1 }
+        let remaining = if dy > 0 { dy } else { -dy }
+        let rr = r
+        while remaining > 0 {
+            let next = rr + step
+            while next >= 0 && next < layout.rows.len().to_i32() && layout.rows[next.to_u64()].header {
+                next += step
+            }
+            if next < 0 || next >= layout.rows.len().to_i32() { break }
+            rr = next
+            remaining -= 1
+        }
+        if rr == r { return sel }
+        let target = layout.rows[rr.to_u64()]
+        return target.first + std.num.min(col, target.count - 1)
+    }
+    sel
+}
+
+pub const INSET: i32 = 16
+pub const GAP: i32 = 12
+pub const DEFAULT_COLUMNS: i32 = 5
+pub const MAX_COLUMNS: i32 = 8
+pub const RADIUS: i32 = 10
+pub const RING: i32 = 2
+pub const LABEL_GAP: i32 = 6
+pub const TITLE_H: i32 = 18
+pub const SUBTITLE_H: i32 = 16
+
+@derive(Copy, Eq)
+pub enum Fit { Contain, Fill }
+
+@derive(Copy, Eq)
+pub enum Inset { Zero, Small, Medium, Large }
+
+pub fn inset_fraction(inset: Inset) -> f64 {
+    match inset {
+        .Small => 0.08
+        .Medium => 0.16
+        .Large => 0.24
+        .Zero => 0.0
+    }
+}
+
+@derive(Copy)
+pub struct TileOptions {
+    pub subtitles: bool = false
+    pub aspect_ratio: f64 = 1.0
+}
+
+@derive(Copy, Eq)
+pub struct Size {
+    pub cx: i32 = 0
+    pub cy: i32 = 0
+}
+
+@derive(Copy, Eq)
+pub struct Rect {
+    pub left: i32 = 0
+    pub top: i32 = 0
+    pub right: i32 = 0
+    pub bottom: i32 = 0
+}
+
+priv fn grid_mul_div(v: i32, n: i32, d: i32) -> i32 {
+    let product = v.to_i64() * n.to_i64()
+    let den = d.to_i64()
+    let q: i64 = if product >= 0 {
+        (product + den / 2) / den
+    } else {
+        -((-product + den / 2) / den)
+    }
+    q.to_i32()
+}
+
+pub fn px(v: i32, dpi: i32) -> i32 { grid_mul_div(v, dpi, 96) }
+
+pub fn cell_height(width: i32, aspect_ratio: f64) -> i32 {
+    let ratio = aspect_ratio
+    if !(ratio > 0.0) || !std.f64.is_finite(ratio) { ratio = 1.0 }
+    if width <= 0 { return 0 }
+    let height = width.to_f64() / ratio
+    if !(height > 0.0) { return 1 }
+    let capped = if height > 1000000.0 { 1000000.0 } else { height }
+    std.num.max(1, std.f64.round(capped).to_i32())
+}
+
+/// Width and height of one tile (cell plus labels). Rows of a section share the height, so pass
+/// subtitles = true when any tile in the section has one.
+pub fn tile_size(palette_width: i32, columns_arg: i32, dpi: i32, options: TileOptions = TileOptions {}) -> Size {
+    let columns = if columns_arg <= 0 {
+        DEFAULT_COLUMNS
+    } else {
+        std.num.min(columns_arg, MAX_COLUMNS)
+    }
+    let raw = (palette_width - 2 * px(INSET, dpi) - (columns - 1) * px(GAP, dpi)) / columns
+    let w = std.num.max(raw, 0)
+    let h = cell_height(w, options.aspect_ratio) + px(LABEL_GAP, dpi) + px(TITLE_H, dpi)
+        + (if options.subtitles { px(SUBTITLE_H, dpi) } else { 0 })
+    Size { cx: w, cy: h }
+}
+
+/// The box an image sits in inside a cell: inset fraction of the width off every side.
+pub fn content_box(cell: Rect, inset: Inset) -> Rect {
+    let w = std.num.max(0, cell.right - cell.left)
+    let h = std.num.max(0, cell.bottom - cell.top)
+    let raw_pad = std.f64.round(w.to_f64() * inset_fraction(inset)).to_i32()
+    let pad = std.num.min(raw_pad, std.num.min(w, h) / 2)
+    Rect { left: cell.left + pad, top: cell.top + pad, right: cell.right - pad, bottom: cell.bottom - pad }
+}
+
+pub fn content_size(width: i32, height: i32, inset: Inset) -> Size {
+    let box = content_box(Rect { left: 0, top: 0, right: width, bottom: height }, inset)
+    Size { cx: box.right - box.left, cy: box.bottom - box.top }
+}
+
+@derive(Copy, Eq)
+pub struct FitRects {
+    pub valid: bool = false
+    /// Image pixels, 0,0..imageWidth,imageHeight for both fits.
+    pub src: Rect = Rect {}
+    /// Destination in cell coordinates; contain stays in the box, fill may overhang and clip.
+    pub dst: Rect = Rect {}
+}
+
+/// Destination rect for contain (aspect fit inside box) or fill (aspect cover, clipped by the caller).
+pub fn fit_image(box: Rect, image_width: i32, image_height: i32, fit: Fit) -> FitRects {
+    let out = FitRects {}
+    let bw = box.right - box.left
+    let bh = box.bottom - box.top
+    if bw <= 0 || bh <= 0 || image_width <= 0 || image_height <= 0 { return out }
+    out.src = Rect { left: 0, top: 0, right: image_width, bottom: image_height }
+    let wider = image_width.to_i64() * bh.to_i64() > image_height.to_i64() * bw.to_i64()
+    let dw = bw
+    let dh = bh
+    if fit == .Fill {
+        if wider {
+            dw = std.num.max(1, (image_width.to_i64() * bh.to_i64() / image_height.to_i64()).to_i32())
+        } else {
+            dh = std.num.max(1, (image_height.to_i64() * bw.to_i64() / image_width.to_i64()).to_i32())
+        }
+    } else {
+        if wider {
+            dh = std.num.max(1, (image_height.to_i64() * bw.to_i64() / image_width.to_i64()).to_i32())
+        } else {
+            dw = std.num.max(1, (image_width.to_i64() * bh.to_i64() / image_height.to_i64()).to_i32())
+        }
+    }
+    let x = box.left + (bw - dw) / 2
+    let y = box.top + (bh - dh) / 2
+    out.dst = Rect { left: x, top: y, right: x + dw, bottom: y + dh }
+    out.valid = true
+    out
+}

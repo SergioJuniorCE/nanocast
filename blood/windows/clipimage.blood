@@ -1,0 +1,337 @@
+// DIB/PNG conversion for clipboard images through WIC, so stored images are compressed PNG and paste hands
+// apps a CF_DIB. Port of src/clipimage.h. AGPL-3.0, as Tinycast. Caller must have COM initialized.
+namespace nanocast.windows
+
+const CLSID_WIC_IMAGING_FACTORY: Guid = Guid {
+    a: 0xCACAF262
+    b: 0x9370
+    c: 0x4615
+    d: [0xA1, 0x3B, 0x9F, 0x55, 0x39, 0xDA, 0x4C, 0x0A]
+}
+const IID_IWIC_IMAGING_FACTORY: Guid = Guid {
+    a: 0xEC5EC8A9
+    b: 0xC395
+    c: 0x4314
+    d: [0x9C, 0x77, 0x54, 0xD7, 0xA9, 0x35, 0xFF, 0x70]
+}
+const GUID_CONTAINER_PNG: Guid = Guid {
+    a: 0x1B7CFAF4
+    b: 0x713F
+    c: 0x473C
+    d: [0xBB, 0xCD, 0x61, 0x37, 0x42, 0x5F, 0xAE, 0xAF]
+}
+const GUID_PIXEL_BGRA: Guid = Guid {
+    a: 0x6FDDC324
+    b: 0x4E03
+    c: 0x4BFE
+    d: [0xB1, 0x85, 0x3D, 0x77, 0x76, 0x8D, 0xC9, 0x0F]
+}
+const GUID_PIXEL_PBGRA: Guid = Guid {
+    a: 0x6FDDC324
+    b: 0x4E03
+    c: 0x4BFE
+    d: [0xB1, 0x85, 0x3D, 0x77, 0x76, 0x8D, 0xC9, 0x10]
+}
+
+// IWICImagingFactory and its objects; slots count from QueryInterface at 0.
+const FACTORY_CREATE_DECODER_STREAM: u64 = 4
+const FACTORY_CREATE_ENCODER: u64 = 8
+const FACTORY_CREATE_CONVERTER: u64 = 10
+const FACTORY_CREATE_SCALER: u64 = 11
+const FACTORY_BITMAP_FROM_MEMORY: u64 = 20
+const STREAM_STAT: u64 = 12
+const DECODER_GET_FRAME: u64 = 13
+const SOURCE_GET_SIZE: u64 = 3
+const SOURCE_COPY_PIXELS: u64 = 7
+const CONVERTER_INITIALIZE: u64 = 8
+const SCALER_INITIALIZE: u64 = 8
+const ENCODER_INITIALIZE: u64 = 3
+const ENCODER_CREATE_FRAME: u64 = 10
+const ENCODER_COMMIT: u64 = 11
+const FRAME_INITIALIZE: u64 = 3
+const FRAME_SET_SIZE: u64 = 4
+const FRAME_SET_FORMAT: u64 = 6
+const FRAME_WRITE_SOURCE: u64 = 11
+const FRAME_COMMIT: u64 = 12
+
+const MAX_DIB_BYTES: u64 = 256 << 20
+const MOVEABLE_MEMORY: u32 = 2
+const MAX_PIXELS_BYTES: u64 = 128 << 20
+
+pub struct PngData {
+    pub bytes: Vec<u8> = []
+    pub width: i32 = 0
+    pub height: i32 = 0
+}
+
+pub struct DibData {
+    pub bytes: Vec<u8> = []
+    pub width: i32 = 0
+    pub height: i32 = 0
+}
+
+pub struct ThumbData {
+    pub pixels: Vec<u8> = []
+    pub width: i32 = 0
+    pub height: i32 = 0
+}
+
+priv fn be32(data: [u8], at: u64) -> u32 {
+    data[at].to_u32() << 24 | data[at + 1].to_u32() << 16 | data[at + 2].to_u32() << 8 | data[at + 3].to_u32()
+}
+
+priv fn le32(data: [u8], at: u64) -> u32 {
+    data[at].to_u32() | data[at + 1].to_u32() << 8 | data[at + 2].to_u32() << 16 | data[at + 3].to_u32() << 24
+}
+
+priv fn le16(data: [u8], at: u64) -> u16 {
+    data[at].to_u16() | data[at + 1].to_u16() << 8
+}
+
+/// The width and height in a PNG's IHDR chunk.
+pub fn png_size(data: [u8]) -> Option<(i32, i32)> {
+    let sig: [u8; 8] = [0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A]
+    if data.len() < 24 { return .None }
+    for i in 0..8 { if data[i] != sig[i] { return .None } }
+    if data[12] != 'I' || data[13] != 'H' || data[14] != 'D' || data[15] != 'R' { return .None }
+    if be32(data, 8) != 13 { return .None }
+    let width = be32(data, 16)
+    let height = be32(data, 20)
+    if width == 0 || height == 0 || width > 100000 || height > 100000 { return .None }
+    .Some((width.to_i32(), height.to_i32()))
+}
+
+/// The width and height in a DIB's BITMAPINFOHEADER.
+pub fn dib_size(data: [u8]) -> Option<(i32, i32)> {
+    if data.len() < 40 { return .None }
+    let header = le32(data, 0)
+    if header < 40 || header.to_u64() > data.len() { return .None }
+    let width = le32(data, 4).to_i32()
+    let height = le32(data, 8).to_i32()
+    let tall: i64 = if height < 0 { -(height.to_i64()) } else { height.to_i64() }
+    if width <= 0 || width > 100000 || tall <= 0 || tall > 100000 { return .None }
+    .Some((width, tall.to_i32()))
+}
+
+priv fn create_factory() -> u64 needs { Win } {
+    let factory: u64 = 0
+    if Win.create_com(CLSID_WIC_IMAGING_FACTORY, 0, INPROC_SERVER, IID_IWIC_IMAGING_FACTORY, mut factory) < 0 {
+        return 0
+    }
+    factory
+}
+
+priv fn open_frame(factory: u64, data: [u8]) -> Option<(u64, u64, u64)> needs { Win, Com } {
+    if data.is_empty() { return .None }
+    let memory = Win.global_alloc(MOVEABLE_MEMORY, data.len())
+    if memory == 0 { return .None }
+    let at = Win.global_lock(memory)
+    if at == 0 { let _ = Win.global_free(memory); return .None }
+    let _ = Win.copy_bytes_out(at, data, data.len())
+    let _ = Win.global_unlock(memory)
+    let stream: u64 = 0
+    if Win.stream_on_hglobal(memory, 1, mut stream) < 0 {
+        let _ = Win.global_free(memory)
+        return .None
+    }
+    let decoder: u64 = 0
+    if Com.call_decoder_from_stream(method(factory, FACTORY_CREATE_DECODER_STREAM), factory, stream, .None, 0, mut decoder) < 0 {
+        release(stream)
+        return .None
+    }
+    let frame: u64 = 0
+    if Com.call_frame(method(decoder, DECODER_GET_FRAME), decoder, 0, mut frame) < 0 {
+        release(decoder)
+        release(stream)
+        return .None
+    }
+    .Some((stream, decoder, frame))
+}
+
+priv fn frame_size(frame: u64) -> Option<(u32, u32)> needs { Win, Com } {
+    let width: u32 = 0
+    let height: u32 = 0
+    if Com.call_size(method(frame, SOURCE_GET_SIZE), frame, mut width, mut height) < 0 { return .None }
+    if width == 0 || height == 0 || width > 100000 || height > 100000 { return .None }
+    .Some((width, height))
+}
+
+priv fn make_converter(factory: u64, source: u64, format: Guid) -> Option<u64> needs { Win, Com } {
+    let converter: u64 = 0
+    if Com.call_out(method(factory, FACTORY_CREATE_CONVERTER), factory, mut converter) < 0 { return .None }
+    if Com.call_convert_init(method(converter, CONVERTER_INITIALIZE), converter, source, format, 0, 0, 0.0, 0) < 0 {
+        release(converter)
+        return .None
+    }
+    .Some(converter)
+}
+
+priv fn copy_pixels(source: u64, width: u32, height: u32) -> Option<Vec<u8>> needs { Win, Com } {
+    let bytes = width.to_u64() * height.to_u64() * 4
+    if bytes > MAX_DWORD { return .None }
+    let pixels: Vec<u8> = Vec.filled(bytes, 0)
+    let stride = width * 4
+    if Com.call_copy_pixels(method(source, SOURCE_COPY_PIXELS), source, 0, stride, bytes.to_u32(), mut pixels) < 0 {
+        return .None
+    }
+    .Some(pixels)
+}
+
+/// Wraps CF_DIB bytes in a BMP file header, decodes it and re-encodes it as PNG.
+pub fn dib_to_png(dib: [u8]) -> Option<PngData> needs { Win, Com } {
+    if dib.is_empty() || dib.len() > MAX_DIB_BYTES { return .None }
+    let _ = dib_size(dib) ?? return .None
+    let header_size = le32(dib, 0).to_u64()
+    let bpp = le16(dib, 14)
+    let compression = le32(dib, 16)
+    let clr_used = le32(dib, 32)
+    let offset = header_size
+    let has_alpha = false
+    if header_size >= 56 {
+        has_alpha = le32(dib, 52) != 0
+    } else if header_size == 40 && (compression == 3 || compression == 6) {
+        let masks: u64 = if compression == 6 { 16 } else { 12 }
+        if dib.len() < offset + masks { return .None }
+        offset += masks
+        if compression == 6 { has_alpha = le32(dib, 52) != 0 }
+    }
+    let tail = offset
+    if bpp <= 8 {
+        let colors = if clr_used != 0 { clr_used.to_u64() } else { 1u64 << bpp.to_u32() }
+        let colors = std.num.min(colors, 256)
+        tail += colors * 4
+    }
+    if tail > dib.len() { return .None }
+
+    let file = std.bytes.Bytes.new()
+    file.push_bytes(b"BM")
+    file.push_u32_le((14 + dib.len()).to_u32())
+    file.push_u32_le(0)
+    file.push_u32_le((14 + tail).to_u32())
+    file.push_bytes(dib)
+    let file_bytes = file.into_vec()
+
+    let factory = create_factory()
+    if factory == 0 { return .None }
+    defer release(factory)
+    let (stream, decoder, frame) = open_frame(factory, file_bytes) ?? return .None
+    defer release(stream)
+    defer release(decoder)
+    defer release(frame)
+    let (width, height) = frame_size(frame) ?? return .None
+    let pixel_bytes = width.to_u64() * height.to_u64() * 4
+    // shortcut: a paletted DIB that expands past 512 MiB is refused before WIC decodes it, where the C++ lets the allocator fail.
+    if pixel_bytes > (512 << 20) { return .None }
+    let converter = make_converter(factory, frame, GUID_PIXEL_BGRA) ?? return .None
+    defer release(converter)
+    let pixels = copy_pixels(converter, width, height) ?? return .None
+    if !has_alpha {
+        for i in 0..width.to_u64() * height.to_u64() { pixels[i * 4 + 3] = 255 }
+    }
+    let bitmap: u64 = 0
+    if Com.call_bitmap_from_memory(method(factory, FACTORY_BITMAP_FROM_MEMORY), factory, width, height, GUID_PIXEL_BGRA,
+        width * 4, pixels.len().to_u32(), pixels, mut bitmap) < 0 {
+        return .None
+    }
+    defer release(bitmap)
+
+    let mem_stream: u64 = 0
+    if Win.stream_on_hglobal(0, 1, mut mem_stream) < 0 { return .None }
+    defer release(mem_stream)
+    let encoder: u64 = 0
+    if Com.call_encoder(method(factory, FACTORY_CREATE_ENCODER), factory, GUID_CONTAINER_PNG, 0, mut encoder) < 0 {
+        return .None
+    }
+    defer release(encoder)
+    if Com.call_encoder_init(method(encoder, ENCODER_INITIALIZE), encoder, mem_stream, 0) < 0 { return .None }
+    let out_frame: u64 = 0
+    if Com.call_new_frame(method(encoder, ENCODER_CREATE_FRAME), encoder, mut out_frame, 0) < 0 { return .None }
+    defer release(out_frame)
+    if Com.call_optional_object(method(out_frame, FRAME_INITIALIZE), out_frame, 0) < 0 { return .None }
+    if Com.call_set_size(method(out_frame, FRAME_SET_SIZE), out_frame, width, height) < 0 { return .None }
+    // The encoder writes the format it settled on.
+    let format = GUID_PIXEL_BGRA
+    if Com.call_set_format(method(out_frame, FRAME_SET_FORMAT), out_frame, mut format) < 0 { return .None }
+    if Com.call_write_source(method(out_frame, FRAME_WRITE_SOURCE), out_frame, bitmap, 0) < 0 { return .None }
+    if Com.call(method(out_frame, FRAME_COMMIT), out_frame) < 0 { return .None }
+    if Com.call(method(encoder, ENCODER_COMMIT), encoder) < 0 { return .None }
+
+    let stat: Vec<u64> = Vec.filled(10, 0)
+    if Com.call_stat(method(mem_stream, STREAM_STAT), mem_stream, mut stat, 1) < 0 { return .None }
+    let length = stat[2]
+    if length == 0 { return .None }
+    let memory: u64 = 0
+    if Win.global_from_stream(mem_stream, mut memory) < 0 || memory == 0 { return .None }
+    let raw = Win.global_lock(memory)
+    if raw == 0 { return .None }
+    defer { let _ = Win.global_unlock(memory) }
+    if length > Win.global_size(memory) { return .None }
+    let png = bytes_at(raw, length)
+    .Some(PngData { bytes: png, width: width.to_i32(), height: height.to_i32() })
+}
+
+/// Decodes any WIC-readable image (PNG here) into a bottom-up 32bpp CF_DIB.
+pub fn png_to_dib(png: [u8]) -> Option<DibData> needs { Win, Com } {
+    if png.is_empty() || png.len() > MAX_DWORD { return .None }
+    let factory = create_factory()
+    if factory == 0 { return .None }
+    defer release(factory)
+    let (stream, decoder, frame) = open_frame(factory, png) ?? return .None
+    defer release(stream)
+    defer release(decoder)
+    defer release(frame)
+    let (width, height) = frame_size(frame) ?? return .None
+    let pixel_bytes = width.to_u64() * height.to_u64() * 4
+    if pixel_bytes > MAX_PIXELS_BYTES { return .None }
+    let converter = make_converter(factory, frame, GUID_PIXEL_BGRA) ?? return .None
+    defer release(converter)
+    let pixels = copy_pixels(converter, width, height) ?? return .None
+    let row = width.to_u64() * 4
+    let dib = std.bytes.Bytes.with_capacity(40 + pixel_bytes)
+    dib.push_u32_le(40)
+    dib.push_u32_le(width)
+    dib.push_u32_le(height)
+    dib.push_u16_le(1)
+    dib.push_u16_le(32)
+    dib.push_u32_le(0)
+    dib.push_u32_le(pixel_bytes.to_u32())
+    dib.push_u32_le(0)
+    dib.push_u32_le(0)
+    dib.push_u32_le(0)
+    dib.push_u32_le(0)
+    let y: u64 = 0
+    while y < height.to_u64() {
+        let from = (height.to_u64() - 1 - y) * row
+        dib.push_bytes(pixels[from..from + row])
+        y += 1
+    }
+    .Some(DibData { bytes: dib.into_vec(), width: width.to_i32(), height: height.to_i32() })
+}
+
+/// Decodes a PNG and scales it to fit a `box` square, returning premultiplied BGRA pixels for a transparent DIB.
+pub fn png_thumbnail(png: [u8], box: i32) -> Option<ThumbData> needs { Win, Com } {
+    if png.is_empty() || png.len() > MAX_DWORD || box <= 0 { return .None }
+    let factory = create_factory()
+    if factory == 0 { return .None }
+    defer release(factory)
+    let (stream, decoder, frame) = open_frame(factory, png) ?? return .None
+    defer release(stream)
+    defer release(decoder)
+    defer release(frame)
+    let (width, height) = frame_size(frame) ?? return .None
+    let scale = std.f64.min(box.to_f64() / width.to_f64(), box.to_f64() / height.to_f64())
+    let tw = std.num.max(1, std.f64.round(width.to_f64() * scale).to_u64())
+    let th = std.num.max(1, std.f64.round(height.to_f64() * scale).to_u64())
+    let tw = std.num.min(tw, box.to_u64())
+    let th = std.num.min(th, box.to_u64())
+    let scaler: u64 = 0
+    if Com.call_out(method(factory, FACTORY_CREATE_SCALER), factory, mut scaler) < 0 { return .None }
+    defer release(scaler)
+    if Com.call_scaler_init(method(scaler, SCALER_INITIALIZE), scaler, frame, tw.to_u32(), th.to_u32(), 3) < 0 {
+        return .None
+    }
+    let converter = make_converter(factory, scaler, GUID_PIXEL_PBGRA) ?? return .None
+    defer release(converter)
+    let pixels = copy_pixels(converter, tw.to_u32(), th.to_u32()) ?? return .None
+    .Some(ThumbData { pixels, width: tw.to_i32(), height: th.to_i32() })
+}

@@ -1,0 +1,55 @@
+// Starts a helper program without a window, joined by pipes, which ends when NanoCast does.
+namespace nanocast.windows
+
+const CHILD_JOB_EXTENDED: i32 = 9
+const CHILD_JOB_KILL_ON_CLOSE: u32 = 0x2000
+const CHILD_USE_HANDLES: u32 = 0x100
+const CHILD_NO_WINDOW: u32 = 0x0800_0000
+const CHILD_SUSPENDED: u32 = 0x4
+const CHILD_UNICODE: u32 = 0x400
+const CHILD_EXTENDED_STARTUP: u32 = 0x0008_0000
+const CHILD_HANDLE_LIST: u64 = 0x0002_0002
+
+@derive(Copy)
+pub struct Child {
+    /// 0 when it did not start, for the reason in `error`.
+    pub process: u64 = 0
+    /// Closing it ends the program. 0 when Windows refused one.
+    pub job: u64 = 0
+    pub error: u32 = 0
+}
+
+/// Runs `line` with the three standard `handles`, and closes them here. It inherits only those; the last may be 0.
+pub fn start_child(mut line: Vec<u16>, handles: [u64; 3], environment: Option<[u16]>, folder: Option<[u16]>) -> Child needs { Win } {
+    // The list keeps the address of these, so they must outlive the call that starts the process.
+    let inherited: Vec<u64> = []
+    for handle in handles { if handle != 0 { inherited.push(handle) } }
+    let attr_size: u64 = 0
+    let _ = Win.init_attributes(.None, 1, 0, mut attr_size)
+    let attrs: Vec<u8> = Vec.filled(attr_size, 0)
+    let listed = Win.init_attributes(.Some(attrs.view_of()), 1, 0, mut attr_size) != 0
+        && Win.update_attribute(mut attrs, 0, CHILD_HANDLE_LIST, inherited, inherited.len() * 8, 0, 0) != 0
+    let startup = StartupInfoEx {}
+    startup.info.size = if listed { 112 } else { 104 }
+    startup.info.place[7] = CHILD_USE_HANDLES
+    startup.info.handles = handles
+    if listed { startup.attributes = Win.byte_address(attrs, 0, 0) }
+    let flags = CHILD_NO_WINDOW | CHILD_SUSPENDED | CHILD_UNICODE | (if listed { CHILD_EXTENDED_STARTUP } else { 0 })
+    let started = ProcessInfo {}
+    let ok = Win.start_child_process(0, mut line, 0, 0, 1, flags, environment, folder, startup, mut started) != 0
+    let error = if ok { 0 } else { Win.last_error() }
+    if listed { Win.delete_attributes(mut attrs) }
+    for handle in inherited { let _ = Win.close_handle(handle) }
+    if !ok { return Child { error } }
+    let job = Win.create_job(0, .None)
+    if job != 0 {
+        let limits = JobLimit { limit_flags: CHILD_JOB_KILL_ON_CLOSE }
+        if Win.set_job(job, CHILD_JOB_EXTENDED, limits, 144) == 0 || Win.assign_job(job, started.process) == 0 {
+            let _ = Win.close_handle(job)
+            job = 0
+        }
+    }
+    let _ = Win.resume_thread(started.thread)
+    let _ = Win.close_handle(started.thread)
+    Child { process: started.process, job }
+}

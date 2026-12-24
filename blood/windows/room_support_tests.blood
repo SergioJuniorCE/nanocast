@@ -1,0 +1,60 @@
+namespace nanocast.windows
+
+priv fn rst_rect(l: i32, t: i32, r: i32, b: i32) -> nanocast.windowlayout.Rect {
+    nanocast.windowlayout.Rect { left: l, top: t, right: r, bottom: b }
+}
+
+priv fn rst_display(device: str, l: i32, t: i32, r: i32, b: i32) -> nanocast.rooms.Display {
+    let area = rst_rect(l, t, r, b)
+    nanocast.rooms.Display { device: device.clone(), frame: area, work: area }
+}
+
+priv fn rst_window(hwnd: u64, l: i32, t: i32, r: i32, b: i32) -> nanocast.rooms.LiveWindow {
+    nanocast.rooms.LiveWindow { hwnd, frame: rst_rect(l, t, r, b) }
+}
+
+test "room validation messages" {
+    assert validation_message(.EmptyName) == "Enter a name for the room."
+    assert validation_message(.DuplicateName) == "A room with this name already exists."
+    assert validation_message(.NoWindows) == "Choose at least one window for the room."
+    assert validation_message(.InvalidCharacter) == "Names cannot contain null characters."
+    assert validation_message(.Ok) == ""
+}
+
+test "host display holds most windows, ties by device name" {
+    let displays: [nanocast.rooms.Display] = [
+        rst_display("\\\\.\\DISPLAY2", 1000, 0, 2000, 1000)
+        rst_display("\\\\.\\DISPLAY1", 0, 0, 1000, 1000)
+    ]
+    let empty: [nanocast.rooms.LiveWindow] = []
+    let none = choose_host(empty, displays)
+    assert none.display is .None && !none.spans
+
+    let both_left: [nanocast.rooms.LiveWindow] = [
+        rst_window(1, 0, 0, 400, 1000)
+        rst_window(2, 500, 0, 900, 1000)
+    ]
+    let left = choose_host(both_left, displays)
+    assert left.display is .Some(d1) && d1.device == "\\\\.\\DISPLAY1" && !left.spans
+
+    let mostly_right: [nanocast.rooms.LiveWindow] = [
+        rst_window(1, 0, 0, 400, 1000)
+        rst_window(2, 1100, 0, 1500, 1000)
+        rst_window(3, 1500, 0, 1900, 1000)
+    ]
+    let right = choose_host(mostly_right, displays)
+    assert right.display is .Some(d2) && d2.device == "\\\\.\\DISPLAY2" && right.spans
+
+    // Equal counts: DISPLAY1 wins although DISPLAY2 is listed first, matching the C++ ordered map.
+    let tied: [nanocast.rooms.LiveWindow] = [
+        rst_window(1, 100, 0, 500, 1000)
+        rst_window(2, 1200, 0, 1600, 1000)
+    ]
+    let winner = choose_host(tied, displays)
+    assert winner.display is .Some(d3) && d3.device == "\\\\.\\DISPLAY1" && winner.spans
+
+    // A window crossing the seam goes to the display holding more of it.
+    let crossing: [nanocast.rooms.LiveWindow] = [rst_window(1, 700, 0, 1200, 1000)]
+    let host = choose_host(crossing, displays)
+    assert host.display is .Some(d4) && d4.device == "\\\\.\\DISPLAY1" && !host.spans
+}

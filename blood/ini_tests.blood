@@ -1,0 +1,51 @@
+// The settings.ini cases of tests/backup_test.cpp.
+namespace nanocast.ini
+
+const ORIGINAL: str = "; top comment\r\n[General]\r\n; keep this comment\r\nhotkey=Alt+Space\r\nclipboardHistory=off\r\nother=keep\r\n\r\n[Aliases]\r\n; alias comment\r\naa=old\r\n\r\n[Favorites]\r\n1=Old\r\n\r\n[Quicklinks]\r\nOld=https://old\r\n\r\n[Commands]\r\nOld=old.exe\r\n\r\n[Hotkeys]\r\nCtrl+Alt+T=Windows Terminal\r\n\r\n[Other]\r\nx=y\r\n"
+
+priv fn pair(first: str, second: str) -> nanocast.userlists.Pair {
+    nanocast.userlists.Pair { first: first.clone(), second: second.clone() }
+}
+
+test "editing keeps comments and unrelated keys and replaces whole sections" {
+    let parts = lines(ORIGINAL)
+    set(mut parts, "General", "clipboardHistory", "on")
+    set(mut parts, "general", "hotkey", "Ctrl+Shift+Space")
+    set(mut parts, "General", "clipboardHotkey", "Alt+Shift+V")
+    replace(mut parts, "Aliases", [pair("vs", "Visual Studio Code")], .All)
+    replace(mut parts, "Favorites", [pair("1", "Calculator"), pair("2", "Notepad")], .All)
+    replace(mut parts, "Quicklinks", [pair("Google", "https://google.com")], .All)
+    replace(mut parts, "Commands", [pair("Say", "!cmd.exe /c echo hi")], .All)
+    replace(mut parts, "Hotkeys", [pair("Ctrl+Alt+T", "Windows Terminal"), pair("Ctrl+Alt+C", "nanocast:clipboard")], .SameValue)
+    let updated = join(parts)
+    assert updated.starts_with("; top comment\r\n")
+    for line in ["; keep this comment\r\n", "hotkey=Ctrl+Shift+Space\r\n", "clipboardHistory=on\r\n",
+                 "clipboardHotkey=Alt+Shift+V\r\n", "other=keep\r\n", "vs=Visual Studio Code\r\n", "; alias comment\r\n",
+                 "1=Calculator\r\n2=Notepad\r\n", "Google=https://google.com\r\n", "Say=!cmd.exe /c echo hi\r\n",
+                 "[Hotkeys]\r\nCtrl+Alt+T=Windows Terminal\r\nCtrl+Alt+C=nanocast:clipboard\r\n", "[Other]\r\nx=y\r\n"] {
+        assert updated.contains(line)
+    }
+    for line in ["aa=old", "Old=https://old", "Old=old.exe"] { assert !updated.contains(line) }
+    assert value(updated, "General", "hotkey") == "Ctrl+Shift+Space"
+    let aliases = nanocast.userlists.parse_aliases(section_text(updated, "Aliases"))
+    assert aliases.len() == 1 && aliases[0].name == "vs" && aliases[0].target == "Visual Studio Code"
+}
+
+test "a missing section or key is added, and an empty value differs from a missing line" {
+    let parts = lines("[General]\nhotkey=\n")
+    set(mut parts, "Camera", "enabled", "1")
+    assert join(parts) == "[General]\r\nhotkey=\r\n\r\n[Camera]\r\nenabled=1\r\n"
+    let empty: Vec<str> = []
+    replace(mut empty, "Aliases", [pair("a", "b")], .All)
+    assert join(empty) == "[Aliases]\r\na=b\r\n"
+    assert find(join(parts), "General", "HOTKEY") == .Some("")
+    assert find(join(parts), "General", "uninstallKey") is .None
+    assert value(join(parts), "General", "hotkey") == ""
+}
+
+test "files decode as UTF-16 or UTF-8, with or without a mark" {
+    assert decode([0xFF, 0xFE, 0x61, 0x00, 0xE9, 0x00]) == "aé"
+    assert decode([0xEF, 0xBB, 0xBF, 0x61]) == "a"
+    assert decode([0x61, 0xC3, 0xA9]) == "aé"
+    assert decode([]) == ""
+}

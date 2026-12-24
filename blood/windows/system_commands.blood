@@ -1,0 +1,245 @@
+// The system commands of the command table: confirmations and the Win32, Shell and Core Audio calls behind them.
+// Port of src/system.h's Windows parts and the sys:: entries of kCommands in main.cpp. AGPL-3.0, as Tinycast.
+namespace nanocast.windows
+
+@derive(Copy, Eq)
+pub enum SystemAction {
+    LockScreen
+    Sleep
+    Hibernate
+    ShutDown
+    Restart
+    SignOut
+    EmptyRecycleBin
+    ShowDesktop
+    ToggleMute
+    VolumeUp
+    VolumeDown
+    ToggleDarkMode
+    OpenWindowsSettings
+    TurnOffDisplay
+}
+
+/// What Windows allows this PC to do.
+@derive(Copy, Default)
+pub struct PowerCaps {
+    pub checked: bool = false
+    pub suspend: bool = false
+    pub hibernate: bool = false
+}
+
+pub fn SystemAction.index(action: SystemAction) -> u64 {
+    match action {
+        .LockScreen => 0
+        .Sleep => 1
+        .Hibernate => 2
+        .ShutDown => 3
+        .Restart => 4
+        .SignOut => 5
+        .EmptyRecycleBin => 6
+        .ShowDesktop => 7
+        .ToggleMute => 8
+        .VolumeUp => 9
+        .VolumeDown => 10
+        .ToggleDarkMode => 11
+        .OpenWindowsSettings => 12
+        .TurnOffDisplay => 13
+    }
+}
+
+pub fn load_power() -> PowerCaps needs { Win } {
+    PowerCaps {
+        checked: true
+        suspend: Win.power_suspend_allowed() != 0
+        hibernate: Win.power_hibernate_allowed() != 0
+    }
+}
+
+/// Whether this PC can do `action`. The launcher asks Windows for `power` once.
+pub fn system_enabled(action: SystemAction, power: PowerCaps) -> bool {
+    match action {
+        .Sleep => power.suspend
+        .Hibernate => power.hibernate
+        _ => true
+    }
+}
+
+pub fn perform_system(action: SystemAction, confirm: bool) needs { Win, Com } {
+    let index = action.index()
+    if nanocast.system.ACTIONS[index].confirms && confirm {
+        let title = match nanocast.system.ACTIONS[index].confirm_title { .Some(text) => text.clone(), .None => "" }
+        let message = match nanocast.system.ACTIONS[index].confirm_message { .Some(text) => text.clone(), .None => "" }
+        // MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2
+        if Win.message_box(0, wide(message), wide(title), 0x0000_0131) != 1 { return }
+    }
+    match action {
+        .LockScreen => { let _ = Win.lock_screen() }
+        .Sleep => { let _ = Win.set_suspend_state(0, 0, 0) }
+        .Hibernate => { let _ = Win.set_suspend_state(1, 0, 0) }
+        .ShutDown => end_session(0x0000_0001 | 0x0000_0008)
+        .Restart => end_session(0x0000_0002)
+        .SignOut => end_session(0)
+        .EmptyRecycleBin => { let _ = Win.empty_recycle_bin(0, 0, 0x1 | 0x2 | 0x4) }
+        .ShowDesktop => show_desktop()
+        .ToggleMute => toggle_mute()
+        .VolumeUp => step_volume(true)
+        .VolumeDown => step_volume(false)
+        .ToggleDarkMode => toggle_dark_mode()
+        .OpenWindowsSettings => {
+            let _ = Win.shell_execute(0, .Some(wide("open")), wide("ms-settings:"), 0, 0, 1)
+        }
+        .TurnOffDisplay => { let _ = Win.post(0xFFFF, 0x0112, 0xF170, 2) }
+    }
+}
+
+const RRF_RT_REG_SZ: u32 = 0x2
+const RRF_RT_REG_DWORD: u32 = 0x10
+const REG_DWORD: u32 = 4
+const REG_SZ: u32 = 1
+
+/// Shutdown, restart and sign-out share the shutdown privilege and ExitWindowsEx.
+priv fn end_session(flags: u32) needs { Win } {
+    if enable_shutdown_privilege() { let _ = Win.exit_windows_ex(flags, 0) }
+}
+
+priv fn enable_shutdown_privilege() -> bool needs { Win } {
+    let token: u64 = 0
+    // TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY
+    if Win.open_process_token(Win.current_process(), 0x20 | 0x8, mut token) == 0 { return false }
+    let luid = Luid {}
+    let ok = Win.lookup_privilege_value(0, wide("SeShutdownPrivilege"), mut luid) != 0
+    let allowed = false
+    if ok {
+        Win.set_last_error(0)
+        let state = TokenPrivileges { count: 1, luid: luid, attributes: 2 }
+        allowed = Win.adjust_token_privileges(token, 0, state, 16, 0, 0) != 0 && Win.last_error() == 0
+    }
+    let _ = Win.close_handle(token)
+    allowed
+}
+
+const CLSID_SHELL: Guid = Guid { a: 0x13709620, b: 0xC279, c: 0x11CE, d: [0xA4, 0x9E, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00] }
+const IID_ISHELL_DISPATCH4: Guid = Guid { a: 0xEFD84B2D, b: 0x4BCF, c: 0x4298, d: [0xBE, 0x25, 0xEB, 0x54, 0x2A, 0x59, 0xFB, 0xDA] }
+const SHELL_TOGGLE_DESKTOP: u64 = 41
+
+priv fn show_desktop() needs { Win, Com } {
+    let shell: u64 = 0
+    // CLSCTX_LOCAL_SERVER
+    if Win.create_com(CLSID_SHELL, 0, 4, IID_ISHELL_DISPATCH4, mut shell) >= 0 {
+        let _ = Com.call(method(shell, SHELL_TOGGLE_DESKTOP), shell)
+        release(shell)
+    }
+}
+
+const CLSID_MM_DEVICE_ENUMERATOR: Guid = Guid { a: 0xBCDE0395, b: 0xE52F, c: 0x467C, d: [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E] }
+const IID_IMM_DEVICE_ENUMERATOR: Guid = Guid { a: 0xA95664D2, b: 0x9614, c: 0x4F35, d: [0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6] }
+const IID_I_AUDIO_ENDPOINT_VOLUME: Guid = Guid { a: 0x5CDF2C82, b: 0x841E, c: 0x4546, d: [0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A] }
+const CLSCTX_ALL: u32 = 0x17
+const ENDPOINT_GET_DEFAULT: u64 = 4
+const DEVICE_ACTIVATE: u64 = 3
+const VOLUME_SET_MASTER_SCALAR: u64 = 7
+const VOLUME_GET_MASTER_SCALAR: u64 = 9
+const VOLUME_SET_MUTE: u64 = 14
+const VOLUME_GET_MUTE: u64 = 15
+
+/// A fresh endpoint volume object for one command, released at once; nothing is cached.
+priv fn endpoint_volume() -> u64 needs { Win, Com } {
+    let enumerator: u64 = 0
+    if Win.create_com(CLSID_MM_DEVICE_ENUMERATOR, 0, CLSCTX_ALL, IID_IMM_DEVICE_ENUMERATOR, mut enumerator) < 0 { return 0 }
+    let device: u64 = 0
+    let volume: u64 = 0
+    // eRender, eConsole
+    if Com.call_default_endpoint(method(enumerator, ENDPOINT_GET_DEFAULT), enumerator, 0, 0, mut device) >= 0 {
+        let _ = Com.call_activate(method(device, DEVICE_ACTIVATE), device, IID_I_AUDIO_ENDPOINT_VOLUME, CLSCTX_ALL, 0, mut volume)
+        release(device)
+    }
+    release(enumerator)
+    volume
+}
+
+priv fn toggle_mute() needs { Win, Com } {
+    let volume = endpoint_volume()
+    if volume == 0 { return }
+    let muted: u32 = 0
+    if Com.call_bool_get(method(volume, VOLUME_GET_MUTE), volume, mut muted) >= 0 {
+        let _ = Com.call_set_bool(method(volume, VOLUME_SET_MUTE), volume, if muted != 0 { 0 } else { 1 }, 0)
+    }
+    release(volume)
+}
+
+priv fn step_volume(up: bool) needs { Win, Com } {
+    let volume = endpoint_volume()
+    if volume == 0 { return }
+    let level: f32 = 0.0
+    if Com.call_float_get(method(volume, VOLUME_GET_MASTER_SCALAR), volume, mut level) >= 0 {
+        let next: f32 = nanocast.system.volume_stepped(level.to_f64(), up).to_f32()
+        let _ = Com.call_set_float(method(volume, VOLUME_SET_MASTER_SCALAR), volume, next, 0)
+        // Upstream setVolume unmutes above zero.
+        if next > 0.0 { let _ = Com.call_set_bool(method(volume, VOLUME_SET_MUTE), volume, 0, 0) }
+    }
+    release(volume)
+}
+
+priv fn toggle_dark_mode() needs { Win } {
+    let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize")
+    let apps = wide("AppsUseLightTheme")
+    let light: u32 = 1
+    let size: u32 = 4
+    if Win.reg_dword(CURRENT_USER, key, apps, RRF_RT_REG_DWORD, 0, mut light, mut size) != 0 { light = 1 }
+    let next = nanocast.system.flipped_theme(light)
+    let data: [u8; 4] = [
+        (next & 0xFF).to_u8(),
+        (next >> 8 & 0xFF).to_u8(),
+        (next >> 16 & 0xFF).to_u8(),
+        (next >> 24 & 0xFF).to_u8(),
+    ]
+    let _ = Win.reg_set_bytes(CURRENT_USER, key, apps, REG_DWORD, data, 4)
+    let _ = Win.reg_set_bytes(CURRENT_USER, key, wide("SystemUsesLightTheme"), REG_DWORD, data, 4)
+    let answer: u64 = 0
+    let _ = Win.send_text_timeout(0xFFFF, 0x001A, 0, wide("ImmersiveColorSet"), 0x0002, 5000, mut answer)
+}
+
+pub const RUN_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+pub const APPROVED_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
+const RRF_RT_REG_BINARY: u32 = 0x8
+
+/// The registry is the only record, so Settings > Apps > Startup and this menu always agree.
+pub fn starts_at_login() -> bool needs { Win } {
+    let present = wide("NanoCast")
+    if Win.reg_exists(CURRENT_USER, wide(RUN_KEY), present, RRF_RT_REG_SZ, 0, 0, 0) != 0 {
+        return false
+    }
+    let approved: [u8; 12] = [0; 12]
+    let approved_size: u32 = 12
+    if Win.reg_get_bytes(CURRENT_USER, wide(APPROVED_KEY), present, RRF_RT_REG_BINARY, 0, mut approved, mut approved_size) != 0 {
+        return true
+    }
+    // Settings' Startup page turns an entry off by setting the low bit of this value's first byte.
+    approved[0] & 1 == 0
+}
+
+/// NanoCast 0.4 named its startup entry differently. Takes it over, on or off as the user left it.
+pub fn adopt_go_login_entry() needs { Win } {
+    let old = wide("dev.nanocast.app")
+    if Win.reg_exists(CURRENT_USER, wide(RUN_KEY), old, RRF_RT_REG_SZ, 0, 0, 0) != 0 { return }
+    let approved: [u8; 12] = [0; 12]
+    let approved_size: u32 = 12
+    let off = Win.reg_get_bytes(CURRENT_USER, wide(APPROVED_KEY), old, RRF_RT_REG_BINARY, 0, mut approved,
+        mut approved_size) == 0 && approved[0] & 1 != 0
+    if !off { set_start_at_login(true) }
+    let _ = Win.reg_delete(CURRENT_USER, wide(RUN_KEY), old)
+    let _ = Win.reg_delete(CURRENT_USER, wide(APPROVED_KEY), old)
+}
+
+pub fn set_start_at_login(on: bool) needs { Win } {
+    let _ = Win.reg_delete(CURRENT_USER, wide(APPROVED_KEY), wide("NanoCast"))
+    if !on {
+        let _ = Win.reg_delete(CURRENT_USER, wide(RUN_KEY), wide("NanoCast"))
+        return
+    }
+    let exe = current_exe_path()
+    if exe.is_empty() { return }
+    let command = "\"$exe\""
+    let wide_command = wide(command)
+    let _ = Win.reg_set_wide(CURRENT_USER, wide(RUN_KEY), wide("NanoCast"), REG_SZ, wide_command, wide_command.len().to_u32() * 2)
+}

@@ -1,0 +1,571 @@
+// How the palette shows a conversation: each message laid out as lines of styled text, then drawn. The user's messages
+// sit in bubbles at the right, answers run the full width. A block is laid out again only when its message changes.
+namespace nanocast.windows
+
+/// The most of a conversation on screen at once.
+const TALK_VIEW: i32 = 420
+const TALK_LEAST: i32 = 120
+const TALK_SIDE: i32 = 20
+const TALK_EDGE: i32 = 14
+const TALK_GAP: i32 = 14
+const TALK_PAD: i32 = 12
+const TALK_PAD_DOWN: i32 = 8
+const TALK_LINE: i32 = 21
+const TALK_CODE_LINE: i32 = 19
+const TALK_BLANK: i32 = 9
+const TALK_INDENT: i32 = 18
+const TALK_HANG: i32 = 16
+/// The most of a tool's arguments shown while the user decides about it, and of any other time.
+const TALK_ARGUMENTS: u64 = 4000
+const TALK_PREVIEW: u64 = 160
+const TALK_RESULT: u64 = 400
+
+@derive(Copy, Eq)
+pub enum TalkInk { Plain, Dim, Red }
+
+/// How a run of text looks.
+@derive(Copy, Eq)
+pub struct Look {
+    pub bold: bool = false
+    pub italic: bool = false
+    pub mono: bool = false
+    /// 1 to 6 in a heading.
+    pub heading: i32 = 0
+    pub ink: TalkInk = .Plain
+}
+
+pub struct TalkRun {
+    pub text: str
+    pub look: Look = Look {}
+}
+
+@derive(Copy, Eq)
+pub enum TalkKind { Text, Code, Quote, Rule, Blank }
+
+/// One line of a message, before it is wrapped.
+pub struct TalkLine {
+    pub kind: TalkKind = .Text
+    /// The nesting of a list item, from 1.
+    pub level: i32 = 0
+    /// A list item's bullet or number.
+    pub mark: str = ""
+    pub runs: Vec<TalkRun> = []
+}
+
+/// A piece of one look on one line, placed in its block.
+pub struct TalkPiece {
+    pub x: i32
+    pub y: i32
+    pub width: i32
+    pub height: i32
+    pub text: str
+    pub look: Look
+    /// Inline code stands on a patch of its own.
+    pub patch: bool = false
+}
+
+/// A patch of colour under a block's text.
+@derive(Copy)
+pub struct TalkShade {
+    pub area: Rect
+    pub radius: i32
+    pub color: u32
+}
+
+pub struct TalkBlock {
+    /// Tells whether the message behind the block has changed.
+    pub stamp: u64 = 0
+    pub height: i32 = 0
+    pub pieces: Vec<TalkPiece> = []
+    pub shades: Vec<TalkShade> = []
+}
+
+/// The fonts only a conversation needs, made when one first shows.
+@derive(Copy, Default)
+pub struct TalkFonts {
+    pub italic: u64 = 0
+    pub bold_italic: u64 = 0
+    pub large: u64 = 0
+    pub medium: u64 = 0
+}
+
+/// The conversation in the palette.
+pub struct Talk {
+    pub shown: bool = false
+    pub blocks: Vec<TalkBlock> = []
+    pub fonts: TalkFonts = TalkFonts {}
+    /// How tall all of it is, and how much of that is on screen.
+    pub content: i32 = 0
+    pub view: i32 = 0
+    pub scroll: i32 = 0
+    /// The user has scrolled away from the end, so new text leaves the view where it is.
+    pub held: bool = false
+}
+
+// ---- Text to lines ----------------------------------------------------------
+
+@derive(Copy)
+priv struct CharLook {
+    look: Look = Look {}
+    marker: bool = false
+    code: bool = false
+    list: i32 = 0
+}
+
+pub fn chat_normalize_newlines(text: str) -> str {
+    std.text.replace(std.text.replace(text, "\r\n", "\n"), "\r", "\n")
+}
+
+priv fn talk_is_space(unit: u32) -> bool { unit == ' ' || unit == '\t' }
+
+/// The lines of an answer, its Markdown syntax turned into looks.
+pub fn talk_markdown(text: str) -> Vec<TalkLine> {
+    let chars: Vec<u32> = []
+    for c in text.chars() {
+        let unit: u32 = c
+        chars.push(unit)
+    }
+    let looks: Vec<CharLook> = [CharLook {} for _ in 0..chars.len()]
+    for span in nanocast.aichat.markdown_spans(text) {
+        for k in span.start..std.num.min(span.end, chars.len()) {
+            let at = looks[k]
+            at.look.bold = at.look.bold || span.bold
+            at.look.italic = at.look.italic || span.italic
+            at.look.mono = at.look.mono || span.mono
+            at.look.heading = std.num.max(at.look.heading, span.heading)
+            at.marker = at.marker || span.marker
+            at.code = at.code || span.code_block
+            at.list = std.num.max(at.list, span.list)
+            looks[k] = at
+        }
+    }
+    let lines: Vec<TalkLine> = []
+    let start: u64 = 0
+    loop {
+        let end = start
+        while end < chars.len() && chars[end] != '\n' { end += 1 }
+        if talk_line(chars, looks, start, end) is .Some(line) { lines.push(line) }
+        if end >= chars.len() { break }
+        start = end + 1
+    }
+    while !lines.is_empty() && lines[lines.len() - 1].kind == .Blank { lines.truncate(lines.len() - 1) }
+    lines
+}
+
+/// The line from `start` to `end`, or none for the fence of a code block.
+priv fn talk_line(chars: [u32], looks: [CharLook], start: u64, end: u64) -> Option<TalkLine> {
+    if start < chars.len() && looks[start].code {
+        if looks[start].marker { return .None }
+        let code: str = ""
+        for k in start..end { if chars[k] == '\t' { code.push("    ") } else { code.push_scalar(chars[k]) } }
+        return .Some(TalkLine { kind: .Code, runs: [TalkRun { text: code, look: Look { mono: true } }] })
+    }
+    let first = start
+    while first < end && talk_is_space(chars[first]) { first += 1 }
+    if first == end { return .Some(TalkLine { kind: .Blank }) }
+    let line = TalkLine {}
+    if looks[first].list > 0 {
+        line.level = looks[first].list
+        let after = first + 1
+        while after < end && !talk_is_space(chars[after]) { after += 1 }
+        if chars[first] >= '0' && chars[first] <= '9' {
+            for k in first..after { line.mark.push_scalar(chars[k]) }
+        } else {
+            line.mark = "•"
+        }
+        while after < end && talk_is_space(chars[after]) { after += 1 }
+        first = after
+    } else if looks[first].marker && chars[first] == '>' {
+        line.kind = .Quote
+    }
+    let at = first
+    while at < end {
+        if looks[at].marker {
+            at += 1
+            continue
+        }
+        let look = looks[at].look
+        let text: str = ""
+        while at < end && !looks[at].marker && looks[at].look == look {
+            text.push_scalar(if chars[at] == '\t' { ' ' } else { chars[at] })
+            at += 1
+        }
+        line.runs.push(TalkRun { text, look })
+    }
+    // Only a rule is made of nothing but syntax.
+    if line.runs.is_empty() && line.level == 0 && chars[first] != '#' { line.kind = .Rule }
+    .Some(line)
+}
+
+/// The lines of text that is shown as it is.
+pub fn talk_plain(text: str, look: Look) -> Vec<TalkLine> {
+    [TalkLine { kind: if line.is_empty() { .Blank } else { .Text }, runs: [TalkRun { text: std.text.replace(line, "\t", "    "), look }] }
+        for line in text.split("\n")]
+}
+
+/// `text` cut where a line may break: after spaces, and around the characters of scripts that use none.
+pub fn talk_words(text: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let word: str = ""
+    let after_space = false
+    for c in text.chars() {
+        let unit: u32 = c
+        let alone = unit >= 0x2E80 && unit < 0xD7B0
+        if (alone || (after_space && unit != ' ')) && !word.is_empty() {
+            words.push(word)
+            word = ""
+        }
+        word.push_scalar(unit)
+        after_space = unit == ' ' || alone
+    }
+    if !word.is_empty() { words.push(word) }
+    words
+}
+
+/// The code of the last fenced block in `text`, or "".
+pub fn talk_last_code(text: str) -> str {
+    let code: str = ""
+    let inside = false
+    for line in talk_markdown(chat_normalize_newlines(text)) {
+        if line.kind != .Code {
+            inside = false
+            continue
+        }
+        if !inside { code = "" } else { code.push("\n") }
+        inside = true
+        code.push(line.runs[0].text)
+    }
+    code
+}
+
+/// "mcp__server__tool" as "tool · server".
+pub fn talk_tool_name(name: str) -> str {
+    let parts = name.split("__")
+    if parts.len() < 3 { return name.clone() }
+    let tool = parts[2].clone()
+    for i in 3..parts.len() { tool.push("__${parts[i]}") }
+    "$tool · ${parts[1]}"
+}
+
+// ---- Lines to blocks --------------------------------------------------------
+
+/// What laying out a block needs: a device context to measure in, and the room there is.
+priv struct TalkPress {
+    canvas: Canvas
+    fonts: TalkFonts
+    room: i32
+}
+
+priv fn talk_font(look: Look, fonts: Fonts, extra: TalkFonts) -> u64 {
+    if look.mono { return fonts.code }
+    if look.heading == 1 { return extra.large }
+    if look.heading == 2 { return extra.medium }
+    if look.bold { return if look.italic { extra.bold_italic } else { fonts.bold } }
+    if look.italic { extra.italic } else { fonts.row }
+}
+
+priv fn talk_height(line: TalkLine) -> i32 {
+    if line.kind == .Code { return TALK_CODE_LINE }
+    if line.runs.is_empty() { return TALK_LINE }
+    match line.runs[0].look.heading {
+        1 => 32
+        2 => 28
+        3 => 25
+        _ => TALK_LINE
+    }
+}
+
+priv fn TalkPress.width(press: TalkPress, text: str, look: Look) -> i32 needs { Win } {
+    press.canvas.width(text, talk_font(look, press.canvas.fonts, press.fonts))
+}
+
+/// `word` in parts no wider than `room`: long links and code have nowhere else to break.
+priv fn TalkPress.cut(press: TalkPress, word: str, look: Look, room: i32) -> Vec<str> needs { Win } {
+    if press.width(std.text.trim_end(word), look) <= room { return [word.clone()] }
+    let parts: Vec<str> = []
+    let part: str = ""
+    for c in word.chars() {
+        let longer = part.clone()
+        std.text.push_char(mut longer, c)
+        if !part.is_empty() && press.width(longer, look) > room {
+            parts.push(part)
+            part = ""
+        }
+        std.text.push_char(mut part, c)
+    }
+    parts.push(part)
+    parts
+}
+
+/// Adds `runs` below what `block` has, wrapped between `left` and `right`.
+priv fn TalkPress.put(press: TalkPress, mut block: TalkBlock, runs: [TalkRun], left: i32, right: i32, height: i32, patches: bool) needs { Win } {
+    let x = left
+    for run in runs {
+        for word in talk_words(run.text) {
+            for part in press.cut(word, run.look, right - left) {
+                let width = press.width(part, run.look)
+                if x > left && x + press.width(std.text.trim_end(part), run.look) > right {
+                    x = left
+                    block.height += height
+                }
+                let last = block.pieces.len()
+                let joins = last > 0 && block.pieces[last - 1].y == block.height && block.pieces[last - 1].look == run.look
+                    && block.pieces[last - 1].x + block.pieces[last - 1].width == x
+                if joins {
+                    block.pieces[last - 1].text.push(part)
+                    block.pieces[last - 1].width += width
+                } else {
+                    block.pieces.push(TalkPiece { x, y: block.height, width, height, text: part.clone(), look: run.look,
+                        patch: patches && run.look.mono })
+                }
+                x += width
+            }
+        }
+    }
+    block.height += height
+}
+
+priv fn TalkPress.put_lines(press: TalkPress, mut block: TalkBlock, lines: [TalkLine], left: i32, right: i32) needs { Win } {
+    let canvas = press.canvas
+    let pad = canvas.scale(TALK_PAD)
+    let down = canvas.scale(TALK_PAD_DOWN)
+    let code_top: Option<i32> = .None
+    for i in 0..lines.len() {
+        let line = lines[i].clone()
+        let height = canvas.scale(talk_height(line))
+        match line.kind {
+            TalkKind.Code => {
+                if code_top.is_none() {
+                    if i > 0 && lines[i - 1].kind != .Blank { block.height += canvas.scale(TALK_BLANK) }
+                    code_top = .Some(block.height)
+                    block.height += down
+                }
+                press.put(mut block, line.runs, left + pad, right - pad, height, false)
+                if i + 1 == lines.len() || lines[i + 1].kind != .Code {
+                    block.height += down
+                    block.shades.push(TalkShade {
+                        area: Rect { left, top: code_top ?? 0, right, bottom: block.height }
+                        radius: canvas.scale(12)
+                        color: COLOR_KEY
+                    })
+                    code_top = .None
+                    if i + 1 < lines.len() && lines[i + 1].kind != .Blank { block.height += canvas.scale(TALK_BLANK) }
+                }
+            }
+            TalkKind.Blank => { block.height += canvas.scale(TALK_BLANK) }
+            TalkKind.Rule => {
+                let middle = block.height + height / 2
+                block.shades.push(TalkShade { area: Rect { left, top: middle, right, bottom: middle + 1 }, radius: 0, color: COLOR_BORDER })
+                block.height += height
+            }
+            TalkKind.Quote => {
+                let top = block.height
+                press.put(mut block, line.runs, left + pad, right, height, true)
+                block.shades.push(TalkShade { area: Rect { left, top, right: left + canvas.scale(3), bottom: block.height }, radius: 0, color: COLOR_THUMB })
+            }
+            TalkKind.Text => {
+                let inset = left + canvas.scale(TALK_INDENT) * std.num.min(std.num.max(line.level - 1, 0), 6)
+                if !line.mark.is_empty() {
+                    let mark = Look { ink: .Dim }
+                    let width = press.width(line.mark, mark)
+                    block.pieces.push(TalkPiece { x: inset, y: block.height, width, height, text: line.mark.clone(), look: mark })
+                    inset += std.num.max(canvas.scale(TALK_HANG), width + canvas.scale(6))
+                }
+                press.put(mut block, line.runs, inset, right, height, true)
+            }
+        }
+    }
+}
+
+/// The user's own message: a bubble at the right, as wide as its longest line.
+priv fn TalkPress.bubble(press: TalkPress, text: str) -> TalkBlock needs { Win } {
+    let pad = press.canvas.scale(TALK_PAD)
+    let down = press.canvas.scale(TALK_PAD_DOWN)
+    let block = TalkBlock { height: down }
+    press.put_lines(mut block, talk_plain(text, Look {}), 0, press.room * 3 / 4 - pad * 2)
+    let widest: i32 = 0
+    for piece in block.pieces { widest = std.num.max(widest, piece.x + piece.width) }
+    let left = press.room - widest - pad * 2
+    for piece in mut block.pieces { piece.x += left + pad }
+    block.height += down
+    block.shades.push(TalkShade { area: Rect { left, top: 0, right: press.room, bottom: block.height },
+        radius: press.canvas.scale(18), color: COLOR_SELECTED })
+    block
+}
+
+priv fn TalkPress.message(press: TalkPress, message: nanocast.aichat.Message, asking: bool) -> TalkBlock needs { Win } {
+    let text = chat_normalize_newlines(message.text)
+    if message.role == "user" { return press.bubble(nanocast.userlists.trim(text)) }
+    let block = TalkBlock {}
+    if message.role == "tool" {
+        let said = if text.is_empty() { "(empty result)" } else { nanocast.aichat.compact_preview(text, TALK_RESULT) }
+        let ink: TalkInk = if message.tool_error { .Red } else { .Dim }
+        press.put(mut block, [TalkRun { text: said, look: Look { mono: true, ink } }], press.canvas.scale(TALK_HANG), press.room,
+            press.canvas.scale(TALK_CODE_LINE), false)
+        return block
+    }
+    press.put_lines(mut block, talk_markdown(text), 0, press.room)
+    for call in message.tool_calls {
+        if block.height > 0 { block.height += press.canvas.scale(TALK_BLANK) }
+        let line = press.canvas.scale(TALK_LINE)
+        press.put(mut block, [TalkRun { text: "Uses ", look: Look { ink: .Dim } }, TalkRun { text: talk_tool_name(call.name), look: Look { bold: true, ink: .Dim } }],
+            0, press.room, line, false)
+        // What the user is asked to allow is shown as it will be sent.
+        let arguments = if asking { talk_plain(talk_shorten(chat_normalize_newlines(call.arguments)), Look { mono: true }) } else {
+            talk_plain(nanocast.aichat.compact_preview(call.arguments, TALK_PREVIEW), Look { mono: true, ink: .Dim })
+        }
+        press.put_lines(mut block, arguments, press.canvas.scale(TALK_HANG), press.room)
+    }
+    block
+}
+
+/// `text` without its end when it is very long, saying how much is missing.
+pub fn talk_shorten(text: str) -> str {
+    let count: u64 = 0
+    let kept: str = ""
+    for c in text.chars() {
+        if count < TALK_ARGUMENTS { std.text.push_char(mut kept, c) }
+        count += 1
+    }
+    if count <= TALK_ARGUMENTS { return text.clone() }
+    "$kept\n… and ${count - TALK_ARGUMENTS} more characters"
+}
+
+// ---- In the palette ---------------------------------------------------------
+
+/// Shows `messages`, and `status` under them: what the user waits for, or "". `asking` when the last tool calls wait
+/// for the user's word.
+pub fn Palette.show_talk(mut palette: Palette, messages: [nanocast.aichat.Message], status: str, asking: bool) needs { Win } {
+    palette.need_talk_fonts()
+    let dc = Win.window_dc(palette.window)
+    let saved = Win.save_dc(dc)
+    let canvas = Canvas { dc, dpi: palette.dpi, fonts: palette.fonts.clone() }
+    let press = TalkPress { canvas, fonts: palette.talk.fonts, room: palette.scale(WIDTH) - palette.scale(TALK_SIDE) * 2 }
+    let last_call: Option<u64> = .None
+    if asking { for i in 0..messages.len() { if !messages[i].tool_calls.is_empty() { last_call = .Some(i) } } }
+    let gap = palette.scale(TALK_GAP)
+    let count = messages.len() + 1
+    for i in 0..count {
+        let is_status = i == messages.len()
+        let open = last_call == .Some(i)
+        let stamp = if is_status { "status$status".hash() } else {
+            let message = messages[i].clone()
+            let mark = "${message.role} ${message.tool_error} $open ${message.text}"
+            for call in message.tool_calls { mark.push("\n${call.name} ${call.arguments}") }
+            mark.hash()
+        }
+        if i < palette.talk.blocks.len() && palette.talk.blocks[i].stamp == stamp { continue }
+        let block = if !is_status { press.message(messages[i], open) } else {
+            let line = TalkBlock {}
+            if !status.is_empty() {
+                press.put(mut line, [TalkRun { text: status.clone(), look: Look { ink: .Dim } }], 0, press.room, palette.scale(TALK_LINE), false)
+            }
+            line
+        }
+        if block.height > 0 { block.height += gap }
+        block.stamp = stamp
+        if i < palette.talk.blocks.len() { palette.talk.blocks[i] = block } else { palette.talk.blocks.push(block) }
+    }
+    palette.talk.blocks.truncate(count)
+    if saved != 0 { let _ = Win.restore_dc(dc, saved) }
+    let _ = Win.release_dc(palette.window, dc)
+    let total: i32 = 0
+    for block in palette.talk.blocks { total += block.height }
+    palette.talk.content = palette.scale(TALK_EDGE) * 2 - gap + total
+    palette.talk.shown = true
+}
+
+priv fn Palette.need_talk_fonts(mut palette: Palette) needs { Win } {
+    if palette.talk.fonts.italic != 0 { return }
+    let dpi = palette.dpi
+    let faces = palette.faces.clone()
+    palette.talk.fonts = TalkFonts {
+        italic: make_font(scaled(14, dpi), WEIGHT_NORMAL, faces.text, true)
+        bold_italic: make_font(scaled(14, dpi), WEIGHT_SEMIBOLD, faces.text, true)
+        large: make_font(scaled(20, dpi), WEIGHT_SEMIBOLD, faces.display)
+        medium: make_font(scaled(17, dpi), WEIGHT_SEMIBOLD, faces.display)
+    }
+}
+
+/// Takes the conversation off the palette, with what it was drawn with.
+pub fn Palette.drop_talk(mut palette: Palette) needs { Win } {
+    let fonts = palette.talk.fonts
+    palette.talk = Talk {}
+    for font in [fonts.italic, fonts.bold_italic, fonts.large, fonts.medium] {
+        if font != 0 { let _ = Win.delete_object(font) }
+    }
+}
+
+/// How much of the conversation fits, given the height the rows under it take.
+pub fn talk_view(content: i32, most: i32, least: i32, rows: i32, room: i32) -> i32 {
+    let view = std.num.min(content, most - rows)
+    if room > 0 { view = std.num.min(view, room - rows) }
+    std.num.max(view, std.num.min(content, least))
+}
+
+/// Sizes the conversation's part of the palette, `rows` being the height of what is under it. The end stays in view
+/// unless the user has scrolled away from it.
+pub fn Palette.fit_talk(mut palette: Palette, rows: i32) -> i32 needs { Win } {
+    if !palette.talk.shown { return 0 }
+    let room = if palette.room > 0 { palette.room - palette.scale(BAR) - palette.scale(FOOTER) } else { 0 }
+    palette.talk.view = talk_view(palette.talk.content, palette.scale(TALK_VIEW), palette.scale(TALK_LEAST), rows, room)
+    let most = palette.talk.content - palette.talk.view
+    palette.talk.scroll = if palette.talk.held { std.num.min(palette.talk.scroll, most) } else { most }
+    palette.talk.view
+}
+
+/// Moves the conversation by `by` pixels, and tells whether there was any of it out of view.
+pub fn Palette.scroll_talk(mut palette: Palette, by: i32) -> bool {
+    let most = palette.talk.content - palette.talk.view
+    if !palette.talk.shown || most <= 0 { return false }
+    palette.talk.scroll = std.num.max(0, std.num.min(palette.talk.scroll + by, most))
+    palette.talk.held = palette.talk.scroll < most
+    palette.dirty = true
+    true
+}
+
+pub fn Palette.paint_talk(palette: Palette, canvas: Canvas) needs { Win } {
+    let top = canvas.scale(BAR)
+    let bottom = top + palette.talk.view
+    let side = canvas.scale(TALK_SIDE)
+    let saved = Win.save_dc(canvas.dc)
+    let _ = Win.intersect_clip(canvas.dc, 0, top, palette.size.cx, bottom)
+    let y = top + canvas.scale(TALK_EDGE) - palette.talk.scroll
+    for block in palette.talk.blocks {
+        if y >= bottom { break }
+        if y + block.height > top {
+            for shade in block.shades {
+                let area = shade.area
+                let placed = Rect { left: area.left + side, top: area.top + y, right: area.right + side, bottom: area.bottom + y }
+                if shade.radius > 0 { canvas.round(placed, shade.radius, shade.color, shade.color) } else { canvas.fill(placed, shade.color) }
+            }
+            for piece in block.pieces {
+                let at = y + piece.y
+                if at + piece.height <= top || at >= bottom { continue }
+                let left = side + piece.x
+                if piece.patch {
+                    let inset = canvas.scale(1)
+                    canvas.round(Rect { left: left - inset * 2, top: at + inset, right: left + piece.width + inset * 2, bottom: at + piece.height - inset },
+                        canvas.scale(6), COLOR_KEY, COLOR_KEY)
+                }
+                let color = match piece.look.ink {
+                    TalkInk.Plain => COLOR_TEXT
+                    TalkInk.Dim => COLOR_DIM
+                    TalkInk.Red => TINT_RED
+                }
+                // Slanted letters lean out of the width they are measured at.
+                canvas.line(piece.text, Rect { left, top: at, right: left + piece.width + canvas.scale(6), bottom: at + piece.height },
+                    Ink { font: talk_font(piece.look, canvas.fonts, palette.talk.fonts), color })
+            }
+        }
+        y += block.height
+    }
+    if palette.talk.content > palette.talk.view {
+        let track = palette.talk.view - canvas.scale(PAD) * 2
+        let height = std.num.max(canvas.scale(24), track * palette.talk.view / palette.talk.content)
+        let at = top + canvas.scale(PAD) + (track - height) * palette.talk.scroll / (palette.talk.content - palette.talk.view)
+        canvas.round(Rect { left: palette.size.cx - canvas.scale(6), top: at, right: palette.size.cx - canvas.scale(2), bottom: at + height },
+            canvas.scale(4), COLOR_THUMB, COLOR_THUMB)
+    }
+    if saved != 0 { let _ = Win.restore_dc(canvas.dc, saved) }
+}

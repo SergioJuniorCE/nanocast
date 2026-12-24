@@ -1,0 +1,85 @@
+namespace nanocast.windows
+
+priv fn rpt_live(hwnd: u64, app: str, app_name: str, title: str) -> nanocast.rooms.LiveWindow {
+    nanocast.rooms.LiveWindow { hwnd, app: app.clone(), app_name: app_name.clone(), title: title.clone() }
+}
+
+priv fn rpt_live_pick(hwnd: u64, app_name: str) -> Pick {
+    Pick { is_app: false, live: rpt_live(hwnd, "C:\\apps\\app.exe", app_name, "A window"), app_name: app_name.clone() }
+}
+
+priv fn rpt_app_pick(app_id: str, app_name: str) -> Pick {
+    Pick { is_app: true, app_id: app_id.clone(), app_name: app_name.clone() }
+}
+
+priv fn rpt_row_of(pick: Pick, picked: bool, number: i32) -> RoomPickRow {
+    RoomPickRow {
+        is_app: pick.is_app
+        live: pick.live.clone()
+        app: pick.app.clone()
+        app_id: pick.app_id.clone()
+        app_name: pick.app_name.clone()
+        picked
+        pick_number: number
+    }
+}
+
+priv fn rpt_place_of(row: Row) -> u64 {
+    match row.act {
+        Act.Place(place) => place
+        _ => 999
+    }
+}
+
+test "pick identity matches by window handle or folded app key" {
+    let a = rpt_live_pick(5, "Editor")
+    let same = rpt_live_pick(5, "Other title")
+    let other = rpt_live_pick(6, "Editor")
+    let unknown_a = rpt_live_pick(0, "Editor")
+    let unknown_b = rpt_live_pick(0, "Editor")
+    assert same_room_pick(a, same)
+    assert !same_room_pick(a, other)
+    assert !same_room_pick(unknown_a, unknown_b)
+
+    let app1 = rpt_app_pick("app.id", "Editor")
+    let app2 = Pick { is_app: true, app_id: "APP.ID", app_name: "editor" }
+    let app3 = rpt_app_pick("other.id", "Other")
+    assert same_room_pick(app1, app2)
+    assert !same_room_pick(app1, app3)
+    assert !same_room_pick(app1, a)
+
+    let row = rpt_row_of(a, true, 2)
+    assert same_pick_as_row(a, row)
+    assert same_pick_as_row(app1, rpt_row_of(app1, false, 0))
+    assert !same_pick_as_row(app3, rpt_row_of(app1, false, 0))
+}
+
+test "picker rows describe picked state and title fallback" {
+    let picker = RoomPicker {}
+    let no_title = rpt_live_pick(7, "Editor")
+    no_title.live.title = ""
+    picker.rows = [
+        rpt_row_of(rpt_app_pick("pkg!app", "Editor"), false, 0)
+        rpt_row_of(no_title, false, 0)
+    ]
+    let app_view = picker.describe(0)
+    assert app_view.title == "Editor" && app_view.detail == "App" && app_view.enter == "Add"
+    assert app_view.glyph.code == "\u{E71D}"
+    let window_view = picker.describe(1)
+    assert window_view.title == "Editor" && window_view.detail == "Editor" && window_view.enter == "Add"
+    assert window_view.glyph.code == "\u{E7C4}"
+
+    picker.rows[0] = rpt_row_of(rpt_app_pick("pkg!app", "Editor"), true, 1)
+    let picked = picker.describe(0)
+    assert picked.title == "Editor" && picked.detail == "#1 · App" && picked.enter == "Remove"
+    assert picked.glyph.code == "\u{E73E}"
+
+    picker.toggle(0)
+    assert picker.picks.len() == 1 && picker.picks[0].is_app
+    picker.toggle(1)
+    assert picker.picks.len() == 2 && picker.picks[1].live.hwnd == 7
+    picker.toggle(0)
+    assert picker.picks.len() == 1 && picker.picks[0].live.hwnd == 7
+    picker.toggle(1)
+    assert picker.picks.is_empty()
+}

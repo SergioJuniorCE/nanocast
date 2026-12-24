@@ -1,0 +1,121 @@
+/// The GTK 4, GIO and cairo calls the launcher makes. Every object crosses as its address.
+namespace nanocast.linux
+
+pub extern service Gtk {
+    fn set_program_name(name: std.ffi.CStr) = "g_set_prgname"
+    fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "g_setenv"
+    fn utf8_collate(a: std.ffi.CStr, b: std.ffi.CStr) -> i32 = "g_utf8_collate"
+    fn object_ref(object: u64) -> u64 = "g_object_ref"
+    fn object_unref(object: u64) = "g_object_unref"
+    fn list_length(list: u64) -> u32 = "g_list_length"
+    fn list_item(list: u64, index: u32) -> u64 = "g_list_nth_data"
+    fn list_free(list: u64) = "g_list_free"
+    fn error_free(error: u64) = "g_error_free"
+    /// Copies the GError at `from`. Reading it through C keeps `std.Unsafe` out of the callbacks, which may not hold it.
+    fn error_read(mut into: GError, from: u64, size: u64) -> u64 = "memcpy"
+    /// A copy of the C string at `text` that is never freed.
+    fn intern(text: u64) -> std.ffi.CStr = "g_intern_string"
+
+    fn app_new(id: std.ffi.CStr, flags: u32) -> u64 = "gtk_application_new"
+    fn app_run(app: u64, argc: i32, argv: u64) -> i32 = "g_application_run"
+    fn app_quit(app: u64) = "g_application_quit"
+    fn app_info_all() -> u64 = "g_app_info_get_all"
+    fn app_info_should_show(info: u64) -> i32 = "g_app_info_should_show"
+    fn app_info_name(info: u64) -> std.ffi.CStr = "g_app_info_get_display_name"
+    fn app_info_icon(info: u64) -> u64 = "g_app_info_get_icon"
+    fn app_info_launch(info: u64, files: u64, context: u64, mut error: u64) -> i32 = "g_app_info_launch"
+    fn display_default() -> u64 = "gdk_display_get_default"
+    fn launch_context(display: u64) -> u64 = "gdk_display_get_app_launch_context"
+
+    fn window_new() -> u64 = "gtk_window_new"
+    fn window_set_application(window: u64, app: u64) = "gtk_window_set_application"
+    fn window_set_title(window: u64, title: std.ffi.CStr) = "gtk_window_set_title"
+    fn window_set_default_size(window: u64, width: i32, height: i32) = "gtk_window_set_default_size"
+    fn window_set_decorated(window: u64, decorated: i32) = "gtk_window_set_decorated"
+    fn window_set_child(window: u64, child: u64) = "gtk_window_set_child"
+    fn window_present(window: u64) = "gtk_window_present"
+    fn window_destroy(window: u64) = "gtk_window_destroy"
+    fn window_handle_new() -> u64 = "gtk_window_handle_new"
+    fn window_handle_set_child(handle: u64, child: u64) = "gtk_window_handle_set_child"
+
+    fn widget_add_css_class(widget: u64, name: std.ffi.CStr) = "gtk_widget_add_css_class"
+    fn widget_add_controller(widget: u64, controller: u64) = "gtk_widget_add_controller"
+    fn widget_grab_focus(widget: u64) -> i32 = "gtk_widget_grab_focus"
+    fn widget_get_visible(widget: u64) -> i32 = "gtk_widget_get_visible"
+    fn widget_set_visible(widget: u64, visible: i32) = "gtk_widget_set_visible"
+    fn widget_set_hexpand(widget: u64, expand: i32) = "gtk_widget_set_hexpand"
+    fn widget_set_vexpand(widget: u64, expand: i32) = "gtk_widget_set_vexpand"
+    fn widget_set_valign(widget: u64, align: i32) = "gtk_widget_set_valign"
+    fn widget_set_margin_start(widget: u64, margin: i32) = "gtk_widget_set_margin_start"
+    fn widget_set_margin_top(widget: u64, margin: i32) = "gtk_widget_set_margin_top"
+    fn widget_set_margin_bottom(widget: u64, margin: i32) = "gtk_widget_set_margin_bottom"
+
+    fn box_new(orientation: i32, spacing: i32) -> u64 = "gtk_box_new"
+    fn box_append(parent: u64, child: u64) = "gtk_box_append"
+    fn label_new(text: std.ffi.CStr) -> u64 = "gtk_label_new"
+    fn label_set_xalign(label: u64, align: f32) = "gtk_label_set_xalign"
+    fn label_set_ellipsize(label: u64, mode: i32) = "gtk_label_set_ellipsize"
+    fn image_from_icon(icon: u64) -> u64 = "gtk_image_new_from_gicon"
+    fn image_from_name(name: std.ffi.CStr) -> u64 = "gtk_image_new_from_icon_name"
+    fn image_set_pixel_size(image: u64, size: i32) = "gtk_image_set_pixel_size"
+
+    fn entry_new() -> u64 = "gtk_entry_new"
+    fn entry_set_placeholder(entry: u64, text: std.ffi.CStr) = "gtk_entry_set_placeholder_text"
+    fn entry_grab_focus_without_selecting(entry: u64) -> i32 = "gtk_entry_grab_focus_without_selecting"
+    fn editable_text(entry: u64) -> std.ffi.CStr = "gtk_editable_get_text"
+    fn editable_set_text(entry: u64, text: std.ffi.CStr) = "gtk_editable_set_text"
+
+    fn scrolled_new() -> u64 = "gtk_scrolled_window_new"
+    fn scrolled_set_policy(scroll: u64, horizontal: i32, vertical: i32) = "gtk_scrolled_window_set_policy"
+    fn scrolled_set_child(scroll: u64, child: u64) = "gtk_scrolled_window_set_child"
+    fn list_new() -> u64 = "gtk_list_box_new"
+    fn list_append(list: u64, child: u64) = "gtk_list_box_append"
+    fn list_remove(list: u64, child: u64) = "gtk_list_box_remove"
+    fn list_row_at(list: u64, index: i32) -> u64 = "gtk_list_box_get_row_at_index"
+    fn list_selected(list: u64) -> u64 = "gtk_list_box_get_selected_row"
+    fn list_select(list: u64, row: u64) = "gtk_list_box_select_row"
+    fn list_set_placeholder(list: u64, widget: u64) = "gtk_list_box_set_placeholder"
+    fn list_set_selection_mode(list: u64, mode: i32) = "gtk_list_box_set_selection_mode"
+    fn list_set_single_click(list: u64, single: i32) = "gtk_list_box_set_activate_on_single_click"
+    fn list_adjustment(list: u64) -> u64 = "gtk_list_box_get_adjustment"
+    fn row_index(row: u64) -> i32 = "gtk_list_box_row_get_index"
+    fn adjustment_set_value(adjustment: u64, value: f64) = "gtk_adjustment_set_value"
+
+    fn key_controller_new() -> u64 = "gtk_event_controller_key_new"
+    fn controller_set_phase(controller: u64, phase: i32) = "gtk_event_controller_set_propagation_phase"
+
+    fn css_provider_new() -> u64 = "gtk_css_provider_new"
+    fn css_load(provider: u64, css: std.ffi.CStr) = "gtk_css_provider_load_from_string"
+    fn css_add_for_display(display: u64, provider: u64, priority: u32) = "gtk_style_context_add_provider_for_display"
+
+    fn drawing_area_new() -> u64 = "gtk_drawing_area_new"
+    fn drawing_area_set_draw(area: u64, draw: std.ffi.CFn<fn(u64, u64, i32, i32, u64) -> ()>, data: u64, destroy: u64) = "gtk_drawing_area_set_draw_func"
+    fn cairo_translate(cr: u64, x: f64, y: f64) = "cairo_translate"
+    fn cairo_rotate(cr: u64, angle: f64) = "cairo_rotate"
+    fn cairo_rgb(cr: u64, r: f64, g: f64, b: f64) = "cairo_set_source_rgb"
+    fn cairo_line_width(cr: u64, width: f64) = "cairo_set_line_width"
+    fn cairo_rectangle(cr: u64, x: f64, y: f64, w: f64, h: f64) = "cairo_rectangle"
+    fn cairo_stroke(cr: u64) = "cairo_stroke"
+
+    fn connect(object: u64, signal: std.ffi.CStr, handler: std.ffi.CFn<fn(u64, u64) -> ()>, data: u64, destroy: u64, flags: u32) -> u64 = "g_signal_connect_data"
+    fn connect_row(object: u64, signal: std.ffi.CStr, handler: std.ffi.CFn<fn(u64, u64, u64) -> ()>, data: u64, destroy: u64, flags: u32) -> u64 = "g_signal_connect_data"
+    fn connect_key(object: u64, signal: std.ffi.CStr, handler: std.ffi.CFn<fn(u64, u32, u32, u32, u64) -> i32>, data: u64, destroy: u64, flags: u32) -> u64 = "g_signal_connect_data"
+    fn connect_close(object: u64, signal: std.ffi.CStr, handler: std.ffi.CFn<fn(u64, u64) -> i32>, data: u64, destroy: u64, flags: u32) -> u64 = "g_signal_connect_data"
+
+    @c_symbol("nanocast_on_start") fn on_start() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("nanocast_on_changed") fn on_changed() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("nanocast_on_enter") fn on_enter() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("nanocast_on_row") fn on_row() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    @c_symbol("nanocast_on_key") fn on_key() -> std.ffi.CFn<fn(u64, u32, u32, u32, u64) -> i32>
+    @c_symbol("nanocast_on_close") fn on_close() -> std.ffi.CFn<fn(u64, u64) -> i32>
+    @c_symbol("nanocast_draw_logo") fn draw_logo() -> std.ffi.CFn<fn(u64, u64, i32, i32, u64) -> ()>
+}
+
+/// GError: a domain and a code, then the message.
+@repr(C)
+@derive(Copy, Default)
+pub struct GError {
+    domain: u32 = 0
+    code: i32 = 0
+    message: u64 = 0
+}

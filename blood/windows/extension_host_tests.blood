@@ -1,0 +1,19 @@
+// The extension helper's command line.
+namespace nanocast.windows
+
+test "command_line quotes every helper argument so extension text cannot add arguments" {
+    let ordinary = ExtensionStart {
+        helper_exe: "C:\\tools\\nanocast-ext.exe"
+        extension_dir: "C:\\ext\\demo"
+        command_name: "demo"
+        support_dir: "C:\\data\\demo"
+    }
+    assert command_line(ordinary) == "\"C:\\tools\\nanocast-ext.exe\" \"C:\\ext\\demo\" \"demo\" \"C:\\data\\demo\""
+    let hostile = ExtensionStart {
+        helper_exe: "C:\\ext.exe"
+        extension_dir: "C:\\dir"
+        command_name: "a\"b"
+        support_dir: "C:\\support\\"
+    }
+    assert command_line(hostile) == r#""C:\ext.exe" "C:\dir" "a\"b" "C:\support\\""#
+}

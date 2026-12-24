@@ -1,0 +1,54 @@
+// Port of src/linux/apps.h: the installed desktop applications, and the search over their names.
+namespace nanocast.linux
+
+pub struct App {
+    /// A GAppInfo this holds a reference to.
+    pub info: u64
+    pub label: str
+    pub name: nanocast.matching.SearchText
+}
+
+/// Every application the desktop would show, by name.
+pub fn discover() -> Vec<App> needs { Gtk } {
+    let apps: Vec<App> = []
+    let all = Gtk.app_info_all()
+    for i in 0..Gtk.list_length(all) {
+        // The list hands over its reference to each item.
+        let info = Gtk.list_item(all, i)
+        let label = Gtk.app_info_name(info).to_str() ?? ""
+        if label.is_empty() || Gtk.app_info_should_show(info) == 0 {
+            Gtk.object_unref(info)
+            continue
+        }
+        let name = nanocast.matching.text(label)
+        apps.push(App { info, label: label.clone(), name })
+    }
+    Gtk.list_free(all)
+    apps.sort_by { a, b => collate(a.label, b.label) }
+    apps
+}
+
+priv fn collate(a: str, b: str) -> Ordering needs { Gtk } {
+    provide { std.mem.Arena } {
+        let order = try { Gtk.utf8_collate(std.ffi.CStr.from_str(a)?, std.ffi.CStr.from_str(b)?) } catch { std.Malformed { .. } => 0 }
+        order.cmp(0)
+    }
+}
+
+/// Positions in `apps` of the matches for `input`, best first; all of them when it is empty.
+pub fn search(apps: [App], input: str) -> Vec<u64> {
+    let query = nanocast.matching.text(input)
+    let hits: Vec<(i64, u64)> = []
+    for i in 0..apps.len() {
+        if query.units.is_empty() {
+            hits.push((0, i))
+        } else if nanocast.matching.find(query, apps[i].name) is .Some(hit) && nanocast.matching.accepts(hit, query.units.len()) {
+            hits.push((hit.value(), i))
+        }
+    }
+    // Equal scores keep the name order.
+    hits.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
+    let results: Vec<u64> = []
+    for hit in hits { results.push(hit.1) }
+    results
+}

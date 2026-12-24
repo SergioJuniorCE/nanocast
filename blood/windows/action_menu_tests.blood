@@ -1,0 +1,94 @@
+// Pure decisions of the Ctrl+K popover: keys, wheel, hit test, keycaps, typing and uninstall command choice.
+namespace nanocast.windows
+
+test "keys, wheel and selection of the actions popover" {
+    assert menu_key_for(ACTION_VK_ESCAPE, false) == MenuKey.Close
+    assert menu_key_for(ACTION_VK_UP, false) == MenuKey.Up
+    assert menu_key_for(ACTION_VK_DOWN, false) == MenuKey.Down
+    assert menu_key_for(ACTION_VK_RETURN, false) == MenuKey.Choose
+    assert menu_key_for(ACTION_VK_BACK, false) == MenuKey.Backspace
+    assert menu_key_for(ACTION_VK_K, true) == MenuKey.Close
+    assert menu_key_for(ACTION_VK_K, false) == MenuKey.Pass
+    assert menu_key_for(0x41, true) == MenuKey.Pass
+
+    let plus: u64 = 0x0078_0000
+    let minus: u64 = 0xFF88_0000
+    assert wheel_delta(plus) == 120
+    assert wheel_delta(minus) == -120
+    assert menu_wheel_step(120) == -1
+    assert menu_wheel_step(-120) == 1
+    assert menu_wheel_step(0) == 1
+
+    assert menu_move_selection(0, 1, 3) == 1
+    assert menu_move_selection(0, -1, 3) == 2
+    assert menu_move_selection(2, 1, 3) == 0
+    assert menu_move_selection(-1, 1, 3) == 0
+    assert menu_move_selection(0, 1, 0) == -1
+    assert menu_move_selection(0, 1, 1) == 0
+
+    assert is_menu_press(WM_LBUTTONDOWN)
+    assert is_menu_press(WM_RBUTTONDOWN)
+    assert is_menu_press(WM_MBUTTONDOWN)
+    assert is_menu_press(WM_NCLBUTTONDOWN)
+    assert is_menu_press(WM_NCRBUTTONDOWN)
+    assert !is_menu_press(WM_LBUTTONUP)
+    assert !is_menu_press(WM_MOUSEMOVE)
+}
+
+test "the popover hits its rows and remembers where the list starts" {
+    let entries = [
+        nanocast.actions.Entry { glyph: 0xE8A7, label: "&Open", keys: .Some("\u{E751}"), group: 0 },
+        nanocast.actions.Entry { glyph: 0xE838, label: "Open &file location", keys: .None, group: 0 },
+        nanocast.actions.Entry { glyph: 0xE74D, label: "&Uninstall", keys: .None, group: 3 },
+    ]
+    let shown = nanocast.actions.filter(entries, "")
+    let layout = nanocast.actions.layout(entries, shown, 96)
+    assert layout.tops == [0, 32, 32 + 32 + 9]
+    assert action_hit(29, 96, 200, 0, layout.tops) == -1
+    assert action_hit(30, 96, 200, 0, layout.tops) == 0
+    assert action_hit(61, 96, 200, 0, layout.tops) == 0
+    assert action_hit(62, 96, 200, 0, layout.tops) == 1
+    assert action_hit(131, 96, 200, 0, layout.tops) == 2
+    assert action_hit(229, 96, 200, 0, layout.tops) == -1
+    // Scrolled down by 10 pixels, the top of the list shows the first row ten pixels in.
+    assert action_hit(30, 96, 100, 10, layout.tops) == 0
+    // Scrolled down by 50, the row at the top is the second.
+    assert action_hit(30, 96, 100, 50, layout.tops) == 1
+    assert action_hit(30, 96, 100, 0, layout.tops) == 0
+    assert action_hit(129, 96, 100, 0, layout.tops) == 2
+    assert action_hit(130, 96, 100, 0, layout.tops) == -1
+    let none: [i32; 0] = []
+    assert action_hit(30, 96, 200, 0, none) == -1
+}
+
+test "typing, backspace, keycaps and icon glyphs" {
+    let menu = ActionMenu {}
+    menu.type_code(97)
+    menu.type_code(0x20)
+    assert menu.query == "a "
+    menu.erase_last()
+    assert menu.query == "a"
+    menu.erase_last()
+    assert menu.query == ""
+    menu.erase_last()
+    assert menu.query == ""
+    menu.type_code(0x09)
+    menu.type_code(0x7F)
+    assert menu.query == ""
+    // A UTF-16 surrogate pair joins into one scalar.
+    menu.type_code(0xD83D)
+    assert menu.query == ""
+    menu.type_code(0xDE00)
+    assert menu.query == "😀"
+    menu.erase_last()
+    assert menu.query == ""
+    assert menu_typed(0x20) && menu_typed(0x41) && !menu_typed(0x1F) && !menu_typed(0x7F)
+
+    let caps = split_keycaps("Ctrl \u{E751}")
+    assert caps.len() == 2 && caps[0] == "Ctrl" && caps[1] == "\u{E751}"
+    assert split_keycaps("").is_empty()
+    assert is_icon_glyph("\u{E751}")
+    assert !is_icon_glyph("Ctrl")
+    assert !is_icon_glyph("\u{E751}a")
+    assert glyph_text(0xE8C8) == "\u{E8C8}"
+}

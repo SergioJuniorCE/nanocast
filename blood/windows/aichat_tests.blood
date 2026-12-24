@@ -1,0 +1,108 @@
+namespace nanocast.windows
+
+priv fn chat_shown(lines: [TalkLine]) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in lines {
+        let text = "${line.mark}|"
+        for run in line.runs { text.push(run.text) }
+        out.push(text)
+    }
+    out
+}
+
+test "an answer's Markdown becomes looks" {
+    let lines = talk_markdown("# Title\n\nPlain **bold** `code`\n- one\n  - two\n2. three\n> said\n---\n")
+    assert chat_shown(lines) == ["|Title", "|", "|Plain bold code", "•|one", "•|two", "2.|three", "|said", "|"]
+    assert lines[0].runs[0].look.heading == 1 && lines[0].runs[0].look.bold
+    assert lines[1].kind == .Blank
+    assert lines[2].runs.len() == 4 && lines[2].runs[1].look.bold && lines[2].runs[3].look.mono
+    assert lines[3].level == 1 && lines[4].level == 2 && lines[5].level == 1
+    assert lines[6].kind == .Quote && lines[6].runs[0].look.italic
+    assert lines[7].kind == .Rule
+}
+
+test "a code block keeps its lines and loses its fences" {
+    let text = "Try:\n```rust\nlet x = 1\n\n\tx + 1\n```\nDone"
+    let lines = talk_markdown(text)
+    assert chat_shown(lines) == ["|Try:", "|let x = 1", "|", "|    x + 1", "|Done"]
+    assert lines[1].kind == .Code && lines[2].kind == .Code && lines[3].kind == .Code && lines[4].kind == .Text
+    assert talk_last_code(text) == "let x = 1\n\n    x + 1"
+    assert talk_last_code("```\na\n```\nand\n```\nb\n```") == "b"
+    assert talk_last_code("no code") == ""
+    // An answer that is still streaming has no closing fence yet.
+    assert talk_last_code("```\na") == "a"
+}
+
+test "words break after spaces and between ideographs" {
+    assert talk_words("a bc  d") == ["a ", "bc  ", "d"]
+    assert talk_words("    let x") == ["    ", "let ", "x"]
+    assert talk_words("漢字 a") == ["漢", "字 ", "a"]
+    assert talk_words("") == []
+}
+
+test "tool names read as the tool and its server" {
+    assert talk_tool_name("mcp__fake__echo") == "echo · fake"
+    assert talk_tool_name("mcp__a__b__c") == "b__c · a"
+    assert talk_tool_name("plain") == "plain"
+}
+
+test "long arguments say how much is missing" {
+    assert talk_shorten("short") == "short"
+    let long = std.text.repeat("x", 4002)
+    assert talk_shorten(long).ends_with("x\n… and 2 more characters")
+}
+
+test "the conversation leaves room for the rows under it" {
+    assert talk_view(200, 420, 120, 0, 0) == 200
+    assert talk_view(900, 420, 120, 0, 0) == 420
+    assert talk_view(900, 420, 120, 156, 0) == 264
+    assert talk_view(900, 420, 120, 156, 300) == 144
+    assert talk_view(900, 420, 120, 156, 200) == 120
+    assert talk_view(80, 420, 120, 400, 0) == 80
+}
+
+test "chat ages" {
+    assert chat_age(-5) == "Just now" && chat_age(59) == "Just now"
+    assert chat_age(125) == "2 min ago" && chat_age(7300) == "2 h ago"
+    assert chat_age(90_000) == "Yesterday" && chat_age(3 * 86_400) == "3 days ago"
+    assert chat_age(21 * 86_400) == "3 weeks ago" && chat_age(90 * 86_400) == "3 months ago" && chat_age(800 * 86_400) == "2 years ago"
+}
+
+test "the chat says what the user waits for" {
+    let chat = ChatState { stream: 1 }
+    chat.current.messages.push(nanocast.aichat.Message { role: "assistant", state: "streaming" })
+    assert chat.busy() && chat.status() == "Thinking…"
+    chat.current.messages[0].text = "Hello"
+    assert chat.status() == "" && chat.answer() == "Hello"
+    chat.stream = 0
+    assert !chat.busy()
+    chat.current.messages[0].state = "stopped"
+    assert chat.answer() == "Hello" && chat_build_request(chat).messages.is_empty()
+    chat.current.messages[0].state = "failed"
+    assert chat.answer() == ""
+    chat.tool_running = true
+    chat.pending_calls.push(nanocast.ai.ToolCall { name: "mcp__fake__echo" })
+    assert chat.busy() && chat.status() == "Running echo · fake…"
+    chat.preparing = true
+    assert chat.status() == "Connecting to tools…"
+}
+
+test "chat requests keep complete turns and map tool calls" {
+    let chat = ChatState {}
+    chat.ai_tools.push(nanocast.ai.Tool { name: "mcp__fake__echo", description: "Echo",
+        parameters_json: "{\"type\":\"object\"}" })
+    chat.current.messages.push(nanocast.aichat.Message { role: "user", text: "hi", state: "complete" })
+    chat.current.messages.push(nanocast.aichat.Message { role: "assistant", text: "", state: "complete",
+        tool_calls: [nanocast.aichat.ToolCall { id: "call_1", name: "mcp__fake__echo", arguments: "{\"text\":\"hi\"}" }] })
+    chat.current.messages.push(nanocast.aichat.Message { role: "tool", text: "echo: hi", state: "complete",
+        tool_call_id: "call_1", tool_name: "mcp__fake__echo" })
+    chat.current.messages.push(nanocast.aichat.Message { role: "assistant", text: "late", state: "streaming" })
+    let request = chat_build_request(chat)
+    assert request.tools.len() == 1 && request.tools[0].name == "mcp__fake__echo"
+    assert request.messages.len() == 3
+    assert request.messages[0].role == "user" && request.messages[0].text == "hi"
+    assert request.messages[1].role == "assistant" && request.messages[1].tool_calls.len() == 1
+    assert request.messages[1].tool_calls[0].arguments_json == "{\"text\":\"hi\"}"
+    assert request.messages[2].role == "tool" && request.messages[2].tool_call_id == "call_1"
+    assert request.messages[2].text == "echo: hi" && !request.messages[2].tool_error
+}

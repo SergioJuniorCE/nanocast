@@ -6,126 +6,70 @@ on:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
-    runs-on: windows-latest
-    env:
-      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-go@v6
+      - id: plan
+        run: echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    uses: ./.github/workflows/build.yml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      name: ${{ github.ref_name }}
+    secrets: inherit
+
+  publish:
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
         with:
-          go-version-file: go.mod
-      - name: Set version from tag
-        id: version
-        shell: pwsh
-        run: |
-          $tag = $env:GITHUB_REF_NAME
-          $version = $tag -replace '^v', ''
-          if ([string]::IsNullOrWhiteSpace($version) -or $version -eq $tag) {
-            throw "Release tag '$tag' must start with v."
-          }
-          $configPath = Join-Path $PWD 'mygo.json'
-          $config = Get-Content $configPath -Raw | ConvertFrom-Json -AsHashtable
-          $config['version'] = $version
-          $config | ConvertTo-Json -Depth 10 | Set-Content -Path $configPath -Encoding utf8
-          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-      # Optional Authenticode signing: set repository secrets SIGN_PFX_BASE64 and SIGN_PFX_PASSWORD.
-      - name: Configure Windows signing
-        shell: pwsh
+          name: dist
+          path: dist
+      - run: |
+          case $GITHUB_REF_NAME in *-*) prerelease=--prerelease ;; *) prerelease= ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes $prerelease
+
+  winget:
+    needs: publish
+    runs-on: windows-latest
+    permissions: {}
+    steps:
+      - name: Update WinGet manifest
         env:
-          SIGN_PFX_BASE64: ${{ secrets.SIGN_PFX_BASE64 }}
-          SIGN_PFX_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
+          WINGET_CREATE_GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        shell: pwsh
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:SIGN_PFX_BASE64) -or [string]::IsNullOrWhiteSpace($env:SIGN_PFX_PASSWORD)) {
-            Write-Output "::notice::SIGN_PFX_BASE64 or SIGN_PFX_PASSWORD is not set; building unsigned."
+          if ([string]::IsNullOrWhiteSpace($env:WINGET_CREATE_GITHUB_TOKEN)) {
+            Write-Output "::notice::WINGET_TOKEN is not set; skipping WinGet manifest update."
             exit 0
           }
-          $pfx = Join-Path $env:RUNNER_TEMP 'nanocast-sign.pfx'
-          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:SIGN_PFX_BASE64))
-          $configPath = Join-Path $PWD 'mygo.json'
-          $config = Get-Content $configPath -Raw | ConvertFrom-Json -AsHashtable
-          if (-not $config.ContainsKey('windows')) { $config['windows'] = @{} }
-          $config['windows']['certificate'] = $pfx
-          $config | ConvertTo-Json -Depth 10 | Set-Content -Path $configPath -Encoding utf8
-      - name: Generate
-        run: go generate ./...
-      - name: Test
-        env:
-          CGO_ENABLED: '0'
-        run: go test ./...
-      - name: Vet
-        run: go tool mygo vet .
-      - name: Build
-        env:
-          MYGO_WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.SIGN_PFX_PASSWORD }}
-        run: go tool mygo build -version "${{ steps.version.outputs.version }}"
-      - name: Package
-        id: package
-        shell: pwsh
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          $tag = $env:GITHUB_REF_NAME
-          $version = $env:VERSION
-          $buildDir = 'build/windows-amd64'
-          $installer = Join-Path $buildDir "nanocast-setup-$version-amd64.exe"
-          if (-not (Test-Path $installer)) { throw "Missing installer: $installer" }
-          Copy-Item (Join-Path $buildDir 'NanoCast.exe') "nanocast-$version-amd64.exe"
-          $zipFiles = @(
-            (Join-Path $buildDir 'NanoCast.exe'),
-            (Join-Path $buildDir 'nanocast-ext.exe'),
-            (Join-Path $buildDir 'dictionary.bin'),
-            (Join-Path $buildDir 'emoji.bin'),
-            (Join-Path $buildDir 'WORDNET-LICENSE.txt'),
-            'LICENSE',
-            'README.md'
-          )
-          foreach ($file in $zipFiles) {
-            if (-not (Test-Path $file)) { throw "Missing release file: $file" }
+          # WingetCreate update needs the first manifest to be merged upstream.
+          $manifest = 'https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/s/SergioJuniorCE/NanoCast'
+          $response = Invoke-WebRequest -Uri $manifest -SkipHttpErrorCheck
+          if ($response.StatusCode -eq 404) {
+            Write-Output "::notice::Waiting for the initial NanoCast manifest to merge into winget-pkgs."
+            exit 0
           }
-          Compress-Archive -Path $zipFiles -DestinationPath "nanocast-$tag-x64.zip"
-          foreach ($asset in @(
-            $installer,
-            "nanocast-$version-amd64.exe",
-            "nanocast-$tag-x64.zip"
-          )) {
-            $name = Split-Path $asset -Leaf
-            $hash = (Get-FileHash -Algorithm SHA256 $asset).Hash.ToLowerInvariant()
-            "$hash  $name" | Set-Content -Encoding ascii "$name.sha256"
-          }
-      - name: Create release
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          $tag = $env:GITHUB_REF_NAME
-          $version = '${{ steps.version.outputs.version }}'
-          $files = @(
-            "build/windows-amd64/nanocast-setup-$version-amd64.exe",
-            "nanocast-setup-$version-amd64.exe.sha256",
-            "nanocast-$version-amd64.exe",
-            "nanocast-$version-amd64.exe.sha256",
-            "nanocast-$tag-x64.zip",
-            "nanocast-$tag-x64.zip.sha256"
-          )
-          $ghArgs = @('release', 'create', $tag) + $files + @('--generate-notes')
-          if ($version -match '-') { $ghArgs += '--prerelease' }
-          & gh @ghArgs
-      - name: Update winget manifest
-        if: ${{ env.WINGET_TOKEN != '' }}
-        shell: pwsh
-        run: |
+          if ($response.StatusCode -ne 200) { throw "WinGet manifest lookup failed ($($response.StatusCode))." }
           $tag = $env:GITHUB_REF_NAME
           $version = ($tag -replace '^v', '') -replace '-.*$', ''
-          $installerUrl = "https://github.com/SergioJuniorCE/nanocast/releases/download/$tag/nanocast-setup-$version-amd64.exe"
+          $msiUrl = "https://github.com/SergioJuniorCE/nanocast/releases/download/$tag/nanocast-$tag-x64.msi"
           $wingetcreate = Join-Path $env:RUNNER_TEMP 'wingetcreate.exe'
-          Invoke-WebRequest -UseBasicParsing 'https://github.com/microsoft/winget-create/releases/latest/download/wingetcreate.exe' -OutFile $wingetcreate
-          & $wingetcreate update SergioJuniorCE.NanoCast --version $version --urls $installerUrl --submit --token $env:WINGET_TOKEN
+          Invoke-WebRequest 'https://github.com/microsoft/winget-create/releases/download/v1.28.1.0/wingetcreate.exe' -OutFile $wingetcreate
+          $expected = '63d980ba79e97042395bd6eb5992c2db9e01e9e7a8a22958a95c288f27310413'
+          if ((Get-FileHash $wingetcreate -Algorithm SHA256).Hash -ne $expected) { throw 'WingetCreate checksum mismatch.' }
+          & $wingetcreate update SergioJuniorCE.NanoCast --version $version --urls $msiUrl --submit
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Skip winget update
-        if: ${{ env.WINGET_TOKEN == '' }}
-        shell: pwsh
-        run: Write-Output "::notice::WINGET_TOKEN is not set; skipping winget manifest update."

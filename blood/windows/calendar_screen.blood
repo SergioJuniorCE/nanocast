@@ -1,0 +1,172 @@
+// Calendar screen: the next seven days of meetings grouped by day. Port of calendarCompute through
+// joinNextMeeting and cancelCalendar in main.cpp; the event model and its formatting live in calendar.blood.
+namespace nanocast.windows
+
+pub struct CalendarRow {
+    pub header: bool = false
+    pub label: str = ""
+    /// The event in `events`, or -1 for a header row.
+    pub event: i64 = -1
+}
+
+pub struct CalendarScreen {
+    pub events: Vec<nanocast.calendar.Event> = []
+    pub rows: Vec<CalendarRow> = []
+    pub notice: str = ""
+    pub loading: bool = false
+    pub loaded: bool = false
+    pub available: bool = false
+    /// Bumped by forget so a load still running is ignored.
+    pub generation: u64 = 0
+}
+
+@derive(Copy)
+pub struct CalendarJob {
+    pub generation: u64 = 0
+    pub now: f64 = 0.0
+}
+
+pub struct CalendarDone {
+    pub generation: u64 = 0
+    pub result: CalendarResult = CalendarResult {}
+}
+
+/// Drops the calendar and cancels any load in flight, as cancelCalendar does.
+pub fn CalendarScreen.forget(mut screen: CalendarScreen) {
+    screen.generation += 1
+    screen.loading = false
+    screen.loaded = false
+    screen.available = false
+    screen.events = []
+    screen.rows = []
+    screen.notice = ""
+}
+
+/// Builds the rows for `query`: loading, a notice, or day groups with their meetings.
+pub fn CalendarScreen.list(mut screen: CalendarScreen, query: str, now_utc: f64, ctx: nanocast.dates.Context,
+                            today_index: i64) -> Vec<Row> {
+    let out: Vec<Row> = []
+    screen.rows = []
+    if !screen.loaded {
+        screen.rows.push(CalendarRow { header: true, label: "Loading calendar…", event: -1 })
+        out.push(Row { act: .Place(0), section: "Calendar" })
+        return out
+    }
+    let indices = nanocast.calendar.row_indices_for(screen.events, now_utc, query)
+    if indices.is_empty() {
+        let message = if !screen.available {
+            screen.notice.clone()
+        } else if !query.is_empty() {
+            "No matching meetings"
+        } else if screen.notice.is_empty() {
+            "Nothing scheduled in the next 7 days"
+        } else {
+            screen.notice.clone()
+        }
+        screen.rows.push(CalendarRow { header: true, label: message, event: -1 })
+        out.push(Row { act: .Place(0), section: "Calendar" })
+        return out
+    }
+    let groups = nanocast.calendar.group_indices_by_day(screen.events, indices, today_index)
+    for group in groups {
+        let title = nanocast.calendar.day_title(group.day, ctx)
+        screen.rows.push(CalendarRow { header: true, label: title, event: -1 })
+        for index in group.meetings {
+            screen.rows.push(CalendarRow { header: false, label: "", event: index.to_i64() })
+        }
+    }
+    for i in 0..screen.rows.len() { out.push(Row { act: .Place(i), section: "Calendar" }) }
+    out
+}
+
+pub fn CalendarScreen.describe(screen: CalendarScreen, place: u64) -> View {
+    if place >= screen.rows.len() {
+        return View { glyph: Glyph { code: "\u{E823}", tint: TINT_GREY }, enter: "Open" }
+    }
+    let row = screen.rows[place]
+    if row.header {
+        return View {
+            title: row.label.clone()
+            glyph: Glyph { code: "\u{E787}", tint: TINT_GREY }
+            enter: "Open"
+        }
+    }
+    if row.event < 0 || row.event >= screen.events.len().to_i64() {
+        return View { glyph: Glyph { code: "\u{E823}", tint: TINT_GREY }, enter: "Open" }
+    }
+    let event = screen.events[row.event.to_u64()]
+    let ctx = nanocast.dates.Context {}
+    let view = View {
+        title: "${nanocast.calendar.time_range(event, ctx)}  ${event.title}"
+        detail: event.location.clone()
+        glyph: Glyph { code: "\u{E823}", tint: TINT_GREY }
+        enter: "Open"
+    }
+    if event.link is .Some(link) {
+        view.detail = nanocast.calendar.provider_title(link.provider)
+        view.glyph = Glyph { code: "\u{E714}", tint: TINT_GREY }
+    }
+    view
+}
+
+pub fn CalendarScreen.open(screen: CalendarScreen, place: u64) -> Next {
+    if place >= screen.rows.len() { return .Stay }
+    let row = screen.rows[place]
+    if row.header || row.event < 0 || row.event >= screen.events.len().to_i64() { return .Stay }
+    let event = screen.events[row.event.to_u64()]
+    if event.link is .Some(link) { return .OpenLink(link.url.clone()) }
+    .Stay
+}
+
+/// Starts the background load if needed, then lists the calendar as it is now.
+pub fn Launcher.list_calendar(mut launcher: Launcher, query: str) -> Vec<Row> needs { Win, nanocast.dates.ZoneRules, std.sys.Clock } {
+    if !launcher.calendar.loaded && !launcher.calendar.loading {
+        launcher.calendar.loading = true
+        let generation = launcher.calendar.generation
+        launcher.jobs.push(.Calendar(CalendarJob { generation, now: now() }))
+    }
+    let now_utc = now()
+    let ctx = date_context(now_utc)
+    let today = if launcher.calendar.loaded
+        && !nanocast.calendar.row_indices_for(launcher.calendar.events, now_utc, query).is_empty() {
+        nanocast.calendar.today_index_at(now_utc, ctx.home)
+    } else {
+        0
+    }
+    launcher.calendar.list(query, now_utc, ctx, today)
+}
+
+/// Runs one calendar load on a worker.
+pub fn run_calendar_job(job: CalendarJob) -> CalendarDone needs { Win, Com } {
+    CalendarDone { generation: job.generation, result: calendar_load(job.now, nanocast.calendar.SPAN_DAYS) }
+}
+
+/// "Join Next Meeting": reads the calendar and opens the link of a meeting starting within the lead window.
+// shortcut: reads synchronously after the palette hides; move to a worker if a slow Outlook profile stalls it.
+pub fn join_next_meeting() needs { Win, Com, std.sys.Clock } {
+    let now_utc = now()
+    let result = calendar_load(now_utc, nanocast.calendar.SPAN_DAYS)
+    let pick = nanocast.calendar.next_meeting_index(result.events, now_utc, nanocast.calendar.JOIN_LEAD_MINUTES)
+    if pick is .None {
+        let _ = Win.message_box(0, wide("Nothing to join right now."), wide("NanoCast"), MB_ICONINFORMATION)
+        return
+    }
+    let index = pick ?? 0
+    if result.events[index].link is .Some(link) {
+        let _ = Win.shell_execute(0, .Some(wide("open")), wide(link.url), 0, 0, 1)
+    }
+}
+
+/// Only a meeting with a link has actions.
+pub fn Launcher.calendar_action_target(launcher: Launcher, place: u64) -> Option<ActionTarget> {
+    let screen = launcher.calendar
+    if place >= screen.rows.len() { return .None }
+    let row = screen.rows[place]
+    if row.header || row.event < 0 || row.event >= screen.events.len().to_i64() { return .None }
+    let .Some(link) = screen.events[row.event.to_u64()].link else { return .None }
+    .Some(ActionTarget {
+        kind: nanocast.actions.Kind.Calendar
+        title: screen.describe(place).title
+        calendar_link: .Some(link.url.clone())
+    })
+}

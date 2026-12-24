@@ -1,0 +1,166 @@
+// Port of src/hotkey.h: reads a hotkey written like "Ctrl+Alt+Space" into RegisterHotKey's modifiers and
+// virtual key. AGPL-3.0, as Tinycast.
+namespace nanocast.hotkey
+
+// Win32 MOD_* values (winuser.h).
+pub const MOD_ALT: u32 = 0x0001
+pub const MOD_CONTROL: u32 = 0x0002
+pub const MOD_SHIFT: u32 = 0x0004
+pub const MOD_WIN: u32 = 0x0008
+
+// Win32 virtual-key codes (winuser.h).
+priv const VK_BACK: u32 = 0x08
+priv const VK_TAB: u32 = 0x09
+priv const VK_RETURN: u32 = 0x0D
+priv const VK_ESCAPE: u32 = 0x1B
+priv const VK_SPACE: u32 = 0x20
+priv const VK_PRIOR: u32 = 0x21
+priv const VK_NEXT: u32 = 0x22
+priv const VK_END: u32 = 0x23
+priv const VK_HOME: u32 = 0x24
+priv const VK_LEFT: u32 = 0x25
+priv const VK_UP: u32 = 0x26
+priv const VK_RIGHT: u32 = 0x27
+priv const VK_DOWN: u32 = 0x28
+priv const VK_INSERT: u32 = 0x2D
+priv const VK_DELETE: u32 = 0x2E
+priv const VK_LWIN: u32 = 0x5B
+priv const VK_RWIN: u32 = 0x5C
+priv const VK_F1: u32 = 0x70
+priv const VK_F12: u32 = 0x7B
+priv const VK_F24: u32 = 0x87
+
+@derive(Copy, Eq)
+pub struct Hotkey {
+    pub mods: u32 = 0
+    pub vk: u32 = 0
+}
+
+priv struct NamedKey {
+    name: str
+    value: u32
+    is_mod: bool
+}
+
+priv const NAMES: [NamedKey; 20] = [
+    NamedKey { name: "ctrl", value: MOD_CONTROL, is_mod: true },
+    NamedKey { name: "control", value: MOD_CONTROL, is_mod: true },
+    NamedKey { name: "alt", value: MOD_ALT, is_mod: true },
+    NamedKey { name: "shift", value: MOD_SHIFT, is_mod: true },
+    NamedKey { name: "win", value: MOD_WIN, is_mod: true },
+    NamedKey { name: "space", value: VK_SPACE, is_mod: false },
+    NamedKey { name: "tab", value: VK_TAB, is_mod: false },
+    NamedKey { name: "enter", value: VK_RETURN, is_mod: false },
+    NamedKey { name: "esc", value: VK_ESCAPE, is_mod: false },
+    NamedKey { name: "backspace", value: VK_BACK, is_mod: false },
+    NamedKey { name: "insert", value: VK_INSERT, is_mod: false },
+    NamedKey { name: "delete", value: VK_DELETE, is_mod: false },
+    NamedKey { name: "home", value: VK_HOME, is_mod: false },
+    NamedKey { name: "end", value: VK_END, is_mod: false },
+    NamedKey { name: "pageup", value: VK_PRIOR, is_mod: false },
+    NamedKey { name: "pagedown", value: VK_NEXT, is_mod: false },
+    NamedKey { name: "up", value: VK_UP, is_mod: false },
+    NamedKey { name: "down", value: VK_DOWN, is_mod: false },
+    NamedKey { name: "left", value: VK_LEFT, is_mod: false },
+    NamedKey { name: "right", value: VK_RIGHT, is_mod: false },
+]
+
+priv fn trim_part(s: str) -> str {
+    let a: u64 = 0
+    while a < s.len() && (s.byte(a) == ' ' || s.byte(a) == '\t') { a += 1 }
+    let b: u64 = s.len()
+    while b > a && (s.byte(b - 1) == ' ' || s.byte(b - 1) == '\t') { b -= 1 }
+    s[a..b].clone()
+}
+
+// "f1".."f24", with no leading zero, as _wtoi plus to_wstring equality accepted.
+priv fn f_number(part: str) -> u32 {
+    let n: u32 = 0
+    for i in 1..part.len() {
+        let b = part.byte(i)
+        if b < '0' || b > '9' { return 0 }
+        n = n * 10 + (b - '0').to_u32()
+    }
+    if part.len() == 3 && part.byte(1) == '0' { return 0 }
+    n
+}
+
+/// Reads a hotkey written like "Ctrl+Alt+Space". Case-blind.
+// shortcut: a one-character punctuation key is not read; placing punctuation needs VkKeyScanW.
+pub fn parse(text: str) -> Option<Hotkey> {
+    let key = Hotkey {}
+    let start: u64 = 0
+    while start <= text.len() {
+        if start == text.len() { return .None }
+        // From start + 1, so a lone "+" can be the key.
+        let plus = text.find_from("+", start + 1) ?? text.len()
+        let part = trim_part(text[start..plus].clone())
+        start = plus + 1
+        if part.is_empty() { return .None }
+        let lower = std.text.ascii_lower_str(part)
+
+        let vk: u32 = 0
+        let found = false
+        for n in NAMES {
+            if lower == n.name {
+                found = true
+                if n.is_mod {
+                    key.mods |= n.value
+                } else {
+                    vk = n.value
+                }
+            }
+        }
+        if !found && lower.len() == 1 {
+            let b = lower.byte(0)
+            if b >= 'a' && b <= 'z' {
+                vk = (b - 32).to_u32()
+            } else if b >= '0' && b <= '9' {
+                vk = b.to_u32()
+            }
+        } else if !found && lower.len() >= 2 && lower.len() <= 3 && lower.byte(0) == 'f' {
+            let n = f_number(lower)
+            if n >= 1 && n <= 24 { vk = VK_F1 + n - 1 }
+        }
+        if !found && vk == 0 { return .None }
+        if vk != 0 {
+            if key.vk != 0 { return .None }
+            key.vk = vk
+        }
+    }
+    if key.vk == 0 { return .None }
+    .Some(key)
+}
+
+pub fn win_only(text: str) -> bool { std.text.eq_fold(text, "Win") }
+
+@derive(Copy)
+pub struct WinTap {
+    pub held: u32 = 0
+    pub alone: bool = false
+}
+
+@derive(Copy)
+pub struct WinEvent {
+    pub down: bool
+    /// Another key or modifier was held when this event arrived.
+    pub other_held: bool = false
+}
+
+/// True when a tap of the Windows key is released with no other key or modifier held.
+pub fn WinTap.event(mut tap: WinTap, vk: u32, event: WinEvent) -> bool {
+    if vk != VK_LWIN && vk != VK_RWIN {
+        tap.alone = false
+        return false
+    }
+    let bit: u32 = if vk == VK_LWIN { 1 } else { 2 }
+    if event.down {
+        if (tap.held & bit) == 0 { tap.alone = tap.held == 0 && !event.other_held }
+        tap.held |= bit
+        return false
+    }
+    let fire = tap.alone && tap.held == bit
+    tap.held &= ~bit
+    tap.alone = false
+    fire
+}

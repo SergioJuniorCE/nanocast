@@ -1,0 +1,173 @@
+// The built-in commands. Port of kCommands in main.cpp, for the screens and actions that are ported.
+namespace nanocast.windows
+
+@derive(Copy)
+pub enum Does {
+    Show(Screen)
+    System(SystemAction)
+    Quick(nanocast.quickactions.Id)
+    Window(nanocast.windowlayout.Command)
+    SaveWindowLayout
+    EnterPreviousRoom
+    TidyCurrentRoom
+    JoinNextMeeting
+    CheckForUpdates
+    ImportRaycast
+    ExportBackup
+    RestoreBackup
+    SetSyncFolder
+    SyncNow
+    SetAiKey
+    OpenNotes
+    NewNote
+    Settings
+    EditAliases
+    EditQuicklinks
+    Dictation
+    Camera
+}
+
+/// The setting that decides whether a command is listed.
+@derive(Copy, Eq)
+pub enum Gate { Always, Clipboard, QuickActions, Ai, Mcp, Dictation, Camera }
+
+pub struct Command {
+    pub name: str
+    pub id: str
+    pub does: Does
+    pub gate: Gate = .Always
+}
+
+pub const COMMANDS: [Command; 74] = [
+    Command { name: "Clipboard History", id: "nanocast:clipboard", does: .Show(Screen.Clipboard), gate: .Clipboard },
+    Command { name: "Lock Screen", id: "nanocast:lock-screen", does: .System(.LockScreen) },
+    Command { name: "Sleep", id: "nanocast:sleep", does: .System(.Sleep) },
+    Command { name: "Hibernate", id: "nanocast:hibernate", does: .System(.Hibernate) },
+    Command { name: "Shut Down", id: "nanocast:shut-down", does: .System(.ShutDown) },
+    Command { name: "Restart", id: "nanocast:restart", does: .System(.Restart) },
+    Command { name: "Sign Out", id: "nanocast:sign-out", does: .System(.SignOut) },
+    Command { name: "Empty Recycle Bin", id: "nanocast:empty-recycle-bin", does: .System(.EmptyRecycleBin) },
+    Command { name: "Show Desktop", id: "nanocast:show-desktop", does: .System(.ShowDesktop) },
+    Command { name: "Toggle Mute", id: "nanocast:toggle-mute", does: .System(.ToggleMute) },
+    Command { name: "Turn Volume Up", id: "nanocast:volume-up", does: .System(.VolumeUp) },
+    Command { name: "Turn Volume Down", id: "nanocast:volume-down", does: .System(.VolumeDown) },
+    Command { name: "Toggle Dark Mode", id: "nanocast:toggle-dark-mode", does: .System(.ToggleDarkMode) },
+    Command { name: "Open Windows Settings", id: "nanocast:open-windows-settings", does: .System(.OpenWindowsSettings) },
+    Command { name: "Turn Off Display", id: "nanocast:turn-off-display", does: .System(.TurnOffDisplay) },
+    Command { name: "Left Half", id: "nanocast:window-left-half", does: .Window(.LeftHalf) },
+    Command { name: "Right Half", id: "nanocast:window-right-half", does: .Window(.RightHalf) },
+    Command { name: "Top Half", id: "nanocast:window-top-half", does: .Window(.TopHalf) },
+    Command { name: "Bottom Half", id: "nanocast:window-bottom-half", does: .Window(.BottomHalf) },
+    Command { name: "Top Left Quarter", id: "nanocast:window-top-left-quarter", does: .Window(.TopLeftQuarter) },
+    Command { name: "Top Right Quarter", id: "nanocast:window-top-right-quarter", does: .Window(.TopRightQuarter) },
+    Command { name: "Bottom Left Quarter", id: "nanocast:window-bottom-left-quarter", does: .Window(.BottomLeftQuarter) },
+    Command { name: "Bottom Right Quarter", id: "nanocast:window-bottom-right-quarter", does: .Window(.BottomRightQuarter) },
+    Command { name: "First Third", id: "nanocast:window-first-third", does: .Window(.FirstThird) },
+    Command { name: "Center Third", id: "nanocast:window-center-third", does: .Window(.CenterThird) },
+    Command { name: "Last Third", id: "nanocast:window-last-third", does: .Window(.LastThird) },
+    Command { name: "Maximize", id: "nanocast:window-maximize", does: .Window(.Maximize) },
+    Command { name: "Almost Maximize", id: "nanocast:window-almost-maximize", does: .Window(.AlmostMaximize) },
+    Command { name: "Center", id: "nanocast:window-center", does: .Window(.Center) },
+    Command { name: "Reasonable Size", id: "nanocast:window-reasonable-size", does: .Window(.ReasonableSize) },
+    Command { name: "Move to Next Display", id: "nanocast:window-next-display", does: .Window(.NextDisplay) },
+    Command { name: "Move to Previous Display", id: "nanocast:window-previous-display", does: .Window(.PreviousDisplay) },
+    Command { name: "Restore Window", id: "nanocast:window-restore", does: .Window(.Restore) },
+    Command { name: "Save Window Layout", id: "nanocast:save-window-layout", does: .SaveWindowLayout },
+    Command { name: "Restore Layout", id: "nanocast:restore-layout", does: .Show(Screen.Layouts) },
+    Command { name: "Switch Room", id: "nanocast:switch-room", does: .Show(Screen.Rooms) },
+    Command { name: "Create Room", id: "nanocast:create-room", does: .Show(Screen.Rooms) },
+    Command { name: "Switch to Previous Room", id: "nanocast:previous-room", does: .EnterPreviousRoom },
+    Command { name: "Tidy Current Room", id: "nanocast:tidy-current-room", does: .TidyCurrentRoom },
+    Command { name: "Switch Windows", id: "nanocast:window", does: .Show(Screen.Windows) },
+    Command { name: "Search Emoji", id: "nanocast:emoji", does: .Show(Screen.Emoji) },
+    Command { name: "Search Files", id: "nanocast:files", does: .Show(Screen.Files) },
+    Command { name: "Search Menu Items", id: "nanocast:menu-search", does: .Show(Screen.Menu) },
+    Command { name: "Search Snippets", id: "nanocast:snippets", does: .Show(Screen.Snippets) },
+    Command { name: "Check for Updates", id: "nanocast:check-updates", does: .CheckForUpdates },
+    Command { name: "Import from Raycast", id: "nanocast:raycast-import", does: .ImportRaycast },
+    Command { name: "My Schedule", id: "nanocast:calendar", does: .Show(Screen.Calendar) },
+    Command { name: "Join Next Meeting", id: "nanocast:join-next-meeting", does: .JoinNextMeeting },
+    Command { name: "Open Notes", id: "nanocast:notes", does: .OpenNotes },
+    Command { name: "New Note", id: "nanocast:new-note", does: .NewNote },
+    Command { name: "Search Notes", id: "nanocast:search-notes", does: .Show(Screen.Notes) },
+    Command { name: "Edit Aliases", id: "nanocast:edit-aliases", does: .EditAliases },
+    Command { name: "Edit Quicklinks", id: "nanocast:edit-quicklinks", does: .EditQuicklinks },
+    Command { name: "NanoCast Settings", id: "nanocast:settings", does: .Settings },
+    Command { name: "Quick AI", id: "nanocast:quick-ai", does: .Show(Screen.QuickAI), gate: .Ai },
+    Command { name: "AI Chat", id: "nanocast:ai-chat", does: .Show(Screen.Chat), gate: .Ai },
+    Command { name: "Set AI API Key", id: "nanocast:set-ai-api-key", does: .SetAiKey, gate: .Ai },
+    Command { name: "Define Word", id: "nanocast:define-word", does: .Show(Screen.Dictionary) },
+    Command { name: "MCP Servers", id: "nanocast:mcp", does: .Show(Screen.Mcp), gate: .Mcp },
+    Command { name: "Start Dictation", id: "nanocast:dictation", does: .Dictation, gate: .Dictation },
+    Command { name: "Export Backup", id: "nanocast:export-backup", does: .ExportBackup },
+    Command { name: "Restore Backup", id: "nanocast:restore-backup", does: .RestoreBackup },
+    Command { name: "Fix Grammar", id: "nanocast:fix-grammar", does: .Quick(.FixGrammar), gate: .QuickActions },
+    Command { name: "Rewrite", id: "nanocast:rewrite", does: .Quick(.Rewrite), gate: .QuickActions },
+    Command { name: "Translate", id: "nanocast:translate", does: .Quick(.Translate), gate: .QuickActions },
+    Command { name: "Summarize", id: "nanocast:summarize", does: .Quick(.Summarize), gate: .QuickActions },
+    Command { name: "Uppercase", id: "nanocast:uppercase", does: .Quick(.Uppercase), gate: .QuickActions },
+    Command { name: "Lowercase", id: "nanocast:lowercase", does: .Quick(.Lowercase), gate: .QuickActions },
+    Command { name: "Title Case", id: "nanocast:title-case", does: .Quick(.TitleCase), gate: .QuickActions },
+    Command { name: "Sentence Case", id: "nanocast:sentence-case", does: .Quick(.SentenceCase), gate: .QuickActions },
+    Command { name: "Camera", id: "nanocast:camera", does: .Camera, gate: .Camera },
+    Command { name: "Set Sync Folder", id: "nanocast:set-sync-folder", does: .SetSyncFolder },
+    Command { name: "Sync Now", id: "nanocast:sync-now", does: .SyncNow },
+    Command { name: "Sync Status", id: "nanocast:sync-status", does: .Show(Screen.Sync) },
+]
+
+/// Whether `command` is offered with the current settings.
+pub fn command_available(launcher: Launcher, command: Command) -> bool {
+    if command.does is .System(action) && !system_enabled(action, launcher.power) { return false }
+    match command.gate {
+        Gate.Always => true
+        Gate.Clipboard => clips_enabled(launcher.settings)
+        Gate.QuickActions => launcher.quick_actions_on
+        Gate.Ai => launcher.ai_config.enabled
+        Gate.Mcp => launcher.mcp_on
+        Gate.Dictation => launcher.dictation.enabled
+        Gate.Camera => launcher.camera.enabled
+    }
+}
+
+/// Whether AI is off and the command works only with it: its row says so, and it does nothing.
+pub fn Launcher.lacks_ai(launcher: Launcher, does: Does) -> bool { command_needs_ai(does) && !launcher.ai_config.enabled }
+
+pub fn command_needs_ai(does: Does) -> bool {
+    match does {
+        Does.Quick(id) => quick_action_needs_ai(id)
+        _ => false
+    }
+}
+
+/// Runs one that shows no screen, once the palette has hidden and the user's own app has the foreground again.
+pub fn run_command(mut launcher: Launcher, does: Does) needs { App } {
+    match does {
+        Does.Show(_) => ()
+        Does.Quick(_) => ()
+        Does.System(action) => perform_system(action, launcher.confirm.enabled)
+        Does.Window(command) => launcher.perform_window(command)
+        Does.SaveWindowLayout => launcher.save_window_layout()
+        Does.EnterPreviousRoom => launcher.enter_previous_room()
+        Does.TidyCurrentRoom => launcher.tidy_current_room()
+        Does.JoinNextMeeting => join_next_meeting()
+        Does.CheckForUpdates => launcher.check_for_updates()
+        Does.ImportRaycast => launcher.import_raycast(0)
+        Does.ExportBackup => launcher.export_backup()
+        Does.RestoreBackup => launcher.restore_backup()
+        Does.SetSyncFolder => launcher.set_sync_folder()
+        Does.SyncNow => launcher.sync_now()
+        Does.SetAiKey => launcher.prompt_api_key()
+        Does.OpenNotes => launcher.notes.ui.open_last()
+        Does.NewNote => launcher.notes.ui.new_note()
+        Does.Settings => launcher.open_settings()
+        Does.EditAliases => launcher.open_listeditors(0, .Aliases)
+        Does.EditQuicklinks => launcher.open_listeditors(0, .Quicklinks)
+        Does.Dictation => launcher.toggle_dictation()
+        Does.Camera => launcher.open_camera()
+    }
+}
+
+/// Opens a file, folder, link or app the way Explorer does.
+pub fn open_target(target: str) needs { Win } {
+    let _ = Win.shell_execute(0, .None, wide(target), 0, 0, SHOW_NORMAL)
+}

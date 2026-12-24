@@ -1,0 +1,183 @@
+// Applying a parsed backup patch to the data model and to settings.ini text. AGPL-3.0, as Tinycast.
+namespace nanocast.backup
+
+priv fn backup_clip_duplicate(history: nanocast.clipboard.History, incoming: nanocast.clipboard.Entry) -> bool {
+    if incoming.kind == .Text { return history.find_text(incoming.text).is_some() }
+    for e in history.entries {
+        if e.kind != incoming.kind { continue }
+        if incoming.kind == .Image && e.hash == incoming.hash { return true }
+        if incoming.kind == .Files && nanocast.clipboard.same_paths(e.paths, incoming.paths) { return true }
+    }
+    false
+}
+
+priv fn backup_note_name_exists(model: Model, name: str) -> bool {
+    for note in model.notes {
+        if std.text.eq_fold(note.name, name) { return true }
+    }
+    false
+}
+
+pub fn unique_note_name(model: Model, wanted: str) -> str {
+    if !backup_note_name_exists(model, wanted) { return wanted.clone() }
+    let stem = wanted[0..wanted.len() - 3].clone()
+    let ext = wanted[wanted.len() - 3..].clone()
+    let n: i64 = 2
+    loop {
+        let candidate = "$stem $n$ext"
+        if safe_windows_file_name(candidate) && !backup_note_name_exists(model, candidate) {
+            return candidate
+        }
+        n += 1
+    }
+}
+
+pub fn apply_patch(mut model: Model, patch: ModelPatch, mut summary: ImportSummary, now: f64)
+    needs { std.sys.Fs } {
+    let _ = now
+    if patch.clipboard_history is .Some(flag) {
+        model.clipboard_history = flag
+        summary.settings_fields += 1
+    }
+    if patch.hotkey is .Some(value) {
+        model.hotkey = value.clone()
+        summary.hotkeys += 1
+    }
+    if patch.clipboard_hotkey is .Some(value) {
+        model.clipboard_hotkey = value.clone()
+        summary.hotkeys += 1
+    }
+    if patch.aliases is .Some(list) {
+        model.aliases = list.clone()
+        summary.aliases = model.aliases.len().to_i64()
+    }
+    if patch.favorites is .Some(list) {
+        model.favorites = list.clone()
+        summary.favorites = model.favorites.len().to_i64()
+    }
+    if patch.quicklinks is .Some(list) {
+        model.quicklinks.clear()
+        for pair in list {
+            model.quicklinks.push(nanocast.userlists.Pair {
+                first: pair.first.clone()
+                second: pair.second.clone()
+            })
+        }
+        summary.quicklinks = model.quicklinks.len().to_i64()
+    }
+    if patch.commands is .Some(list) {
+        model.commands = list.clone()
+        summary.custom_commands = model.commands.len().to_i64()
+    }
+    if patch.hotkey_lines is .Some(lines) {
+        for pair in lines {
+            // A binding for the same target replaces the old one; others are kept.
+            let kept: Vec<nanocast.userlists.Pair> = []
+            for existing in model.hotkeys {
+                if !std.text.eq_fold(existing.second, pair.second) { kept.push(existing.clone()) }
+            }
+            model.hotkeys = move kept
+            model.hotkeys.push(nanocast.userlists.Pair {
+                first: pair.first.clone()
+                second: pair.second.clone()
+            })
+            summary.hotkeys += 1
+        }
+    }
+    // Snippets merge: deduped on name and body.
+    for snippet in patch.snippets {
+        let exists = for existing in model.snippets {
+            if existing.name == snippet.name && existing.text == snippet.text { break true }
+        } else {
+            false
+        }
+        if exists { continue }
+        model.snippets.push(snippet.clone())
+        summary.snippets += 1
+    }
+    // Clipboard history merges, deduped on text, paths or image hash; imported rows sit at the front.
+    for imp in patch.clips {
+        if imp.entry.kind == .Image {
+            if !imp.png.is_empty() { model.images.insert(imp.entry.hash.clone(), imp.png.clone()) }
+            if imp.entry.hash.is_empty() {
+                summary.skipped_clips += 1
+                continue
+            }
+        }
+        if backup_clip_duplicate(model.clips, imp.entry) { continue }
+        model.clips.entries.insert(0, imp.entry.clone()) ?? ()
+        summary.clipboard += 1
+    }
+    if !patch.clips.is_empty() { model.clips.trim() }
+    // Notes merge as new files; a taken title gets a numeric suffix.
+    for note in patch.notes {
+        if !safe_windows_file_name(note.name) {
+            summary.ignored_notes += 1
+            continue
+        }
+        let added = NoteFile {
+            name: unique_note_name(model, note.name)
+            data: note.data.clone()
+            mtime: note.mtime
+        }
+        model.notes.push(added)
+        summary.notes += 1
+    }
+    if patch.ranking is .Some(table) {
+        model.ranking = table.clone()
+        summary.learning = model.ranking.len().to_i64()
+    }
+}
+
+pub fn patch_has_settings(patch: ModelPatch) -> bool {
+    patch.hotkey.is_some() || patch.clipboard_hotkey.is_some() || patch.clipboard_history.is_some()
+        || patch.aliases.is_some() || patch.favorites.is_some() || patch.quicklinks.is_some()
+        || patch.commands.is_some() || patch.hotkey_lines.is_some()
+}
+
+pub fn apply_settings_ini_text(existing: str, patch: ModelPatch) -> str {
+    let parts = nanocast.ini.lines(existing)
+    if patch.clipboard_history is .Some(flag) {
+        nanocast.ini.set(mut parts, "General", "clipboardHistory", if flag { "on" } else { "off" })
+    }
+    if patch.hotkey is .Some(value) { nanocast.ini.set(mut parts, "General", "hotkey", value) }
+    if patch.clipboard_hotkey is .Some(value) {
+        nanocast.ini.set(mut parts, "General", "clipboardHotkey", value)
+    }
+    if patch.aliases is .Some(list) {
+        let entries: Vec<nanocast.userlists.Pair> = []
+        for a in list {
+            entries.push(nanocast.userlists.Pair { first: a.name.clone(), second: a.target.clone() })
+        }
+        nanocast.ini.replace(mut parts, "Aliases", entries, .All)
+    }
+    if patch.favorites is .Some(list) {
+        let entries: Vec<nanocast.userlists.Pair> = []
+        for i in 0..list.len() {
+            entries.push(nanocast.userlists.Pair { first: "${i + 1}", second: list[i].clone() })
+        }
+        nanocast.ini.replace(mut parts, "Favorites", entries, .All)
+    }
+    if patch.quicklinks is .Some(list) {
+        let entries: Vec<nanocast.userlists.Pair> = []
+        for pair in list {
+            entries.push(nanocast.userlists.Pair { first: pair.first.clone(), second: pair.second.clone() })
+        }
+        nanocast.ini.replace(mut parts, "Quicklinks", entries, .All)
+    }
+    if patch.commands is .Some(list) {
+        let entries: Vec<nanocast.userlists.Pair> = []
+        for c in list {
+            entries.push(nanocast.userlists.Pair { first: c.name.clone(), second: c.line.clone() })
+        }
+        nanocast.ini.replace(mut parts, "Commands", entries, .All)
+    }
+    if patch.hotkey_lines is .Some(list) {
+        let entries: Vec<nanocast.userlists.Pair> = []
+        for pair in list {
+            entries.push(nanocast.userlists.Pair { first: pair.first.clone(), second: pair.second.clone() })
+        }
+        nanocast.ini.replace(mut parts, "Hotkeys", entries, .SameValue)
+    }
+    nanocast.ini.join(parts)
+}

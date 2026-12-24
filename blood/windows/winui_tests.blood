@@ -1,0 +1,38 @@
+// Pure pieces of the shared window helpers.
+namespace nanocast.windows
+
+test "tab steps wrap and start at the ends" {
+    assert ui_step_position(5, -1, false) == 0
+    assert ui_step_position(5, -1, true) == 4
+    assert ui_step_position(5, 0, false) == 1
+    assert ui_step_position(5, 4, false) == 0
+    assert ui_step_position(5, 0, true) == 4
+    assert ui_step_position(5, 99, false) == 0
+    assert ui_step_position(0, -1, false) == 0
+}
+
+test "mnemonics skip escaped ampersands and upper-case the letter" {
+    let s: u32 = 'S'
+    let a: u32 = 'A'
+    let e: u32 = 'E'
+    assert ui_mnemonic("&Start at login") == s
+    assert ui_mnemonic("Open && close") == 0
+    assert ui_mnemonic("Edit &aliases...") == a
+    assert ui_mnemonic("Save &&&Exit") == e
+    assert ui_mnemonic("no marker") == 0
+}
+
+test "ratio rounding halves away from zero" {
+    assert ui_round_ratio(-12, 9, 10) == -11
+    assert ui_round_ratio(12, 9, 10) == 11
+    assert ui_round_ratio(-10, 9, 10) == -9
+    assert ui_round_ratio(14, 86, 100) == 12
+    assert ui_round_ratio(5, 1, 1) == 5
+}
+
+test "mix weights the first colour" {
+    assert ui_mix(0, 0xFFFFFF, 50) == 0x7F7F7F
+    assert ui_mix(0xFFFFFF, 0, 100) == 0xFFFFFF
+    assert ui_mix(0xFF0000, 0x0000FF, 100) == 0xFF0000
+    assert ui_mix(0xFF0000, 0x0000FF, 0) == 0x0000FF
+}

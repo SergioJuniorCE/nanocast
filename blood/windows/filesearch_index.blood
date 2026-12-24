@@ -1,0 +1,182 @@
+// The OLE DB lookup behind file search: one query on the Windows Search index, on a worker thread, releasing every
+// object before returning. Port of the Win32/COM parts of src/filesearch.h. AGPL-3.0, as Tinycast.
+namespace nanocast.windows
+
+/// DBBINDING, as oledb.h lays it out for x64.
+@repr(C)
+@derive(Default)
+pub struct DbBinding {
+    pub ordinal: u64 = 0
+    pub value_at: u64 = 0
+    pub length_at: u64 = 0
+    pub status_at: u64 = 0
+    pub type_info: u64 = 0
+    pub object: u64 = 0
+    pub extension: u64 = 0
+    pub part: u32 = 0
+    pub mem_owner: u32 = 0
+    pub param_io: u32 = 0
+    pub max_len: u64 = 0
+    pub flags: u32 = 0
+    pub kind: u16 = 0
+    pub precision: u8 = 0
+    pub scale: u8 = 0
+}
+
+@repr(C)
+@derive(Default)
+pub struct FileRow {
+    pub path: [u16; 2048] = [0; 2048]
+    pub name: [u16; 512] = [0; 512]
+    pub path_len: u64 = 0
+    pub name_len: u64 = 0
+    pub path_status: u32 = 0
+    pub name_status: u32 = 0
+}
+
+const CLSID_COLLATOR: Guid = Guid { a: 0x9E175B8B, b: 0xF52A, c: 0x11D8, d: [0xB9, 0xA5, 0x50, 0x50, 0x54, 0x50, 0x30, 0x30] }
+const IID_IDB_INITIALIZE: Guid = Guid { a: 0x0C733A8B, b: 0x2A1C, c: 0x11CE, d: [0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D] }
+const IID_IDB_CREATE_SESSION: Guid = Guid { a: 0x0C733A5D, b: 0x2A1C, c: 0x11CE, d: [0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D] }
+const IID_IDB_CREATE_COMMAND: Guid = Guid { a: 0x0C733A1D, b: 0x2A1C, c: 0x11CE, d: [0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D] }
+const IID_I_COMMAND_TEXT: Guid = Guid { a: 0x0C733A27, b: 0x2A1C, c: 0x11CE, d: [0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D] }
+const IID_I_ROWSET: Guid = Guid { a: 0x0C733A7C, b: 0x2A1C, c: 0x11CE, d: [0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D] }
+const IID_I_ACCESSOR: Guid = Guid { a: 0x0C733A8C, b: 0x2A1C, c: 0x11CE, d: [0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D] }
+const DBGUID_DEFAULT: Guid = Guid { a: 0xC8B521FB, b: 0x5CF3, c: 0x11CE, d: [0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D] }
+
+const CLSCTX_INPROC_SERVER: u32 = 1
+const DB_INITIALIZE: u64 = 3
+const DB_UNINITIALIZE: u64 = 4
+const DB_CREATE_SESSION: u64 = 3
+const DB_CREATE_COMMAND: u64 = 3
+const COMMAND_EXECUTE: u64 = 4
+const COMMAND_SET_TEXT: u64 = 7
+const ROWSET_GET_DATA: u64 = 4
+const ROWSET_GET_NEXT: u64 = 5
+const ROWSET_RELEASE_ROWS: u64 = 6
+const ACCESSOR_CREATE: u64 = 4
+const ACCESSOR_RELEASE: u64 = 6
+const DB_TYPE_WSTR: u16 = 130
+const DB_PART_ALL: u32 = 1 | 2 | 4
+const DB_ACCESSOR_ROWDATA: u32 = 2
+const ROW_BYTES: u64 = 5144
+const PATH_AT: u64 = 0
+const NAME_AT: u64 = 4096
+const PATH_LEN_AT: u64 = 5120
+const NAME_LEN_AT: u64 = 5128
+const PATH_STATUS_AT: u64 = 5136
+const NAME_STATUS_AT: u64 = 5140
+const PATH_CAPACITY: u64 = 2048
+const NAME_CAPACITY: u64 = 512
+const STRING_BYTES: u64 = 2
+
+/// Runs one query on the calling thread, which must not already be an initialized COM apartment. Every OLE DB object
+/// is released before returning and unused provider modules are unloaded.
+pub fn query_index(user_query: str, profile: str, limit: u64 = nanocast.filesearch.MAX_RESULTS) -> Vec<nanocast.filesearch.Hit> needs { Win, Com } {
+    let sql = nanocast.filesearch.build_query(user_query, profile)
+    if sql.is_empty() { return [] }
+    let most = if limit == 0 || limit > nanocast.filesearch.MAX_RESULTS { nanocast.filesearch.MAX_RESULTS } else { limit }
+    if Win.com_start(0, 2) < 0 { return [] }
+    defer {
+        Win.com_free_unused(0, 0)
+        Win.com_stop()
+    }
+    let db: u64 = 0
+    if Win.create_com(CLSID_COLLATOR, 0, CLSCTX_INPROC_SERVER, IID_IDB_INITIALIZE, mut db) < 0 { return [] }
+    defer { release(db) }
+    if Com.call(method(db, DB_INITIALIZE), db) < 0 { return [] }
+    defer { let _ = Com.call(method(db, DB_UNINITIALIZE), db) }
+
+    let session: u64 = 0
+    if Com.call_query(method(db, 0), db, IID_IDB_CREATE_SESSION, mut session) < 0 { return [] }
+    defer { release(session) }
+    let create: u64 = 0
+    if Com.call_create_child(method(session, DB_CREATE_SESSION), session, 0, IID_IDB_CREATE_COMMAND, mut create) < 0 {
+        return []
+    }
+    defer { release(create) }
+    let command: u64 = 0
+    if Com.call_create_child(method(create, DB_CREATE_COMMAND), create, 0, IID_I_COMMAND_TEXT, mut command) < 0 {
+        return []
+    }
+    defer { release(command) }
+    if Com.call_set_command(method(command, COMMAND_SET_TEXT), command, DBGUID_DEFAULT, wide(sql)) < 0 { return [] }
+    let rowset: u64 = 0
+    if Com.call_execute(method(command, COMMAND_EXECUTE), command, 0, IID_I_ROWSET, 0, 0, mut rowset) < 0 {
+        return []
+    }
+    defer { release(rowset) }
+    let accessor: u64 = 0
+    if Com.call_query(method(rowset, 0), rowset, IID_I_ACCESSOR, mut accessor) < 0 { return [] }
+    defer { release(accessor) }
+
+    let bindings: [DbBinding; 2] = [
+        DbBinding {
+            ordinal: 1
+            value_at: PATH_AT
+            length_at: PATH_LEN_AT
+            status_at: PATH_STATUS_AT
+            kind: DB_TYPE_WSTR
+            max_len: PATH_CAPACITY * STRING_BYTES
+            part: DB_PART_ALL
+        },
+        DbBinding {
+            ordinal: 2
+            value_at: NAME_AT
+            length_at: NAME_LEN_AT
+            status_at: NAME_STATUS_AT
+            kind: DB_TYPE_WSTR
+            max_len: NAME_CAPACITY * STRING_BYTES
+            part: DB_PART_ALL
+        },
+    ]
+    let accessor_handle: u64 = 0
+    if Com.call_create_accessor(method(accessor, ACCESSOR_CREATE), accessor, DB_ACCESSOR_ROWDATA, 2, bindings,
+        ROW_BYTES, mut accessor_handle, 0) < 0 {
+        return []
+    }
+    defer {
+        if accessor_handle != 0 {
+            let _ = Com.call_release_accessor(method(accessor, ACCESSOR_RELEASE), accessor, accessor_handle, 0)
+        }
+    }
+
+    let hits: Vec<nanocast.filesearch.Hit> = []
+    let obtained: u64 = 0
+    let rows: u64 = 0
+    if Com.call_rowset_next(method(rowset, ROWSET_GET_NEXT), rowset, 0, 0, most.to_i64(), mut obtained, mut rows) < 0
+        || rows == 0 {
+        return hits
+    }
+    defer {
+        let _ = Com.call_rowset_release(method(rowset, ROWSET_RELEASE_ROWS), rowset, obtained, rows, 0, 0, 0)
+        Win.com_free(rows)
+    }
+    for i in 0..obtained {
+        if hits.len() >= most { break }
+        let row = FileRow {}
+        if Com.call_rowset_data(method(rowset, ROWSET_GET_DATA), rowset, word_at(rows + i * 8), accessor_handle, mut row) < 0 {
+            continue
+        }
+        if row.path_status != 0 || row.name_status != 0 { continue }
+        // shortcut: indexed paths over 2047 characters are cut off, use DBTYPE_BYREF if long paths matter.
+        let path = column_text(row.path, row.path_len, PATH_CAPACITY)
+        let name = column_text(row.name, row.name_len, NAME_CAPACITY)
+        if nanocast.filesearch.hit_from(path, name, profile) is .Some(hit) { hits.push(hit) }
+    }
+    hits
+}
+
+priv fn column_text(units: [u16], bytes: u64, capacity: u64) -> str {
+    let chars = bytes / STRING_BYTES
+    let limit = if chars >= capacity { capacity - 1 } else { chars }
+    let take = limit
+    let i: u64 = 0
+    while i < limit {
+        if units[i] == 0 {
+            take = i
+            break
+        }
+        i += 1
+    }
+    std.utf16.utf16_to_utf8_lossy(units[0..take])
+}

@@ -1,0 +1,71 @@
+// The JSON cases of tests/backup_test.cpp, and those the other JSON readers of the C++ app cover.
+namespace nanocast.json
+
+priv fn reads(source: str) -> bool { parse(source) is .Some(_) }
+
+priv fn round_trip(source: str) -> str { if parse(source) is .Some(json) { dump(json) } else { "refused" } }
+
+test "values read and come back sorted by name" {
+    let json = parse("{\"b\":[1,true,null,\"caf\\u00e9\\n\"],\"a\":{\"x\":-2.5}}") ?? Json.Null
+    assert json.is_object()
+    let b = (json.get("b") ?? Json.Null).items()
+    assert b.len() == 4
+    assert b[0].as_int() == .Some(1)
+    assert b[1].as_bool() == .Some(true)
+    assert b[2].is_null()
+    assert b[3].as_text() == .Some("café\n")
+    assert ((json.get("a") ?? Json.Null).get("x") ?? Json.Null).as_number() == .Some(-2.5)
+    assert dump(json) == "{\"a\":{\"x\":-2.5},\"b\":[1,true,null,\"café\\n\"]}"
+}
+
+test "broken documents are refused" {
+    for source in ["", "{bad", "[1,]", "{\"a\":1,}", "{\"a\" 1}", "[1", "\"open", "\"tab\there\"", "tru", "-", "1 2",
+                   "\"\\ud800\"", "\"\\udc00\"", "\"\\ud800\\u0041\"", "\"\\u12\"", "\"\\q\""] {
+        assert !reads(source)
+    }
+    let deep = ""
+    for _ in 0..300 { deep.push("[") }
+    assert !reads(deep)
+}
+
+test "numbers keep whole values exact" {
+    assert round_trip("9007199254740993") == "9007199254740993"
+    assert round_trip("-0.125") == "-0.125"
+    assert (parse("1e3") ?? Json.Null).as_int() == .Some(1000)
+    assert (parse("2.9") ?? Json.Null).as_int() == .Some(2)
+    assert (parse("\"3\"") ?? Json.Null).as_int() is .None
+}
+
+test "strings escape and unescape" {
+    assert (parse("\"\\ud83d\\ude42 \\\\ \\/ \\\"\"") ?? Json.Null).as_text() == .Some("🙂 \\ / \"")
+    assert dump(text("a\"b\\c\u{1}\u{1f}\t🙂")) == "\"a\\\"b\\\\c\\u0001\\u001f\\t🙂\""
+}
+
+test "objects replace a repeated name and keep the order added" {
+    let json = parse("{\"z\":1,\"a\":2,\"z\":3}") ?? Json.Null
+    let fields = json.fields()
+    assert fields.len() == 2 && fields[0].name == "z" && fields[0].value.as_int() == .Some(3)
+    json.set("a", list())
+    json.set("m", text("new"))
+    json.push(Json.Null)
+    assert dump(json) == "{\"a\":[],\"m\":\"new\",\"z\":3}"
+    let items = list()
+    items.push(Json.Bool(false))
+    items.set("ignored", Json.Null)
+    assert dump(items) == "[false]"
+}
+
+test "pretty printing indents by two spaces" {
+    let json = parse("{\"a\":[1,{}],\"b\":[]}") ?? Json.Null
+    assert dump_pretty(json) == "{\n  \"a\": [\n    1,\n    {}\n  ],\n  \"b\": []\n}"
+}
+
+test "bounded parse refuses documents deeper than its limit" {
+    let nested = "{\"a\":[1,2,{\"b\":true}]}"
+    assert parse_limited(nested, 3) is .Some(_)
+    assert parse_limited(nested, 2) is .None
+    assert parse_limited("[1]", 1) is .Some(_)
+    assert parse_limited("[1]", 0) is .None
+    assert parse_limited("[]", 0) is .Some(_)
+    assert parse_limited("{}", 0) is .Some(_)
+}

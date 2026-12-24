@@ -1,0 +1,66 @@
+// The sync status screen and sync commands, without Windows calls.
+namespace nanocast.windows
+
+test "sync screen lists the status rows and describes them with the sync glyph" {
+    let rows: Vec<nanocast.sync.StatusRow> = [
+        nanocast.sync.StatusRow { title: "Sync", detail: "On" },
+        nanocast.sync.StatusRow { title: "This PC", detail: "Desktop (pc-1)" },
+    ]
+    let screen = SyncScreen { rows: rows.clone() }
+    let list = screen.list("")
+    assert list.len() == 2 && list[0].section == "Sync" && list[1].section == "Sync"
+    match list[0].act {
+        Act.Place(place) => assert place == 0
+        _ => assert false
+    }
+    let view = screen.describe(1)
+    assert view.title == "This PC" && view.detail == "Desktop (pc-1)"
+    assert view.glyph.code == "\u{E895}" && view.glyph.tint == TINT_GREY && view.enter == "Run"
+    match screen.open(0) {
+        Next.Stay => ()
+        _ => assert false
+    }
+    let empty = screen.describe(9)
+    assert empty.enter == "Run" && empty.title.is_empty()
+    let mut_screen = SyncScreen { rows: rows.clone() }
+    mut_screen.forget()
+    assert mut_screen.rows.is_empty()
+}
+
+test "sync commands are offered and cue the sync screen" {
+    let folder = false
+    let now = false
+    let status = false
+    for command in COMMANDS {
+        if command.id == "nanocast:set-sync-folder" {
+            assert command.gate == .Always
+            folder = true
+            assert command.name == "Set Sync Folder"
+            match command.does {
+                Does.SetSyncFolder => ()
+                _ => assert false
+            }
+        }
+        if command.id == "nanocast:sync-now" {
+            assert command.gate == .Always
+            now = true
+            assert command.name == "Sync Now"
+            match command.does {
+                Does.SyncNow => ()
+                _ => assert false
+            }
+        }
+        if command.id == "nanocast:sync-status" {
+            assert command.gate == .Always
+            status = true
+            assert command.name == "Sync Status"
+            match command.does {
+                Does.Show(Screen.Sync) => ()
+                _ => assert false
+            }
+        }
+    }
+    assert folder && now && status
+    assert cue_of(Screen.Sync) == "Sync status"
+    assert !command_needs_ai(.SetSyncFolder) && !command_needs_ai(.SyncNow)
+}

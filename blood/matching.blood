@@ -1,0 +1,169 @@
+// Port of src/match.h, itself a port of Tinycast's LauncherMatch.swift. AGPL-3.0, as Tinycast.
+// Pure: no UI, no I/O.
+namespace nanocast.matching
+
+/// Folded once per index change, never per keystroke.
+@derive(Eq)
+pub struct SearchText {
+    pub units: Vec<u32>
+    /// Word starts no separator marks, such as a capital after a lowercase letter.
+    pub humps: Vec<u64>
+}
+
+// shortcut: no transliteration (Tinycast reads 微信 as "wei xin"); add when CJK names matter.
+pub fn text(raw: str) -> SearchText { SearchText { units: nanocast.fold.text(raw), humps: humps_in(raw) } }
+
+@derive(Copy, Eq)
+pub struct Outcome {
+    pub exact: bool = false
+    pub score: i64 = 0
+    /// Query separators with nothing to land on.
+    pub skipped: u64 = 0
+}
+
+pub fn Outcome.value(o: Outcome) -> i64 { if o.exact { std.i64.MAX } else { o.score } }
+
+/// ASCII only: its fold keeps every index, where a non-ASCII fold can shift them.
+priv fn humps_in(raw: str) -> Vec<u64> {
+    let humps: Vec<u64> = []
+    let before: u8 = 0
+    let prev: u8 = 0
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c >= 0x80 { return [] }
+        let lower = std.text.is_ascii_lower(c)
+        let upper = std.text.is_ascii_upper(c)
+        if (std.text.is_ascii_lower(prev) && upper) || (std.text.is_ascii_digit(prev) && (lower || upper)) {
+            humps.push(i)
+        } else if std.text.is_ascii_upper(before) && std.text.is_ascii_upper(prev) && lower {
+            humps.push(i - 1)
+        }
+        before = prev
+        prev = c
+    }
+    humps
+}
+
+pub fn is_separator(u: u32) -> bool {
+    match u {
+        0x09 | 0x0A | 0x20 | 0x28 | 0x29 | 0x2D | 0x2E | 0x2F | 0x5B | 0x5D => true
+        _ => false
+    }
+}
+
+priv fn index_from(t: [u32], c: u32, from: u64) -> Option<u64> {
+    for i in from..t.len() { if t[i] == c { return .Some(i) } }
+    .None
+}
+
+/// A query separator may skip ahead, so this only rules out a letter the text lacks.
+priv fn is_rough_subsequence(q: [u32], t: [u32]) -> bool {
+    let pos: u64 = 0
+    for u in q {
+        if is_separator(u) {
+            if pos < t.len() && is_separator(t[pos]) { pos += 1 }
+            continue
+        }
+        let .Some(found) = index_from(t, u, pos) else { return false }
+        pos = found + 1
+    }
+    true
+}
+
+priv fn word_points(t: [u32], column: u64, humps: [u64]) -> i64 {
+    if is_separator(t[column - 1]) && !is_separator(t[column]) { return 3 }
+    for h in humps { if h == column { return 3 } }
+    2
+}
+
+/// Stands for "no alignment ends here".
+const NONE: i64 = std.i64.MIN
+
+/// One row per query character; a running maximum keeps a row linear in the text.
+priv fn align(q: [u32], t: [u32], humps: [u64], letters: u64) -> Option<Outcome> {
+    let width = t.len()
+    let previous: Vec<i64> = Vec.with_capacity(width)
+    let current: Vec<i64> = Vec.with_capacity(width)
+    for _ in 0..width {
+        previous.push(NONE)
+        current.push(NONE)
+    }
+    let anchor: Option<u64> = .None
+    let row_start: u64 = 0
+    let row_end: u64 = 0
+    let matched: u64 = 0
+    let skipped: u64 = 0
+    for unit in q {
+        let unit_is_separator = is_separator(unit)
+        let lower: u64 = if anchor is .Some(a) { a + 1 } else { 0 }
+        // Leave room for the letters still to come. Matched separators count too, so there may be none left.
+        let to_come: u64 = if letters > matched + 1 { letters - 1 - matched } else { 0 }
+        let upper = width - to_come
+        let first: Option<u64> = .None
+        let gap_best = NONE
+        for column in lower..upper {
+            if anchor is .Some(a) && column >= a + 2 { gap_best = std.num.max(gap_best, previous[column - 2]) }
+            let candidate = t[column]
+            let same = candidate == unit
+            let both_separators = !same && unit_is_separator && is_separator(candidate)
+            if !same && !both_separators {
+                current[column] = NONE
+                continue
+            }
+            let points: i64 = if both_separators { 1 }
+                else if column == 0 { 4 }
+                else { word_points(t, column, humps) }
+            if anchor.is_none() {
+                current[column] = points
+            } else {
+                let best = NONE
+                if previous[column - 1] != NONE { best = previous[column - 1] + points }
+                if gap_best != NONE { best = std.num.max(best, gap_best + points - 1) }
+                current[column] = best
+            }
+            if first.is_none() { first = .Some(column) }
+        }
+        if first.is_some() {
+            anchor = first
+            matched += 1
+            row_start = lower
+            row_end = upper
+            std.mem.swap(mut previous, mut current)
+        } else if unit_is_separator {
+            skipped += 1
+        } else {
+            return .None
+        }
+    }
+    if anchor.is_none() { return .None }
+    let best = NONE
+    for i in row_start..row_end { best = std.num.max(best, previous[i]) }
+    if best == NONE { .None } else { .Some(Outcome { score: best, skipped }) }
+}
+
+pub fn count_letters(q: [u32]) -> u64 {
+    let letters: u64 = 0
+    for u in q { if !is_separator(u) { letters += 1 } }
+    letters
+}
+
+/// The best alignment of a query over a text, where a word start outscores any other letter.
+pub fn find(query: SearchText, target: SearchText) -> Option<Outcome> {
+    find_units(query.units, count_letters(query.units), target.units, target.humps)
+}
+
+/// `find` over plain slices, so read-only tables match without building a `SearchText`.
+pub fn find_units(q: [u32], letters: u64, t: [u32], humps: [u64]) -> Option<Outcome> {
+    if q.len() == 0 { return .None }
+    if q == t { return .Some(Outcome { exact: true }) }
+    if letters > t.len() { return .None }
+    if letters >= 1 && !is_rough_subsequence(q, t) { return .None }
+    align(q, t, humps, letters)
+}
+
+/// SearchSensitivity.medium, Tinycast's default.
+pub fn accepts(o: Outcome, query_length: u64) -> bool {
+    if o.exact { return true }
+    let length = query_length.to_i64() - o.skipped.to_i64()
+    o.score.to_f64() >= 1.5 * (length - 2).to_f64() + 4.0
+}

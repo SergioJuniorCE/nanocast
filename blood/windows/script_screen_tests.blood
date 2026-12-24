@@ -1,0 +1,37 @@
+namespace nanocast.windows
+
+test "script output lists lines, filters them and describes the notice" {
+    let screen = ScriptScreen {}
+    let empty = screen.list("")
+    assert empty.len() == 1 && empty[0].section == "Script Output"
+    assert screen.describe(SCRIPT_NOTICE).title == "No output"
+    assert screen.open(SCRIPT_NOTICE) is .Stay
+
+    screen.lines = ["first line", "Second Line", "third"]
+    screen.title = "Echo"
+    screen.generation = 7
+    let all = screen.list("")
+    assert all.len() == 3
+    assert screen.describe(2).title == "third"
+    match screen.open(2) {
+        .Copy(text) => assert text == "third"
+        _ => assert false
+    }
+    let filtered = screen.list("SECOND")
+    assert filtered.len() == 1
+    match filtered[0].act {
+        .Place(place) => assert place == 1
+        _ => assert false
+    }
+    assert screen.describe(1).title == "Second Line"
+    assert screen.describe(1).enter == "Copy"
+
+    let none = screen.list("missing")
+    assert none.len() == 1
+    assert screen.describe(SCRIPT_NOTICE).title == "No matching output"
+    assert screen.open(SCRIPT_NOTICE) is .Stay
+
+    screen.forget()
+    assert screen.lines.is_empty() && screen.title.is_empty() && screen.notice.is_empty()
+    assert screen.generation == 7
+}

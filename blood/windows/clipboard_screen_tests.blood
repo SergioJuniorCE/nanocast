@@ -1,0 +1,20 @@
+namespace nanocast.windows
+
+test "clipboardHistory is on unless [General] says off" {
+    assert clips_enabled("")
+    assert clips_enabled("[General]\nhotkey=Alt+Space\n")
+    assert clips_enabled("[General]\nclipboardHistory=on\n")
+    assert clips_enabled("[General]\nclipboardHistory=0\n")
+    assert clips_enabled("[Other]\nclipboardHistory=off\n")
+    assert !clips_enabled("[General]\nclipboardHistory=off\n")
+    assert !clips_enabled("[general]\nCLIPBOARDHISTORY=OFF\n")
+    assert !clips_enabled("[General]\nclipboardHistory= Off \n")
+    assert clips_enabled("[General]\n; clipboardHistory=off\n")
+}
+
+test "only ASCII space, tab, CR and LF make clipboard text blank" {
+    assert clip_text_blank("")
+    assert clip_text_blank(" \t\r\n")
+    assert !clip_text_blank(" x ")
+    assert !clip_text_blank("\u{00A0}")
+}

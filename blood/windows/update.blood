@@ -1,0 +1,489 @@
+// Checking for and installing NanoCast updates from GitHub Releases. Port of loadPendingMsi through
+// beginInstall and the WM_UPDATE_* handlers in main.cpp; pure release and schedule logic is in updates.blood.
+namespace nanocast.windows
+
+/// The running version reported to update checks and dialogs.
+pub const APP_VERSION: str = "0.5.0"
+/// The window timer that asks for an automatic update check every hour.
+pub const UPDATE_TIMER: u64 = 6
+
+const UPD_GITHUB_HEADERS: str = "Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n"
+const UPD_INFO_FLAGS: u32 = 0x10
+const UPD_NIIF_INFO: u32 = 1
+const UPD_MODIFY: u32 = 1
+const UPD_TITLE_ROOM: u64 = 63
+const UPD_TEXT_ROOM: u64 = 255
+const UPD_MAX_PATH: u64 = 260
+const UPD_FILE_REPLACE: u32 = 1
+const UPD_EXTRACT_OPTIONS: i32 = 4 | 16 | 0x200 | 0x400
+const UPD_EXTRACT_TRIES: u64 = 400
+const UPD_EXTRACT_WAIT_MS: u32 = 50
+const UPD_DISABLE_OLE1DDE: u32 = 4
+/// Far above any release; a download is held in memory until its checksum has been compared.
+const UPD_MAX_DOWNLOAD: u64 = 268_435_456
+
+pub struct UpdateState {
+    /// %APPDATA%\NanoCast\update-check.txt
+    pub check_path: str = ""
+    /// %LOCALAPPDATA%\NanoCast\update
+    pub update_dir: str = ""
+    pub local_app_data: str = ""
+    pub notified: str = ""
+    pub staged_version: str = ""
+    pub busy: bool = false
+    pub installing: bool = false
+    /// [General] checkUpdates, opt-in.
+    pub check_updates: bool = false
+    pub restart_after_exit: bool = false
+    pub pending_msi_path: str = ""
+}
+
+pub struct UpdateCheckJob {
+    pub automatic: bool = false
+    pub check_path: str = ""
+    pub msi: bool = false
+}
+
+pub struct UpdateCheckDone {
+    pub automatic: bool = false
+    pub answered: bool = false
+    pub newer: bool = false
+    pub release: nanocast.updates.Release = nanocast.updates.Release {}
+}
+
+pub struct UpdateInstallJob {
+    pub release: nanocast.updates.Release = nanocast.updates.Release {}
+    pub exe: str = ""
+    pub update_dir: str = ""
+    pub msi: bool = false
+    pub automatic: bool = false
+}
+
+pub struct UpdateInstallDone {
+    pub ok: bool = false
+    pub needs_page: bool = false
+    pub msi: bool = false
+    pub automatic: bool = false
+    pub error: str = ""
+    pub version: str = ""
+    pub release_page: str = ""
+    pub msi_path: str = ""
+}
+
+struct UpdateOutcome {
+    ok: bool = false
+    needs_page: bool = false
+    error: str = ""
+    msi_path: str = ""
+}
+
+struct UpdateDownload {
+    ok: bool = false
+    error: str = ""
+}
+
+pub fn current_exe_path() -> str needs { Win } {
+    let units: Vec<u16> = Vec.filled(UPD_MAX_PATH, 0)
+    let n = Win.module_path(0, mut units, UPD_MAX_PATH.to_u32())
+    if n == 0 { return "" }
+    std.utf16.utf16_to_utf8_lossy(units[0..n.to_u64()])
+}
+
+priv fn upd_now_seconds() -> i64 needs { std.sys.Clock } {
+    std.i64.div_floor(std.sys.Clock.wall().ns, 1_000_000_000)
+}
+
+priv fn upd_delete(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Shows one Shell_NotifyIcon balloon for an automatic update.
+pub fn Launcher.tray_balloon(launcher: Launcher, title: str, text: str) needs { Win } {
+    let data = TrayData {
+        size: 976
+        hwnd: launcher.palette.window
+        id: 1
+        flags: UPD_INFO_FLAGS
+        info_flags: UPD_NIIF_INFO
+    }
+    let title_units = std.utf16.utf8_to_utf16(title)
+    for i in 0..std.num.min(title_units.len(), UPD_TITLE_ROOM) { data.info_title[i] = title_units[i] }
+    let text_units = std.utf16.utf8_to_utf16(text)
+    for i in 0..std.num.min(text_units.len(), UPD_TEXT_ROOM) { data.info[i] = text_units[i] }
+    let _ = Win.tray(UPD_MODIFY, data)
+}
+
+/// Picks up an MSI staged before NanoCast was killed, as long as it is still newer than this exe.
+pub fn Launcher.load_pending_msi(mut launcher: Launcher) needs { Win, std.sys.Fs } {
+    let update_dir = launcher.updates.update_dir.clone()
+    if update_dir.is_empty() { return }
+    let marker = nanocast.updates.pending_msi_marker_path(update_dir)
+    let msi = nanocast.updates.staged_msi_path(update_dir)
+    let version = nanocast.updates.pending_msi_version(nanocast.updates.read_marker(marker), APP_VERSION,
+        nanocast.updates.file_exists(msi))
+    if version is .Some(found) {
+        launcher.updates.pending_msi_path = msi
+        launcher.updates.staged_version = nanocast.updates.version_string(found)
+    } else if nanocast.updates.file_exists(marker) {
+        upd_delete(marker)
+        upd_delete(msi)
+    }
+}
+
+/// Offers to apply an update that an automatic check already staged.
+pub fn Launcher.prompt_staged_update(mut launcher: Launcher) needs { Win } {
+    if !launcher.updates.pending_msi_path.is_empty() {
+        let text = "NanoCast ${launcher.updates.staged_version} has been downloaded and will install when NanoCast quits.\n\nQuit and install now?"
+        if Win.message_box(0, wide(text), wide("NanoCast"), MB_YESNO | MB_ICONINFORMATION) == IDYES {
+            let _ = Win.destroy_window(launcher.palette.window)
+        }
+    } else {
+        let text = "NanoCast ${launcher.updates.staged_version} is installed. The new version starts the next time you open NanoCast.\n\nRestart now?"
+        if Win.message_box(0, wide(text), wide("NanoCast"), MB_YESNO | MB_ICONINFORMATION) == IDYES {
+            launcher.updates.restart_after_exit = true
+            let _ = Win.destroy_window(launcher.palette.window)
+        }
+    }
+}
+
+/// Network calls always run off the UI thread; the result comes back through the worker channel.
+pub fn Launcher.start_update_check(mut launcher: Launcher, automatic: bool) needs { Win, std.sys.Fs, std.sys.Clock } {
+    if launcher.updates.busy { return }
+    launcher.updates.busy = true
+    if automatic && (!launcher.updates.check_updates || !launcher.updates.staged_version.is_empty()
+        || !nanocast.updates.check_due(nanocast.updates.read_last_check(launcher.updates.check_path), upd_now_seconds())) {
+        launcher.updates.busy = false
+        return
+    }
+    let check_path = launcher.updates.check_path.clone()
+    let msi = nanocast.updates.is_msi_install(current_exe_path(), launcher.updates.local_app_data)
+    launcher.jobs.push(.UpdateCheck(UpdateCheckJob { automatic, check_path, msi }))
+}
+
+/// The "Check for Updates" command and the tray menu entry.
+pub fn Launcher.check_for_updates(mut launcher: Launcher) needs { Win, std.sys.Fs, std.sys.Clock } {
+    if !launcher.updates.staged_version.is_empty() {
+        launcher.prompt_staged_update()
+        return
+    }
+    if launcher.updates.busy {
+        let text = if launcher.updates.installing {
+            "NanoCast is already downloading an update."
+        } else {
+            "NanoCast is already checking for updates."
+        }
+        let _ = Win.message_box(0, wide(text), wide("NanoCast"), MB_ICONINFORMATION)
+        return
+    }
+    launcher.start_update_check(false)
+}
+
+pub fn Launcher.begin_install(mut launcher: Launcher, release_in: nanocast.updates.Release, automatic: bool) needs { Win, std.sys.Fs } {
+    if launcher.updates.busy { return }
+    launcher.updates.busy = true
+    let exe = current_exe_path()
+    let update_dir = launcher.updates.update_dir.clone()
+    let msi = nanocast.updates.is_msi_install(exe, launcher.updates.local_app_data)
+    if exe.is_empty() || update_dir.is_empty()
+        || (!msi && !folder_writable(nanocast.updates.folder_of(exe))) {
+        launcher.updates.busy = false
+        if automatic { return }
+        let page = nanocast.updates.release_page(release_in)
+        let _ = Win.message_box(0,
+            wide("NanoCast cannot replace its executable because its folder is not writable.\n\nOpening the release page instead."),
+            wide("NanoCast"), MB_ICONINFORMATION)
+        let _ = Win.shell_execute(0, .Some(wide("open")), wide(page), 0, 0, 1)
+        return
+    }
+    launcher.updates.installing = true
+    launcher.jobs.push(.UpdateInstall(UpdateInstallJob {
+        release: release_in.clone()
+        exe
+        update_dir
+        msi
+        automatic
+    }))
+}
+
+pub fn run_update_check_job(job: UpdateCheckJob) -> UpdateCheckDone needs { Win, std.sys.Fs, std.sys.Clock } {
+    let done = UpdateCheckDone { automatic: job.automatic }
+    let response = http_fetch(HttpRequest {
+        url: nanocast.updates.API_URL.clone()
+        headers: UPD_GITHUB_HEADERS.clone()
+    })
+    done.answered = response.status == 200
+    if done.answered || job.automatic {
+        let _ = nanocast.updates.write_last_check(job.check_path, upd_now_seconds())
+    }
+    if done.answered {
+        let body = std.text.from_utf8_lossy(response.body)
+        if nanocast.updates.parse_release_json(body, job.msi) is .Some(release) {
+            if nanocast.updates.parse_version(APP_VERSION) is .Some(running) {
+                if nanocast.updates.is_newer(release, running) {
+                    done.newer = true
+                    done.release = release
+                }
+            }
+        }
+    }
+    done
+}
+
+pub fn run_update_install_job(job: UpdateInstallJob) -> UpdateInstallDone needs { Win, Com, std.sys.Fs } {
+    let done = UpdateInstallDone {
+        version: job.release.version_text.clone()
+        release_page: nanocast.updates.release_page(job.release)
+        msi: job.msi
+        automatic: job.automatic
+    }
+    if job.msi {
+        let outcome = prepare_msi_update(job.release, job.update_dir)
+        done.ok = outcome.ok
+        done.error = outcome.error
+        done.msi_path = outcome.msi_path
+    } else {
+        let outcome = prepare_and_swap(job.release, job.update_dir, job.exe)
+        done.ok = outcome.ok
+        done.error = outcome.error
+        done.needs_page = outcome.needs_page
+    }
+    done
+}
+
+// --- downloads and installation -----------------------------------------------------------------
+
+priv fn download_verified(release: nanocast.updates.Release, dest_path: str) -> UpdateDownload needs { Win, std.sys.Fs } {
+    let result = UpdateDownload {}
+    if release.checksum_url.is_empty() {
+        result.error = "This release has no SHA-256 checksum file, so NanoCast will not install it."
+        return result
+    }
+    upd_delete(dest_path)
+    let checksum = http_fetch(HttpRequest { url: release.checksum_url.clone() })
+    if checksum.status != 200 {
+        result.error = "Could not download the update checksum."
+        return result
+    }
+    let checksum_text = std.text.from_utf8_lossy(checksum.body)
+    let expected = nanocast.updates.parse_checksum(checksum_text) ?? return UpdateDownload {
+        error: "The update checksum file could not be read."
+    }
+    let download = http_fetch(HttpRequest { url: release.asset_url.clone(), max_bytes: UPD_MAX_DOWNLOAD })
+    if download.status != 200 {
+        upd_delete(dest_path)
+        result.error = "Could not download the update."
+        return result
+    }
+    let written = try { std.sys.Fs.write(dest_path, download.body)?; true } catch { std.sys.IoError { .. } => false }
+    if !written {
+        upd_delete(dest_path)
+        result.error = "Could not download the update."
+        return result
+    }
+    let actual = nanocast.updates.sha256_file(dest_path)
+    let matched = if actual is .Some(digest) { digest == expected } else { false }
+    if !matched {
+        upd_delete(dest_path)
+        result.error = "The downloaded update did not match its SHA-256 checksum, so it was discarded."
+        return result
+    }
+    result.ok = true
+    result
+}
+
+priv fn folder_writable(dir: str) -> bool needs { Win, std.sys.Fs } {
+    if dir.is_empty() { return false }
+    let units: Vec<u16> = Vec.filled(UPD_MAX_PATH, 0)
+    if Win.temp_file_name(wide(dir), wide("tcu"), 0, mut units) == 0 { return false }
+    upd_delete(until_nul(units))
+    true
+}
+
+priv fn install_staged_portable(exe_path: str, new_exe: str, new_helper: str) -> UpdateOutcome needs { Win, std.sys.Fs } {
+    let outcome = UpdateOutcome {}
+    let folder = nanocast.updates.folder_of(exe_path)
+    let helper = "$folder\\nanocast-ext.exe"
+    let old_exe = "${exe_path}.old"
+    let old_helper = "${helper}.old"
+    let had_helper = nanocast.updates.file_exists(helper)
+    let saved_exe = Win.move_file_ex(wide(exe_path), wide(old_exe), UPD_FILE_REPLACE) != 0
+    let saved_helper = saved_exe && had_helper && Win.move_file_ex(wide(helper), wide(old_helper), UPD_FILE_REPLACE) != 0
+    let installed_helper = saved_exe && (!had_helper || saved_helper) && Win.move_file(wide(new_helper), wide(helper)) != 0
+    if installed_helper && Win.move_file(wide(new_exe), wide(exe_path)) != 0 {
+        outcome.ok = true
+        return outcome
+    }
+    let restored = true
+    if installed_helper && Win.delete_file(wide(helper)) == 0 { restored = false }
+    if saved_helper && Win.move_file(wide(old_helper), wide(helper)) == 0 { restored = false }
+    if saved_exe && Win.move_file(wide(old_exe), wide(exe_path)) == 0 { restored = false }
+    outcome.error = if restored {
+        "Could not replace NanoCast and its extension helper. Check folder permissions and try again."
+    } else {
+        "Rollback failed. Restore the .old files in the NanoCast folder or reinstall from the ZIP."
+    }
+    outcome
+}
+
+/// Stage on the install volume so each rename works even for a portable drive.
+priv fn swap_portable(extract_dir: str, exe_path: str) -> UpdateOutcome needs { Win, std.sys.Fs } {
+    let outcome = UpdateOutcome {}
+    let folder = nanocast.updates.folder_of(exe_path)
+    let new_exe = ""
+    let new_helper = ""
+    let staged = true
+    if folder.is_empty() {
+        staged = false
+    } else {
+        let exe_units: Vec<u16> = Vec.filled(UPD_MAX_PATH, 0)
+        if Win.temp_file_name(wide(folder), wide("ncu"), 0, mut exe_units) == 0 {
+            staged = false
+        } else {
+            new_exe = until_nul(exe_units)
+            if Win.copy_file(wide("${extract_dir}\\nanocast.exe"), exe_units, 0) == 0 { staged = false }
+        }
+        if staged {
+            let helper_units: Vec<u16> = Vec.filled(UPD_MAX_PATH, 0)
+            if Win.temp_file_name(wide(folder), wide("ncu"), 0, mut helper_units) == 0 {
+                staged = false
+            } else {
+                new_helper = until_nul(helper_units)
+                if Win.copy_file(wide("${extract_dir}\\nanocast-ext.exe"), helper_units, 0) == 0 { staged = false }
+            }
+        }
+    }
+    if !staged {
+        outcome.error = "Could not stage NanoCast and its extension helper. Check folder permissions and try again."
+    } else {
+        let installed = install_staged_portable(exe_path, new_exe, new_helper)
+        if installed.ok { return installed }
+        outcome.error = installed.error
+    }
+    if !new_exe.is_empty() { let _ = Win.delete_file(wide(new_exe)) }
+    if !new_helper.is_empty() { let _ = Win.delete_file(wide(new_helper)) }
+    outcome.needs_page = true
+    outcome
+}
+
+/// Copies the zip's contents with the Shell's own zip folder. CopyHere can return before the files land,
+/// so wait for both executables to reach their archived sizes.
+priv fn extract_zip(zip_path: str, dest_dir: str) -> bool needs { Win, Com, std.sys.Fs } {
+    if !nanocast.updates.ensure_directory(dest_dir) { return false }
+    if Win.com_start(0, APARTMENT_THREADED | UPD_DISABLE_OLE1DDE) < 0 { return false }
+    let ok = copy_from_zip(zip_path, dest_dir)
+    Win.com_stop()
+    ok
+}
+
+priv fn copy_from_zip(zip_path: str, dest_dir: str) -> bool needs { Win, Com } {
+    let shell = auto_create("Shell.Application")
+    if shell == 0 { return false }
+    let source = auto_method(shell, "NameSpace", AutoArg.Text(zip_path.clone()))
+    let dest = auto_method(shell, "NameSpace", AutoArg.Text(dest_dir.clone()))
+    if source == 0 || dest == 0 {
+        if source != 0 { release(source) }
+        if dest != 0 { release(dest) }
+        release(shell)
+        return false
+    }
+    let items = auto_method(source, "Items", AutoArg.Empty)
+    let ok = false
+    if items != 0 {
+        let launcher_size = zip_entry_size(source, "nanocast.exe")
+        let helper_size = zip_entry_size(source, "nanocast-ext.exe")
+        if launcher_size > 0 && helper_size > 0 && auto_copy_here(dest, items, UPD_EXTRACT_OPTIONS) {
+            for _ in 0..UPD_EXTRACT_TRIES {
+                if ready_file(dest_dir, "\\nanocast.exe", launcher_size)
+                    && ready_file(dest_dir, "\\nanocast-ext.exe", helper_size) {
+                    ok = true
+                    break
+                }
+                Win.sleep(UPD_EXTRACT_WAIT_MS)
+            }
+        }
+        release(items)
+    }
+    release(dest)
+    release(source)
+    release(shell)
+    ok
+}
+
+priv fn zip_entry_size(source: u64, name: str) -> i64 needs { Win, Com } {
+    let item = auto_method(source, "ParseName", AutoArg.Text(name.clone()))
+    if item == 0 { return 0 }
+    let size = auto_long(item, "Size") ?? 0
+    release(item)
+    size.to_i64()
+}
+
+/// Whether a file has its whole size and nobody is still writing it: the Shell gives a file its size before its bytes.
+priv fn ready_file(dest_dir: str, name: str, expected: i64) -> bool needs { Win } {
+    let file = Win.create_file(wide("$dest_dir$name"), GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, 0, 0)
+    if file == INVALID_HANDLE { return false }
+    let size: u64 = 0
+    let known = Win.file_size(file, mut size) != 0
+    let _ = Win.close_handle(file)
+    known && size == expected.to_u64()
+}
+
+/// Verify the archive before extracting and swapping the portable executables.
+priv fn prepare_and_swap(release: nanocast.updates.Release, update_dir: str, exe_path: str) -> UpdateOutcome needs { Win, Com, std.sys.Fs } {
+    let outcome = UpdateOutcome {}
+    if update_dir.is_empty() || exe_path.is_empty() {
+        outcome.error = "NanoCast could not find its install or update folder."
+        return outcome
+    }
+    if !folder_writable(nanocast.updates.folder_of(exe_path)) {
+        outcome.error = "The folder NanoCast runs from is not writable."
+        outcome.needs_page = true
+        return outcome
+    }
+    if !nanocast.updates.ensure_directory(update_dir) {
+        outcome.error = "Could not create the update folder."
+        return outcome
+    }
+    let zip_path = "$update_dir\\download.zip"
+    let extract_dir = "$update_dir\\extracted"
+    nanocast.updates.remove_tree(extract_dir)
+    let made = try { std.sys.Fs.create_dir(extract_dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !made {
+        outcome.error = "Could not create a clean extraction folder."
+        return outcome
+    }
+    let download = download_verified(release, zip_path)
+    if !download.ok {
+        nanocast.updates.remove_tree(extract_dir)
+        outcome.error = download.error
+        return outcome
+    }
+    let extracted = extract_zip(zip_path, extract_dir)
+    upd_delete(zip_path)
+    if !extracted {
+        nanocast.updates.remove_tree(extract_dir)
+        outcome.error = "The update archive could not be extracted."
+        return outcome
+    }
+    let swapped = swap_portable(extract_dir, exe_path)
+    nanocast.updates.remove_tree(extract_dir)
+    let _ = try { std.sys.Fs.remove(update_dir)?; true } catch { std.sys.IoError { .. } => false }
+    swapped
+}
+
+/// MSI installs run the installer instead of swapping files; the caller launches msiexec after quitting.
+priv fn prepare_msi_update(release: nanocast.updates.Release, update_dir: str) -> UpdateOutcome needs { Win, std.sys.Fs } {
+    let outcome = UpdateOutcome {}
+    if update_dir.is_empty() {
+        outcome.error = "NanoCast could not find its update folder."
+        return outcome
+    }
+    if !nanocast.updates.ensure_directory(update_dir) {
+        outcome.error = "Could not create the update folder."
+        return outcome
+    }
+    outcome.msi_path = nanocast.updates.staged_msi_path(update_dir)
+    let download = download_verified(release, outcome.msi_path)
+    outcome.ok = download.ok
+    outcome.error = download.error
+    outcome
+}

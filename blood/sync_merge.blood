@@ -1,0 +1,522 @@
+// Merging a peer's parsed backup into the local model and editing the settings and snippets a
+// merge replaces or removes. AGPL-3.0, as Tinycast.
+namespace nanocast.sync
+
+pub struct MergePlan {
+    pub patch: nanocast.backup.ModelPatch = nanocast.backup.ModelPatch {}
+    pub replace_snippets: Vec<nanocast.snippets.Snippet> = []
+    pub update_notes: Vec<nanocast.backup.NoteFile> = []
+    pub delete_notes: Vec<str> = []
+    pub delete_snippets: Vec<str> = []
+    pub remove_hotkey_targets: Vec<str> = []
+    pub clips: ClipChange = ClipChange {}
+    pub changes: i64 = 0
+}
+
+// Last-writer-wins: timestamp first, then the writer's PC id so every PC picks the same winner on ties.
+pub fn peer_wins(peer_time: f64, peer_id: str, local_time: f64, local_id: str) -> bool {
+    if peer_time != local_time { return peer_time > local_time }
+    peer_id > local_id
+}
+
+priv fn sync_incoming_allowed(mut tombstones: Map<str, Tombstone>, key: str, time: f64, peer_id: str) -> bool {
+    match tombstones.lookup(key.clone()) {
+        .Some(t) => {
+            if tombstone_beats(t, time, peer_id) { return false }
+            let _ = tombstones.remove(key.clone())
+            true
+        }
+        .None => true
+    }
+}
+
+priv fn sync_local_deleted(mut tombstones: Map<str, Tombstone>, key: str, time: f64, local_id: str) -> bool {
+    match tombstones.lookup(key.clone()) {
+        .Some(t) => {
+            if tombstone_beats(t, time, local_id) { return true }
+            let _ = tombstones.remove(key.clone())
+            false
+        }
+        .None => false
+    }
+}
+
+priv fn sync_remove_one(mut items: Vec<str>, wanted: str) {
+    let at: Option<u64> = .None
+    for i in 0..items.len() {
+        if items[i] == wanted { at = .Some(i); break }
+    }
+    if at is .Some(index) { let _ = items.try_remove(index) }
+}
+
+// Upstream syncs per-item last-writer-wins for settings, quicklinks, snippets and notes, and the whole
+// favorites list as one record; only synced slices are merged here. Tombstones delete items unless a newer
+// edit (or equal timestamp with a larger PC id) resurrects them.
+pub fn plan_merge(local: nanocast.backup.Model, peer: nanocast.backup.PreparedRestore, data_dir: str,
+                  peer_time: f64, local_id: str, peer_id: str, mut tombstones: Map<str, Tombstone>,
+                  mut plan: MergePlan) needs { std.sys.Fs, nanocast.clipboard.Protector } {
+    let incoming = peer.patch
+    let local_settings_time = file_mtime_seconds(std.path.join(data_dir, "settings.ini")).to_f64()
+    let local_snippets_time = file_mtime_seconds(std.path.join(data_dir, "snippets.ini")).to_f64()
+
+    let effective_hotkey = local.hotkey.clone()
+    let effective_clip_hotkey = local.clipboard_hotkey.clone()
+    let hotkey_changed = false
+    let clip_hotkey_changed = false
+    if !effective_hotkey.is_empty()
+        && sync_local_deleted(mut tombstones, general_key("hotkey"), local_settings_time, local_id) {
+        effective_hotkey = ""
+        hotkey_changed = true
+        plan.changes += 1
+    }
+    if !effective_clip_hotkey.is_empty()
+        && sync_local_deleted(mut tombstones, general_key("clipboardHotkey"), local_settings_time, local_id) {
+        effective_clip_hotkey = ""
+        clip_hotkey_changed = true
+        plan.changes += 1
+    }
+    if incoming.hotkey is .Some(value) && value != effective_hotkey {
+        if sync_incoming_allowed(mut tombstones, general_key("hotkey"), peer_time, peer_id) {
+            if effective_hotkey.is_empty() || peer_wins(peer_time, peer_id, local_settings_time, local_id) {
+                effective_hotkey = value.clone()
+                hotkey_changed = true
+                plan.changes += 1
+            }
+        }
+    }
+    if incoming.clipboard_hotkey is .Some(value) && value != effective_clip_hotkey {
+        if sync_incoming_allowed(mut tombstones, general_key("clipboardHotkey"), peer_time, peer_id) {
+            if effective_clip_hotkey.is_empty() || peer_wins(peer_time, peer_id, local_settings_time, local_id) {
+                effective_clip_hotkey = value.clone()
+                clip_hotkey_changed = true
+                plan.changes += 1
+            }
+        }
+    }
+    if hotkey_changed { plan.patch.hotkey = .Some(effective_hotkey.clone()) }
+    if clip_hotkey_changed { plan.patch.clipboard_hotkey = .Some(effective_clip_hotkey.clone()) }
+
+    {
+        let by_target: Map<str, nanocast.userlists.Pair> = Map.new()
+        let removed_targets: Vec<str> = []
+        for pair in local.hotkeys {
+            let tf = sync_fold(pair.second)
+            if sync_local_deleted(mut tombstones, hotkey_key(pair.second), local_settings_time, local_id) {
+                if !removed_targets.contains(tf.clone()) { removed_targets.push(tf.clone()) }
+                plan.changes += 1
+            } else {
+                by_target.insert(tf.clone(), nanocast.userlists.Pair {
+                    first: pair.first.clone()
+                    second: pair.second.clone()
+                })
+            }
+        }
+        let apply: Vec<nanocast.userlists.Pair> = []
+        if incoming.hotkey_lines is .Some(lines) {
+            for pair in lines {
+                let tf = sync_fold(pair.second)
+                let found = by_target.lookup(tf.clone())
+                if !sync_incoming_allowed(mut tombstones, hotkey_key(pair.second), peer_time, peer_id) { continue }
+                if found is .None {
+                    apply.push(nanocast.userlists.Pair { first: pair.first.clone(), second: pair.second.clone() })
+                    by_target.insert(tf.clone(), nanocast.userlists.Pair {
+                        first: pair.first.clone()
+                        second: pair.second.clone()
+                    })
+                    sync_remove_one(mut removed_targets, tf)
+                    plan.changes += 1
+                } else if found is .Some(current) && current.first != pair.first
+                    && peer_wins(peer_time, peer_id, local_settings_time, local_id) {
+                    apply.push(nanocast.userlists.Pair { first: pair.first.clone(), second: pair.second.clone() })
+                    by_target.insert(tf.clone(), nanocast.userlists.Pair {
+                        first: pair.first.clone()
+                        second: pair.second.clone()
+                    })
+                    sync_remove_one(mut removed_targets, tf)
+                    plan.changes += 1
+                }
+            }
+        }
+        if !apply.is_empty() { plan.patch.hotkey_lines = .Some(apply) }
+        for tf in removed_targets { plan.remove_hotkey_targets.push(tf.clone()) }
+    }
+
+    {
+        let merged: Vec<nanocast.userlists.Alias> = []
+        let changed = false
+        for alias in local.aliases {
+            if sync_local_deleted(mut tombstones, alias_key(alias.name), local_settings_time, local_id) {
+                changed = true
+                plan.changes += 1
+                continue
+            }
+            merged.push(alias.clone())
+        }
+        let by_name: Map<str, u64> = Map.new()
+        for i in 0..merged.len() { by_name.insert(sync_fold(merged[i].name), i) }
+        if incoming.aliases is .Some(aliases) {
+            for alias in aliases {
+                let name_key = sync_fold(alias.name)
+                match by_name.lookup(name_key.clone()) {
+                    .None => {
+                        if !sync_incoming_allowed(mut tombstones, alias_key(alias.name), peer_time, peer_id) {
+                            continue
+                        }
+                        by_name.insert(name_key.clone(), merged.len())
+                        merged.push(alias.clone())
+                        changed = true
+                        plan.changes += 1
+                    }
+                    .Some(index) => {
+                        if merged[index].target != alias.target {
+                            if sync_incoming_allowed(mut tombstones, alias_key(alias.name), peer_time, peer_id)
+                                && peer_wins(peer_time, peer_id, local_settings_time, local_id) {
+                                merged[index].target = alias.target.clone()
+                                changed = true
+                                plan.changes += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if changed { plan.patch.aliases = .Some(merged) }
+    }
+
+    {
+        let merged: Vec<str> = []
+        let changed = false
+        for fav in local.favorites {
+            if sync_local_deleted(mut tombstones, favorite_key(fav), local_settings_time, local_id) {
+                changed = true
+                plan.changes += 1
+                continue
+            }
+            merged.push(fav.clone())
+        }
+        if incoming.favorites is .Some(favorites) {
+            let candidate: Vec<str> = []
+            for fav in favorites {
+                if !sync_incoming_allowed(mut tombstones, favorite_key(fav), peer_time, peer_id) { continue }
+                if !candidate.contains(fav) { candidate.push(fav.clone()) }
+            }
+            if candidate != merged
+                && (merged.is_empty() || peer_wins(peer_time, peer_id, local_settings_time, local_id)) {
+                merged = move candidate
+                changed = true
+                plan.changes += 1
+            }
+        }
+        if changed { plan.patch.favorites = .Some(merged) }
+    }
+
+    {
+        let merged: Vec<nanocast.userlists.Pair> = []
+        let changed = false
+        for pair in local.quicklinks {
+            if sync_local_deleted(mut tombstones, quicklink_key(pair.first), local_settings_time, local_id) {
+                changed = true
+                plan.changes += 1
+                continue
+            }
+            merged.push(pair.clone())
+        }
+        let by_name: Map<str, u64> = Map.new()
+        for i in 0..merged.len() { by_name.insert(sync_fold(merged[i].first), i) }
+        if incoming.quicklinks is .Some(quicklinks) {
+            for pair in quicklinks {
+                let name_key = sync_fold(pair.first)
+                match by_name.lookup(name_key.clone()) {
+                    .None => {
+                        if !sync_incoming_allowed(mut tombstones, quicklink_key(pair.first), peer_time, peer_id) {
+                            continue
+                        }
+                        by_name.insert(name_key.clone(), merged.len())
+                        merged.push(pair.clone())
+                        changed = true
+                        plan.changes += 1
+                    }
+                    .Some(index) => {
+                        if merged[index].second != pair.second {
+                            if sync_incoming_allowed(mut tombstones, quicklink_key(pair.first), peer_time, peer_id)
+                                && peer_wins(peer_time, peer_id, local_settings_time, local_id) {
+                                merged[index].second = pair.second.clone()
+                                changed = true
+                                plan.changes += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if changed { plan.patch.quicklinks = .Some(merged) }
+    }
+
+    {
+        let effective: Vec<nanocast.snippets.Snippet> = []
+        for snippet in local.snippets {
+            if sync_local_deleted(mut tombstones, snippet_key(snippet.name), local_snippets_time, local_id) {
+                plan.delete_snippets.push(snippet.name.clone())
+                plan.changes += 1
+                continue
+            }
+            effective.push(snippet.clone())
+        }
+        let local_by_name: Map<str, u64> = Map.new()
+        for i in 0..effective.len() { local_by_name.insert(sync_fold(effective[i].name), i) }
+        let placed: Set<str> = Set.new()
+        for snippet in incoming.snippets {
+            let key = sync_fold(snippet.name)
+            if placed.contains(key) { continue }
+            match local_by_name.lookup(key.clone()) {
+                .None => {
+                    if !sync_incoming_allowed(mut tombstones, snippet_key(snippet.name), peer_time, peer_id) {
+                        continue
+                    }
+                    let kept: Vec<str> = []
+                    for name in plan.delete_snippets {
+                        if sync_fold(name) != key { kept.push(name.clone()) }
+                    }
+                    plan.delete_snippets = move kept
+                    plan.patch.snippets.push(snippet.clone())
+                    placed.insert(key.clone())
+                    plan.changes += 1
+                }
+                .Some(index) => {
+                    let current = effective[index]
+                    if current.keyword == snippet.keyword && current.text == snippet.text { continue }
+                    if !sync_incoming_allowed(mut tombstones, snippet_key(snippet.name), peer_time, peer_id) {
+                        continue
+                    }
+                    if peer_wins(peer_time, peer_id, local_snippets_time, local_id) {
+                        plan.replace_snippets.push(snippet.clone())
+                        placed.insert(key.clone())
+                        plan.changes += 1
+                    }
+                }
+            }
+        }
+    }
+
+    {
+        let effective: Vec<nanocast.backup.NoteFile> = []
+        for note in local.notes {
+            let note_time = if note.mtime > 0 { note.mtime.to_f64() } else { local_settings_time }
+            if sync_local_deleted(mut tombstones, note_key(note.name), note_time, local_id) {
+                plan.delete_notes.push(note.name.clone())
+                plan.changes += 1
+                continue
+            }
+            effective.push(note.clone())
+        }
+        let local_by_name: Map<str, u64> = Map.new()
+        for i in 0..effective.len() { local_by_name.insert(sync_fold(effective[i].name), i) }
+        for note in incoming.notes {
+            let key = sync_fold(note.name)
+            let peer_note_time = if note.mtime > 0 { note.mtime.to_f64() } else { peer_time }
+            match local_by_name.lookup(key.clone()) {
+                .None => {
+                    if !sync_incoming_allowed(mut tombstones, note_key(note.name), peer_note_time, peer_id) {
+                        continue
+                    }
+                    let kept: Vec<str> = []
+                    for name in plan.delete_notes {
+                        if sync_fold(name) != key { kept.push(name.clone()) }
+                    }
+                    plan.delete_notes = move kept
+                    plan.patch.notes.push(note.clone())
+                    plan.changes += 1
+                }
+                .Some(index) => {
+                    let current = effective[index]
+                    if current.data == note.data { continue }
+                    let local_note_time = if current.mtime > 0 { current.mtime.to_f64() } else { local_settings_time }
+                    if !sync_incoming_allowed(mut tombstones, note_key(note.name), peer_note_time, peer_id) {
+                        continue
+                    }
+                    if peer_wins(peer_note_time, peer_id, local_note_time, local_id) {
+                        plan.update_notes.push(note.clone())
+                        plan.changes += 1
+                    }
+                }
+            }
+        }
+    }
+
+    {
+        let pinned: Map<str, f64> = Map.new()
+        for entry in local.clips.entries {
+            if !entry.is_pinned() { continue }
+            let key = clip_key_history(local.clips, entry)
+            if !pinned.contains(key) { pinned.insert(key.clone(), entry.pinned_at) }
+            if sync_local_deleted(mut tombstones, key, entry.pinned_at, local_id) {
+                plan.clips.delete_keys.push(key)
+                plan.changes += 1
+            }
+        }
+        let placed: Set<str> = Set.new()
+        for imp in incoming.clips {
+            if imp.entry.pinned_at <= 0.0 { continue }
+            let key = clip_key_entry(imp.entry)
+            if placed.contains(key) { continue }
+            if !sync_incoming_allowed(mut tombstones, key, imp.entry.pinned_at, peer_id) { continue }
+            if pinned.lookup(key) is .Some(at) {
+                // The same pin on both PCs is no change, or each push would make the other PC copy its files aside.
+                let kept = !plan.clips.delete_keys.contains(key)
+                if (kept && at == imp.entry.pinned_at) || !peer_wins(imp.entry.pinned_at, peer_id, at, local_id) { continue }
+            }
+            let kept: Vec<str> = []
+            for old in plan.clips.delete_keys {
+                if old != key { kept.push(old.clone()) }
+            }
+            plan.clips.delete_keys = move kept
+            plan.clips.upserts.push(imp.clone())
+            placed.insert(key.clone())
+            plan.changes += 1
+        }
+    }
+}
+
+pub fn split_body_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '\r' || c == '\n' {
+            lines.push(text[start..i].clone())
+            if c == '\r' && i + 1 < text.len() && text.byte(i + 1) == '\n' { i += 1 }
+            i += 1
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    lines.push(text[start..text.len()].clone())
+    if !lines.is_empty() && lines[lines.len() - 1].is_empty() { lines.truncate(lines.len() - 1) }
+    lines
+}
+
+pub fn replace_snippet_section(snippets_path: str, snippet: nanocast.snippets.Snippet) -> bool needs { std.sys.Fs } {
+    let text = ""
+    let there = try { std.sys.Fs.exists(snippets_path)? } catch { std.sys.IoError { .. } => false }
+    if there {
+        let bytes = nanocast.backup.read_file_all(snippets_path, 4 << 20) ?? return false
+        text = nanocast.ini.decode(bytes)
+    }
+    let lines = nanocast.ini.lines(text)
+    let header = "[${snippet.name}]"
+    let replacement: Vec<str> = [header.clone()]
+    if !snippet.keyword.is_empty() { replacement.push("keyword=${snippet.keyword}") }
+    replacement.push("---")
+    for line in split_body_lines(snippet.text) { replacement.push(line.clone()) }
+    replacement.push("===")
+    let start: Option<u64> = .None
+    for i in 0..lines.len() {
+        if sync_fold(nanocast.userlists.trim(lines[i])) == sync_fold(header) { start = .Some(i); break }
+    }
+    if start is .None {
+        if !lines.is_empty() && !nanocast.userlists.trim(lines[lines.len() - 1]).is_empty() {
+            lines.push("")
+        }
+        for line in replacement { lines.push(line.clone()) }
+    } else if start is .Some(at) {
+        let end = at + 1
+        while end < lines.len() {
+            let t = nanocast.userlists.trim(lines[end])
+            if t == "===" {
+                end += 1
+                break
+            }
+            if !t.is_empty() && t.byte(0) == '[' && t.byte(t.len() - 1) == ']' { break }
+            end += 1
+        }
+        let out: Vec<str> = []
+        for i in 0..at { out.push(lines[i].clone()) }
+        for line in replacement { out.push(line.clone()) }
+        for i in end..lines.len() { out.push(lines[i].clone()) }
+        lines = move out
+    }
+    nanocast.backup.write_file_text_atomic(snippets_path, nanocast.ini.join(lines), .Utf8)
+}
+
+pub fn remove_snippet_section(snippets_path: str, name: str) -> bool needs { std.sys.Fs } {
+    let there = try { std.sys.Fs.exists(snippets_path)? } catch { std.sys.IoError { .. } => false }
+    if !there { return true }
+    let bytes = nanocast.backup.read_file_all(snippets_path, 4 << 20) ?? return false
+    let lines = nanocast.ini.lines(nanocast.ini.decode(bytes))
+    let header = "[$name]"
+    let start: Option<u64> = .None
+    for i in 0..lines.len() {
+        if sync_fold(nanocast.userlists.trim(lines[i])) == sync_fold(header) { start = .Some(i); break }
+    }
+    let at = start ?? return true
+    let end = at + 1
+    while end < lines.len() {
+        let t = nanocast.userlists.trim(lines[end])
+        if t == "===" {
+            end += 1
+            break
+        }
+        if !t.is_empty() && t.byte(0) == '[' && t.byte(t.len() - 1) == ']' { break }
+        end += 1
+    }
+    let out: Vec<str> = []
+    for i in 0..at { out.push(lines[i].clone()) }
+    for i in end..lines.len() { out.push(lines[i].clone()) }
+    nanocast.backup.write_file_text_atomic(snippets_path, nanocast.ini.join(out), .Utf8)
+}
+
+pub fn remove_hotkey_targets(settings_path: str, targets: Vec<str>) -> bool needs { std.sys.Fs } {
+    if targets.is_empty() { return true }
+    let there = try { std.sys.Fs.exists(settings_path)? } catch { std.sys.IoError { .. } => false }
+    if !there { return true }
+    let bytes = nanocast.backup.read_file_all(settings_path, 16 << 20) ?? return false
+    let lines = nanocast.ini.lines(nanocast.ini.decode(bytes))
+    let drop: Set<str> = Set.new()
+    for target in targets { drop.insert(target.clone()) }
+    let kept: Vec<str> = []
+    let in_hotkeys = false
+    for line in lines {
+        if nanocast.ini.header(line) is .Some(section) {
+            in_hotkeys = std.text.eq_fold(section, "Hotkeys")
+            kept.push(line.clone())
+            continue
+        }
+        if in_hotkeys {
+            if nanocast.ini.key_value(line) is .Some(entry) {
+                if drop.contains(sync_fold(entry.second)) { continue }
+            }
+        }
+        kept.push(line.clone())
+    }
+    nanocast.backup.write_file_text_atomic(settings_path, nanocast.ini.join(kept), .Utf16Le)
+}
+
+pub fn parse_tombstones(data: [u8], peer_id: str, mut tombstones: Map<str, Tombstone>) {
+    let text = try { std.text.from_utf8_slice(data)? } catch { std.Malformed { .. } => return }
+    let json = nanocast.json.parse(text) ?? return
+    if !json.is_object() { return }
+    let tombs = json.get("tombstones") ?? return
+    if !tombs.is_object() { return }
+    for field in tombs.fields() {
+        let value = field.value
+        if !value.is_object() { continue }
+        let wide_key = field.name.clone()
+        if wide_key.is_empty() || std.utf16.utf8_to_utf16(wide_key).len() > 512 { continue }
+        let t = Tombstone {}
+        if value.get("at") is .Some(a) {
+            if a.as_number() is .Some(n) { t.at = n }
+        }
+        if t.at <= 0.0 { continue }
+        if nanocast.backup.json_wide(value, "by") is .Some(by) && !by.is_empty() {
+            t.by = by
+        } else {
+            t.by = peer_id.clone()
+        }
+        match tombstones.lookup(wide_key.clone()) {
+            .Some(existing) => if tombstone_newer(t, existing) { tombstones.insert(wide_key.clone(), t) }
+            .None => tombstones.insert(wide_key.clone(), t)
+        }
+    }
+}

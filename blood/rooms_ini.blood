@@ -1,0 +1,383 @@
+// rooms.ini: reading, writing, validation, lookup and ordering of saved rooms.
+namespace nanocast.rooms
+
+pub fn parse_unit_frame(text: str) -> Option<UnitFrame> {
+    let parts = nanocast.layouts.comma_fields(text)
+    if parts.len() != 4 { return .None }
+    let v: Vec<f64> = Vec.with_capacity(4)
+    for i in 0..4 {
+        let .Some(value) = nanocast.layouts.parse_number(parts[i]) else { return .None }
+        v.push(value)
+    }
+    if !std.f64.is_finite(v[0]) || !std.f64.is_finite(v[1]) || !std.f64.is_finite(v[2]) ||
+        !std.f64.is_finite(v[3]) || v[2] <= 0.0 || v[3] <= 0.0 {
+        return .None
+    }
+    .Some(UnitFrame { x: v[0], y: v[1], width: v[2], height: v[3] })
+}
+
+pub fn parse_cell(text: str) -> Option<Cell> {
+    let parts = nanocast.layouts.comma_fields(text)
+    if parts.len() != 4 { return .None }
+    let v: Vec<i32> = Vec.with_capacity(4)
+    for i in 0..4 {
+        let .Some(value) = nanocast.layouts.parse_int(parts[i]) else { return .None }
+        v.push(value)
+    }
+    let c = Cell { column: v[0], columns: v[1], row: v[2], rows: v[3] }
+    if !grid_valid([c]) { return .None }
+    .Some(c)
+}
+
+pub fn format_unit_frame(f: UnitFrame) -> str {
+    "${nanocast.layouts.format_fraction(f.x)},${nanocast.layouts.format_fraction(f.y)},${nanocast.layouts.format_fraction(f.width)},${nanocast.layouts.format_fraction(f.height)}"
+}
+
+pub fn write_rooms(all: [Room]) -> str {
+    let out = "; NanoCast window rooms. One room per [Name] section.\n"
+    out.push("; layout=auto|focus|stack|columns|grid|custom|saved; display.<device>=<layout>;\n")
+    out.push("; frame=x,y,width,height as fractions of the display's work area; cell=column,columns,row,rows.\n")
+    for room in all {
+        out.push("\n[${nanocast.layouts.one_line(room.name)}]\n")
+        out.push("layout=${kind_name(room.layout)}\n")
+        if room.last_entered > 0 { out.push("entered=${room.last_entered}\n") }
+        let layout_pairs: Vec<(str, LayoutKind)> = []
+        room.layouts_by_display.for_each { display, kind => layout_pairs.push((display.clone(), kind)) }
+        layout_pairs.sort_by { a, b => a.0.cmp(b.0) }
+        for pair in layout_pairs {
+            out.push("display.${nanocast.layouts.one_line(pair.0)}=${kind_name(pair.1)}\n")
+        }
+        let index: u64 = 0
+        for w in room.windows {
+            let p = "${index + 1}."
+            if !w.app.is_empty() { out.push("${p}app=${nanocast.layouts.one_line(w.app)}\n") }
+            if !w.app_id.is_empty() { out.push("${p}appId=${nanocast.layouts.one_line(w.app_id)}\n") }
+            if !w.app_name.is_empty() { out.push("${p}appName=${nanocast.layouts.one_line(w.app_name)}\n") }
+            if !w.title.is_empty() { out.push("${p}title=${nanocast.layouts.one_line(w.title)}\n") }
+            out.push("${p}frame=${format_unit_frame(w.unit_frame)}\n")
+            if w.cell is .Some(cell) {
+                out.push("${p}cell=${cell.column},${cell.columns},${cell.row},${cell.rows}\n")
+            }
+            index += 1
+        }
+    }
+    out
+}
+
+priv struct RoomsBuilder {
+    name: str
+    layout: LayoutKind
+    entered: i64
+    layouts_by_display: Map<str, LayoutKind>
+    windows: Vec<Window>
+}
+
+priv fn rooms_new_builder(name: str) -> RoomsBuilder {
+    let windows: Vec<Window> = Vec.with_capacity(65)
+    for _ in 0..65u64 { windows.push(Window {}) }
+    RoomsBuilder {
+        name: name.clone()
+        layout: .Auto
+        entered: 0
+        layouts_by_display: Map.new<str, LayoutKind>()
+        windows
+    }
+}
+
+pub fn parse_rooms(input: str) -> Vec<Room> {
+    let raw: Vec<RoomsBuilder> = []
+    let current: i64 = -1
+    let pos: u64 = if input.starts_with("\u{FEFF}") { 3 } else { 0 }
+    while pos < input.len() {
+        let end = pos
+        while end < input.len() && input.byte(end) != '\n' && input.byte(end) != '\r' { end += 1 }
+        let line = nanocast.layouts.trim(input[pos..end])
+        let last = end >= input.len()
+        pos = end
+        if !last {
+            pos = end + 1
+            if input.byte(end) == '\r' && pos < input.len() && input.byte(pos) == '\n' { pos += 1 }
+        }
+        if line.is_empty() || line.byte(0) == ';' || line.byte(0) == '#' {
+            if last { break }
+            continue
+        }
+        if line.len() >= 2 && line.byte(0) == '[' && line.byte(line.len() - 1) == ']' {
+            let name = nanocast.layouts.trim(line[1..line.len() - 1])
+            if !name.is_empty() && !rooms_has_nul(name) {
+                raw.push(rooms_new_builder(name))
+                current = (raw.len() - 1).to_i64()
+            } else {
+                current = -1
+            }
+            continue
+        }
+        if current < 0 { continue }
+        let eq = line.find("=") ?? line.len()
+        if eq >= line.len() { continue }
+        let key = nanocast.layouts.trim(line[..eq])
+        let value = nanocast.layouts.trim(line[eq + 1..])
+        if rooms_has_nul(value) { continue }
+        let ci = current.to_u64()
+        if std.text.eq_fold(key, "layout") {
+            if parse_kind(value) is .Some(kind) { raw[ci].layout = kind }
+            continue
+        }
+        if std.text.eq_fold(key, "entered") {
+            let parsed = std.num.parse_i64(value) ?? -1
+            if parsed >= 0 { raw[ci].entered = parsed }
+            continue
+        }
+        if key.len() > 8 && rooms_starts_with_fold(key, "display.") {
+            let display = nanocast.layouts.trim(key[8..])
+            if parse_kind(value) is .Some(kind) && !display.is_empty() {
+                raw[ci].layouts_by_display.insert(nanocast.layouts.folded(display), kind)
+            }
+            continue
+        }
+        let dot = key.find(".") ?? key.len()
+        if dot >= key.len() { continue }
+        let number = nanocast.layouts.parse_int(key[..dot]) ?? 0
+        if number < 1 || number > MAX_WINDOWS { continue }
+        let field = key[dot + 1..].clone()
+        let wi = number.to_u64()
+        if std.text.eq_fold(field, "app") {
+            raw[ci].windows[wi].app = value
+        } else if std.text.eq_fold(field, "appId") || std.text.eq_fold(field, "aumid") {
+            raw[ci].windows[wi].app_id = value
+        } else if std.text.eq_fold(field, "appName") {
+            raw[ci].windows[wi].app_name = value
+        } else if std.text.eq_fold(field, "title") {
+            raw[ci].windows[wi].title = value
+        } else if std.text.eq_fold(field, "frame") || std.text.eq_fold(field, "rect") {
+            if parse_unit_frame(value) is .Some(u) { raw[ci].windows[wi].unit_frame = u }
+        } else if std.text.eq_fold(field, "cell") {
+            if parse_cell(value) is .Some(c) { raw[ci].windows[wi].cell = .Some(c) }
+        }
+    }
+    let cleaned: Vec<Room> = []
+    let names: Set<str> = Set.new()
+    for b in move raw {
+        let room_name = nanocast.layouts.trim(b.name)
+        let layout = b.layout
+        let last_entered = b.entered
+        let layouts_by_display = b.layouts_by_display
+        let windows: Vec<Window> = []
+        for w in move b.windows {
+            w.app = nanocast.layouts.one_line(w.app)
+            w.app_id = nanocast.layouts.one_line(w.app_id)
+            w.app_name = nanocast.layouts.one_line(w.app_name)
+            w.title = nanocast.layouts.one_line(w.title)
+            if w.app.is_empty() && w.app_id.is_empty() { continue }
+            if w.app_name.is_empty() {
+                w.app_name = if w.app.is_empty() { w.app_id.clone() } else { w.app.clone() }
+            }
+            let u = w.unit_frame
+            if !std.f64.is_finite(u.x) || !std.f64.is_finite(u.y) ||
+                !std.f64.is_finite(u.width) || !std.f64.is_finite(u.height) ||
+                u.width <= 0.0 || u.height <= 0.0 {
+                w.unit_frame = UnitFrame {}
+            }
+            let cell_ok = match w.cell {
+                .Some(c) => grid_valid([c])
+                .None => true
+            }
+            if !cell_ok { w.cell = .None }
+            windows.push(w)
+            if windows.len() >= MAX_WINDOWS.to_u64() { break }
+        }
+        if room_name.is_empty() || rooms_has_nul(room_name) || windows.is_empty() { continue }
+        let folded_name = nanocast.layouts.folded(room_name)
+        if !names.insert(folded_name) { continue }
+        cleaned.push(Room {
+            name: room_name
+            windows
+            layout
+            layouts_by_display
+            last_entered
+        })
+    }
+    cleaned.sort_by { a, b => nanocast.layouts.folded(a.name).cmp(nanocast.layouts.folded(b.name)) }
+    if cleaned.len() > MAX_ROOMS { cleaned.truncate(MAX_ROOMS) }
+    cleaned
+}
+
+// shortcut: rooms.ini is capped at 1 MB by readTextFile; move to a streaming format if rooms get huge.
+pub fn load_rooms(path: str) -> Vec<Room> needs { std.sys.Fs } {
+    parse_rooms(nanocast.layouts.read_text_file(path))
+}
+
+pub fn save_rooms(all: [Room], path: str) -> bool needs { std.sys.Fs } {
+    nanocast.layouts.write_text_file(path, write_rooms(all))
+}
+
+// ---- Validation, lookup and ordering ----------------------------------------
+
+pub fn sanitize_window(w: Window) -> Window {
+    let app = nanocast.layouts.trim(w.app)
+    let app_id = nanocast.layouts.trim(w.app_id)
+    let app_name_trimmed = nanocast.layouts.trim(w.app_name)
+    let title = nanocast.layouts.trim(w.title)
+    let app_name = if app_name_trimmed.is_empty() {
+        if app.is_empty() { app_id.clone() } else { app.clone() }
+    } else {
+        app_name_trimmed
+    }
+    let u = w.unit_frame
+    let unit_frame = if !std.f64.is_finite(u.x) || !std.f64.is_finite(u.y) ||
+        !std.f64.is_finite(u.width) || !std.f64.is_finite(u.height) ||
+        u.width <= 0.0 || u.height <= 0.0 {
+        UnitFrame {}
+    } else {
+        u
+    }
+    let cell: Option<Cell> = .None
+    if w.cell is .Some(c) && grid_valid([c]) { cell = .Some(c) }
+    Window { app, app_id, app_name, title, hwnd: w.hwnd, unit_frame, cell }
+}
+
+@derive(Copy, Eq)
+pub enum Validation { Ok, EmptyName, DuplicateName, NoWindows, InvalidCharacter }
+
+pub fn validate_room(all: [Room], mut draft: Room, replacing: str = "") -> Validation {
+    draft.name = nanocast.layouts.trim(draft.name)
+    let windows: Vec<Window> = []
+    for w in draft.windows {
+        let clean = sanitize_window(w)
+        if !clean.app.is_empty() || !clean.app_id.is_empty() { windows.push(clean) }
+    }
+    draft.windows = move windows
+    if draft.name.is_empty() { return .EmptyName }
+    if rooms_has_nul(draft.name) { return .InvalidCharacter }
+    if draft.windows.is_empty() { return .NoWindows }
+    for room in all {
+        if !replacing.is_empty() && std.text.eq_fold(room.name, replacing) { continue }
+        if std.text.eq_fold(room.name, draft.name) { return .DuplicateName }
+    }
+    .Ok
+}
+
+pub fn id(name: str) -> str { "room:${name}" }
+
+pub fn find_by_name(all: [Room], name: str) -> i64 {
+    let trimmed = nanocast.layouts.trim(name)
+    for i in 0..all.len() {
+        if std.text.eq_fold(all[i].name, trimmed) { return i.to_i64() }
+    }
+    -1
+}
+
+pub fn find_by_id(all: [Room], command_id: str) -> i64 {
+    for i in 0..all.len() {
+        let room_id = id(all[i].name)
+        if room_id == command_id || std.text.eq_fold(room_id, command_id) { return i.to_i64() }
+    }
+    -1
+}
+
+pub fn summary(room: Room) -> str { "${room.windows.len()} windows" }
+
+pub fn app_names(room: Room) -> str {
+    let out = ""
+    let seen: Vec<str> = []
+    for w in room.windows {
+        let name = if w.app_name.is_empty() {
+            if w.app.is_empty() { w.app_id.clone() } else { w.app.clone() }
+        } else {
+            w.app_name.clone()
+        }
+        if name.is_empty() { continue }
+        let duplicate = false
+        for s in seen {
+            if std.text.eq_fold(s, name) { duplicate = true }
+        }
+        if duplicate { continue }
+        if !out.is_empty() { out.push(", ") }
+        out.push(name)
+        seen.push(name)
+    }
+    out
+}
+
+pub fn entered_more_recently(a: Room, b: Room) -> bool {
+    if a.last_entered != b.last_entered { return a.last_entered > b.last_entered }
+    nanocast.layouts.folded(a.name).cmp(nanocast.layouts.folded(b.name)) is .Less
+}
+
+// The room to go back to: the one entered last, other than `current`.
+pub fn previous(rooms: [Room], current_name: str) -> i64 {
+    let candidates: Vec<i64> = []
+    for i in 0..rooms.len() {
+        if !current_name.is_empty() && std.text.eq_fold(rooms[i].name, current_name) { continue }
+        if rooms[i].last_entered != 0 { candidates.push(i.to_i64()) }
+    }
+    candidates.sort_by { a, b =>
+        let ra = a.to_u64()
+        let rb = b.to_u64()
+        if rooms[ra].last_entered != rooms[rb].last_entered {
+            rooms[rb].last_entered.cmp(rooms[ra].last_entered)
+        } else {
+            nanocast.layouts.folded(rooms[ra].name).cmp(nanocast.layouts.folded(rooms[rb].name))
+        }
+    }
+    if candidates.is_empty() { -1 } else { candidates[0] }
+}
+
+priv fn rooms_search_score(q: nanocast.matching.SearchText, text: str, best: i64) -> i64 {
+    let o = nanocast.matching.find(q, nanocast.matching.text(text))
+    if o is .Some(hit) && nanocast.matching.accepts(hit, q.units.len()) {
+        return std.num.max(best, hit.value())
+    }
+    best
+}
+
+pub fn search(all: [Room], query: str) -> Vec<u64> {
+    let recent: Vec<u64> = Vec.with_capacity(all.len())
+    for i in 0..all.len() { recent.push(i) }
+    recent.sort_by { a, b =>
+        let ra = a
+        let rb = b
+        if all[ra].last_entered != all[rb].last_entered {
+            all[rb].last_entered.cmp(all[ra].last_entered)
+        } else {
+            nanocast.layouts.folded(all[ra].name).cmp(nanocast.layouts.folded(all[rb].name))
+        }
+    }
+    let trimmed = nanocast.layouts.trim(query)
+    if trimmed.is_empty() { return recent }
+    let q = nanocast.matching.text(trimmed)
+    let hits: Vec<(i64, u64)> = []
+    for position in 0..recent.len() {
+        let ri = recent[position]
+        let best = rooms_search_score(q, all[ri].name, std.i64.MIN)
+        let seen: Vec<str> = []
+        for w in all[ri].windows {
+            let name = if w.app_name.is_empty() { w.app.clone() } else { w.app_name.clone() }
+            let duplicate = false
+            for s in seen {
+                if std.text.eq_fold(s, name) { duplicate = true }
+            }
+            if duplicate { continue }
+            seen.push(name.clone())
+            best = rooms_search_score(q, name, best)
+        }
+        if best != std.i64.MIN { hits.push((best, position)) }
+    }
+    hits.sort_by { a, b =>
+        if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) }
+    }
+    let out: Vec<u64> = Vec.with_capacity(hits.len())
+    for hit in hits { out.push(recent[hit.1]) }
+    out
+}
+
+pub fn claimed_hwnds(all: [Room], excluding: str = "") -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for room in all {
+        if !excluding.is_empty() && std.text.eq_fold(room.name, excluding) { continue }
+        for w in room.windows {
+            if w.hwnd != 0 { out.insert(w.hwnd) }
+        }
+    }
+    out
+}

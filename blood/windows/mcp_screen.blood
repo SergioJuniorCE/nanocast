@@ -1,0 +1,157 @@
+// MCP Servers screen in the palette. Port of mcpCompute/Describe/Activate in src/main.cpp.
+namespace nanocast.windows
+
+pub const MCP_HINT_PLACE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+pub struct McpScreen {
+    pub servers: Vec<nanocast.mcp.Server> = []
+    pub tools: Vec<nanocast.mcp.Tool> = []
+    pub selected: i32 = -1
+    pub connecting: bool = false
+    pub tools_view: bool = false
+    pub error: str = ""
+    pub generation: u64 = 0
+    /// Shared box handle of the connected McpClient, or 0.
+    pub client: u64 = 0
+    pub loaded: bool = false
+    pub hint: str = ""
+}
+
+pub fn mcp_contains(haystack: str, needle: str) -> bool {
+    if needle.is_empty() { return true }
+    std.text.lower(haystack).contains(std.text.lower(needle))
+}
+
+pub fn Launcher.mcp_list(mut launcher: Launcher, query: str) -> Vec<Row> needs { std.sys.Fs } {
+    if !launcher.mcp.loaded {
+        launcher.mcp.servers = nanocast.mcp.load_config_file(ai_mcp_config_path(launcher.paths))
+        launcher.mcp.loaded = true
+    }
+    let rows: Vec<Row> = []
+    if launcher.mcp.servers.is_empty() {
+        launcher.mcp.hint = "No MCP servers in %APPDATA%\\NanoCast\\mcp.json"
+        rows.push(Row { act: .Place(MCP_HINT_PLACE), section: "MCP" })
+        return rows
+    }
+    if launcher.mcp.tools_view {
+        for i in 0..launcher.mcp.tools.len() {
+            let tool = launcher.mcp.tools[i].clone()
+            if mcp_contains(tool.name, query) || mcp_contains(tool.description, query) {
+                rows.push(Row { act: .Place(i), section: "MCP" })
+            }
+        }
+        if rows.is_empty() {
+            launcher.mcp.hint = if query.is_empty() { "No tools" } else { "No matching tools" }
+            rows.push(Row { act: .Place(MCP_HINT_PLACE), section: "MCP" })
+        }
+        return rows
+    }
+    for i in 0..launcher.mcp.servers.len() {
+        let name = launcher.mcp.servers[i].name.clone()
+        let summary = nanocast.mcp.Server.summary(launcher.mcp.servers[i])
+        if mcp_contains(name, query) || mcp_contains(summary, query) {
+            rows.push(Row { act: .Place(i), section: "MCP" })
+        }
+    }
+    if rows.is_empty() {
+        launcher.mcp.hint = "No matching servers"
+        rows.push(Row { act: .Place(MCP_HINT_PLACE), section: "MCP" })
+    }
+    rows
+}
+
+pub fn Launcher.mcp_glyph(launcher: Launcher, place: u64) -> Glyph {
+    let code = if place == MCP_HINT_PLACE { "\u{E946}" } else if launcher.mcp.tools_view { "\u{E90F}" } else { "\u{E968}" }
+    Glyph { code, tint: TINT_GREY }
+}
+
+pub fn Launcher.mcp_describe(launcher: Launcher, place: u64) -> View {
+    if place == MCP_HINT_PLACE {
+        return View { title: launcher.mcp.hint.clone(), enter: "Connect" }
+    }
+    if launcher.mcp.tools_view {
+        if place >= launcher.mcp.tools.len() { return View { enter: "Connect" } }
+        let tool = launcher.mcp.tools[place].clone()
+        return View { title: tool.name.clone(), sub: tool.description.clone(), enter: "Connect" }
+    }
+    if place >= launcher.mcp.servers.len() { return View { enter: "Connect" } }
+    let server = launcher.mcp.servers[place].clone()
+    let detail = if !server.enabled {
+        "Disabled"
+    } else if place.to_i32() == launcher.mcp.selected {
+        if launcher.mcp.connecting {
+            "Connecting…"
+        } else if launcher.mcp.client != 0 {
+            "${launcher.mcp.tools.len()} tools"
+        } else if !launcher.mcp.error.is_empty() {
+            let text = "Failed: "
+            text.push(launcher.mcp.error)
+            text
+        } else {
+            "Stopped"
+        }
+    } else {
+        "Stopped"
+    }
+    View { title: server.name.clone(), sub: nanocast.mcp.Server.summary(server), detail, enter: "Connect" }
+}
+
+pub fn Launcher.mcp_open(mut launcher: Launcher, place: u64) -> Next needs { Win } {
+    if place == MCP_HINT_PLACE || launcher.mcp.tools_view || launcher.mcp.connecting { return .Stay }
+    if place >= launcher.mcp.servers.len() || !launcher.mcp.servers[place].enabled { return .Stay }
+    launcher.mcp.selected = place.to_i32()
+    launcher.mcp.connecting = true
+    launcher.mcp.error = ""
+    launcher.mcp.generation += 1
+    let generation = launcher.mcp.generation
+    let client = std.hot.box_new_shared<McpClient>(McpClient { server: launcher.mcp.servers[place].clone() })
+    launcher.jobs.push(.McpConnect(McpConnectJob { generation, client }))
+    .Again
+}
+
+/// Only a tool has an action: its name can be copied.
+pub fn Launcher.mcp_action_target(launcher: Launcher, place: u64) -> Option<ActionTarget> {
+    if !launcher.mcp.tools_view || place >= launcher.mcp.tools.len() { return .None }
+    let name = launcher.mcp.tools[place].name.clone()
+    .Some(ActionTarget { kind: nanocast.actions.Kind.McpTool, title: name.clone(), tool_name: .Some(name) })
+}
+
+/// Stops the server of a client box now, or as soon as the worker that has it lets go.
+pub fn Launcher.release_mcp_client(mut launcher: Launcher, handle: u64) needs { Win } {
+    if handle == 0 { return }
+    if std.hot.try_box_into_inner<McpClient>(handle) is .Some(client) {
+        let connected = client
+        connected.disconnect()
+    } else {
+        launcher.orphan_clients.push(handle)
+    }
+}
+
+pub fn Launcher.mcp_connect_done(mut launcher: Launcher, done: McpConnectDone) needs { App } {
+    if done.generation != launcher.mcp.generation || !launcher.mcp.connecting {
+        launcher.release_mcp_client(done.client)
+        return
+    }
+    launcher.mcp.connecting = false
+    if done.ok {
+        let old = launcher.mcp.client
+        launcher.release_mcp_client(old)
+        launcher.mcp.client = done.client
+        launcher.mcp.tools = done.tools.clone()
+        launcher.mcp.tools_view = true
+        launcher.mcp.error = ""
+    } else {
+        launcher.release_mcp_client(done.client)
+        launcher.mcp.tools_view = false
+        launcher.mcp.tools = []
+        launcher.mcp.error = if done.error.is_empty() { "The server could not connect." } else { done.error.clone() }
+    }
+    if launcher.is_shown() && launcher.screen() == Screen.Mcp { launcher.find() }
+}
+
+pub fn Launcher.mcp_clear(mut launcher: Launcher) needs { Win } {
+    let generation = launcher.mcp.generation + 1
+    let old = launcher.mcp.client
+    launcher.mcp = McpScreen { generation }
+    launcher.release_mcp_client(old)
+}

@@ -1,0 +1,16 @@
+// Pure decisions of the Windows system commands.
+namespace nanocast.windows
+
+test "sleep and hibernate follow the power capabilities" {
+    let none = PowerCaps { checked: true, suspend: false, hibernate: false }
+    assert system_enabled(.Sleep, none) == false
+    assert system_enabled(.Hibernate, none) == false
+    assert system_enabled(.LockScreen, none)
+    assert system_enabled(.ShutDown, none)
+    let both = PowerCaps { checked: true, suspend: true, hibernate: true }
+    assert system_enabled(.Sleep, both)
+    assert system_enabled(.Hibernate, both)
+    let suspend_only = PowerCaps { checked: true, suspend: true, hibernate: false }
+    assert system_enabled(.Sleep, suspend_only)
+    assert !system_enabled(.Hibernate, suspend_only)
+}

@@ -1,0 +1,346 @@
+// Port of src/notes.h (Tinycast), AGPL-3.0 as Tinycast.
+// Inline Markdown scanning: code spans, links, autolinks and emphasis.
+namespace nanocast.notes
+
+priv fn matches_ignoring_case(units: [u16], prefix: str, start: i64, content: Range) -> Option<i64> {
+    let p: [u8] = prefix
+    let i = start
+    let k: u64 = 0
+    while k < p.len() {
+        if i >= content.end() { return .None }
+        if (unit_at(units, i) | 0x20) != (p[k].to_u16() | 0x20) { return .None }
+        i += 1
+        k += 1
+    }
+    .Some(i)
+}
+
+priv fn has_unmatched_closer(units: [u16], start: i64, end: i64) -> bool {
+    let opens: i64 = 0
+    let closes: i64 = 0
+    let i = start
+    while i < end {
+        if unit_at(units, i) == '(' {
+            opens += 1
+        } else if unit_at(units, i) == ')' {
+            closes += 1
+        }
+        i += 1
+    }
+    closes > opens
+}
+
+priv fn is_trailing_autolink_unit(c: u16) -> bool {
+    match c {
+        '.' | ',' | ';' | ':' | '!' | '?' | '*' | '_' | '~' => true
+        _ => false
+    }
+}
+
+priv fn autolink_end(units: [u16], start: i64, content: Range) -> Option<i64> {
+    if (unit_at(units, start) | 0x20) != 'h' { return .None }
+    if start > content.location && is_alphanumeric(unit_at(units, start - 1)) { return .None }
+    let scheme_end: i64 = match matches_ignoring_case(units, "https://", start, content) {
+        .Some(e) => e,
+        .None => match matches_ignoring_case(units, "http://", start, content) {
+            .Some(e) => e,
+            .None => return .None,
+        },
+    }
+    let end = scheme_end
+    while end < content.end() && !is_whitespace(unit_at(units, end)) { end += 1 }
+    while end > scheme_end {
+        let last = unit_at(units, end - 1)
+        if is_trailing_autolink_unit(last) {
+            end -= 1
+        } else if last == ')' && has_unmatched_closer(units, start, end) {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    if end > scheme_end { .Some(end) } else { .None }
+}
+
+priv fn code_span(units: [u16], start: i64, content: Range) -> (Option<Inline>, i64) {
+    let open_end = run_end(units, '`', start, content)
+    let length = open_end - start
+    let index = open_end
+    while index < content.end() {
+        if unit_at(units, index) != '`' {
+            index += 1
+            continue
+        }
+        let close_end = run_end(units, '`', index, content)
+        if close_end - index == length {
+            let inline_span = Inline {
+                kind: .Code
+                range: range_of(start, close_end)
+                content_range: range_of(open_end, index)
+                marker_ranges: [range_of(start, open_end), range_of(index, close_end)]
+            }
+            return (.Some(inline_span), close_end)
+        }
+        index = close_end
+    }
+    (.None, open_end)
+}
+
+priv struct LinkScan {
+    label_end: i64 = 0
+    end: i64 = 0
+    destination: str = ""
+}
+
+priv fn scan_link(units: [u16], open: i64, content: Range) -> Option<LinkScan> {
+    let depth: i64 = 0
+    let index = open
+    let label_end: Option<i64> = .None
+    while index < content.end() && label_end.is_none() {
+        match unit_at(units, index) {
+            '\\' => index += 1
+            '[' => depth += 1
+            ']' => {
+                depth -= 1
+                if depth == 0 { label_end = .Some(index) }
+            }
+            _ => {}
+        }
+        index += 1
+    }
+    let .Some(label_end) = label_end else { return .None }
+    if label_end + 1 >= content.end() || unit_at(units, label_end + 1) != '(' { return .None }
+    let parentheses: i64 = 0
+    index = label_end + 2
+    while index < content.end() {
+        let unit = unit_at(units, index)
+        if is_whitespace(unit) { return .None }
+        if unit == '\\' {
+            index += 2
+            continue
+        }
+        if unit == '(' { parentheses += 1 }
+        if unit == ')' {
+            if parentheses == 0 {
+                return .Some(LinkScan {
+                    label_end
+                    end: index + 1
+                    destination: text_range(units, label_end + 2, index)
+                })
+            }
+            parentheses -= 1
+            index += 1
+            continue
+        }
+        index += 1
+    }
+    .None
+}
+
+priv fn emphasis_kind(marker: u16, length: i64) -> InlineType {
+    if marker == '~' { return .Strikethrough }
+    if length == 1 { return .Emphasis }
+    if length == 2 { return .Strong }
+    .StrongEmphasis
+}
+
+@derive(Copy)
+priv struct DelimiterRun {
+    marker: u16 = 0
+    start: i64 = 0
+    end: i64 = 0
+}
+
+priv fn DelimiterRun.length(r: DelimiterRun) -> i64 { r.end - r.start }
+
+priv fn emphasis(units: [u16], content: Range, blocked: [bool]) -> Vec<Inline> {
+    let found: Vec<Inline> = []
+    let openers: Vec<DelimiterRun> = []
+    let index = content.location
+    while index < content.end() {
+        let marker = unit_at(units, index)
+        if blocked[(index - content.location).to_u64()]
+            || (marker != '*' && marker != '_' && marker != '~') {
+            index += 1
+            continue
+        }
+        let end = index + 1
+        while end < content.end() && unit_at(units, end) == marker
+            && !blocked[(end - content.location).to_u64()] {
+            end += 1
+        }
+        let next = end
+        if marker == '~' && end - index != 2 {
+            index = next
+            continue
+        }
+        let before: Option<u16> = if index > content.location { .Some(unit_at(units, index - 1)) } else { .None }
+        let after: Option<u16> = if end < content.end() { .Some(unit_at(units, end)) } else { .None }
+        let can_open = match after { .Some(a) => !is_whitespace(a), .None => false }
+        let can_close = match before { .Some(b) => !is_whitespace(b), .None => false }
+        if marker == '_' {
+            let before_alnum = match before { .Some(b) => is_alphanumeric(b), .None => false }
+            let after_alnum = match after { .Some(a) => is_alphanumeric(a), .None => false }
+            can_open = can_open && !before_alnum
+            can_close = can_close && !after_alnum
+        }
+        let run = DelimiterRun { marker, start: index, end }
+        if run.length() > 3 && can_open != can_close {
+            if can_open {
+                run.start = run.end - 3
+            } else {
+                run.end = run.start + 3
+            }
+        }
+        while can_close && run.length() > 0 {
+            let opener_index: i64 = -1
+            let i = openers.len().to_i64() - 1
+            while i >= 0 {
+                if openers[i.to_u64()].marker == marker {
+                    opener_index = i
+                    break
+                }
+                i -= 1
+            }
+            if opener_index < 0 { break }
+            let opener = openers[opener_index.to_u64()]
+            let take = if marker == '~' {
+                2
+            } else {
+                std.num.min(std.num.min(opener.length(), run.length()), 3)
+            }
+            let open_start = opener.end - take
+            let open_end = opener.end
+            let close_start = run.start
+            let close_end = run.start + take
+            let inline_span = Inline {
+                kind: emphasis_kind(marker, take)
+                range: range_of(open_start, close_end)
+                content_range: range_of(open_end, close_start)
+                marker_ranges: [range_of(open_start, open_end), range_of(close_start, close_end)]
+            }
+            found.push(inline_span)
+            opener.end -= take
+            run.start += take
+            openers.truncate((opener_index + 1).to_u64())
+            if opener.length() > 0 {
+                openers[opener_index.to_u64()] = opener
+            } else {
+                openers.truncate(opener_index.to_u64())
+            }
+        }
+        if can_open && run.length() > 0 { openers.push(run) }
+        index = next
+    }
+    found
+}
+
+priv fn block_range(mut blocked: Vec<bool>, content: Range, r: Range) {
+    let a = std.num.max(r.location, content.location)
+    let b = std.num.min(r.end(), content.end())
+    let i = a
+    while i < b {
+        blocked[(i - content.location).to_u64()] = true
+        i += 1
+    }
+}
+
+priv fn scan_inlines(units: [u16], content: Range, in_label: bool) -> Vec<Inline> {
+    let found: Vec<Inline> = []
+    let blocked: Vec<bool> = Vec.filled<bool>(content.length.to_u64(), false)
+    let index = content.location
+    while index < content.end() {
+        let unit = unit_at(units, index)
+        if unit == '\\' && index + 1 < content.end() && is_ascii_punctuation(unit_at(units, index + 1)) {
+            block_range(mut blocked, content, range_of(index, index + 2))
+            index += 2
+        } else if unit == '`' {
+            let (span_opt, end) = code_span(units, index, content)
+            match span_opt {
+                .Some(span) => found.push(span),
+                .None => {}
+            }
+            block_range(mut blocked, content, range_of(index, end))
+            index = end
+        } else if unit == '[' && !in_label {
+            match scan_link(units, index, content) {
+                .Some(link) => {
+                    let link_end = link.end
+                    let label_end = link.label_end
+                    let is_image = index > content.location && unit_at(units, index - 1) == '!'
+                    if is_image {
+                        block_range(mut blocked, content, range_of(index - 1, link_end))
+                    } else {
+                        let label = range_of(index + 1, label_end)
+                        let inline_span = Inline {
+                            kind: .Link
+                            range: range_of(index, link_end)
+                            content_range: label
+                            marker_ranges: [range_of(index, index + 1), range_of(label_end, link_end)]
+                            destination: link.destination
+                        }
+                        found.push(inline_span)
+                        let nested = scan_inlines(units, label, true)
+                        for nested_span in move nested { found.push(nested_span) }
+                        block_range(mut blocked, content, range_of(index, link_end))
+                    }
+                    index = link_end
+                }
+                .None => index += 1,
+            }
+        } else if !in_label && (unit | 0x20) == 'h' {
+            match autolink_end(units, index, content) {
+                .Some(end) => {
+                    let inline_span = Inline {
+                        kind: .Autolink
+                        range: range_of(index, end)
+                        content_range: range_of(index, end)
+                    }
+                    found.push(inline_span)
+                    block_range(mut blocked, content, range_of(index, end))
+                    index = end
+                }
+                .None => index += 1,
+            }
+        } else {
+            index += 1
+        }
+    }
+    let em = emphasis(units, content, blocked.view_of())
+    for em_span in move em { found.push(em_span) }
+    found
+}
+
+priv fn may_start_inline(unit: u16) -> bool {
+    unit == '*' || unit == '_' || unit == '~' || unit == '`' || unit == '[' || unit == '\\' || unit == ':'
+}
+
+/// Scanned on demand: every consumer wants one line, and storing all of them costs more.
+pub fn Markdown.inlines_of(md: Markdown, line: Line) -> Vec<Inline> {
+    let allowed = match line.kind {
+        .Paragraph | .Heading(_) | .Quote(_) | .Bullet | .Ordered(_) | .Task(_) => true
+        _ => false,
+    }
+    if !allowed { return [] }
+    let content = line.content_range
+    if content.length <= 0 { return [] }
+    let may = false
+    let i = content.location
+    while i < content.end() {
+        if may_start_inline(unit_at(md.units, i)) {
+            may = true
+            break
+        }
+        i += 1
+    }
+    if !may { return [] }
+    let out = scan_inlines(md.units, content, false)
+    out.sort_by { a, b =>
+        if a.range.location != b.range.location {
+            a.range.location.cmp(b.range.location)
+        } else {
+            b.range.length.cmp(a.range.length)
+        }
+    }
+    out
+}

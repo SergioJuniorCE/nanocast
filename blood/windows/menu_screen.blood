@@ -1,0 +1,144 @@
+// Search Menu Items: the open screen's snapshot of the previous app's menu, ranked and invoked. Port of
+// startMenuWalk, menuCompute, menuDescribe and menuActivate in main.cpp. AGPL-3.0, as Tinycast.
+namespace nanocast.windows
+
+const MENU_NOTICE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+const MENU_QUERY_LIMITED: u32 = 0x1000
+const MENU_PATH_ROOM: u32 = 2048
+const MENU_RESTORE: i32 = 9
+
+/// The menu snapshot and the walk in flight.
+pub struct MenuScreen {
+    pub items: Vec<nanocast.menusearch.Item> = []
+    pub reading: bool = false
+    pub done: bool = false
+    pub has_bar: bool = false
+    pub target: u64 = 0
+    pub app: str = ""
+    pub notice: str = ""
+    pub generation: u64 = 0
+}
+
+/// Reads the menu of the window `target`, through UI Automation when it has no classic one.
+pub fn run_menu_walk(target: u64) -> UiaWalk needs { Win, Com } {
+    let classic = walk_win32(target)
+    if !classic.items.is_empty() { return UiaWalk { bar: true, items: classic.items } }
+    let found = walk_uia(target)
+    found.bar = found.bar || classic.has_bar
+    found
+}
+
+pub fn Launcher.menu_list(mut launcher: Launcher, query: str) -> Vec<Row> needs { Win } {
+    if !launcher.menu.reading && !launcher.menu.done { launcher.start_menu_walk() }
+    if launcher.menu.reading { return launcher.menu_notice("Reading menu…") }
+    if launcher.menu.target == 0 { return launcher.menu_notice("No application to search") }
+    if !launcher.menu.has_bar {
+        if launcher.menu.app.is_empty() { return launcher.menu_notice("No menu bar to search") }
+        return launcher.menu_notice("${launcher.menu.app} has no menu bar to search")
+    }
+    if launcher.menu.items.is_empty() {
+        if launcher.menu.app.is_empty() { return launcher.menu_notice("No menu items found") }
+        return launcher.menu_notice("No menu items found in ${launcher.menu.app}")
+    }
+    launcher.menu.notice = ""
+    let places: Vec<u64> = []
+    if query.is_empty() {
+        for i in 0..launcher.menu.items.len() { places.push(i) }
+    } else {
+        for i in nanocast.menusearch.rank(launcher.menu.items, nanocast.matching.text(query)) { places.push(i) }
+    }
+    place_rows(places, "Menu Items")
+}
+
+priv fn Launcher.menu_notice(mut launcher: Launcher, text: str) -> Vec<Row> {
+    launcher.menu.notice = text.clone()
+    place_rows([MENU_NOTICE], "Menu Items")
+}
+
+priv fn Launcher.start_menu_walk(mut launcher: Launcher) needs { Win } {
+    launcher.menu.reading = true
+    launcher.menu.done = false
+    launcher.menu.has_bar = false
+    launcher.menu.items = []
+    launcher.menu.notice = ""
+    launcher.menu.generation += 1
+    launcher.menu.target = if Win.is_window(launcher.previous) != 0 { launcher.previous } else { 0 }
+    if launcher.menu.target == 0 {
+        launcher.menu.reading = false
+        launcher.menu.done = true
+        launcher.menu.app = ""
+        return
+    }
+    let process: u32 = 0
+    let _ = Win.window_process(launcher.menu.target, mut process)
+    launcher.menu.app = menu_process_name(process)
+    launcher.jobs.push(.MenuWalk(launcher.menu.generation, launcher.menu.target))
+}
+
+priv fn menu_process_name(pid: u32) -> str needs { Win } {
+    let process = Win.open_process(MENU_QUERY_LIMITED, 0, pid)
+    if process == 0 { return "" }
+    let units: Vec<u16> = Vec.filled(MENU_PATH_ROOM.to_u64(), 0)
+    let length = MENU_PATH_ROOM
+    let found = Win.process_path(process, 0, mut units, mut length) != 0
+    let _ = Win.close_handle(process)
+    if !found { return "" }
+    let path = std.utf16.utf16_to_utf8_lossy(units[0..length.to_u64()])
+    let described = file_description(path)
+    if described.is_empty() { file_stem(path) } else { described }
+}
+
+pub fn Launcher.menu_describe(launcher: Launcher, place: u64) -> View {
+    if place == MENU_NOTICE {
+        return View { title: launcher.menu.notice.clone(), glyph: Glyph { code: "\u{E946}", tint: TINT_GREY }, enter: "Open" }
+    }
+    if place >= launcher.menu.items.len() {
+        return View { glyph: Glyph { code: "\u{E700}", tint: TINT_GREY }, enter: "Open" }
+    }
+    View {
+        title: launcher.menu.items[place].path.clone()
+        detail: launcher.menu.items[place].shortcut.clone()
+        glyph: Glyph { code: "\u{E700}", tint: TINT_GREY }
+        enter: "Open"
+    }
+}
+
+pub fn Launcher.menu_open(mut launcher: Launcher, place: u64) -> Next needs { Win } {
+    if place == MENU_NOTICE || place >= launcher.menu.items.len() { return .Stay }
+    let target = launcher.menu.target
+    if Win.is_window(target) == 0 { return .Stay }
+    let uia = launcher.menu.items[place].uia
+    let title = launcher.menu.items[place].title.clone()
+    let parents = launcher.menu.items[place].parents.clone()
+    let system_menu = launcher.menu.items[place].system_menu
+    let command_id = launcher.menu.items[place].command_id
+    if Win.is_minimized(target) != 0 { let _ = Win.show_window(target, MENU_RESTORE) }
+    // While the palette still owns the foreground, since Windows refuses it once hidden.
+    let _ = Win.set_foreground(target)
+    if uia {
+        launcher.jobs.push(.MenuInvoke(target, parents, title))
+    } else {
+        let _ = invoke_win32(target, system_menu, command_id)
+    }
+    .Hide
+}
+
+pub fn Launcher.menu_done(mut launcher: Launcher, generation: u64, move items: Vec<nanocast.menusearch.Item>, has_bar: bool) needs { App } {
+    if generation != launcher.menu.generation || launcher.screen() != Screen.Menu { return }
+    launcher.menu.reading = false
+    launcher.menu.done = true
+    launcher.menu.has_bar = has_bar
+    launcher.menu.items = move items
+    launcher.find()
+}
+
+pub fn Launcher.menu_forget(mut launcher: Launcher) {
+    launcher.menu.generation += 1
+    launcher.menu.items = []
+    launcher.menu.reading = false
+    launcher.menu.done = false
+    launcher.menu.has_bar = false
+    launcher.menu.target = 0
+    launcher.menu.app = ""
+    launcher.menu.notice = ""
+}

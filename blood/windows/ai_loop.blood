@@ -1,0 +1,52 @@
+// The AI key prompt's messages, split between the window procedure and the main loop.
+namespace nanocast.windows
+
+/// True when `message` belongs to one of the AI windows and the main loop handled it.
+pub fn Launcher.take_ai_windows(mut launcher: Launcher, message: Message) -> bool needs { Win, std.sys.Fs, nanocast.clipboard.Protector } {
+    let key = launcher.key_prompt
+    if key.window != 0 {
+        if message.hwnd == key.window && message.id == WM_INBOX {
+            for event in take_events(key.inbox) {
+                match event.id {
+                    WM_COMMAND => {
+                        let id = event.wparam & 0xFFFF
+                        if id == AI_KEY_IDOK.to_u64() {
+                            launcher.key_prompt_save()
+                        } else if id == AI_KEY_IDCANCEL.to_u64() {
+                            launcher.close_key_prompt()
+                        }
+                    }
+                    WM_CLOSE => launcher.close_key_prompt()
+                    _ => ()
+                }
+                if launcher.key_prompt.window == 0 { break }
+            }
+            return true
+        }
+        let edit_message = message.hwnd == key.edit
+        let save_message = message.hwnd == key.save
+        let cancel_message = message.hwnd == key.cancel
+        if edit_message || save_message || cancel_message {
+            if message.id == WM_KEYDOWN {
+                if message.wparam == AI_KEY_VK_RETURN {
+                    if cancel_message { launcher.close_key_prompt() } else { launcher.key_prompt_save() }
+                    return true
+                }
+                if message.wparam == AI_KEY_VK_ESCAPE {
+                    launcher.close_key_prompt()
+                    return true
+                }
+                if message.wparam == AI_KEY_VK_TAB {
+                    let direction: i32 = if Win.key_state(AI_KEY_VK_SHIFT) < 0 { -1 } else { 1 }
+                    launcher.key_prompt_tab(direction)
+                    return true
+                }
+            }
+            if message.id == WM_CHAR && (message.wparam == AI_KEY_VK_RETURN || message.wparam == AI_KEY_VK_ESCAPE
+                || message.wparam == AI_KEY_VK_TAB) {
+                return true
+            }
+        }
+    }
+    false
+}

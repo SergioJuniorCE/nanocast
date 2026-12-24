@@ -1,0 +1,105 @@
+// Port of src/onboarding.h: onboarding state: page order, navigation and the first-run markers.
+// AGPL-3.0, as Tinycast.
+namespace nanocast.onboarding
+
+@derive(Copy, Eq)
+pub enum Step { Welcome, Import, Shortcut }
+
+pub const STEP_COUNT: u64 = 3
+pub const MARKER_NAME: str = "onboarded"
+pub const PENDING_NAME: str = "onboarding-pending"
+
+pub fn marker_path(data_dir: str) -> str {
+    if data_dir.is_empty() { return "" }
+    let out = data_dir.clone()
+    out.push("\\")
+    out.push(MARKER_NAME)
+    out
+}
+
+pub fn pending_path(data_dir: str) -> str {
+    if data_dir.is_empty() { return "" }
+    let out = data_dir.clone()
+    out.push("\\")
+    out.push(PENDING_NAME)
+    out
+}
+
+pub fn create_marker(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    try {
+        std.sys.write_text(path, "")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    std.sys.Fs.exists(path) ?? false
+}
+
+// Upstream keeps the first-run marker as a file, not a setting, so deleting settings.ini is not enough
+// to make the wizard appear again.
+pub fn has_onboarded(data_dir: str) -> bool needs { std.sys.Fs } { file_exists(marker_path(data_dir)) }
+pub fn mark_onboarded(data_dir: str) -> bool needs { std.sys.Fs } { create_marker(marker_path(data_dir)) }
+
+// The pending marker remembers a first run that began but did not close the wizard. The settings.ini
+// template is written on that same first launch, so without it quitting halfway would look like an
+// existing install on the next launch.
+pub fn is_onboarding_pending(data_dir: str) -> bool needs { std.sys.Fs } { file_exists(pending_path(data_dir)) }
+pub fn begin_onboarding(data_dir: str) -> bool needs { std.sys.Fs } { create_marker(pending_path(data_dir)) }
+
+priv fn remove_ignored(path: str) needs { std.sys.Fs } {
+    let _ = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn finish_onboarding(data_dir: str) -> bool needs { std.sys.Fs } {
+    let marked = mark_onboarded(data_dir)
+    if !data_dir.is_empty() { remove_ignored(pending_path(data_dir)) }
+    marked
+}
+
+/// A brand-new profile is one with no settings.ini before the first-launch template is written and no marker.
+/// Existing installs already have settings.ini, so updates never interrupt them with the wizard.
+pub fn is_fresh_profile(settings_path: str, data_dir: str) -> bool needs { std.sys.Fs } {
+    if settings_path.is_empty() { return false }
+    if file_exists(settings_path) { return false }
+    !has_onboarded(data_dir)
+}
+
+/// Should the wizard open automatically on this launch? True for a brand-new profile and for a first-run
+/// profile whose wizard was left open when the app quit (pending marker, no onboarded marker yet).
+pub fn needs_onboarding(settings_path: str, data_dir: str) -> bool needs { std.sys.Fs } {
+    if settings_path.is_empty() || data_dir.is_empty() { return false }
+    if has_onboarded(data_dir) { return false }
+    if !file_exists(settings_path) { return true }
+    is_onboarding_pending(data_dir)
+}
+
+pub fn next(step: Step) -> Step {
+    match step {
+        .Welcome => .Import
+        .Import => .Shortcut
+        .Shortcut => .Shortcut
+    }
+}
+
+pub fn previous(step: Step) -> Step {
+    match step {
+        .Welcome => .Welcome
+        .Import => .Welcome
+        .Shortcut => .Import
+    }
+}
+
+pub fn is_last(step: Step) -> bool { step == .Shortcut }
+
+// The import page is the only optional page; its Skip button moves on to the shortcut page.
+pub fn shows_skip(step: Step) -> bool { step == .Import }

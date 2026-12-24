@@ -1,0 +1,147 @@
+// What the palette lists: the screens, the rows on them and how a row reads.
+namespace nanocast.windows
+
+/// All that the launcher and its screens may use. The shared functions name this one, so that a screen can start to
+/// use a service without a change to each of them.
+pub bundle App = {
+    Win, Com, ClipSaver, nanocast.dates.ZoneRules, nanocast.clipboard.Protector, nanocast.raycastimport.AesBlock,
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random,
+}
+
+@derive(Copy, Eq)
+pub enum Screen {
+    Search, Emoji, Windows, Snippets, Clipboard, SaveLayout, Layouts, Rooms, RoomPicker, Calendar, Dictionary, ScriptOutput,
+    Files, Menu, Sync, QuickAI, Chat, Mcp, Notes,
+    Extension
+}
+
+/// What the empty search box of `screen` says.
+pub fn cue_of(screen: Screen) -> str {
+    match screen {
+        Screen.Search => "Search for apps or commands…"
+        Screen.Emoji => "Search emoji…"
+        Screen.Windows => "Search windows…"
+        Screen.Snippets => "Search snippets…"
+        Screen.Clipboard => "Search clipboard…"
+        Screen.SaveLayout => "Name this layout…"
+        Screen.Layouts => "Search layouts…"
+        Screen.Rooms => "Search rooms…"
+        Screen.RoomPicker => "Choose windows for room…"
+        Screen.Calendar => "Search calendar…"
+        Screen.Dictionary => "Define a word…"
+        Screen.ScriptOutput => "Search script output…"
+        Screen.Files => "Search files…"
+        Screen.Menu => "Search menu items…"
+        Screen.Sync => "Sync status"
+        Screen.QuickAI | Screen.Chat => "Ask AI…"
+        Screen.Mcp => "Search MCP…"
+        Screen.Notes => "Search notes…"
+        Screen.Extension => "Search…"
+    }
+}
+
+/// What a row stands for.
+pub enum Act {
+    Answer
+    /// A place in `library.items`, and the text typed after its name.
+    Item(u64, str)
+    /// A place in what the open screen lists: only the screen knows what it means.
+    Place(u64)
+    /// The Quick AI fallback row: asks this text at once.
+    QuickAi(str)
+}
+
+/// What the launcher does once a screen has acted on a row.
+pub enum Next {
+    /// Nothing more: the screen painted over or posted what it needed.
+    Stay
+    /// Lists the rows again, because what they show has changed.
+    Again
+    Hide
+    /// Hides, with the user's own window in front again.
+    StepAside
+    /// Opens another screen, with this typed in its search box.
+    Go(Screen, str)
+    /// Puts text on the clipboard and types Ctrl+V in the user's own window.
+    Paste(str)
+    /// Pastes text and moves the caret back `arrows` places, restoring the clipboard afterwards.
+    PastePlaced(str, u64)
+    /// Only puts it on the clipboard.
+    Copy(str)
+    /// The screen has put its row on the clipboard: paste it, or hide after Ctrl+Enter.
+    PasteCopied
+    /// Opens a link, or only copies it with Ctrl+Enter; either way the palette hides.
+    OpenLink(str)
+    /// Puts text in the search box of the open screen and lists again.
+    Type(str)
+}
+
+pub struct Row {
+    pub act: Act
+    /// The heading it goes under.
+    pub section: str
+}
+
+/// A row for each of `places`, under one heading.
+pub fn place_rows(places: [u64], section: str) -> Vec<Row> {
+    [Row { act: .Place(place), section: section.clone() } for place in places]
+}
+
+/// A character of the icon font, and its hue: commands get one by area, content rows stay neutral.
+pub struct Glyph {
+    pub code: str
+    pub tint: u32
+}
+
+/// A row as it is painted.
+pub struct View {
+    pub title: str = ""
+    /// Dim text after the title.
+    pub sub: str = ""
+    /// Dim text at the right edge.
+    pub detail: str = ""
+    pub glyph: Glyph = Glyph { code: "", tint: 0 }
+    /// Text to draw in place of the glyph, such as an emoji.
+    pub lead: str = ""
+    /// A bitmap to draw in place of the glyph, or 0. Whoever made it deletes it.
+    pub image: u64 = 0
+    /// The global hotkey bound to it, or "".
+    pub hotkey: str = ""
+    /// What Enter does, for the footer.
+    pub enter: str
+    /// Rich text runs for Detail markdown rows.
+    pub runs: Vec<nanocast.extensions.TextRun> = []
+    pub md_style: nanocast.extensions.MarkdownStyle = .Paragraph
+}
+
+/// `text` on one line, for a row: a run of line breaks and tabs becomes one space.
+pub fn single_line(text: str) -> str {
+    let line: str = ""
+    let gap = false
+    for c in text.chars() {
+        if c == '\r' || c == '\n' || c == '\t' {
+            gap = !line.is_empty()
+            continue
+        }
+        if gap { line.push(" ") }
+        gap = false
+        std.text.push_char(mut line, c)
+    }
+    line
+}
+
+/// The keys of a hotkey written like "Ctrl+Alt+Space", one per keycap.
+pub fn split_keys(text: str) -> Vec<str> {
+    let keys: Vec<str> = []
+    let part: str = ""
+    for c in text.chars() {
+        if c == '+' && !part.is_empty() {
+            keys.push(part)
+            part = ""
+        } else if c != ' ' || !part.is_empty() {
+            std.text.push_char(mut part, c)
+        }
+    }
+    if !part.is_empty() { keys.push(part) }
+    keys
+}

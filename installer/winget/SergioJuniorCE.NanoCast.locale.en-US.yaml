@@ -11,7 +11,7 @@ PackageUrl: https://github.com/SergioJuniorCE/nanocast
 License: AGPL-3.0
 LicenseUrl: https://github.com/SergioJuniorCE/nanocast/blob/main/LICENSE
 ShortDescription: Fast, low-memory keystroke launcher for Windows.
-Description: An unofficial, low-memory Windows port of the Tinycast macOS keystroke launcher. Native Go with the MyGo framework on Win32, no webview, no cgo and no runtime.
+Description: An unofficial, low-memory Windows port of the Tinycast macOS keystroke launcher. Written in Blood on plain Win32 and GDI, no webview.
 Tags:
 - launcher
 - productivity

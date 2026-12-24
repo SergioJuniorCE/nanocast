@@ -1,0 +1,297 @@
+// Windows <-> upstream Mac hotkey translation and command id mapping for backups. AGPL-3.0, as Tinycast.
+namespace nanocast.backup
+
+// Upstream's Carbon modifier masks (NSEvent.ModifierFlags).
+pub const CARBON_SHIFT: i32 = 0x0200
+pub const CARBON_OPTION: i32 = 0x0800
+pub const CARBON_CONTROL: i32 = 0x1000
+pub const CARBON_COMMAND: i32 = 0x0100
+
+priv struct BackupCarbonKey {
+    carbon: i32
+    vk: u32
+    /// Empty for a character key, whose text is its virtual key as one character.
+    name: str = ""
+}
+
+// Carbon key codes used by upstream's on-disk HotKeyBinding: a small, fixed ANSI layout table.
+priv const BACKUP_CARBON_KEYS: [BackupCarbonKey; 82] = [
+    BackupCarbonKey { carbon: 0x00, vk: 65 },
+    BackupCarbonKey { carbon: 0x01, vk: 83 },
+    BackupCarbonKey { carbon: 0x02, vk: 68 },
+    BackupCarbonKey { carbon: 0x03, vk: 70 },
+    BackupCarbonKey { carbon: 0x04, vk: 72 },
+    BackupCarbonKey { carbon: 0x05, vk: 71 },
+    BackupCarbonKey { carbon: 0x06, vk: 90 },
+    BackupCarbonKey { carbon: 0x07, vk: 88 },
+    BackupCarbonKey { carbon: 0x08, vk: 67 },
+    BackupCarbonKey { carbon: 0x09, vk: 86 },
+    BackupCarbonKey { carbon: 0x0B, vk: 66 },
+    BackupCarbonKey { carbon: 0x0C, vk: 81 },
+    BackupCarbonKey { carbon: 0x0D, vk: 87 },
+    BackupCarbonKey { carbon: 0x0E, vk: 69 },
+    BackupCarbonKey { carbon: 0x0F, vk: 82 },
+    BackupCarbonKey { carbon: 0x10, vk: 89 },
+    BackupCarbonKey { carbon: 0x11, vk: 84 },
+    BackupCarbonKey { carbon: 0x12, vk: 49 },
+    BackupCarbonKey { carbon: 0x13, vk: 50 },
+    BackupCarbonKey { carbon: 0x14, vk: 51 },
+    BackupCarbonKey { carbon: 0x15, vk: 52 },
+    BackupCarbonKey { carbon: 0x16, vk: 54 },
+    BackupCarbonKey { carbon: 0x17, vk: 53 },
+    BackupCarbonKey { carbon: 0x19, vk: 57 },
+    BackupCarbonKey { carbon: 0x1A, vk: 55 },
+    BackupCarbonKey { carbon: 0x1C, vk: 56 },
+    BackupCarbonKey { carbon: 0x1D, vk: 48 },
+    BackupCarbonKey { carbon: 0x1F, vk: 79 },
+    BackupCarbonKey { carbon: 0x20, vk: 85 },
+    BackupCarbonKey { carbon: 0x22, vk: 73 },
+    BackupCarbonKey { carbon: 0x23, vk: 80 },
+    BackupCarbonKey { carbon: 0x25, vk: 76 },
+    BackupCarbonKey { carbon: 0x26, vk: 74 },
+    BackupCarbonKey { carbon: 0x28, vk: 75 },
+    BackupCarbonKey { carbon: 0x2D, vk: 78 },
+    BackupCarbonKey { carbon: 0x2E, vk: 77 },
+    BackupCarbonKey { carbon: 0x24, vk: 0x0D, name: "Enter" },
+    BackupCarbonKey { carbon: 0x30, vk: 0x09, name: "Tab" },
+    BackupCarbonKey { carbon: 0x31, vk: 0x20, name: "Space" },
+    BackupCarbonKey { carbon: 0x33, vk: 0x08, name: "Backspace" },
+    BackupCarbonKey { carbon: 0x35, vk: 0x1B, name: "Esc" },
+    BackupCarbonKey { carbon: 0x72, vk: 0x2D, name: "Insert" },
+    BackupCarbonKey { carbon: 0x73, vk: 0x24, name: "Home" },
+    BackupCarbonKey { carbon: 0x74, vk: 0x21, name: "PageUp" },
+    BackupCarbonKey { carbon: 0x75, vk: 0x2E, name: "Delete" },
+    BackupCarbonKey { carbon: 0x77, vk: 0x23, name: "End" },
+    BackupCarbonKey { carbon: 0x79, vk: 0x22, name: "PageDown" },
+    BackupCarbonKey { carbon: 0x7B, vk: 0x25, name: "Left" },
+    BackupCarbonKey { carbon: 0x7C, vk: 0x27, name: "Right" },
+    BackupCarbonKey { carbon: 0x7D, vk: 0x28, name: "Down" },
+    BackupCarbonKey { carbon: 0x7E, vk: 0x26, name: "Up" },
+    BackupCarbonKey { carbon: 0x18, vk: 0xBB, name: "=" },
+    BackupCarbonKey { carbon: 0x1B, vk: 0xBD, name: "-" },
+    BackupCarbonKey { carbon: 0x1E, vk: 0xDD, name: "]" },
+    BackupCarbonKey { carbon: 0x21, vk: 0xDB, name: "[" },
+    BackupCarbonKey { carbon: 0x27, vk: 0xDE, name: "'" },
+    BackupCarbonKey { carbon: 0x29, vk: 0xBA, name: ";" },
+    BackupCarbonKey { carbon: 0x2A, vk: 0xDC, name: "\\" },
+    BackupCarbonKey { carbon: 0x2B, vk: 0xBC, name: "," },
+    BackupCarbonKey { carbon: 0x2C, vk: 0xBF, name: "/" },
+    BackupCarbonKey { carbon: 0x2F, vk: 0xBE, name: "." },
+    BackupCarbonKey { carbon: 0x32, vk: 0xC0, name: "`" },
+    BackupCarbonKey { carbon: 0x7A, vk: 0x70, name: "F1" },
+    BackupCarbonKey { carbon: 0x78, vk: 0x71, name: "F2" },
+    BackupCarbonKey { carbon: 0x63, vk: 0x72, name: "F3" },
+    BackupCarbonKey { carbon: 0x76, vk: 0x73, name: "F4" },
+    BackupCarbonKey { carbon: 0x60, vk: 0x74, name: "F5" },
+    BackupCarbonKey { carbon: 0x61, vk: 0x75, name: "F6" },
+    BackupCarbonKey { carbon: 0x62, vk: 0x76, name: "F7" },
+    BackupCarbonKey { carbon: 0x64, vk: 0x77, name: "F8" },
+    BackupCarbonKey { carbon: 0x65, vk: 0x78, name: "F9" },
+    BackupCarbonKey { carbon: 0x6D, vk: 0x79, name: "F10" },
+    BackupCarbonKey { carbon: 0x67, vk: 0x7A, name: "F11" },
+    BackupCarbonKey { carbon: 0x6F, vk: 0x7B, name: "F12" },
+    BackupCarbonKey { carbon: 0x69, vk: 0x7C, name: "F13" },
+    BackupCarbonKey { carbon: 0x6B, vk: 0x7D, name: "F14" },
+    BackupCarbonKey { carbon: 0x71, vk: 0x7E, name: "F15" },
+    BackupCarbonKey { carbon: 0x6A, vk: 0x7F, name: "F16" },
+    BackupCarbonKey { carbon: 0x40, vk: 0x80, name: "F17" },
+    BackupCarbonKey { carbon: 0x4F, vk: 0x81, name: "F18" },
+    BackupCarbonKey { carbon: 0x50, vk: 0x82, name: "F19" },
+    BackupCarbonKey { carbon: 0x5A, vk: 0x83, name: "F20" },
+]
+
+@derive(Copy, Eq)
+pub struct Binding {
+    pub carbon_key: i32 = 0
+    pub carbon_mods: i32 = 0
+}
+
+pub fn carbon_from_windows_key(vk: u32) -> Option<i32> {
+    for entry in BACKUP_CARBON_KEYS {
+        if entry.vk == vk { return .Some(entry.carbon) }
+    }
+    .None
+}
+
+pub fn windows_key_from_carbon(carbon: i32) -> Option<(u32, str)> {
+    for entry in BACKUP_CARBON_KEYS {
+        if entry.carbon == carbon {
+            if entry.name.is_empty() {
+                let text = ""
+                text.push_scalar(entry.vk)
+                return .Some((entry.vk, text))
+            }
+            return .Some((entry.vk, entry.name.clone()))
+        }
+    }
+    .None
+}
+
+pub fn binding_from_windows_text(text: str) -> Option<Binding> {
+    let key = nanocast.hotkey.parse(text) ?? return .None
+    let carbon = carbon_from_windows_key(key.vk) ?? return .None
+    let mods: i32 = 0
+    if (key.mods & nanocast.hotkey.MOD_CONTROL) != 0 { mods |= CARBON_CONTROL }
+    if (key.mods & nanocast.hotkey.MOD_ALT) != 0 { mods |= CARBON_OPTION }
+    if (key.mods & nanocast.hotkey.MOD_SHIFT) != 0 { mods |= CARBON_SHIFT }
+    if (key.mods & nanocast.hotkey.MOD_WIN) != 0 { mods |= CARBON_COMMAND }
+    .Some(Binding { carbon_key: carbon, carbon_mods: mods })
+}
+
+pub fn windows_text_from_binding(binding: Binding) -> Option<str> {
+    let mods = binding.carbon_mods
+    if (mods & ~(CARBON_SHIFT | CARBON_OPTION | CARBON_CONTROL | CARBON_COMMAND)) != 0 { return .None }
+    // Windows has no Command key; only accept upstream cmd shortcuts when there is no Ctrl/Alt
+    // conflict. They still round-trip as Win+ key on Windows.
+    let key = windows_key_from_carbon(binding.carbon_key) ?? return .None
+    let out = ""
+    let first = true
+    if (mods & CARBON_CONTROL) != 0 {
+        out.push("Ctrl")
+        first = false
+    }
+    if (mods & CARBON_OPTION) != 0 {
+        if !first { out.push("+") }
+        out.push("Alt")
+        first = false
+    }
+    if (mods & CARBON_SHIFT) != 0 {
+        if !first { out.push("+") }
+        out.push("Shift")
+        first = false
+    }
+    if (mods & CARBON_COMMAND) != 0 {
+        if !first { out.push("+") }
+        out.push("Win")
+        first = false
+    }
+    if !first { out.push("+") }
+    out.push(key.1)
+    if nanocast.hotkey.parse(out).is_none() { return .None }
+    .Some(out)
+}
+
+pub fn composer_hotkey_json(carbon_key: i32, carbon_mods: i32) -> nanocast.json.Json {
+    let inner = nanocast.json.object()
+    inner.set("carbonKeyCode", nanocast.json.Json.Int(carbon_key.to_i64()))
+    inner.set("carbonModifiers", nanocast.json.Json.Int(carbon_mods.to_i64()))
+    let one = nanocast.json.object()
+    one.set("_0", inner)
+    let combo = nanocast.json.object()
+    combo.set("combo", one)
+    combo
+}
+
+// Only .combo bindings can be represented as Windows RegisterHotKey chords; other upstream bindings
+// (double-tap, lone modifier, Globe) are reported and skipped.
+pub fn binding_from_json(binding: nanocast.json.Json) -> Option<Binding> {
+    let combo = binding.get("combo") ?? return .None
+    if !combo.is_object() { return .None }
+    let zero = combo.get("_0") ?? return .None
+    if !zero.is_object() { return .None }
+    let key = zero.get("carbonKeyCode") ?? return .None
+    let mods = zero.get("carbonModifiers") ?? return .None
+    let carbon_key = key.as_int() ?? return .None
+    let carbon_mods = mods.as_int() ?? return .None
+    .Some(Binding { carbon_key: carbon_key.to_i32(), carbon_mods: carbon_mods.to_i32() })
+}
+
+pub fn json_text(s: str) -> nanocast.json.Json { nanocast.json.Json.Text(s.clone()) }
+
+// Upstream command ids for the commands Windows shares, and the reverse Windows targets.
+pub fn upstream_command_for_windows(id: str) -> Option<str> {
+    match id {
+        "nanocast:clipboard" => .Some("command:clipboard-history")
+        "nanocast:snippets" => .Some("command:search-snippets")
+        "nanocast:emoji" => .Some("command:search-emoji")
+        "nanocast:files" => .Some("command:search-files")
+        "nanocast:window" => .Some("command:switch-windows")
+        _ => .None
+    }
+}
+
+pub fn windows_target_for_upstream_command(id: str) -> Option<str> {
+    if id.starts_with("nanocast:") { return .Some(id.clone()) }
+    match id {
+        "command:clipboard-history" => .Some("nanocast:clipboard")
+        "command:search-snippets" => .Some("nanocast:snippets")
+        "command:search-emoji" => .Some("nanocast:emoji")
+        "command:search-files" => .Some("nanocast:files")
+        "command:switch-windows" => .Some("nanocast:window")
+        _ => .None
+    }
+}
+
+pub fn upstream_system_for_windows(id: str) -> Option<str> {
+    match id {
+        "nanocast:lock-screen" => .Some("lock-screen")
+        "nanocast:sleep" => .Some("sleep")
+        "nanocast:shut-down" => .Some("shut-down")
+        "nanocast:restart" => .Some("restart")
+        "nanocast:sign-out" => .Some("log-out")
+        "nanocast:empty-recycle-bin" => .Some("empty-trash")
+        "nanocast:show-desktop" => .Some("show-desktop")
+        "nanocast:toggle-mute" => .Some("toggle-mute")
+        "nanocast:volume-up" => .Some("volume-up")
+        "nanocast:volume-down" => .Some("volume-down")
+        "nanocast:toggle-dark-mode" => .Some("toggle-system-appearance")
+        "nanocast:turn-off-display" => .Some("sleep-displays")
+        _ => .None
+    }
+}
+
+pub fn windows_system_for_upstream(id: str) -> Option<str> {
+    match id {
+        "lock-screen" => .Some("nanocast:lock-screen")
+        "sleep" => .Some("nanocast:sleep")
+        "shut-down" => .Some("nanocast:shut-down")
+        "restart" => .Some("nanocast:restart")
+        "log-out" => .Some("nanocast:sign-out")
+        "empty-trash" => .Some("nanocast:empty-recycle-bin")
+        "show-desktop" => .Some("nanocast:show-desktop")
+        "toggle-mute" => .Some("nanocast:toggle-mute")
+        "volume-up" => .Some("nanocast:volume-up")
+        "volume-down" => .Some("nanocast:volume-down")
+        "toggle-system-appearance" => .Some("nanocast:toggle-dark-mode")
+        "sleep-displays" => .Some("nanocast:turn-off-display")
+        _ => .None
+    }
+}
+
+priv const BACKUP_WINDOW_IDS: [str; 18] = [
+    "left-half", "right-half", "top-half", "bottom-half", "top-left-quarter", "top-right-quarter",
+    "bottom-left-quarter", "bottom-right-quarter", "first-third", "center-third", "last-third", "maximize",
+    "almost-maximize", "center", "reasonable-size", "next-display", "previous-display", "restore",
+]
+
+pub fn upstream_window_for_windows(id: str) -> Option<str> {
+    for up in BACKUP_WINDOW_IDS {
+        if id == "nanocast:window-$up" { return .Some(up.clone()) }
+    }
+    .None
+}
+
+pub fn windows_window_for_upstream(id: str) -> Option<str> {
+    for up in BACKUP_WINDOW_IDS {
+        if id == up { return .Some("nanocast:window-$up") }
+    }
+    .None
+}
+
+/// A stable UUID-shaped id derived from a backup item's name, as upstream uses for quicklinks and
+/// custom commands. Empty when the hash cannot be formed.
+pub fn uuid_for(prefix: str, name: str) -> str {
+    let material = "$prefix$name"
+    let h = nanocast.clipboard.hash_bytes(std.bytes.of_str(material))
+    if h.len() < 32 { return "" }
+    let out = h[0..8].clone()
+    out.push("-")
+    out.push(h[8..12].clone())
+    out.push("-4")
+    out.push(h[13..16].clone())
+    out.push("-a")
+    out.push(h[17..20].clone())
+    out.push("-")
+    out.push(h[20..32].clone())
+    out
+}

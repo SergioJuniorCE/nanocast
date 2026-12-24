@@ -1,0 +1,251 @@
+// Upstream snippet Markdown files: front matter parsing, serialization and file-name slugs.
+// AGPL-3.0, as Tinycast.
+namespace nanocast.backup
+
+priv fn backup_trim_space_tab(s: str) -> str {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && (s.byte(a) == ' ' || s.byte(a) == '\t') { a += 1 }
+    while b > a && (s.byte(b - 1) == ' ' || s.byte(b - 1) == '\t') { b -= 1 }
+    s[a..b].clone()
+}
+
+priv fn backup_snippet_blank(s: str) -> bool {
+    for c in s.chars() {
+        let unit: u32 = c
+        if !std.text.is_whitespace(std.text.Char(unit)) { return false }
+    }
+    true
+}
+
+priv fn backup_md_suffix(s: str) -> bool {
+    let n = s.len()
+    if n < 3 || s.byte(n - 3) != '.' { return false }
+    let m = s.byte(n - 2)
+    let d = s.byte(n - 1)
+    (m == 'm' || m == 'M') && (d == 'd' || d == 'D')
+}
+
+pub fn default_snippet_name(filename: str) -> str {
+    let stem = filename.clone()
+    if (try stem.rfind("/")).ok() is .Some(slash) { stem = stem[slash + 1..].clone() }
+    if backup_md_suffix(stem) { stem = stem[0..stem.len() - 3].clone() }
+    let spaced = ""
+    for c in stem.chars() {
+        let unit: u32 = c
+        if unit == '-' { spaced.push(" ") } else { spaced.push_scalar(unit) }
+    }
+    let out = ""
+    let start = true
+    for c in spaced.chars() {
+        let unit: u32 = c
+        if unit == ' ' {
+            out.push(" ")
+            start = true
+        } else if start && unit >= 'a' && unit <= 'z' {
+            out.push_scalar(unit - 32)
+            start = false
+        } else {
+            out.push_scalar(unit)
+            start = false
+        }
+    }
+    out
+}
+
+pub fn decode_snippet_scalar(raw: str) -> Option<str> {
+    let a: u64 = 0
+    let b = raw.len()
+    while a < b && (raw.byte(a) == ' ' || raw.byte(a) == '\t') { a += 1 }
+    while b > a && (raw.byte(b - 1) == ' ' || raw.byte(b - 1) == '\t') { b -= 1 }
+    let value = raw[a..b].clone()
+    if value.is_empty() || value.byte(0) != '"' { return .None }
+    let out: Vec<u8> = []
+    let i: u64 = 1
+    while i < value.len() {
+        let c = value.byte(i)
+        i += 1
+        if c == '"' {
+            for k in i..value.len() {
+                if value.byte(k) != ' ' && value.byte(k) != '\t' { return .None }
+            }
+            return .Some(std.text.from_utf8_lossy(out))
+        }
+        if c == '\\' {
+            if i >= value.len() { return .None }
+            let e = value.byte(i)
+            i += 1
+            if e == '\\' {
+                out.push('\\')
+            } else if e == '"' {
+                out.push('"')
+            } else if e == 'n' {
+                out.push('\n')
+            } else if e == 'r' {
+                out.push('\r')
+            } else if e == 't' {
+                out.push('\t')
+            } else {
+                return .None
+            }
+        } else {
+            if c == '\n' || c == '\r' || c == '\t' { return .None }
+            out.push(c)
+        }
+    }
+    .None
+}
+
+pub fn encode_snippet_scalar(text: str) -> str {
+    let out = "\""
+    for c in text.chars() {
+        let unit: u32 = c
+        if unit == '\\' {
+            out.push("\\\\")
+        } else if unit == '"' {
+            out.push("\\\"")
+        } else if unit == '\n' {
+            out.push("\\n")
+        } else if unit == '\r' {
+            out.push("\\r")
+        } else if unit == '\t' {
+            out.push("\\t")
+        } else {
+            out.push_scalar(unit)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+pub struct ParsedSnippet {
+    pub snippet: nanocast.snippets.Snippet = nanocast.snippets.Snippet {}
+    pub enabled: bool = true
+    pub shows_confirmation: bool = false
+    pub pinned: bool = false
+    pub has_keyword: bool = false
+}
+
+priv struct BackupSnippetLine {
+    text: str
+    /// Index after its line terminator.
+    end: u64
+}
+
+pub fn parse_snippet_markdown(content: str, filename: str) -> Option<ParsedSnippet> {
+    let out = ParsedSnippet {}
+    let lines: Vec<BackupSnippetLine> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < content.len() {
+        let c = content.byte(i)
+        if c != '\n' && c != '\r' {
+            i += 1
+            continue
+        }
+        let end = i + 1
+        if c == '\r' && end < content.len() && content.byte(end) == '\n' { end += 1 }
+        lines.push(BackupSnippetLine { text: content[start..i].clone(), end })
+        start = end
+        i = end
+    }
+    if start < content.len() || lines.is_empty() {
+        lines.push(BackupSnippetLine { text: content[start..content.len()].clone(), end: content.len() })
+    }
+    if lines[0].text != "---" {
+        out.snippet.name = default_snippet_name(filename)
+        out.snippet.text = content.clone()
+        return .Some(out)
+    }
+    let closing: Option<u64> = .None
+    for k in 1..lines.len() {
+        if lines[k].text == "---" {
+            closing = .Some(k)
+            break
+        }
+    }
+    let closing = closing ?? return .None
+    let name: Option<str> = .None
+    let keyword: Option<str> = .None
+    let seen: u32 = 0
+    for k in 1..closing {
+        let t = backup_trim_space_tab(lines[k].text)
+        if t.is_empty() { continue }
+        let colon = t.find(":") ?? return .None
+        let raw_key = backup_trim_space_tab(t[0..colon].clone())
+        if raw_key.is_empty() { return .None }
+        let raw_value = t[colon + 1..].clone()
+        let key = std.text.ascii_lower_str(raw_key)
+        let idx: i32 = if key == "name" {
+            0
+        } else if key == "keyword" {
+            1
+        } else if key == "enabled" {
+            2
+        } else if key == "show_confirmation" {
+            3
+        } else if key == "pinned" {
+            4
+        } else {
+            return .None
+        }
+        let bit: u32 = 1 << idx.to_u32()
+        if (seen & bit) != 0 { return .None }
+        seen |= bit
+        let value = backup_trim_space_tab(raw_value)
+        if idx == 0 || idx == 1 {
+            let decoded = decode_snippet_scalar(value) ?? return .None
+            if idx == 0 {
+                if !backup_snippet_blank(decoded) { name = .Some(decoded) }
+            } else {
+                keyword = .Some(decoded)
+                out.has_keyword = true
+            }
+        } else {
+            if value != "true" && value != "false" { return .None }
+            let flag = value == "true"
+            if idx == 2 {
+                out.enabled = flag
+            } else if idx == 3 {
+                out.shows_confirmation = flag
+            } else {
+                out.pinned = flag
+            }
+        }
+    }
+    out.snippet.name = name ?? default_snippet_name(filename)
+    out.snippet.keyword = keyword ?? ""
+    out.snippet.text = content[lines[closing].end..].clone()
+    .Some(out)
+}
+
+pub fn serialize_snippet_markdown(snippet: nanocast.snippets.Snippet) -> str {
+    let out = "---\nname: "
+    out.push(encode_snippet_scalar(snippet.name))
+    out.push("\n")
+    if !snippet.keyword.is_empty() {
+        out.push("keyword: ")
+        out.push(encode_snippet_scalar(snippet.keyword))
+        out.push("\n")
+    }
+    out.push("enabled: true\nshow_confirmation: false\n---\n")
+    out.push(snippet.text)
+    out
+}
+
+pub fn snippet_slug(name: str) -> str {
+    let slug = ""
+    let sep = false
+    for c in name.chars() {
+        let low: u32 = std.text.lower_char(c)
+        if std.text.is_alphanumeric(std.text.Char(low)) {
+            if sep && !slug.is_empty() { slug.push("-") }
+            sep = false
+            slug.push_scalar(low)
+        } else {
+            sep = true
+        }
+    }
+    if slug.is_empty() { return "snippet" }
+    slug
+}

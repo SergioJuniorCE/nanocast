@@ -1,0 +1,815 @@
+// The Ctrl+K actions popover and what a chosen action does. Port of src/actionmenu.h and the action dispatch of
+// src/main.cpp (openActions, buildActionsTarget and actionsMenu). The popover is its own window; the palette's main
+// loop drives it through its inbox instead of the C++ nested message loop. AGPL-3.0, as Tinycast.
+namespace nanocast.windows
+
+const ACTION_WINDOW_CLASS: str = "NanoCastActions"
+const ACTION_USER_DATA: i32 = -21
+const ACTION_COPY: u32 = 0x00CC_0020
+const ACTION_BG: u32 = 0x302C2C
+const ACTION_SEL: u32 = 0x433E3E
+const ACTION_LINE: u32 = 0x413C3C
+const ACTION_INSET: i32 = 16
+const ACTION_LABEL: i32 = 44
+const ACTION_KEY: i32 = 20
+const ACTION_GAP: i32 = 8
+const ACTION_NO_ZORDER: u32 = 4
+const ACTION_NO_ACTIVATE: u32 = 0x10
+const ACTION_CLASS_STYLE: u32 = 0x0002_0000
+const ACTION_TOOL_WINDOW: u32 = 0x80
+const ACTION_TOPMOST: u32 = 0x8
+const ACTION_EX_NOACTIVATE: u32 = 0x0800_0000
+const ACTION_EX_STYLE: u32 = ACTION_TOOL_WINDOW | ACTION_TOPMOST | ACTION_EX_NOACTIVATE
+const ACTION_POPUP: u32 = 0x8000_0000
+const ACTION_ARROW: u64 = 32512
+const ACTION_NEAREST_MONITOR: u32 = 2
+const ACTION_DARK_MODE: u32 = 20
+const ACTION_CORNERS: u32 = 33
+const ACTION_EDGE_COLOR: u32 = 34
+const ACTION_NO_TRANSITIONS: u32 = 3
+const ACTION_ROUND_CORNERS: u32 = 2
+const ACTION_MA_NOACTIVATE: i64 = 3
+const ACTION_FONT_WEIGHT: i32 = 400
+const ACTION_CHARSET: u32 = 1
+const ACTION_QUALITY: u32 = 5
+const ACTION_ICON_GLYPH_LOW: u32 = 0xE000
+const ACTION_ICON_GLYPH_HIGH: u32 = 0xF8FF
+
+const ACTION_VK_BACK: u64 = 0x08
+const ACTION_VK_RETURN: u64 = 0x0D
+const ACTION_VK_ESCAPE: u64 = 0x1B
+const ACTION_VK_UP: u64 = 0x26
+const ACTION_VK_DOWN: u64 = 0x28
+const ACTION_VK_K: u64 = 0x4B
+const ACTION_VK_CONTROL: i32 = 0x11
+
+/// What the popover needs to know about a row. A screen fills the fields its kind uses; the rest stay empty.
+/// Kinds and fields match actions::Target in src/actions.h.
+///
+/// A screen offers its rows' actions with two methods on `Launcher`, wired in `Launcher.action_target` and
+/// `Launcher.run_place_action` below:
+///   pub fn Launcher.<name>_action_target(launcher: Launcher, place: u64) -> Option<ActionTarget>
+///   pub fn Launcher.<name>_action(mut launcher: Launcher, place: u64, id: nanocast.actions.Id) -> Option<Next>
+/// The first fills `kind`, `title` and the target fields that kind uses. The second runs an action that needs the
+/// screen's own state and returns what the palette should do next; `.None` falls through to the shared cases in
+/// `Launcher.run_action` (Open/Paste/Copy through activate, copying a target field, shell verbs and uninstall).
+pub struct ActionTarget {
+    pub kind: nanocast.actions.Kind
+    pub title: str
+    pub app_name: Option<str> = .None
+    pub app_id: Option<str> = .None
+    pub answer_copy: Option<str> = .None
+    pub answer_grouped: Option<str> = .None
+    pub file_path: Option<str> = .None
+    pub calendar_link: Option<str> = .None
+    pub note_text: Option<str> = .None
+    pub word: Option<str> = .None
+    pub definition: Option<str> = .None
+    pub tool_name: Option<str> = .None
+    pub pinned: bool = false
+}
+
+/// What choosing an entry of an extension action or dropdown menu means.
+pub enum ActionPick {
+    /// The filtered extension actions, one per entry.
+    Actions(Vec<nanocast.extensions.Action>)
+    /// The dropdown handler, and one value per entry.
+    Dropdown(str, Vec<str>)
+}
+
+@derive(Copy, Default)
+pub struct ActionFonts {
+    pub header: u64 = 0
+    pub row: u64 = 0
+    pub key: u64 = 0
+    pub icon: u64 = 0
+    pub key_icon: u64 = 0
+}
+
+/// The popover window and what the loop that drives it needs to know. Fonts and the window live only while it is open.
+pub struct ActionMenu {
+    pub window: u64 = 0
+    pub inbox: u64 = 0
+    pub active: bool = false
+    pub dpi: i32 = 0
+    pub fonts: ActionFonts = ActionFonts {}
+    pub picture: Picture = Picture {}
+    pub title: str = ""
+    pub entries: Vec<nanocast.actions.Entry> = []
+    pub ids: Vec<nanocast.actions.Id> = []
+    pub shown: Vec<i32> = []
+    pub layout: nanocast.actions.Layout = nanocast.actions.Layout {}
+    pub query: str = ""
+    pub selected: i32 = 0
+    pub scroll: i32 = 0
+    pub anchor: Point = Point {}
+    pub size: Size = Size {}
+    pub max_height: i32 = 0
+    pub dirty: bool = false
+    pub draw_border: bool = false
+    pub cursor: Point = Point {}
+    pub row: i32 = -1
+    pub target: Option<ActionTarget> = .None
+    pub pick: Option<ActionPick> = .None
+    pub pending_high: u16 = 0
+}
+
+@derive(Copy, Default)
+pub struct ActionInbox {
+    pub picture: u64 = 0
+    pub width: i32 = 0
+    pub height: i32 = 0
+}
+
+@derive(Copy, Eq)
+pub enum MenuKey {
+    Close,
+    Up,
+    Down,
+    Choose,
+    Backspace,
+    Pass,
+}
+
+/// What one WM_KEYDOWN in the popover means. Only Ctrl+K closes; K alone types a letter.
+pub fn menu_key_for(key: u64, ctrl_down: bool) -> MenuKey {
+    match key {
+        ACTION_VK_ESCAPE => .Close
+        ACTION_VK_UP => .Up
+        ACTION_VK_DOWN => .Down
+        ACTION_VK_RETURN => .Choose
+        ACTION_VK_BACK => .Backspace
+        ACTION_VK_K => if ctrl_down { .Close } else { .Pass }
+        _ => .Pass
+    }
+}
+
+/// A character that goes into the action search box on WM_CHAR.
+pub fn menu_typed(code: u64) -> bool { code >= 0x20 && code != 0x7F }
+
+/// Wheel delta from the high word of WM_MOUSEWHEEL's wParam.
+pub fn wheel_delta(wparam: u64) -> i32 {
+    let value = wparam.to_i64()
+    ((value << 32) >> 48).to_i32()
+}
+
+pub fn menu_wheel_step(delta: i32) -> i32 { if delta > 0 { -1 } else { 1 } }
+
+/// Moves the highlighted row around the list, wrapping at both ends.
+pub fn menu_move_selection(selected: i32, by: i32, count: i32) -> i32 {
+    if count <= 0 { return -1 }
+    let next = (selected + by) % count
+    if next < 0 { next + count } else { next }
+}
+
+/// The row under client height `y`, or -1 outside the list. `list_height` is the clipped list's height.
+pub fn action_hit(y: i32, dpi: i32, list_height: i32, scroll: i32, tops: [i32]) -> i32 {
+    let top = scaled(nanocast.actions.HEADER, dpi)
+    if y < top || y >= top + list_height { return -1 }
+    let at = y + scroll - top
+    let row_h = scaled(nanocast.actions.ROW, dpi)
+    for i in 0..tops.len() {
+        if at >= tops[i] && at < tops[i] + row_h { return i.to_i32() }
+    }
+    -1
+}
+
+/// The keycaps of a menu row, split at spaces.
+pub fn split_keycaps(text: str) -> Vec<str> {
+    if text.is_empty() { return [] }
+    text.split(" ")
+}
+
+/// Whether `text` is one icon-font character, as keycaps and labels draw it with the icon font.
+pub fn is_icon_glyph(text: str) -> bool {
+    let count: i32 = 0
+    let code: u32 = 0
+    for c in text.chars() {
+        count += 1
+        let unit: u32 = c
+        code = unit
+    }
+    count == 1 && code >= ACTION_ICON_GLYPH_LOW && code <= ACTION_ICON_GLYPH_HIGH
+}
+
+pub fn glyph_text(code: u32) -> str {
+    let text = ""
+    std.text.push_scalar(mut text, code)
+    text
+}
+
+/// Whether a mouse message is a button press that closes the popover when it lands outside.
+pub fn is_menu_press(id: u32) -> bool {
+    match id {
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN => true
+        _ => false
+    }
+}
+
+priv fn action_high(lparam: i64) -> i32 { ((lparam << 32) >> 48).to_i32() }
+
+pub fn ActionMenu.list_height(menu: ActionMenu) -> i32 {
+    menu.size.cy - nanocast.actions.chrome(menu.dpi.to_u32())
+}
+
+pub fn ActionMenu.hit(menu: ActionMenu, y: i32) -> i32 {
+    action_hit(y, menu.dpi, menu.list_height(), menu.scroll, menu.layout.tops)
+}
+
+/// Puts a WM_CHAR into the search box, joining UTF-16 surrogate pairs.
+pub fn ActionMenu.type_code(mut menu: ActionMenu, code: u64) {
+    if !menu_typed(code) { return }
+    let value = code.to_u32()
+    if value >= 0xD800 && value <= 0xDBFF {
+        menu.pending_high = value.to_u16()
+        return
+    }
+    if value >= 0xDC00 && value <= 0xDFFF {
+        let high = menu.pending_high
+        menu.pending_high = 0
+        if high == 0 { return }
+        let scalar = 0x10000u32 + ((high.to_u32() - 0xD800) << 10) + (value - 0xDC00)
+        std.text.push_scalar(mut menu.query, scalar)
+        return
+    }
+    menu.pending_high = 0
+    std.text.push_scalar(mut menu.query, value)
+}
+
+/// Removes the last character of the search box, or a half-typed surrogate pair.
+pub fn ActionMenu.erase_last(mut menu: ActionMenu) {
+    if menu.pending_high != 0 {
+        menu.pending_high = 0
+        return
+    }
+    let n = menu.query.len()
+    if n == 0 { return }
+    let start = menu.query.floor_char_boundary(n - 1)
+    menu.query = menu.query[0..start].clone()
+}
+
+pub fn ActionMenu.step(mut menu: ActionMenu, by: i32) {
+    let count = menu.shown.len().to_i32()
+    if count <= 0 { return }
+    menu.selected = menu_move_selection(menu.selected, by, count)
+    if menu.selected >= 0 && menu.selected < menu.layout.tops.len().to_i32() {
+        let top = menu.layout.tops[menu.selected.to_u64()]
+        menu.scroll = nanocast.actions.scroll_for(menu.scroll, top, scaled(nanocast.actions.ROW, menu.dpi),
+            menu.list_height())
+    }
+    menu.dirty = true
+}
+
+/// Filters the entries again and resizes the window to fit what is shown.
+pub fn ActionMenu.refilter(mut menu: ActionMenu) needs { Win } {
+    menu.shown = nanocast.actions.filter(menu.entries, menu.query)
+    menu.layout = nanocast.actions.layout(menu.entries, menu.shown, menu.dpi.to_u32())
+    menu.selected = if menu.shown.is_empty() { -1 } else { 0 }
+    menu.scroll = 0
+    let width = nanocast.actions.scaled(nanocast.actions.WIDTH, menu.dpi.to_u32())
+    let height = nanocast.actions.height(menu.layout.content, menu.max_height, menu.dpi.to_u32())
+    menu.size = Size { cx: width, cy: height }
+    if menu.window != 0 {
+        let _ = Win.position(menu.window, 0, menu.anchor.x - width, menu.anchor.y - height, width, height,
+            ACTION_NO_ZORDER | ACTION_NO_ACTIVATE)
+    }
+    menu.dirty = true
+}
+
+pub fn ActionMenu.free_picture(mut menu: ActionMenu) needs { Win } {
+    let picture = menu.picture
+    menu.picture = Picture {}
+    if menu.inbox != 0 { set_action_picture(menu.inbox, 0, Size {}) }
+    if picture.dc == 0 { return }
+    let _ = Win.select(picture.dc, picture.old)
+    let _ = Win.delete_object(picture.bitmap)
+    let _ = Win.delete_dc(picture.dc)
+}
+
+priv fn ActionMenu.need_picture(mut menu: ActionMenu) needs { Win } {
+    if menu.picture.dc != 0 && menu.picture.size == menu.size { return }
+    menu.free_picture()
+    let screen = Win.window_dc(menu.window)
+    let dc = Win.memory_dc(screen)
+    let bitmap = Win.create_bitmap(screen, menu.size.cx, menu.size.cy)
+    let _ = Win.release_dc(menu.window, screen)
+    if dc == 0 || bitmap == 0 {
+        if dc != 0 { let _ = Win.delete_dc(dc) }
+        if bitmap != 0 { let _ = Win.delete_object(bitmap) }
+        return
+    }
+    menu.picture = Picture { dc, bitmap, old: Win.select(dc, bitmap), size: menu.size }
+}
+
+pub fn ActionMenu.close(mut menu: ActionMenu) needs { Win } {
+    if menu.window != 0 { let _ = Win.destroy_window(menu.window) }
+    menu.free_picture()
+    if menu.inbox != 0 { std.hot.box_drop<ActionInbox>(menu.inbox) }
+    for font in [menu.fonts.header, menu.fonts.row, menu.fonts.key, menu.fonts.icon, menu.fonts.key_icon] {
+        if font != 0 { let _ = Win.delete_object(font) }
+    }
+    menu = ActionMenu {}
+}
+
+priv fn action_font(height: i32, weight: i32, face: str) -> u64 needs { Win } {
+    Win.create_font(-height, 0, 0, 0, weight, 0, 0, 0, ACTION_CHARSET, 0, 0, ACTION_QUALITY, 0, wide(face))
+}
+
+priv fn make_action_fonts(faces: Faces, dpi: i32) -> ActionFonts needs { Win } {
+    ActionFonts {
+        header: action_font(scaled(12, dpi), ACTION_FONT_WEIGHT, faces.text)
+        row: action_font(scaled(14, dpi), ACTION_FONT_WEIGHT, faces.text)
+        key: action_font(scaled(12, dpi), ACTION_FONT_WEIGHT, faces.text)
+        icon: action_font(scaled(16, dpi), ACTION_FONT_WEIGHT, faces.icons)
+        key_icon: action_font(scaled(12, dpi), ACTION_FONT_WEIGHT, faces.icons)
+    }
+}
+
+priv fn attach_action_inbox(hwnd: u64, move inbox: ActionInbox) -> u64 needs { Win } {
+    let handle = std.hot.box_new(move inbox)
+    let _ = Win.set_window_long(hwnd, ACTION_USER_DATA, handle)
+    handle
+}
+
+priv fn set_action_picture(handle: u64, picture: u64, size: Size) {
+    let inbox = std.hot.box_take<ActionInbox>(handle)
+    inbox.picture = picture
+    inbox.width = size.cx
+    inbox.height = size.cy
+    std.hot.box_put(handle, move inbox)
+}
+
+priv fn paint_action_inbox(hwnd: u64, handle: u64) needs { Win } {
+    let inbox = std.hot.box_take<ActionInbox>(handle)
+    let picture = inbox.picture
+    let width = inbox.width
+    let height = inbox.height
+    std.hot.box_put(handle, move inbox)
+    let info = PaintInfo {}
+    let dc = Win.begin_paint(hwnd, mut info)
+    if picture != 0 { let _ = Win.blit(dc, 0, 0, width, height, picture, 0, 0, ACTION_COPY) }
+    let _ = Win.end_paint(hwnd, info)
+}
+
+@c_fn("nanocast_actions_proc")
+pub fn actions_window_proc(hwnd: u64, id: u32, wparam: u64, lparam: i64) -> i64 needs { Win } {
+    let handle = Win.window_long(hwnd, ACTION_USER_DATA)
+    if handle == 0 { return Win.default_proc(hwnd, id, wparam, lparam) }
+    match id {
+        WM_MOUSEACTIVATE => ACTION_MA_NOACTIVATE
+        WM_ERASEBKGND => 1
+        WM_PAINT => {
+            paint_action_inbox(hwnd, handle)
+            0
+        }
+        _ => Win.default_proc(hwnd, id, wparam, lparam)
+    }
+}
+
+priv fn paint_action_keys(canvas: Canvas, fonts: ActionFonts, keys: Option<str>, right: i32, mid_y: i32,
+    row_bg: u32) -> i32 needs { Win } {
+    let edge = right
+    if keys is .Some(text) {
+        let caps = split_keycaps(text)
+        let height = canvas.scale(ACTION_KEY)
+        let pad = canvas.scale(6)
+        for n in 0..caps.len() {
+            let i = caps.len() - 1 - n
+            let cap = caps[i].clone()
+            let use_icon = is_icon_glyph(cap)
+            let font = if use_icon { fonts.key_icon } else { fonts.key }
+            let width = std.num.max(canvas.width(cap, font) + 2 * pad, height)
+            let area = Rect { left: edge - width, top: mid_y - height / 2, right: edge, bottom: mid_y - height / 2 + height }
+            let fill = mix(COLOR_TEXT, row_bg, 10)
+            canvas.round(area, canvas.scale(8), fill, fill)
+            canvas.line(cap, area, Ink { font, color: COLOR_DIM, align: .Center })
+            edge = area.left - canvas.scale(4)
+        }
+    }
+    edge + canvas.scale(4)
+}
+
+pub fn ActionMenu.paint(mut menu: ActionMenu) needs { Win } {
+    menu.dirty = false
+    menu.need_picture()
+    if menu.picture.dc == 0 { return }
+    let dc = menu.picture.dc
+    let _ = Win.back_mode(dc, TRANSPARENT)
+    let canvas = Canvas { dc, dpi: menu.dpi, fonts: Fonts {} }
+    let width = menu.size.cx
+    let height = menu.size.cy
+    canvas.fill(Rect { left: 0, top: 0, right: width, bottom: height }, ACTION_BG)
+    canvas.line(menu.title, Rect { left: canvas.scale(ACTION_INSET), top: 0, right: width - canvas.scale(ACTION_INSET),
+        bottom: canvas.scale(nanocast.actions.HEADER) }, Ink { font: menu.fonts.header, color: COLOR_DIM, cut: .End })
+    let list_top = canvas.scale(nanocast.actions.HEADER)
+    let list_bottom = list_top + menu.list_height()
+    let row_h = canvas.scale(nanocast.actions.ROW)
+    let saved = Win.save_dc(dc)
+    let _ = Win.intersect_clip(dc, 0, list_top, width, list_bottom)
+    for i in 0..menu.shown.len() {
+        let index = menu.shown[i].to_u64()
+        let glyph = menu.entries[index].glyph
+        let keys = menu.entries[index].keys.clone()
+        let label = menu.entries[index].label.clone()
+        let group = menu.entries[index].group
+        let y = list_top + menu.layout.tops[i] - menu.scroll
+        if y >= list_bottom || y + row_h <= list_top { continue }
+        if i > 0 && group != menu.entries[menu.shown[i - 1].to_u64()].group {
+            let line_y = y - (canvas.scale(nanocast.actions.DIVIDER) + 1) / 2
+            canvas.fill(Rect { left: 0, top: line_y, right: width, bottom: line_y + 1 }, ACTION_LINE)
+        }
+        let chosen = i.to_i32() == menu.selected
+        if chosen {
+            canvas.round(Rect { left: canvas.scale(6), top: y, right: width - canvas.scale(6), bottom: y + row_h },
+                canvas.scale(12), ACTION_SEL, ACTION_SEL)
+        }
+        canvas.line(glyph_text(glyph), Rect { left: canvas.scale(ACTION_INSET), top: y,
+            right: canvas.scale(ACTION_INSET + 16), bottom: y + row_h },
+            Ink { font: menu.fonts.icon, color: COLOR_TEXT, align: .Center })
+        let caps_left = paint_action_keys(canvas, menu.fonts, keys, width - canvas.scale(14), y + row_h / 2,
+            if chosen { ACTION_SEL } else { ACTION_BG })
+        canvas.line(nanocast.actions.plain(label), Rect { left: canvas.scale(ACTION_LABEL), top: y,
+            right: caps_left - canvas.scale(ACTION_GAP), bottom: y + row_h },
+            Ink { font: menu.fonts.row, color: COLOR_TEXT, cut: .End })
+    }
+    if menu.shown.is_empty() {
+        canvas.line("No actions", Rect { left: canvas.scale(ACTION_INSET), top: list_top,
+            right: width - canvas.scale(ACTION_INSET), bottom: list_top + row_h },
+            Ink { font: menu.fonts.row, color: COLOR_DIM })
+    }
+    if saved != 0 { let _ = Win.restore_dc(dc, saved) }
+    let search_top = height - canvas.scale(nanocast.actions.SEARCH)
+    canvas.fill(Rect { left: 0, top: search_top - 1, right: width, bottom: search_top }, ACTION_LINE)
+    let field = Rect { left: canvas.scale(ACTION_INSET), top: search_top, right: width - canvas.scale(ACTION_INSET),
+        bottom: height }
+    let typed = if menu.query.is_empty() {
+        canvas.line("Search for actions...", field, Ink { font: menu.fonts.row, color: COLOR_FAINT })
+        0
+    } else {
+        canvas.line(menu.query, field, Ink { font: menu.fonts.row, color: COLOR_TEXT, cut: .End })
+        canvas.width(menu.query, menu.fonts.row)
+    }
+    let caret_x = field.left + std.num.min(typed, field.right - field.left)
+    let mid = search_top + canvas.scale(nanocast.actions.SEARCH) / 2
+    canvas.fill(Rect { left: caret_x, top: mid - canvas.scale(8), right: caret_x + 1, bottom: mid + canvas.scale(8) },
+        COLOR_TEXT)
+    if menu.draw_border {
+        canvas.fill(Rect { left: 0, top: 0, right: width, bottom: 1 }, ACTION_LINE)
+        canvas.fill(Rect { left: 0, top: height - 1, right: width, bottom: height }, ACTION_LINE)
+        canvas.fill(Rect { left: 0, top: 0, right: 1, bottom: height }, ACTION_LINE)
+        canvas.fill(Rect { left: width - 1, top: 0, right: width, bottom: height }, ACTION_LINE)
+    }
+    set_action_picture(menu.inbox, dc, menu.size)
+    let _ = Win.invalidate(menu.window, 0, 0)
+}
+
+priv fn set_action_attribute(window: u64, attribute: u32, setting: u32) -> bool needs { Win } {
+    let value = setting
+    Win.window_attribute(window, attribute, mut value, 4) >= 0
+}
+
+/// Builds the target for the row at `row_index`, or none when that row has no actions.
+pub fn Launcher.action_target(mut launcher: Launcher, row_index: i32) -> Option<ActionTarget> needs { App } {
+    if launcher.on_chat() { return launcher.chat_action_target(row_index) }
+    if row_index < 0 || row_index >= launcher.palette.rows.len().to_i32() { return .None }
+    let act = launcher.palette.rows[row_index.to_u64()].act.clone()
+    let row = launcher.palette.rows[row_index.to_u64()].clone()
+    let view = launcher.describe(row)
+    match act {
+        Act.Answer => {
+            let answer = launcher.answer.clone() ?? return .None
+            let kind = if nanocast.weather.matches(launcher.query) {
+                nanocast.actions.Kind.PlainAnswer
+            } else {
+                nanocast.actions.Kind.Answer
+            }
+            .Some(ActionTarget {
+                kind
+                title: view.title.clone()
+                answer_copy: .Some(answer.copy.clone())
+                answer_grouped: .Some(answer.display.clone())
+            })
+        }
+        Act.Item(index, _) => {
+            if launcher.opens[index] is .Room(room) { return launcher.room_action_target(room) }
+            let item = launcher.library.items[index].clone()
+            let kind = match launcher.opens[index].clone() {
+                Open.App => nanocast.actions.Kind.App
+                _ => nanocast.actions.Kind.ClipboardCommand
+            }
+            if kind == nanocast.actions.Kind.App {
+                .Some(ActionTarget {
+                    kind
+                    title: view.title.clone()
+                    app_name: .Some(item.name.clone())
+                    app_id: .Some(item.id.clone())
+                })
+            } else {
+                .Some(ActionTarget { kind, title: view.title.clone() })
+            }
+        }
+        Act.QuickAi(_) => .None
+        Act.Place(place) => match launcher.screen() {
+            Screen.Emoji => launcher.emoji_action_target(place)
+            Screen.Windows => launcher.windows_action_target(place)
+            Screen.Clipboard => launcher.clipboard_action_target(place)
+            Screen.Layouts => launcher.layout_action_target(place)
+            Screen.Rooms => launcher.room_action_target(place)
+            Screen.Calendar => launcher.calendar_action_target(place)
+            Screen.Dictionary => launcher.dictionary_action_target(place)
+            Screen.Mcp => launcher.mcp_action_target(place)
+            Screen.Notes => launcher.note_action_target(place)
+            _ => .None
+        }
+    }
+}
+
+/// Lets the open screen run an action that needs its own state. Screen modules add a method and a match arm here.
+priv fn Launcher.run_place_action(mut launcher: Launcher, row_index: i32, id: nanocast.actions.Id) -> Option<Next> needs { App } {
+    if launcher.on_chat() { return launcher.chat_action(row_index, id) }
+    if row_index < 0 || row_index >= launcher.palette.rows.len().to_i32() { return .None }
+    match launcher.palette.rows[row_index.to_u64()].act.clone() {
+        Act.Place(place) => match launcher.screen() {
+            Screen.Windows => launcher.windows_action(place, id)
+            Screen.Clipboard => launcher.clipboard_action(place, id)
+            Screen.Layouts => launcher.layout_action(place, id)
+            Screen.Rooms => launcher.room_action(place, id)
+            Screen.Notes => launcher.note_action(place, id)
+            _ => .None
+        }
+        Act.Item(index, _) => if launcher.opens[index] is .Room(room) { launcher.room_action(room, id) } else { .None }
+        _ => .None
+    }
+}
+
+priv fn Launcher.copy_then_hide(mut launcher: Launcher, text: Option<str>) needs { Win } {
+    if text is .Some(value) { copy_text(launcher.palette.window, value, .Plain) }
+    launcher.hide()
+}
+
+/// Runs the action `id` chosen in the popover for the row at `row_index`.
+pub fn Launcher.run_action(mut launcher: Launcher, row_index: i32, id: nanocast.actions.Id, target: ActionTarget) needs { App } {
+    if launcher.run_place_action(row_index, id) is .Some(next) {
+        launcher.follow(next, false)
+        return
+    }
+    match id {
+        nanocast.actions.Id.Open | nanocast.actions.Id.Paste | nanocast.actions.Id.JoinMeeting => {
+            launcher.activate(row_index, false)
+        }
+        nanocast.actions.Id.Copy | nanocast.actions.Id.CopyMeetingLink => {
+            launcher.activate(row_index, true)
+        }
+        nanocast.actions.Id.CopyName => launcher.copy_then_hide(target.app_name)
+        nanocast.actions.Id.CopyAppId => launcher.copy_then_hide(target.app_id)
+        nanocast.actions.Id.CopyAnswer => launcher.copy_then_hide(target.answer_copy)
+        nanocast.actions.Id.CopyAnswerGrouped => launcher.copy_then_hide(target.answer_grouped)
+        nanocast.actions.Id.CopyPath => launcher.copy_then_hide(target.file_path)
+        nanocast.actions.Id.CopyContents => launcher.copy_then_hide(target.note_text)
+        nanocast.actions.Id.CopyWord => launcher.copy_then_hide(target.word)
+        nanocast.actions.Id.CopyDefinition => launcher.copy_then_hide(target.definition)
+        nanocast.actions.Id.CopyToolName => launcher.copy_then_hide(target.tool_name)
+        nanocast.actions.Id.RunAsAdmin => {
+            if target.app_id is .Some(app_id) { invoke_verb(launcher.palette.window, app_id, "runas") }
+            launcher.hide()
+        }
+        nanocast.actions.Id.OpenFileLocation => {
+            if target.kind == nanocast.actions.Kind.File && target.file_path is .Some(path) {
+                let args = wide("/select,\"${path}\"")
+                let _ = Win.shell_execute_with(launcher.palette.window, wide("open"), wide("explorer.exe"), args, 0,
+                    SHOW_NORMAL)
+            } else if target.app_id is .Some(app_id) {
+                invoke_verb(launcher.palette.window, app_id, "openfilelocation")
+            }
+            launcher.hide()
+        }
+        nanocast.actions.Id.Uninstall => {
+            if target.app_name is .Some(name) {
+                if target.app_id is .Some(app_id) {
+                    uninstall_app(launcher.palette.window, name, app_id)
+                }
+            }
+            launcher.hide()
+        }
+        _ => ()
+    }
+}
+
+/// Opens the popover with arbitrary entries: used by normal actions and by extension menus.
+pub fn Launcher.open_action_menu(mut launcher: Launcher, title: str, move entries: Vec<nanocast.actions.Entry>,
+                                 move ids: Vec<nanocast.actions.Id>, pick: Option<ActionPick>, row: i32,
+                                 target: Option<ActionTarget>) needs { App } {
+    if launcher.actions.active { return }
+    let dpi = launcher.palette.dpi
+    launcher.actions.dpi = dpi
+    launcher.actions.title = title.clone()
+    launcher.actions.target = target.clone()
+    launcher.actions.pick = pick.clone()
+    launcher.actions.row = row
+    launcher.actions.entries = move entries
+    launcher.actions.ids = move ids
+    launcher.actions.query = ""
+    launcher.actions.pending_high = 0
+    launcher.actions.fonts = make_action_fonts(launcher.palette.faces, dpi)
+    let rc = Rect {}
+    let _ = Win.client_rect(launcher.palette.window, mut rc)
+    let anchor = Point { x: rc.right - scaled(8, dpi), y: rc.bottom - scaled(FOOTER, dpi) - scaled(8, dpi) }
+    let _ = Win.client_to_screen(launcher.palette.window, mut anchor)
+    launcher.actions.anchor = anchor
+    let monitor = Win.monitor_at(anchor, ACTION_NEAREST_MONITOR)
+    let info = MonitorInfo {}
+    let _ = Win.monitor_info(monitor, mut info)
+    let room = anchor.y - info.work.top
+    let limit = scaled(nanocast.actions.MAX_HEIGHT, dpi)
+    launcher.actions.max_height = if room < limit { room } else { limit }
+    let instance = Win.module(.None)
+    if launcher.action_class.is_empty() {
+        launcher.action_class = wide(ACTION_WINDOW_CLASS)
+        let _ = Win.register_class(WindowClass {
+            style: ACTION_CLASS_STYLE
+            proc: Win.actions_proc()
+            instance
+            cursor: Win.load_cursor(0, ACTION_ARROW)
+            class_name: Win.address(launcher.action_class, 0, 0)
+        })
+    }
+    let window = Win.create_window(ACTION_EX_STYLE, launcher.action_class, wide(""), ACTION_POPUP, 0, 0, 0, 0,
+        launcher.palette.window, 0, instance, 0)
+    if window == 0 {
+        for font in [launcher.actions.fonts.header, launcher.actions.fonts.row, launcher.actions.fonts.key,
+                     launcher.actions.fonts.icon, launcher.actions.fonts.key_icon] {
+            if font != 0 { let _ = Win.delete_object(font) }
+        }
+        launcher.actions.fonts = ActionFonts {}
+        launcher.actions.target = .None
+        launcher.actions.pick = .None
+        launcher.actions.entries = []
+        launcher.actions.ids = []
+        return
+    }
+    launcher.actions.window = window
+    launcher.actions.inbox = attach_action_inbox(window, ActionInbox {})
+    let _ = set_action_attribute(window, ACTION_DARK_MODE, 1)
+    let _ = set_action_attribute(window, ACTION_CORNERS, ACTION_ROUND_CORNERS)
+    launcher.actions.draw_border = !set_action_attribute(window, ACTION_EDGE_COLOR, ACTION_LINE)
+    let _ = set_action_attribute(window, ACTION_NO_TRANSITIONS, 1)
+    launcher.actions.active = true
+    let cursor = Point {}
+    let _ = Win.cursor_position(mut cursor)
+    launcher.actions.cursor = cursor
+    launcher.actions.refilter()
+    launcher.actions.paint()
+    let _ = Win.show_window(window, SW_SHOWNOACTIVATE)
+    let _ = Win.hide_caret(0)
+    launcher.palette.actions_open = true
+    launcher.palette.dirty = true
+}
+
+/// Opens the popover for the selected row, above the footer's right end.
+pub fn Launcher.open_actions(mut launcher: Launcher) needs { App } {
+    if launcher.actions.active { return }
+    let row = launcher.palette.selected
+    if launcher.screen() == Screen.Extension {
+        if row < 0 || row >= launcher.palette.rows.len().to_i32() { return }
+        if launcher.palette.rows[row.to_u64()].act is .Place(place) { launcher.open_extension_actions(place) }
+        return
+    }
+    let target = launcher.action_target(row) ?? return
+    let options = nanocast.actions.Options {
+        run_as_administrator: false
+        open_file_location: false
+        pinned: target.pinned
+        calendar_has_link: target.calendar_link.is_some()
+    }
+    if target.kind == nanocast.actions.Kind.App && target.app_id is .Some(app_id) {
+        let verbs = query_verbs(app_id)
+        options.run_as_administrator = verbs.run_as
+        options.open_file_location = verbs.location
+    }
+    let items = if launcher.on_chat() { launcher.chat_action_items(target.kind) } else { nanocast.actions.items_for(target.kind, options) }
+    if items.is_empty() { return }
+    let entries: Vec<nanocast.actions.Entry> = []
+    let ids: Vec<nanocast.actions.Id> = []
+    for item in items {
+        entries.push(nanocast.actions.Entry {
+            glyph: nanocast.actions.glyph(item.id)
+            label: item.label.clone()
+            keys: nanocast.actions.keys(item.id)
+            group: nanocast.actions.group(item.id)
+        })
+        ids.push(item.id)
+    }
+    launcher.open_action_menu(target.title.clone(), move entries, move ids, .None, row, .Some(target))
+}
+
+/// Closes the popover and lets go of its window, fonts and bitmap.
+pub fn Launcher.close_actions(mut launcher: Launcher) needs { Win } {
+    if !launcher.actions.active { return }
+    launcher.actions.close()
+    launcher.palette.actions_open = false
+    launcher.palette.dirty = true
+    let _ = Win.show_caret(0)
+    if launcher.is_shown() { let _ = Win.set_focus(launcher.palette.edit) }
+}
+
+priv fn Launcher.choose_action(mut launcher: Launcher, index: i32) needs { App } {
+    if index < 0 || index >= launcher.actions.shown.len().to_i32() {
+        launcher.close_actions()
+        return
+    }
+    let entry = launcher.actions.shown[index.to_u64()].to_u64()
+    let pick = launcher.actions.pick.clone()
+    let id = if entry < launcher.actions.ids.len() { launcher.actions.ids[entry] } else { nanocast.actions.Id.Open }
+    let row = launcher.actions.row
+    let target = launcher.actions.target.clone()
+    launcher.close_actions()
+    if pick is .Some(choice) {
+        match choice {
+            .Actions(actions) => if entry < actions.len() {
+                let handler = actions[entry].handler.clone()
+                if !handler.is_empty() { launcher.extension_send_action(handler, "[]") }
+            }
+            .Dropdown(handler, values) => if entry < values.len() {
+                let argument = "["
+                argument.push(nanocast.extensions.json_quote(values[entry]))
+                argument.push("]")
+                if !handler.is_empty() { launcher.extension_send_action(handler, argument) }
+            }
+        }
+        if launcher.is_shown() { let _ = Win.set_focus(launcher.palette.edit) }
+        return
+    }
+    if target is .Some(chosen) { launcher.run_action(row, id, chosen) }
+}
+
+/// Keys and the wheel while the popover is open. Returns true when the message was used.
+pub fn Launcher.menu_key(mut launcher: Launcher, message: Message) -> bool needs { App } {
+    match message.id {
+        WM_KEYDOWN => {
+            match menu_key_for(message.wparam, Win.key_state(ACTION_VK_CONTROL) < 0) {
+                MenuKey.Close => launcher.close_actions()
+                MenuKey.Up => launcher.actions.step(-1)
+                MenuKey.Down => launcher.actions.step(1)
+                MenuKey.Choose => {
+                    let selected = launcher.actions.selected
+                    if selected >= 0 && selected < launcher.actions.shown.len().to_i32() {
+                        launcher.choose_action(selected)
+                    } else {
+                        launcher.close_actions()
+                    }
+                }
+                MenuKey.Backspace => {
+                    if !launcher.actions.query.is_empty() || launcher.actions.pending_high != 0 {
+                        launcher.actions.erase_last()
+                        launcher.actions.refilter()
+                    }
+                }
+                MenuKey.Pass => { let _ = Win.translate(message) }
+            }
+            true
+        }
+        WM_SYSKEYDOWN => {
+            launcher.close_actions()
+            true
+        }
+        WM_CHAR => {
+            if menu_typed(message.wparam) {
+                launcher.actions.type_code(message.wparam)
+                launcher.actions.refilter()
+            }
+            true
+        }
+        WM_KEYUP | WM_SYSKEYUP | WM_SYSCHAR => true
+        WM_MOUSEWHEEL => {
+            launcher.actions.step(menu_wheel_step(wheel_delta(message.wparam)))
+            true
+        }
+        _ => false
+    }
+}
+
+/// Mouse moves and clicks on the popover itself. Returns true when the message was used.
+pub fn Launcher.menu_mouse(mut launcher: Launcher, message: Message) -> bool needs { App } {
+    if message.hwnd != launcher.actions.window { return false }
+    match message.id {
+        WM_MOUSEMOVE => {
+            let at = Point {}
+            let _ = Win.cursor_position(mut at)
+            if at.x == launcher.actions.cursor.x && at.y == launcher.actions.cursor.y { return true }
+            launcher.actions.cursor = at
+            let row = launcher.actions.hit(action_high(message.lparam))
+            if row >= 0 && row != launcher.actions.selected {
+                launcher.actions.selected = row
+                launcher.actions.dirty = true
+            }
+            true
+        }
+        WM_LBUTTONUP => {
+            let row = launcher.actions.hit(action_high(message.lparam))
+            if row >= 0 { launcher.choose_action(row) }
+            true
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN => true,
+        _ => false,
+    }
+}

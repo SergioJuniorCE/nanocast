@@ -1,0 +1,60 @@
+// Pure room decisions used by the Windows room screens and the room preview/actions.
+namespace nanocast.windows
+
+/// The display a room is described and entered on: the pointer's display, else the first connected.
+pub fn rooms_target_display() -> Option<nanocast.rooms.Display> needs { Win } {
+    if cursor_display() is .Some(display) { return .Some(display) }
+    let displays = room_displays()
+    if displays.is_empty() { return .None }
+    .Some(displays[0].clone())
+}
+
+pub struct HostChoice {
+    pub display: Option<nanocast.rooms.Display> = .None
+    pub spans: bool = false
+}
+
+/// The display holding the most of these windows; ties go to the first device name, as the C++ map does.
+pub fn choose_host(windows: [nanocast.rooms.LiveWindow], displays: [nanocast.rooms.Display]) -> HostChoice {
+    if displays.is_empty() { return HostChoice {} }
+    let devices: Vec<str> = []
+    let counts: Vec<i32> = []
+    for window in windows {
+        let at = nanocast.rooms.display_for_rect(window.frame, displays)
+        if at < 0 { continue }
+        let device = displays[at.to_u64()].device.clone()
+        let found = for i in 0..devices.len() {
+            if devices[i] == device {
+                counts[i] += 1
+                break true
+            }
+        } else { false }
+        if !found {
+            devices.push(device)
+            counts.push(1)
+        }
+    }
+    let spans = devices.len() > 1
+    if devices.is_empty() { return HostChoice { display: .None, spans: false } }
+    let best: u64 = 0
+    for i in 1..devices.len() {
+        if counts[i] > counts[best] || (counts[i] == counts[best] && devices[i].cmp(devices[best]) == .Less) {
+            best = i
+        }
+    }
+    let chosen: Option<nanocast.rooms.Display> = .None
+    for display in displays {
+        if display.device == devices[best] { chosen = .Some(display.clone()) }
+    }
+    HostChoice { display: chosen, spans }
+}
+
+pub fn validation_message(validation: nanocast.rooms.Validation) -> str {
+    match validation {
+        .EmptyName => "Enter a name for the room."
+        .DuplicateName => "A room with this name already exists."
+        .NoWindows => "Choose at least one window for the room."
+        .InvalidCharacter => "Names cannot contain null characters."
+        .Ok => ""
+    }
+}

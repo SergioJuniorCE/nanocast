@@ -1,0 +1,350 @@
+// Clipboard History: capture, storage, thumbnails and its screen. Port of the clipboard area of main.cpp and
+// src/clipboard.h. AGPL-3.0, as Tinycast.
+namespace nanocast.windows
+
+pub const CLIP_SAVE_TIMER: u64 = 1
+pub const CLIP_RETRY_TIMER: u64 = 2
+const MAX_THUMBS: u64 = 8
+const CF_DIBV5: u32 = 17
+const PNG_FORMAT: str = "PNG"
+const WAIT_FOR_CLIPBOARD_MS: u32 = 100
+const SAVE_DELAY_MS: u32 = 2000
+const MAX_DIB_CLIP: u64 = 256 << 20
+
+pub struct ClipThumb {
+    pub hash: str = ""
+    pub bmp: u64 = 0
+}
+
+pub struct ClipboardScreen {
+    /// The palette window, for OpenClipboard, timers and the clipboard listener.
+    pub window: u64 = 0
+    pub history: nanocast.clipboard.History = nanocast.clipboard.History {}
+    pub thumbs: Vec<ClipThumb> = []
+    pub dirty: bool = false
+    /// Something has been given to a worker to write, which may not have happened yet.
+    pub written: bool = false
+    pub retries: u32 = 0
+    pub listening: bool = false
+}
+
+/// Whether settings.ini lets NanoCast record copies: [General] clipboardHistory is off only when it says so.
+pub fn clips_enabled(settings: str) -> bool {
+    !std.text.eq_fold(nanocast.ini.value(settings, "General", "clipboardHistory"), "off")
+}
+
+pub fn ClipboardScreen.list(screen: ClipboardScreen, query: str) -> Vec<Row> {
+    let found = nanocast.clipboard.search(screen.history, query, nanocast.clipboard.MAX_ENTRIES)
+    place_rows(found, "Clipboard")
+}
+
+pub fn ClipboardScreen.describe(mut screen: ClipboardScreen, place: u64, side: i32) -> View
+    needs { Win, std.sys.Clock, std.sys.Fs, Com, nanocast.clipboard.Protector } {
+    if place >= screen.history.entries.len() { return View { enter: "" } }
+    let entry = screen.history.entries[place].clone()
+    let glyph = match entry.kind {
+        .Image => Glyph { code: "\u{EB9F}", tint: TINT_GREY }
+        .Files => Glyph { code: "\u{E8A5}", tint: TINT_GREY }
+        .Text => Glyph { code: "\u{E8E4}", tint: TINT_GREY }
+    }
+    let image = if entry.kind == .Image { screen.thumbnail(entry.hash, side) } else { 0 }
+    View {
+        title: nanocast.clipboard.title(entry)
+        detail: nanocast.clipboard.subtitle(entry, now())
+        glyph
+        image
+        enter: "Paste"
+    }
+}
+
+pub fn ClipboardScreen.open(mut screen: ClipboardScreen, place: u64) -> Next
+    needs { Win, std.sys.Clock, std.sys.Fs, Com, nanocast.clipboard.Protector } {
+    if place >= screen.history.entries.len() { return .Stay }
+    let entry = screen.history.entries[place].clone()
+    screen.history.promote(place, now())
+    screen.save_soon()
+    if screen.copy_entry(entry) { .PasteCopied } else { .Stay }
+}
+
+pub fn ClipboardScreen.forget(mut screen: ClipboardScreen) needs { Win } {
+    for thumb in screen.thumbs {
+        if thumb.bmp != 0 { let _ = Win.delete_object(thumb.bmp) }
+    }
+    screen.thumbs = []
+}
+
+pub fn ClipboardScreen.listen(mut screen: ClipboardScreen) needs { Win } {
+    if screen.listening { return }
+    if Win.add_clipboard_listener(screen.window) != 0 { screen.listening = true }
+}
+
+pub fn ClipboardScreen.unlisten(mut screen: ClipboardScreen) needs { Win } {
+    if !screen.listening { return }
+    if Win.remove_clipboard_listener(screen.window) != 0 { screen.listening = false }
+}
+
+pub fn ClipboardScreen.save_soon(mut screen: ClipboardScreen) needs { Win } {
+    screen.dirty = true
+    let _ = Win.set_timer(screen.window, CLIP_SAVE_TIMER, SAVE_DELAY_MS, 0)
+}
+
+priv fn ClipboardScreen.copy_entry(mut screen: ClipboardScreen, entry: nanocast.clipboard.Entry) -> bool
+    needs { Win, std.sys.Fs, Com, nanocast.clipboard.Protector } {
+    match entry.kind {
+        .Text => match screen.history.load_text(entry) {
+            .Some(text) => {
+                copy_text(screen.window, text, .Internal)
+                true
+            }
+            .None => false
+        }
+        .Files => copy_files(screen.window, entry.paths)
+        .Image => copy_image(screen.window, screen.history.dir, entry.hash)
+    }
+}
+
+priv fn ClipboardScreen.thumbnail(mut screen: ClipboardScreen, hash: str, side: i32) -> u64
+    needs { Win, std.sys.Fs, Com, nanocast.clipboard.Protector } {
+    for thumb in screen.thumbs {
+        if thumb.hash == hash { return thumb.bmp }
+    }
+    let bmp: u64 = 0
+    if side > 0 {
+        if nanocast.clipboard.read_image(screen.history.dir, hash) is .Some(png) {
+            if png_thumbnail(png, side) is .Some(image) {
+                let box = side.to_u64()
+                let canvas = std.Vec.zeroed_u8(box * box * 4)
+                let across = image.width.to_u64() * 4
+                let ox = (box - image.width.to_u64()) / 2
+                let oy = (box - image.height.to_u64()) / 2
+                for y in 0..image.height.to_u64() {
+                    let from = y * across
+                    let to = ((oy + y) * box + ox) * 4
+                    for x in 0..across { canvas[to + x] = image.pixels[from + x] }
+                }
+                bmp = image_from_pixels(canvas, side, side)
+            }
+        }
+    }
+    if screen.thumbs.len() >= MAX_THUMBS {
+        let oldest = screen.thumbs[0].bmp
+        if oldest != 0 { let _ = Win.delete_object(oldest) }
+        screen.thumbs = std.slice.to_vec(screen.thumbs[1..screen.thumbs.len()])
+    }
+    screen.thumbs.push(ClipThumb { hash: hash.clone(), bmp })
+    bmp
+}
+
+priv fn clip_text_blank(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c != ' ' && c != '\t' && c != '\r' && c != '\n' { return false }
+    }
+    true
+}
+
+/// Records the clipboard's files, text or image, unless it is marked private or it is NanoCast's own write.
+pub fn ClipboardScreen.capture(mut screen: ClipboardScreen, settings: str)
+    needs { Win, Com, std.sys.Clock, std.sys.Fs, nanocast.clipboard.Protector } {
+    if !clips_enabled(settings) { return }
+    let marker = Win.register_format(wide(nanocast.clipboard.FORMAT_INTERNAL))
+    let exclude = Win.register_format(wide(nanocast.clipboard.FORMAT_EXCLUDE_FROM_MONITORING))
+    let ignore = Win.register_format(wide(nanocast.clipboard.FORMAT_VIEWER_IGNORE))
+    let can_include = Win.register_format(wide(nanocast.clipboard.FORMAT_CAN_INCLUDE))
+    let png_format = Win.register_format(wide(PNG_FORMAT))
+    let has_files = Win.has_format(HDROP_FORMAT) != 0
+    let has_text = Win.has_format(UNICODE_TEXT) != 0
+    let has_png = Win.has_format(png_format) != 0
+    let has_dib = Win.has_format(DIB_FORMAT) != 0 || Win.has_format(CF_DIBV5) != 0
+    if (!has_files && !has_text && !has_png && !has_dib)
+        || Win.has_format(marker) != 0 || Win.has_format(exclude) != 0 || Win.has_format(ignore) != 0 {
+        return
+    }
+    if Win.open_clipboard(screen.window) == 0 {
+        // The copying app may still hold it.
+        if screen.retries < 5 {
+            screen.retries += 1
+            let _ = Win.set_timer(screen.window, CLIP_RETRY_TIMER, WAIT_FOR_CLIPBOARD_MS, 0)
+        }
+        return
+    }
+    screen.retries = 0
+    let allowed = true
+    let can: Option<u32> = .None
+    let handle = Win.clipboard_data(can_include)
+    if handle != 0 {
+        let at = Win.global_lock(handle)
+        if at != 0 {
+            if Win.global_size(handle) >= 4 { can = .Some(u32_at(at)) }
+            let _ = Win.global_unlock(handle)
+        }
+    }
+    allowed = nanocast.clipboard.capture_allowed(nanocast.clipboard.CaptureFlags { can_include: can })
+
+    let paths: Vec<str> = []
+    let text = ""
+    let image: Vec<u8> = []
+    let image_is_png = false
+    if allowed && has_files {
+        let h = Win.clipboard_data(HDROP_FORMAT)
+        if h != 0 {
+            let count = std.num.min(Win.drag_query_files(h, 0xFFFF_FFFF, .None, 0), nanocast.clipboard.MAX_FILES.to_u32())
+            let i: u32 = 0
+            while i < count {
+                let length = Win.drag_query_files(h, i, .None, 0)
+                if length != 0 {
+                    let units: Vec<u16> = Vec.filled(length.to_u64() + 1, 0)
+                    let got = Win.drag_query_files(h, i, .Some(units), length + 1)
+                    if got != 0 && got <= length {
+                        paths.push(std.utf16.utf16_to_utf8_lossy(units[0..got.to_u64()]))
+                    }
+                }
+                i += 1
+            }
+        }
+    }
+    if allowed && paths.is_empty() && has_text {
+        text = held_text() ?? ""
+    }
+    if allowed && paths.is_empty() && clip_text_blank(text) {
+        if has_png {
+            let h = Win.clipboard_data(png_format)
+            if h != 0 {
+                let size = Win.global_size(h)
+                if size != 0 && size <= nanocast.clipboard.MAX_IMAGE_BYTES {
+                    let at = Win.global_lock(h)
+                    if at != 0 {
+                        image = bytes_at(at, size)
+                        let _ = Win.global_unlock(h)
+                        image_is_png = true
+                    }
+                }
+            }
+        }
+        if image.is_empty() && has_dib {
+            let format = if Win.has_format(CF_DIBV5) != 0 { CF_DIBV5 } else { DIB_FORMAT }
+            let h = Win.clipboard_data(format)
+            if h != 0 {
+                let size = Win.global_size(h)
+                if size != 0 && size < MAX_DIB_CLIP {
+                    let at = Win.global_lock(h)
+                    if at != 0 {
+                        image = bytes_at(at, size)
+                        let _ = Win.global_unlock(h)
+                    }
+                }
+            }
+        }
+    }
+    let _ = Win.close_clipboard()
+    if !allowed { return }
+
+    let stamp = now()
+    if !paths.is_empty() {
+        if screen.history.add_files(paths, stamp) { screen.save_soon() }
+        return
+    }
+    if !text.is_empty() && !clip_text_blank(text) {
+        if screen.history.add(text, stamp) { screen.save_soon() }
+        return
+    }
+    if image.is_empty() { return }
+
+    let png: Vec<u8> = []
+    let width: i32 = 0
+    let height: i32 = 0
+    if image_is_png {
+        match png_size(image) {
+            .Some(size) => {
+                width = size.0
+                height = size.1
+                png = image
+            }
+            .None => return
+        }
+    } else {
+        let converted = dib_to_png(image)
+        let _ = Win.com_free_unused(0, 0)
+        image = []
+        match converted {
+            .Some(data) => {
+                png = data.bytes
+                width = data.width
+                height = data.height
+            }
+            .None => return
+        }
+    }
+    if png.is_empty() || png.len() > nanocast.clipboard.MAX_IMAGE_BYTES { return }
+    let hash = nanocast.clipboard.hash_bytes(png)
+    if hash.is_empty() || !nanocast.clipboard.write_image(screen.history.dir, hash, png) { return }
+    if screen.history.add_image(hash, width, height, png.len().to_u32(), stamp) {
+        screen.save_soon()
+    } else {
+        let _ = nanocast.clipboard.delete_image(screen.history.dir, hash)
+    }
+}
+
+pub fn Launcher.capture_clipboard(mut launcher: Launcher)
+    needs { Win, Com, std.sys.Clock, std.sys.Fs, nanocast.clipboard.Protector } {
+    // A quick action is only borrowing the clipboard.
+    if launcher.quick.capturing { return }
+    launcher.clipboard.capture(launcher.settings)
+}
+
+/// Hands the encrypted write to a worker. A newer save makes this one stale.
+pub fn Launcher.save_clips(mut launcher: Launcher) needs { Win, ClipSaver } {
+    if launcher.take_clips_to_save() is .Some(plain) {
+        launcher.jobs.push(Job.SaveClips(move plain, launcher.paths.clipboard.clone(), ClipSaver.next()))
+    }
+}
+
+/// Writes history now: for deletions, pins, Clear and exit.
+pub fn Launcher.save_clips_now(mut launcher: Launcher) needs { Win, ClipSaver } {
+    if launcher.take_clips_to_save() is .Some(plain) {
+        let _ = ClipSaver.commit(ClipSaver.next(), launcher.paths.clipboard, mut plain)
+    }
+}
+
+/// Leaves the file as history is now, whatever a worker still has to write: before the file is copied, merged or left.
+pub fn Launcher.settle_clips(mut launcher: Launcher) needs { Win, ClipSaver } {
+    // Unless a sync pass may have merged pins into the file that history has not got yet.
+    if launcher.clipboard.written && !launcher.sync.busy { launcher.clipboard.dirty = true }
+    launcher.save_clips_now()
+}
+
+/// History in its file's form, or none when nothing has changed since the last save.
+priv fn Launcher.take_clips_to_save(mut launcher: Launcher) -> Option<Vec<u8>> needs { Win } {
+    let _ = Win.kill_timer(launcher.palette.window, CLIP_SAVE_TIMER)
+    if !launcher.clipboard.dirty { return .None }
+    launcher.clipboard.dirty = false
+    launcher.clipboard.written = true
+    .Some(nanocast.clipboard.serialize(launcher.clipboard.history))
+}
+
+/// What the actions menu offers on the clip at `place`.
+pub fn Launcher.clipboard_action_target(launcher: Launcher, place: u64) -> Option<ActionTarget> {
+    if place >= launcher.clipboard.history.entries.len() { return .None }
+    let entry = launcher.clipboard.history.entries[place].clone()
+    .Some(ActionTarget { kind: .Clip, title: nanocast.clipboard.title(entry), pinned: entry.is_pinned() })
+}
+
+/// Pins, unpins or deletes the clip at `place`. Paste and Copy are the shared cases.
+pub fn Launcher.clipboard_action(mut launcher: Launcher, place: u64, id: nanocast.actions.Id) -> Option<Next> needs { App } {
+    if place >= launcher.clipboard.history.entries.len() { return .None }
+    match id {
+        nanocast.actions.Id.TogglePin => launcher.clipboard.history.toggle_pin(place, now())
+        nanocast.actions.Id.DeleteEntry => launcher.clipboard.history.remove(place)
+        _ => return .None
+    }
+    launcher.clipboard.dirty = true
+    launcher.save_clips_now()
+    .Some(.Again)
+}
+
+/// Clear every unpinned clip, keep the pins, and write the change at once.
+pub fn Launcher.clear_clips(mut launcher: Launcher) needs { Win, std.sys.Fs, ClipSaver } {
+    launcher.clipboard.history.clear()
+    launcher.clipboard.dirty = true
+    launcher.save_clips_now()
+}

@@ -1,0 +1,166 @@
+// The shell's file open and save dialogs (IFileDialog), shared by backup and Raycast import.
+// AGPL-3.0, as NanoCast.
+namespace nanocast.windows
+
+@derive(Copy, Eq)
+pub enum DialogKind { Open, Save }
+
+pub struct DialogFilter {
+    pub name: str
+    pub pattern: str
+}
+
+/// COMDLG_FILTERSPEC
+@repr(C)
+@derive(Copy, Default)
+pub struct FilterSpec {
+    pub name: u64 = 0
+    pub spec: u64 = 0
+}
+
+/// Two COMDLG_FILTERSPEC entries in one value: the most either dialog asks for.
+@repr(C)
+@derive(Copy, Default)
+pub struct FilterSpecs {
+    pub first: FilterSpec = FilterSpec {}
+    pub second: FilterSpec = FilterSpec {}
+}
+
+const CLSID_FILE_OPEN: Guid = Guid {
+    a: 0xDC1C5A9C
+    b: 0xE88A
+    c: 0x4DDE
+    d: [0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7]
+}
+const CLSID_FILE_SAVE: Guid = Guid {
+    a: 0xC0B4E2F3
+    b: 0xBA21
+    c: 0x4773
+    d: [0x8D, 0xBA, 0x33, 0x5E, 0xC9, 0x46, 0xEB, 0x8B]
+}
+const IID_FILE_DIALOG: Guid = Guid {
+    a: 0x42F85136
+    b: 0xDB7E
+    c: 0x439C
+    d: [0x85, 0xF1, 0xE4, 0x07, 0x5D, 0x13, 0x5F, 0xC8]
+}
+
+const SIGDN_FILESYSPATH: u32 = 0x80058000
+
+// IFileDialog and IShellItem vtable slots.
+const DIALOG_SHOW: u64 = 3
+const DIALOG_SET_TYPES: u64 = 4
+const DIALOG_SET_TYPE_INDEX: u64 = 5
+const DIALOG_SET_OPTIONS: u64 = 9
+const DIALOG_GET_OPTIONS: u64 = 10
+const DIALOG_SET_DEFAULT_FOLDER: u64 = 11
+const DIALOG_SET_FILE_NAME: u64 = 15
+const DIALOG_SET_TITLE: u64 = 17
+const DIALOG_GET_RESULT: u64 = 20
+const DIALOG_SET_DEFAULT_EXTENSION: u64 = 22
+const ITEM_GET_DISPLAY_NAME: u64 = 5
+
+/// FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST
+pub const SAVE_OPTIONS: u32 = 0x2 | 0x40 | 0x800
+/// FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM
+pub const OPEN_OPTIONS: u32 = 0x1000 | 0x40
+/// FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR
+pub const PICK_OPTIONS: u32 = 0x40 | 0x1000 | 0x800 | 0x8
+
+/// FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST
+pub const FOLDER_OPTIONS: u32 = 0x20 | 0x40 | 0x800
+
+@derive(Copy)
+pub struct FileDialog {
+    pub object: u64 = 0
+}
+
+pub fn FileDialog.open(kind: DialogKind) -> Option<FileDialog> needs { Win } {
+    let class_id = match kind {
+        .Save => CLSID_FILE_SAVE
+        .Open => CLSID_FILE_OPEN
+    }
+    let object: u64 = 0
+    if Win.create_com(class_id, 0, INPROC_SERVER, IID_FILE_DIALOG, mut object) < 0 || object == 0 {
+        return .None
+    }
+    .Some(FileDialog { object })
+}
+
+pub fn FileDialog.set_types(dialog: FileDialog, filters: [DialogFilter]) needs { Win, Com } {
+    if filters.len() == 0 { return }
+    let first_name = wide(filters[0].name)
+    let first_pattern = wide(filters[0].pattern)
+    let second_name = wide(if filters.len() > 1 { filters[1].name } else { "" })
+    let second_pattern = wide(if filters.len() > 1 { filters[1].pattern } else { "" })
+    let count = std.num.min(filters.len(), 2).to_u32()
+    set_types_call(dialog, first_name, first_pattern, second_name, second_pattern, count)
+}
+
+// The name buffers are borrowed by the call, so they outlive the dialog's copy of COMDLG_FILTERSPEC.
+priv fn set_types_call(dialog: FileDialog, first_name: Vec<u16>, first_pattern: Vec<u16>,
+                       second_name: Vec<u16>, second_pattern: Vec<u16>, count: u32) needs { Win, Com } {
+    let specs = FilterSpecs {
+        first: FilterSpec { name: Win.address(first_name, 0, 0), spec: Win.address(first_pattern, 0, 0) }
+        second: FilterSpec { name: Win.address(second_name, 0, 0), spec: Win.address(second_pattern, 0, 0) }
+    }
+    let _ = Com.call_types(method(dialog.object, DIALOG_SET_TYPES), dialog.object, count, specs)
+}
+
+pub fn FileDialog.set_file_type_index(dialog: FileDialog, index: u32) needs { Win, Com } {
+    let _ = Com.call_number(method(dialog.object, DIALOG_SET_TYPE_INDEX), dialog.object, index)
+}
+
+pub fn FileDialog.set_options(dialog: FileDialog, options: u32) needs { Win, Com } {
+    let _ = Com.call_number(method(dialog.object, DIALOG_SET_OPTIONS), dialog.object, options)
+}
+
+pub fn FileDialog.options(dialog: FileDialog) -> Option<u32> needs { Win, Com } {
+    let value: u32 = 0
+    if Com.call_out_u32(method(dialog.object, DIALOG_GET_OPTIONS), dialog.object, mut value) < 0 { return .None }
+    .Some(value)
+}
+
+pub fn FileDialog.set_file_name(dialog: FileDialog, name: str) needs { Win, Com } {
+    let units = wide(name)
+    let _ = Com.call_text(method(dialog.object, DIALOG_SET_FILE_NAME), dialog.object, units)
+}
+
+pub fn FileDialog.set_title(dialog: FileDialog, title: str) needs { Win, Com } {
+    let units = wide(title)
+    let _ = Com.call_text(method(dialog.object, DIALOG_SET_TITLE), dialog.object, units)
+}
+
+/// Where the dialog starts the first time. A folder that is not there is left out.
+pub fn FileDialog.set_default_folder(dialog: FileDialog, path: str) needs { Win, Com } {
+    let item: u64 = 0
+    if Win.shell_item(wide(path), 0, IID_SHELL_ITEM, mut item) < 0 || item == 0 { return }
+    let _ = Com.call_optional_object(method(dialog.object, DIALOG_SET_DEFAULT_FOLDER), dialog.object, item)
+    release(item)
+}
+
+pub fn FileDialog.set_default_extension(dialog: FileDialog, extension: str) needs { Win, Com } {
+    let units = wide(extension)
+    let _ = Com.call_text(method(dialog.object, DIALOG_SET_DEFAULT_EXTENSION), dialog.object, units)
+}
+
+pub fn FileDialog.show(dialog: FileDialog, owner: u64) -> bool needs { Win, Com } {
+    Com.call_show(method(dialog.object, DIALOG_SHOW), dialog.object, owner) >= 0
+}
+
+pub fn FileDialog.result(dialog: FileDialog) -> Option<str> needs { Win, Com } {
+    let item: u64 = 0
+    if Com.call_out(method(dialog.object, DIALOG_GET_RESULT), dialog.object, mut item) < 0 || item == 0 {
+        return .None
+    }
+    let at: u64 = 0
+    let ok = Com.call_get(method(item, ITEM_GET_DISPLAY_NAME), item, SIGDN_FILESYSPATH, mut at) >= 0
+    let path = if at != 0 { text_at(at) } else { "" }
+    if at != 0 { Win.com_free(at) }
+    release(item)
+    if ok { .Some(path) } else { .None }
+}
+
+pub fn FileDialog.close(dialog: FileDialog) needs { Win, Com } {
+    release(dialog.object)
+}

@@ -1,0 +1,29 @@
+// Search Emoji: every emoji, the recent ones first. Port of the emoji screen in main.cpp.
+namespace nanocast.windows
+
+pub fn list_emoji(query: str, visits: Map<str, nanocast.ranking.Visit>) -> Vec<Row> needs { std.sys.Clock } {
+    if !query.is_empty() {
+        let hits = nanocast.emoji.search_with_visits(query, nanocast.matching.text(query), visits, now())
+        let places: Vec<u64> = [hit.index.to_u64() for hit in hits]
+        return place_rows(places, "Emoji")
+    }
+    let recent = nanocast.emoji.recent(visits, now())
+    let places: Vec<u64> = [i.to_u64() for i in recent]
+    for i in 0..nanocast.emoji.count() { if !recent.contains(i) { places.push(i.to_u64()) } }
+    place_rows(places, "Emoji")
+}
+
+pub fn describe_emoji(place: u64) -> View {
+    View {
+        title: nanocast.emoji.display_name(place.to_u32())
+        detail: "Emoji"
+        lead: nanocast.emoji.at(place.to_u32()).glyph.clone()
+        enter: "Paste Emoji"
+    }
+}
+
+/// The actions target of the emoji at `place`: Paste and Copy both go through the row's Enter path.
+pub fn Launcher.emoji_action_target(launcher: Launcher, place: u64) -> Option<ActionTarget> {
+    if place >= nanocast.emoji.count().to_u64() { return .None }
+    .Some(ActionTarget { kind: nanocast.actions.Kind.Emoji, title: nanocast.emoji.display_name(place.to_u32()) })
+}

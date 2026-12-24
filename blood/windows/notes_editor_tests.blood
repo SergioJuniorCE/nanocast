@@ -1,0 +1,59 @@
+namespace nanocast.windows
+
+test "note text normalizes CRLF and lone CR to LF" {
+    assert note_normalize_newlines("a\r\nb\rc\nd") == "a\nb\nc\nd"
+    assert note_normalize_newlines("") == ""
+    assert note_normalize_newlines("plain") == "plain"
+}
+
+test "note edit text uses CR paragraph marks and a NUL end" {
+    assert note_edit_units("a\nb") == [97, 13, 98]
+    assert note_to_edit_text("a\nb") == [97, 13, 98, 0]
+    assert note_to_edit_text("") == [0]
+}
+
+test "only web and mailto links open from the editor" {
+    assert note_openable_url("https://example.com/x") == "https://example.com/x"
+    assert note_openable_url("HTTP://example.com") == "HTTP://example.com"
+    assert note_openable_url("mailto:someone@example.com") == "mailto:someone@example.com"
+    assert note_openable_url("ftp://example.com") == ""
+    assert note_openable_url("file:///C:/x") == ""
+    assert note_openable_url("javascript:alert(1)") == ""
+}
+
+test "the window title is the note name, or the first visible line when unnamed" {
+    assert note_title_of("Groceries.md", "anything") == "Groceries"
+    assert note_title_of("Untitled.md", "") == "Untitled"
+    assert note_title_of("Untitled 2.md", "") == "Untitled 2"
+    assert note_title_of("Untitled.md", "# **Hello** _world_") == "Hello world"
+    assert note_title_of("Untitled.md", "- [ ] buy milk") == "buy milk"
+}
+
+test "dirty scope covers the edited line and its neighbours" {
+    let old = nanocast.notes.parse("one\ntwo\nthree")
+    let changed = nanocast.notes.parse("one\nTWO\nthree")
+    let dirty = note_dirty_scope(old.units, old, changed.units, changed)
+    assert dirty == [true, true, true]
+
+    let longer = nanocast.notes.parse("one\ntwo\nthree\nfour")
+    let appended = note_dirty_scope(old.units, old, longer.units, longer)
+    assert appended == [false, true, true, true]
+}
+
+test "dirty scope marks every line after a fence change" {
+    let old = nanocast.notes.parse("one\ntwo")
+    let fenced = nanocast.notes.parse("```\none\ntwo\n```")
+    let dirty = note_dirty_scope(old.units, old, fenced.units, fenced)
+    assert dirty == [true, true, true, true]
+    assert old.fence_blocks.is_empty() && fenced.fence_blocks.len() == 1
+}
+
+test "an undo step replaces only what differs and keeps characters whole" {
+    let plan = note_difference(nanocast.notes.str_units("one two"), nanocast.notes.str_units("one 2 two"))
+    assert plan.range.location == 4 && plan.range.length == 0
+    assert plan.replacement == "2 "
+    assert plan.selection.location == 6
+    let emoji = note_difference(nanocast.notes.str_units("a\u{1F600}b"), nanocast.notes.str_units("a\u{1F601}b"))
+    assert emoji.replacement == "\u{1F601}"
+    assert emoji.range.length == 2
+}

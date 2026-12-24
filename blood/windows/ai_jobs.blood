@@ -1,0 +1,99 @@
+// What the workers do for Quick AI, the AI chat and the MCP screen. The chat's answers are posted to its window as boxes.
+namespace nanocast.windows
+
+/// One streaming AI request: where its messages go and the request itself.
+pub struct AiJob {
+    pub window: u64 = 0
+    pub generation: u64 = 0
+    /// The cancellable request cell; the worker releases its reference when done.
+    pub cancel: u64 = 0
+    pub delta_message: u32 = 0
+    pub done_message: u32 = 0
+    pub config: nanocast.ai.Config = nanocast.ai.Config {}
+    pub request: nanocast.ai.Request = nanocast.ai.Request {}
+}
+
+/// A quick action's prompt, answered whole.
+pub struct AiQuickJob {
+    pub cancel: u64 = 0
+    pub config: nanocast.ai.Config = nanocast.ai.Config {}
+    pub instructions: str = ""
+    pub text: str = ""
+}
+
+pub struct McpToolsJob {
+    pub window: u64 = 0
+    pub generation: u64 = 0
+    pub session: u64 = 0
+    pub indices: Vec<u64> = []
+}
+
+pub struct McpToolJob {
+    pub window: u64 = 0
+    pub generation: u64 = 0
+    pub session: u64 = 0
+    pub call: nanocast.ai.ToolCall = nanocast.ai.ToolCall {}
+    pub binding: ToolBinding = ToolBinding {}
+}
+
+@derive(Copy)
+pub struct McpConnectJob {
+    pub generation: u64 = 0
+    pub client: u64 = 0
+}
+
+pub struct McpConnectDone {
+    pub generation: u64 = 0
+    pub client: u64 = 0
+    pub ok: bool = false
+    pub tools: Vec<nanocast.mcp.Tool> = []
+    pub error: str = ""
+}
+
+pub fn run_ai_stream(job: AiJob) needs { Win } {
+    ai_stream_to(job.cancel, job.config, job.request, AiStreamTarget {
+        window: job.window
+        delta_message: job.delta_message
+        done_message: job.done_message
+        generation: job.generation
+    })
+    ai_stream_release(job.cancel)
+}
+
+pub fn run_mcp_tools(job: McpToolsJob) -> Option<Done> needs { Win } {
+    let found = mcp_session_tools(job.session, job.indices)
+    let handle = std.hot.box_new_shared<ChatToolsReadyMsg>(ChatToolsReadyMsg {
+        generation: job.generation
+        tools: found.tools
+        bindings: found.bindings
+        warning: found.warning
+    })
+    if Win.post(job.window, WM_CHAT_TOOLS_READY, 0, handle.to_i64()) != 0 { return .None }
+    // The chat was closed meanwhile, and its servers wait for this job to let go of them.
+    let _ = std.hot.try_box_drop<ChatToolsReadyMsg>(handle)
+    .Some(Done.Woken)
+}
+
+pub fn run_mcp_tool(job: McpToolJob) -> Option<Done> needs { Win } {
+    let said = mcp_session_call(job.session, job.binding, job.call.arguments_json)
+    let handle = std.hot.box_new_shared<ChatToolDoneMsg>(ChatToolDoneMsg {
+        generation: job.generation
+        call: job.call.clone()
+        content: said.content
+        is_error: said.is_error
+    })
+    if Win.post(job.window, WM_CHAT_TOOL_DONE, 0, handle.to_i64()) != 0 { return .None }
+    let _ = std.hot.try_box_drop<ChatToolDoneMsg>(handle)
+    .Some(Done.Woken)
+}
+
+pub fn run_mcp_connect(job: McpConnectJob) -> McpConnectDone needs { Win } {
+    let outcome = mcp_client_connect_list(job.client)
+    McpConnectDone {
+        generation: job.generation
+        client: job.client
+        ok: outcome.ok
+        tools: outcome.tools
+        error: outcome.error
+    }
+}

@@ -1,0 +1,40 @@
+// Windows DPAPI for the clipboard store's Protector service. Port of protectData and unprotectData in
+// src/clipboard.h: the same description and flag, for the current user.
+namespace nanocast.windows
+
+const UI_FORBIDDEN: u32 = 1
+
+pub layer WindowsProtector: nanocast.clipboard.Protector needs { Win } {
+    fn protect(plain: [u8]) -> Vec<u8> fails { nanocast.clipboard.CipherError } {
+        let output = DataBlob {}
+        if Win.crypt_protect_data(blob_of(plain)?, wide("NanoCast clipboard"), 0, 0, 0, UI_FORBIDDEN, mut output) == 0 {
+            fail nanocast.clipboard.CipherError {}
+        }
+        take_blob(output)
+    }
+
+    fn unprotect(sealed: [u8]) -> Vec<u8> fails { nanocast.clipboard.CipherError } {
+        if sealed.is_empty() { fail nanocast.clipboard.CipherError {} }
+        let output = DataBlob {}
+        if Win.crypt_unprotect_data(blob_of(sealed)?, 0, 0, 0, 0, UI_FORBIDDEN, mut output) == 0 {
+            fail nanocast.clipboard.CipherError {}
+        }
+        take_blob(output)
+    }
+}
+
+/// Where Windows finds `data`, good while `data` lives.
+priv fn blob_of(data: [u8]) -> DataBlob needs { Win } fails { nanocast.clipboard.CipherError } {
+    if data.len() > MAX_DWORD { fail nanocast.clipboard.CipherError {} }
+    DataBlob { bytes: data.len().to_u32(), data: if data.is_empty() { 0 } else { Win.byte_address(data, 0, 0) } }
+}
+
+/// Copies what Windows made, then wipes and frees it.
+priv fn take_blob(made: DataBlob) -> Vec<u8> needs { Win } {
+    if made.data == 0 { return [] }
+    let length = made.bytes.to_u64()
+    let bytes = bytes_at(made.data, length)
+    let _ = Win.zero(made.data, 0, length)
+    let _ = Win.local_free(made.data)
+    bytes
+}

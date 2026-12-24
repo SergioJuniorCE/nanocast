@@ -1,0 +1,192 @@
+// tests/shot_test.cpp, case for case. The WIC PNG decode is replaced by checking the PNG bytes with std deflate and
+// CRC; the temp-directory file is written in MemFs.
+namespace nanocast.shot
+
+priv fn shot_parse(parts: [str]) -> ParseOutcome {
+    let args: Vec<str> = []
+    args.push("nanocast.exe")
+    for part in parts { args.push(part.clone()) }
+    parse_args(args)
+}
+
+priv fn shot_popover(anchor: Point, dpi: u32, entries: [nanocast.actions.Entry]) -> PopoverGeometry {
+    match layout_action_popover(anchor, dpi, entries) {
+        .Some(geo) => geo,
+        .None => {
+            assert false
+            PopoverGeometry {}
+        }
+    }
+}
+
+test "parsing" {
+    let r = shot_parse([])
+    assert !r.triggered && r.error.is_empty()
+    r = shot_parse(["nanocast://commands/window-maximize"])
+    assert !r.triggered
+
+    r = shot_parse(["--shot", "out.png"])
+    assert r.triggered && r.error.is_empty()
+    assert r.options.active && r.options.out_path == "out.png" && r.options.query.is_empty()
+        && !r.options.actions && r.options.dpi == 96 && !r.options.has_select
+
+    r = shot_parse(["--snap", "rel\\shot.png", "--scene", "apps"])
+    assert r.triggered && r.error.is_empty()
+    assert r.options.out_path == "rel\\shot.png" && r.options.scene_name == "apps"
+        && r.options.query == "settings" && !r.options.actions
+
+    r = shot_parse(["--shot", "a.png", "--scene", "calculator", "--dpi", "144", "--tree", "a.json", "--settle",
+                    "--actions", "--select", "2"])
+    assert r.triggered && r.error.is_empty()
+    assert r.options.scene_name == "calculator" && r.options.query == "10 km to miles"
+        && r.options.dpi == 144 && r.options.has_dpi
+    assert r.options.tree_path == "a.json" && r.options.settle && r.options.actions
+        && r.options.has_select && r.options.select == 2
+
+    r = shot_parse(["--shot", "a.png", "--scene", "home", "--query", "custom text"])
+    assert r.triggered && r.error.is_empty()
+    assert r.options.has_query && r.options.query == "custom text"
+    r = shot_parse(["--shot", "a.png", "--scene", "actions", "--query", ""])
+    assert r.triggered && r.error.is_empty()
+    assert r.options.has_query && r.options.query.is_empty() && r.options.actions
+
+    r = shot_parse(["--shot", "a.png", "--scale", "1.5"])
+    assert r.triggered && r.error.is_empty()
+    assert r.options.has_scale && r.options.dpi == 144
+    r = shot_parse(["--shot", "a.png", "--scale", "1.25"])
+    assert r.triggered && r.error.is_empty() && r.options.dpi == 120
+    r = shot_parse(["--shot", "a.png", "--dpi", "120", "--scale", "2"])
+    assert r.triggered && r.error.is_empty() && r.options.dpi == 192
+
+    r = shot_parse(["--list-scenes"])
+    assert r.triggered && r.error.is_empty()
+    assert r.options.list_scenes && r.options.out_path.is_empty()
+    r = shot_parse(["--tree", "tree.json"])
+    assert r.triggered && r.error.is_empty()
+    assert r.options.tree_path == "tree.json" && r.options.out_path.is_empty()
+    r = shot_parse(["--help"])
+    assert r.triggered && r.error.is_empty() && r.options.help
+    assert scenes_text().contains("calculator")
+    assert usage().contains("--snap")
+
+    r = shot_parse(["--shot"])
+    assert r.triggered && !r.error.is_empty()
+    r = shot_parse(["--shot", "a.png", "--scene", "nope"])
+    assert r.triggered && r.error.contains("unknown scene")
+    r = shot_parse(["--shot", "a.png", "--dpi", "0"])
+    assert r.triggered && !r.error.is_empty()
+    r = shot_parse(["--shot", "a.png", "--scale", "9"])
+    assert r.triggered && !r.error.is_empty()
+    r = shot_parse(["--shot", "a.png", "--select", "-1"])
+    assert r.triggered && !r.error.is_empty()
+    r = shot_parse(["--scene", "home"])
+    assert r.triggered && r.error.contains("no output requested")
+    r = shot_parse(["--shot", "a.png", "--bogus"])
+    assert r.triggered && r.error.contains("unknown option")
+}
+
+test "json and rects" {
+    assert escape_json("a\"b\\c\n\t\u{1}") == "a\\\"b\\\\c\\n\\t\\u0001"
+    assert escape_json("caf\u{00e9} \u{2192}") == "caf\u{00e9} \u{2192}"
+    assert escape_json("").is_empty()
+    let outer = Rect { left: 0, top: 0, right: 100, bottom: 100 }
+    assert rect_inside(Rect { left: 10, top: 10, right: 90, bottom: 90 }, outer)
+    assert !rect_inside(Rect { left: 10, top: 10, right: 110, bottom: 90 }, outer)
+    assert !rect_inside(Rect { left: -1, top: 10, right: 90, bottom: 90 }, outer)
+}
+
+test "popover layout" {
+    let entries: [nanocast.actions.Entry; 4] = [
+        nanocast.actions.Entry { glyph: 0xE8A7, label: "&Open", keys: .Some("\u{E751}"), group: 0 },
+        nanocast.actions.Entry { glyph: 0xE8C8, label: "&Copy name", keys: .None, group: 1 },
+        nanocast.actions.Entry { glyph: 0xE8C8, label: "Copy app &ID", keys: .None, group: 1 },
+        nanocast.actions.Entry { glyph: 0xE74D, label: "&Uninstall", keys: .None, group: 3 },
+    ]
+    let geo = shot_popover(Point { x: 700, y: 500 }, 96, entries)
+    assert geo.shown.len() == 4
+    assert geo.width == 350
+    assert geo.rect.right == 700 && geo.rect.bottom == 500
+    assert geo.rect.left == 350
+    assert geo.height > 0 && geo.height <= 420
+    assert geo.rect.top == 500 - geo.height
+    let scaled = shot_popover(Point { x: 1050, y: 750 }, 144, entries)
+    assert scaled.width == 525 && scaled.rect.left == 525
+    assert PopoverGeometry {}.width == 0
+    let none: [nanocast.actions.Entry; 0] = []
+    assert layout_action_popover(Point { x: 0, y: 0 }, 96, none) is .None
+}
+
+priv fn shot_be32(data: [u8], at: u64) -> u32 {
+    data[at].to_u32() << 24 | data[at + 1].to_u32() << 16 | data[at + 2].to_u32() << 8 | data[at + 3].to_u32()
+}
+
+priv fn shot_tag_is(tag: [u8], name: str) -> bool {
+    if name.len() != 4 || tag.len() != 4 { return false }
+    for i in 0..4u64 { if tag[i] != name.byte(i) { return false } }
+    true
+}
+
+priv fn shot_decode_png(png: [u8]) -> (u32, u32, Vec<u8>) {
+    let at: u64 = 8
+    let width: u32 = 0
+    let height: u32 = 0
+    let idat: Vec<u8> = []
+    while at + 12 <= png.len() {
+        let len = shot_be32(png, at).to_u64()
+        let kind = png[at + 4..at + 8]
+        let data = png[at + 8..at + 8 + len]
+        let expected = shot_be32(png, at + 8 + len)
+        let actual = std.hash.crc32_from(std.hash.crc32(kind), data)
+        assert actual == expected
+        if shot_tag_is(kind, "IHDR") {
+            width = shot_be32(data, 0)
+            height = shot_be32(data, 4)
+        } else if shot_tag_is(kind, "IDAT") {
+            idat.push_bytes(data)
+        }
+        at += 12 + len
+    }
+    let raw = std.compress.deflate.inflate_zlib(idat, std.compress.deflate.Options.default()) ?? {
+        assert false
+        []
+    }
+    (width, height, raw)
+}
+
+test "png writer" {
+    provide { std.sys.MemFs } {
+        let w: u32 = 4
+        let h: u32 = 3
+        let pixels: Vec<u8> = []
+        pixels.resize_u8(w.to_u64() * h.to_u64() * 4, 0)
+        for i in 0..w.to_u64() * h.to_u64() {
+            pixels[i * 4] = (i * 13 + 7).to_u8()
+            pixels[i * 4 + 1] = (i * 29 + 3).to_u8()
+            pixels[i * 4 + 2] = (i * 47 + 11).to_u8()
+            pixels[i * 4 + 3] = 0
+        }
+        let missing = save_png("Z:\\no\\such\\dir\\shot.png", w, h, pixels)
+        assert missing is .Err(reason) && !reason.is_empty()
+        let path = "shot.png"
+        let saved = save_png(path, w, h, pixels)
+        assert saved.is_ok()
+        let bad = save_png(path, 0, h, pixels)
+        assert bad.is_err()
+        let png = std.sys.Fs.read(path)?
+        let decoded = shot_decode_png(png)
+        assert decoded.0 == w && decoded.1 == h
+        let raw = decoded.2
+        let stride = 1 + w.to_u64() * 4
+        assert raw.len() == h.to_u64() * stride
+        for i in 0..w.to_u64() * h.to_u64() {
+            let y = i / w.to_u64()
+            let x = i % w.to_u64()
+            let base = y * stride + 1 + x * 4
+            assert raw[base] == pixels[i * 4 + 2]
+            assert raw[base + 1] == pixels[i * 4 + 1]
+            assert raw[base + 2] == pixels[i * 4]
+            assert raw[base + 3] == 255
+        }
+        for y in 0..h.to_u64() { assert raw[y * stride] == 0 }
+    }
+}

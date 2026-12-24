@@ -1,0 +1,594 @@
+// Calendar events and meeting links, ported from Tinycast's Features/Calendar/Model:
+// MeetingLink, MeetingEvent, MeetingDay, MeetingSpan, UpcomingWindow and MeetingTimeFormat.
+// AGPL-3.0, as Tinycast. Pure logic: events and clocks are injected, so tests need no real calendar.
+// shortcut: the Windows calendar source (calendarsource.h) stays out of this module; callers supply Events.
+namespace nanocast.calendar
+
+@derive(Copy, Eq)
+pub enum Provider {
+    Zoom
+    GoogleMeet
+    Teams
+    Webex
+    Jitsi
+    Whereby
+    Chime
+    GoToMeeting
+    BlueJeans
+    Skype
+    Telemost
+    Generic
+}
+
+pub fn provider_title(provider: Provider) -> str {
+    match provider {
+        .Zoom => "Zoom"
+        .GoogleMeet => "Google Meet"
+        .Teams => "Microsoft Teams"
+        .Webex => "Webex"
+        .Jitsi => "Jitsi"
+        .Whereby => "Whereby"
+        .Chime => "Amazon Chime"
+        .GoToMeeting => "GoTo Meeting"
+        .BlueJeans => "BlueJeans"
+        .Skype => "Skype"
+        .Telemost => "Yandex Telemost"
+        .Generic => "Meeting Link"
+    }
+}
+
+@derive(Eq)
+pub struct Link {
+    pub provider: Provider = Provider.Generic
+    pub url: str = ""
+}
+
+priv fn cal_ascii_lower(text: str) -> str { std.text.ascii_lower_str(text) }
+
+priv fn cal_is_url_terminator(c: u32) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '"' || c == '\'' || c == '<' || c == '>'
+        || c == 0x00A0 || c == 0x2018 || c == 0x2019 || c == 0x201C || c == 0x201D
+}
+
+priv fn cal_is_trailing_noise(c: u32) -> bool {
+    match c {
+        '.' | ',' | ';' | ':' | ')' | ']' | '}' | '!' | '?' => true
+        _ => false
+    }
+}
+
+pub struct UrlParts {
+    pub scheme: str = ""
+    pub host: str = ""
+    pub path: str = ""
+}
+
+priv fn cal_scalars(s: str) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(s.len())
+    for c in s.chars() {
+        let unit: u32 = c
+        out.push(unit)
+    }
+    out
+}
+
+priv fn cal_join_scalars(units: [u32], from: u64, to: u64) -> str {
+    let out: str = ""
+    for i in from..to { out.push_scalar(units[i]) }
+    out
+}
+
+priv fn cal_find_first_of(s: str, from: u64, chars: str) -> u64 {
+    let i = from
+    while i < s.len() {
+        let c = s.byte(i)
+        for k in 0..chars.len() {
+            if chars.byte(k) == c { return i }
+        }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn cal_rfind_byte(s: str, wanted: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == wanted { return .Some(i) }
+    }
+    .None
+}
+
+priv fn cal_find_byte(s: str, wanted: u8) -> Option<u64> {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == wanted { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn parse_http_url(url: str) -> Option<UrlParts> {
+    let scheme_end = url.find("://") ?? return .None
+    let scheme = cal_ascii_lower(url[0..scheme_end].clone())
+    if scheme != "http" && scheme != "https" { return .None }
+    let host_start = scheme_end + 3
+    let host_end = cal_find_first_of(url, host_start, "/?#")
+    let raw_authority = url[host_start..host_end].clone()
+    let after_at = if cal_rfind_byte(raw_authority, '@') is .Some(at) {
+        raw_authority[at + 1..raw_authority.len()].clone()
+    } else {
+        raw_authority
+    }
+    let authority = if cal_find_byte(after_at, ':') is .Some(colon) {
+        after_at[0..colon].clone()
+    } else {
+        after_at
+    }
+    if authority.is_empty() { return .None }
+    let host = cal_ascii_lower(authority)
+    let path = if host_end < url.len() && url.byte(host_end) == '/' {
+        let path_end = cal_find_first_of(url, host_end, "?#")
+        url[host_end..path_end].clone()
+    } else {
+        ""
+    }
+    .Some(UrlParts { scheme, host, path })
+}
+
+// Upstream's hand-rolled scan: NSDataDetector costs more than this plain pass over the text.
+pub fn web_urls(text: str) -> Vec<str> {
+    let units = cal_scalars(text)
+    let found: Vec<str> = []
+    let cursor: u64 = 0
+    while cursor < units.len() {
+        let start = units.len()
+        let i = cursor
+        while i + 4 <= units.len() {
+            if (cal_ascii_lower_scalar(units[i]) == 'h') && (cal_ascii_lower_scalar(units[i + 1]) == 't')
+                && (cal_ascii_lower_scalar(units[i + 2]) == 't') && (cal_ascii_lower_scalar(units[i + 3]) == 'p') {
+                start = i
+                break
+            }
+            i += 1
+        }
+        if start == units.len() { break }
+        let end = start
+        while end < units.len() && !cal_is_url_terminator(units[end]) { end += 1 }
+        let trimmed = end
+        while trimmed > start && cal_is_trailing_noise(units[trimmed - 1]) { trimmed -= 1 }
+        let candidate = cal_join_scalars(units, start, trimmed)
+        let lowered = cal_ascii_lower(candidate)
+        if (lowered.starts_with("http://") || lowered.starts_with("https://"))
+            && parse_http_url(candidate).is_some() {
+            found.push(candidate)
+        }
+        cursor = if end > start { end } else { start + 1 }
+    }
+    found
+}
+
+priv fn cal_ascii_lower_scalar(c: u32) -> u32 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+pub fn path_segments(path: str) -> Vec<str> {
+    let segments: Vec<str> = []
+    let i: u64 = 0
+    while i < path.len() {
+        while i < path.len() && path.byte(i) == '/' { i += 1 }
+        let start = i
+        while i < path.len() && path.byte(i) != '/' { i += 1 }
+        if i > start { segments.push(cal_ascii_lower(path[start..i].clone())) }
+    }
+    segments
+}
+
+priv struct HostGroup {
+    provider: Provider
+    suffixes: [str; 3]
+}
+
+priv const HOST_GROUPS: [HostGroup; 11] = [
+    HostGroup { provider: Provider.Zoom, suffixes: ["zoom.us", "zoom.com", "zoomgov.com"] },
+    HostGroup { provider: Provider.GoogleMeet, suffixes: ["meet.google.com", "", ""] },
+    HostGroup { provider: Provider.Teams, suffixes: ["teams.microsoft.com", "teams.microsoft.us", "teams.live.com"] },
+    HostGroup { provider: Provider.Webex, suffixes: ["webex.com", "webex.com.cn", ""] },
+    HostGroup { provider: Provider.Jitsi, suffixes: ["meet.jit.si", "8x8.vc", ""] },
+    HostGroup { provider: Provider.Whereby, suffixes: ["whereby.com", "", ""] },
+    HostGroup { provider: Provider.Chime, suffixes: ["chime.aws", "", ""] },
+    HostGroup { provider: Provider.GoToMeeting, suffixes: ["gotomeeting.com", "gotomeet.me", "app.goto.com"] },
+    HostGroup { provider: Provider.BlueJeans, suffixes: ["bluejeans.com", "", ""] },
+    HostGroup { provider: Provider.Skype, suffixes: ["join.skype.com", "", ""] },
+    HostGroup { provider: Provider.Telemost, suffixes: ["telemost.yandex.ru", "telemost.yandex.com", "telemost.360.yandex.ru"] },
+]
+
+priv fn cal_host_matches(host: str, suffix: str) -> bool {
+    if host == suffix { return true }
+    let n = suffix.len()
+    host.len() > n && host.byte(host.len() - n - 1) == '.' && host[host.len() - n..].clone() == suffix
+}
+
+priv fn cal_admits_path(provider: Provider, segments: [str]) -> bool {
+    match provider {
+        .Zoom => cal_contains(segments, "j") || cal_contains(segments, "w") || cal_contains(segments, "s")
+            || cal_contains(segments, "my")
+        .GoogleMeet => segments.len() == 1 && segments[0] != "tel"
+        .Teams => cal_contains(segments, "meetup-join") || cal_contains(segments, "meet")
+        .Telemost => segments.len() > 1 && segments[0] == "j"
+        _ => !segments.is_empty()
+    }
+}
+
+priv fn cal_contains(segments: [str], value: str) -> bool {
+    for segment in segments {
+        if segment == value { return true }
+    }
+    false
+}
+
+// A known host failing its path rule is rejected, never demoted to a generic link.
+pub fn classify(url: str) -> Option<Link> {
+    let parts = parse_http_url(url) ?? return .None
+    let known: Option<Provider> = .None
+    for group in HOST_GROUPS {
+        for suffix in group.suffixes {
+            if !suffix.is_empty() && cal_host_matches(parts.host, suffix) {
+                known = .Some(group.provider)
+                break
+            }
+        }
+        if known.is_some() { break }
+    }
+    let .Some(provider) = known else {
+        return .Some(Link { provider: Provider.Generic, url: url.clone() })
+    }
+    if !cal_admits_path(provider, path_segments(parts.path)) { return .None }
+    .Some(Link { provider, url: url.clone() })
+}
+
+// Fields in precedence order; a named provider anywhere beats a bare link found earlier.
+pub fn detect(fields: [str]) -> Option<Link> {
+    let fallback: Option<Link> = .None
+    for field in fields {
+        if field.is_empty() { continue }
+        for url in web_urls(field) {
+            let link = classify(url) ?? continue
+            if link.provider != Provider.Generic { return .Some(link) }
+            if fallback is .None { fallback = .Some(link) }
+        }
+    }
+    fallback
+}
+
+pub fn detect_text(text: str) -> Option<Link> { detect([text.clone()]) }
+
+pub struct Event {
+    pub id: str = ""
+    pub title: str = ""
+    pub location: str = ""
+    pub calendar_name: str = ""
+    /// Unix UTC seconds.
+    pub start: f64 = 0.0
+    pub end: f64 = 0.0
+    pub local_start: nanocast.dates.Civil = nanocast.dates.Civil {}
+    pub local_end: nanocast.dates.Civil = nanocast.dates.Civil {}
+    pub all_day: bool = false
+    pub declined: bool = false
+    pub link: Option<Link> = .None
+}
+
+pub fn is_in_progress(event: Event, now: f64) -> bool { event.start <= now && now < event.end }
+
+priv fn cal_is_blank(c: u32) -> bool {
+    c == ' ' || (c >= 9 && c <= 13) || c == 0xA0 || (c >= 0x2000 && c <= 0x200A) || c == 0x202F
+        || c == 0x205F || c == 0x3000
+}
+
+priv fn cal_trim(s: str) -> str {
+    let units: Vec<u32> = []
+    for c in s.chars() {
+        let u: u32 = c
+        units.push(u)
+    }
+    let from: u64 = 0
+    let to = units.len()
+    while from < to && cal_is_blank(units[from]) { from += 1 }
+    while to > from && cal_is_blank(units[to - 1]) { to -= 1 }
+    let out: str = ""
+    for i in from..to { out.push_scalar(units[i]) }
+    out
+}
+
+// Howard Hinnant's civil date algorithms: days relative to 1970-01-01, proleptic Gregorian.
+priv fn cal_days_from_civil(d: nanocast.dates.Date) -> i64 {
+    let y = d.y.to_i64()
+    let m = d.m.to_i64()
+    let day = d.d.to_i64()
+    if m <= 2 { y -= 1 }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let doy = (153 * (m + (if m > 2 { -3 } else { 9 })) + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn cal_civil_from_days(z_in: i64) -> nanocast.dates.Date {
+    let z = z_in + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let mut_y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let m = mp + (if mp < 10 { 3 } else { -9 })
+    if m <= 2 { mut_y += 1 }
+    nanocast.dates.Date { y: mut_y.to_i32(), m: m.to_i32(), d: day.to_i32() }
+}
+
+priv fn cal_local_day(civil: nanocast.dates.Civil) -> i64 {
+    cal_days_from_civil(nanocast.dates.date_of(civil))
+}
+
+priv fn cal_civil_from_epoch(seconds: f64) -> Option<nanocast.dates.Civil> {
+    if !std.f64.is_finite(seconds) || seconds.abs() > 4.0e11 { return .None }
+    let total = std.f64.floor(seconds).to_i64()
+    let mut_days = total / 86400
+    let mut_rem = total % 86400
+    if mut_rem < 0 {
+        mut_rem += 86400
+        mut_days -= 1
+    }
+    let d = cal_civil_from_days(mut_days)
+    if d.y < 1 || d.y > 9999 { return .None }
+    let hour = mut_rem / 3600
+    mut_rem %= 3600
+    let minute = mut_rem / 60
+    let second = mut_rem % 60
+    .Some(nanocast.dates.civil_at(d, hour.to_i32(), minute.to_i32(), second.to_i32()))
+}
+
+priv fn cal_parse_int_full(text: str) -> Option<i32> {
+    if text.is_empty() { return .None }
+    let at: u64 = 0
+    let negative = false
+    let first = text.byte(0)
+    if first == '-' || first == '+' {
+        negative = first == '-'
+        at = 1
+    }
+    if at >= text.len() { return .None }
+    let value: i64 = 0
+    while at < text.len() {
+        let c = text.byte(at)
+        if c < '0' || c > '9' { return .None }
+        value = value * 10 + (c - '0').to_i64()
+        if value > 1000000000000i64 { return .None }
+        at += 1
+    }
+    if negative { value = -value }
+    if value < -2147483648i64 || value > 2147483647i64 { return .None }
+    .Some(value.to_i32())
+}
+
+priv fn cal_parse_canonical_offset_key(key: str) -> Option<i32> {
+    if key.len() < 7 || !key.starts_with("UTC") { return .None }
+    let sign = key.byte(3)
+    if sign != '+' && sign != '-' { return .None }
+    let rest = key[4..]
+    let colon_at = rest.find(":") ?? rest.len()
+    if colon_at == rest.len() { return .None }
+    let hours = cal_parse_int_full(rest[..colon_at].clone())?
+    let minutes = cal_parse_int_full(rest[colon_at + 1..].clone())?
+    if hours < 0 || minutes < 0 { return .None }
+    let total = hours.to_i64() * 3600 + minutes.to_i64() * 60
+    let signed = if sign == '-' { -total } else { total }
+    .Some(signed.to_i32())
+}
+
+priv fn cal_offset_at(key: str, utc_seconds: f64) -> Option<i32> needs { nanocast.dates.ZoneRules } {
+    if std.text.eq_fold(key, "UTC") { return .Some(0) }
+    let canonical = cal_parse_canonical_offset_key(key)
+    if canonical is .Some(offset) { return canonical }
+    nanocast.dates.ZoneRules.offset(key, utc_seconds)
+}
+
+const CAL_MONTHS_SHORT: [str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+]
+
+const CAL_WEEKDAYS_LONG: [str; 7] = [
+    "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
+]
+
+priv fn cal_weekday_index(c: nanocast.dates.Civil) -> u64 {
+    let days = cal_days_from_civil(nanocast.dates.date_of(c))
+    let index = (days + 4) % 7
+    if index < 0 { (index + 7).to_u64() } else { index.to_u64() }
+}
+
+priv fn cal_month_day(c: nanocast.dates.Civil) -> str {
+    "${CAL_MONTHS_SHORT[(c.month - 1).to_u64()]} ${c.day}"
+}
+
+priv fn cal_weekday_name(c: nanocast.dates.Civil) -> str {
+    CAL_WEEKDAYS_LONG[cal_weekday_index(c)].clone()
+}
+
+priv fn cal_pad2(v: i32) -> str {
+    let out: str = ""
+    if v < 0 { out.push("-") }
+    let magnitude = std.i32.abs(v)
+    if magnitude < 10 { out.push("0") }
+    out.push_u64(magnitude.to_u64())
+    out
+}
+
+priv fn cal_clock(c: nanocast.dates.Civil) -> str {
+    let hour12 = c.hour % 12
+    let shown = if hour12 == 0 { 12 } else { hour12 }
+    let suffix = if c.hour < 12 { "AM" } else { "PM" }
+    "${shown}:${cal_pad2(c.minute)} $suffix"
+}
+
+// MeetingSpan.nextSevenDays: midnight today through the same time next week, read only when asked.
+pub const SPAN_DAYS: i32 = 7
+pub const JOIN_LEAD_MINUTES: i32 = 15
+
+@derive(Copy, Eq)
+pub struct Day {
+    /// Local day the group is titled with; today for a meeting carried past midnight.
+    pub day_index: i64 = 0
+    /// Whole days after today, never negative.
+    pub offset: i32 = 0
+}
+
+pub struct DayGroup {
+    pub day: Day = Day {}
+    pub meetings: Vec<Event> = []
+}
+
+pub fn agenda_indices(events: [Event], now: f64) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..events.len() {
+        let event = events[i]
+        if event.all_day || event.declined || event.end <= now { continue }
+        order.push(i)
+    }
+    order.sort_by { a, b =>
+        if events[a].start < events[b].start {
+            .Less
+        } else if events[b].start < events[a].start {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    order
+}
+
+pub fn agenda(events: [Event], now: f64) -> Vec<Event> {
+    let out: Vec<Event> = []
+    for i in agenda_indices(events, now) { out.push(events[i].clone()) }
+    out
+}
+
+priv fn cal_contains_folded(text: str, folded_needle: str) -> bool {
+    nanocast.fold.string(text).contains(folded_needle)
+}
+
+pub fn today_index_at(now_utc: f64, home: nanocast.dates.ZoneRef) -> i64 needs { nanocast.dates.ZoneRules } {
+    let offset = cal_offset_at(home.key, now_utc) ?? return 0
+    let civil = cal_civil_from_epoch(std.f64.floor(now_utc) + offset.to_f64()) ?? return 0
+    cal_local_day(civil)
+}
+
+// ScheduleScreen.rows: the agenda, narrowed to title or calendar name when a query is typed.
+pub fn row_indices_for(events: [Event], now: f64, query: str) -> Vec<u64> {
+    let needle = nanocast.fold.string(cal_trim(query))
+    let out: Vec<u64> = []
+    for i in agenda_indices(events, now) {
+        let event = events[i]
+        if !needle.is_empty() && !cal_contains_folded(event.title, needle)
+            && !cal_contains_folded(event.calendar_name, needle) {
+            continue
+        }
+        out.push(i)
+    }
+    out
+}
+
+pub fn rows_for(events: [Event], now: f64, query: str) -> Vec<Event> {
+    let out: Vec<Event> = []
+    for i in row_indices_for(events, now, query) { out.push(events[i].clone()) }
+    out
+}
+
+pub fn meeting_day(event: Event, today_index: i64) -> Day {
+    let day = cal_local_day(event.local_start)
+    if day <= today_index { return Day { day_index: today_index, offset: 0 } }
+    Day { day_index: day, offset: (day - today_index).to_i32() }
+}
+
+pub fn group_by_day(ordered: [Event], today_index: i64) -> Vec<DayGroup> {
+    let groups: Vec<DayGroup> = []
+    for event in ordered {
+        let day = meeting_day(event, today_index)
+        if !groups.is_empty() && groups[groups.len() - 1].day == day {
+            groups[groups.len() - 1].meetings.push(event.clone())
+        } else {
+            let meetings: Vec<Event> = []
+            meetings.push(event.clone())
+            groups.push(DayGroup { day, meetings })
+        }
+    }
+    groups
+}
+
+pub struct IndexDayGroup {
+    pub day: Day = Day {}
+    pub meetings: Vec<u64> = []
+}
+
+pub fn group_indices_by_day(events: [Event], ordered: [u64], today_index: i64) -> Vec<IndexDayGroup> {
+    let groups: Vec<IndexDayGroup> = []
+    for index in ordered {
+        let day = meeting_day(events[index], today_index)
+        if !groups.is_empty() && groups[groups.len() - 1].day == day {
+            groups[groups.len() - 1].meetings.push(index)
+        } else {
+            let meetings: Vec<u64> = []
+            meetings.push(index)
+            groups.push(IndexDayGroup { day, meetings })
+        }
+    }
+    groups
+}
+
+pub fn day_title(day: Day, ctx: nanocast.dates.Context) -> str {
+    let _ = ctx.locale
+    let civil = nanocast.dates.civil_at(cal_civil_from_days(day.day_index))
+    let date = cal_month_day(civil)
+    if day.offset == 0 { return "Today, $date" }
+    if day.offset == 1 { return "Tomorrow, $date" }
+    cal_weekday_name(civil)
+}
+
+// MeetingTimeFormat.range: two clocks rather than an interval, in the user's locale.
+pub fn time_range(event: Event, ctx: nanocast.dates.Context) -> str {
+    let _ = ctx.locale
+    let out = cal_clock(event.local_start)
+    out.push(" – ")
+    out.push(cal_clock(event.local_end))
+    out
+}
+
+// UpcomingWindow.carded: linked, inside the lead window around its start, and never past its end.
+pub fn carded_index(events: [Event], now: f64, lead_minutes: i32 = JOIN_LEAD_MINUTES) -> Option<u64> {
+    let lead = lead_minutes.to_f64() * 60.0
+    for i in agenda_indices(events, now) {
+        let event = events[i]
+        if event.link.is_none() { continue }
+        if now >= event.start - lead && now < std.f64.min(event.start + lead, event.end) { return .Some(i) }
+    }
+    .None
+}
+
+// UpcomingWindow.joinable: the card's pick first, then an in-progress meeting, then the next future one.
+pub fn joinable_index(events: [Event], now: f64, lead_minutes: i32 = JOIN_LEAD_MINUTES) -> Option<u64> {
+    if carded_index(events, now, lead_minutes) is .Some(carded) { return .Some(carded) }
+    let order = agenda_indices(events, now)
+    for i in order {
+        if events[i].link.is_some() && is_in_progress(events[i], now) { return .Some(i) }
+    }
+    for i in order {
+        if events[i].link.is_some() && events[i].start > now { return .Some(i) }
+    }
+    .None
+}
+
+// "Join Next Meeting": only a meeting starting inside the lead window (or just under way) qualifies.
+pub fn next_meeting_index(events: [Event], now: f64, lead_minutes: i32 = JOIN_LEAD_MINUTES) -> Option<u64> {
+    carded_index(events, now, lead_minutes)
+}

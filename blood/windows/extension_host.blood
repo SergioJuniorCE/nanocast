@@ -1,0 +1,219 @@
+// The extension helper process, its pipes and its line reader. Port of extensions::Host in extensions.h.
+// The reader runs on its own Win32 thread and hands each line to the main loop in a shared box.
+namespace nanocast.windows
+
+/// Posted by the reader thread with one helper line (a shared box of ExtReply), and by the
+/// multi-line form edit with the key it wants the launcher to act on.
+pub const WM_EXT_EVENT: u32 = 0x8030
+pub const WM_FORM_KEY: u32 = 0x8031
+
+const READ_CHUNK: u32 = 0x10000
+const MAX_REQUEST_LINE: u64 = 1 << 20
+/// A helper that never ends its line may not make NanoCast hold more than this of it.
+const MAX_EVENT_LINE: u64 = 16 << 20
+const EXT_INHERIT: u32 = 1
+const EXT_GENERIC_WRITE: u32 = 0x4000_0000
+const EXT_SHARE_BOTH: u32 = 3
+const EXT_OPEN_EXISTING: u32 = 3
+const EXT_WAIT_FOREVER: u32 = 0xFFFF_FFFF
+
+@derive(Copy)
+struct ReaderContext {
+    pub read: u64 = 0
+    pub wnd: u64 = 0
+    pub msg: u32 = 0
+    pub host_id: u64 = 0
+}
+
+/// One line from the helper, boxed so it can cross from the reader thread to the main loop.
+pub struct ExtReply {
+    pub host_id: u64 = 0
+    pub line: str = ""
+}
+
+/// The four path/name arguments CreateProcessW receives for a helper run.
+pub struct ExtensionStart {
+    pub helper_exe: str = ""
+    pub extension_dir: str = ""
+    pub command_name: str = ""
+    pub support_dir: str = ""
+}
+
+@derive(Copy)
+pub struct ExtensionHost {
+    pub process: u64 = 0
+    pub in_write: u64 = 0
+    pub out_read: u64 = 0
+    pub job: u64 = 0
+    pub reader: u64 = 0
+    pub host_id: u64 = 0
+}
+
+/// The helper next to the running program.
+pub fn helper_exe_path() -> str needs { Win } {
+    let own = current_exe_path()
+    let cut = own.rfind("\\") ?? return ""
+    "${own[0..cut]}\\nanocast-ext.exe"
+}
+
+/// Quotes each part, so that no extension's text can add an argument.
+pub fn command_line(launch: ExtensionStart) -> str {
+    let out = ""
+    out.push(nanocast.customcommands.quote_arg(launch.helper_exe))
+    out.push(" ")
+    out.push(nanocast.customcommands.quote_arg(launch.extension_dir))
+    out.push(" ")
+    out.push(nanocast.customcommands.quote_arg(launch.command_name))
+    out.push(" ")
+    out.push(nanocast.customcommands.quote_arg(launch.support_dir))
+    out
+}
+
+pub fn ExtensionHost.running(host: ExtensionHost) -> bool { host.process != 0 }
+
+pub fn ExtensionHost.start(mut host: ExtensionHost, launch: ExtensionStart, notify_wnd: u64, notify_msg: u32) -> bool
+    needs { Win } {
+    host.stop()
+    if launch.helper_exe.is_empty() || launch.extension_dir.is_empty() || launch.command_name.is_empty() {
+        return false
+    }
+    let security = SecurityAttributes { inherit: 1 }
+    let in_read: u64 = 0
+    let in_write: u64 = 0
+    if Win.create_pipe(mut in_read, mut in_write, security, 0) == 0 { return false }
+    let out_read: u64 = 0
+    let out_write: u64 = 0
+    if Win.create_pipe(mut out_read, mut out_write, security, 0) == 0 {
+        let _ = Win.close_handle(in_read)
+        let _ = Win.close_handle(in_write)
+        return false
+    }
+    let _ = Win.set_handle_information(in_write, EXT_INHERIT, 0)
+    let _ = Win.set_handle_information(out_read, EXT_INHERIT, 0)
+    let nul = Win.create_shared_file(wide("NUL"), EXT_GENERIC_WRITE, EXT_SHARE_BOTH, security, EXT_OPEN_EXISTING, 0, 0)
+    if nul == INVALID_HANDLE {
+        for handle in [in_read, in_write, out_read, out_write] { let _ = Win.close_handle(handle) }
+        return false
+    }
+    let line = wide(command_line(launch))
+    let child = start_child(mut line, [in_read, out_write, nul], .None, .None)
+    if child.process == 0 {
+        let _ = Win.close_handle(in_write)
+        let _ = Win.close_handle(out_read)
+        return false
+    }
+    host.process = child.process
+    host.job = child.job
+    host.in_write = in_write
+    host.out_read = out_read
+    host.host_id += 1
+    let host_id = host.host_id
+    let context = ReaderContext { read: out_read, wnd: notify_wnd, msg: notify_msg, host_id }
+    let boxed = std.hot.box_new_shared<ReaderContext>(context)
+    if boxed == 0 {
+        host.stop()
+        return false
+    }
+    let thread_id: u32 = 0
+    let reader = Win.create_thread(0, 0, Win.ext_reader_proc(), boxed, 0, mut thread_id)
+    if reader == 0 {
+        let _ = std.hot.try_box_drop<ReaderContext>(boxed)
+        host.stop()
+        return false
+    }
+    host.reader = reader
+    true
+}
+
+/// Writes one request line, newline included. Long lines are refused as Host::send does.
+pub fn ExtensionHost.send(host: ExtensionHost, line: str) -> bool needs { Win } {
+    if host.in_write == 0 || line.is_empty() || line.len() > MAX_REQUEST_LINE { return false }
+    let data = std.bytes.of_str(line)
+    let out: Vec<u8> = Vec.with_capacity(data.len() + 1)
+    out.push_bytes(data)
+    out.push_byte(0x0A)
+    let offset: u64 = 0
+    while offset < out.len() {
+        let part = out[offset..out.len()]
+        let written: u32 = 0
+        if Win.write_file(host.in_write, part, part.len().to_u32(), mut written, 0) == 0 || written == 0 {
+            return false
+        }
+        offset += written.to_u64()
+    }
+    true
+}
+
+/// Ends the helper and its reader. The job goes first, since anything the helper started may hold its pipe open.
+pub fn ExtensionHost.stop(mut host: ExtensionHost) needs { Win } {
+    if host.in_write != 0 {
+        let _ = host.send(nanocast.extensions.request_stop())
+        let _ = Win.close_handle(host.in_write)
+        host.in_write = 0
+    }
+    if host.process != 0 {
+        let _ = Win.terminate_process(host.process, 0)
+        let _ = Win.wait_for_single(host.process, 1000)
+        let _ = Win.close_handle(host.process)
+        host.process = 0
+    }
+    if host.job != 0 {
+        let _ = Win.close_handle(host.job)
+        host.job = 0
+    }
+    if host.reader != 0 {
+        let _ = Win.cancel_synchronous_io(host.reader)
+        let _ = Win.wait_for_single(host.reader, EXT_WAIT_FOREVER)
+        let _ = Win.close_handle(host.reader)
+        host.reader = 0
+    }
+    if host.out_read != 0 {
+        let _ = Win.close_handle(host.out_read)
+        host.out_read = 0
+    }
+}
+
+/// Reader thread: splits the helper's stdout into lines and boxes each for the main loop.
+@c_fn("nanocast_ext_reader")
+pub fn extension_reader(arg: u64) -> u32 needs { Win } {
+    let context = std.hot.try_box_into_inner<ReaderContext>(arg) ?? return 0
+    let pending: Vec<u8> = []
+    let discarding = false
+    let chunk: Vec<u8> = Vec.filled(READ_CHUNK.to_u64(), 0)
+    loop {
+        let count: u32 = 0
+        if Win.read_file(context.read, mut chunk, READ_CHUNK, mut count, 0) == 0 || count == 0 { break }
+        for i in 0..count.to_u64() {
+            let byte = chunk[i]
+            if discarding {
+                if byte == 0x0A { discarding = false }
+                continue
+            }
+            if byte == 0x0A {
+                let mut_end = pending.len()
+                if mut_end > 0 && pending[mut_end - 1] == 0x0D { mut_end -= 1 }
+                if mut_end > 0 && mut_end <= MAX_EVENT_LINE {
+                    let line_bytes = std.slice.to_vec(pending[0..mut_end])
+                    let decoded = (try std.text.from_utf8(line_bytes)).ok()
+                    if decoded is .Some(line) {
+                        let reply = ExtReply { host_id: context.host_id, line }
+                        let boxed = std.hot.box_new_shared<ExtReply>(reply)
+                        if boxed != 0 {
+                            if Win.post(context.wnd, context.msg, 0, boxed.to_i64()) == 0 {
+                                let _ = std.hot.try_box_drop<ExtReply>(boxed)
+                            }
+                        }
+                    }
+                }
+                pending = []
+            } else {
+                pending.push(byte)
+                if pending.len() > MAX_EVENT_LINE {
+                    pending = []
+                    discarding = true
+                }
+            }
+        }
+    }
+    0
+}

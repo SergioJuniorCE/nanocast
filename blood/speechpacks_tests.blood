@@ -1,0 +1,26 @@
+// tests/speechpacks_test.cpp is a Windows integration test that drives the Settings UI and starts a child process,
+// so it has no portable cases. These cover Installation::statusFor, its pure logic.
+namespace nanocast.speechpacks
+
+test "speech pack status sees recognized, installed, running and result state" {
+    let installation = Installation {}
+    assert installation.status_for("es-ES", .None) == .Unknown
+    let recognized = Installation {}
+    assert recognized.status_for("es-ES", .Some(["es-MX", "es-ES"])) == .Ready
+    assert recognized.status_for("es-ES", .Some(["de-DE"])) == .Unknown
+
+    let remembered = Installation { installed: ["es-MX"] }
+    assert remembered.status_for("ES-mx", .None) == .Installed
+    assert remembered.status_for("es-MX", .Some(["de-DE"])) == .Installed
+
+    let running = Installation { running: true, tag: "es-ES", installed: ["fr-FR"] }
+    assert running.status_for("es-ES", .None) == .Installing
+    assert running.status_for("fr-FR", .None) == .Installed
+    assert running.status_for("es-MX", .None) == .Installing
+
+    let reboot = Installation { tag: "es-ES", result: REBOOT_REQUIRED }
+    assert reboot.status_for("es-ES", .None) == .RestartRequired
+    let failed = Installation { tag: "es-ES", result: 5 }
+    assert failed.status_for("es-ES", .None) == .Failed
+    assert failed.status_for("de-DE", .None) == .Unknown
+}

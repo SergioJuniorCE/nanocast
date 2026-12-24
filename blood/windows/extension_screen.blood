@@ -1,0 +1,693 @@
+// The extension screen: its helper session, List/Detail/Form/Grid views, form editing and the
+// extension actions popover. Port of the extension area of main.cpp and extensions::Session.
+namespace nanocast.windows
+
+pub const EXTENSION_STATUS: u64 = 0xFFFF_FFFF_FFFF_FFFF
+pub const GRID_PAGE: i32 = 3
+
+const EXT_ICON_ROOM: u64 = 64
+const WIC_CLSID_FACTORY: Guid = Guid {
+    a: 0xCACAF262, b: 0x9370, c: 0x4615, d: [0xA1, 0x3B, 0x9F, 0x55, 0x39, 0xDA, 0x4C, 0x0A],
+}
+const WIC_IID_FACTORY: Guid = Guid {
+    a: 0xEC5EC8A9, b: 0xC395, c: 0x4314, d: [0x9C, 0x77, 0x54, 0xD7, 0xA9, 0x35, 0xFF, 0x70],
+}
+const WIC_PIXEL_PBGRA: Guid = Guid {
+    a: 0x6FDDC324, b: 0x4E03, c: 0x4BFE, d: [0xB1, 0x85, 0x3D, 0x77, 0x76, 0x8D, 0xC9, 0x10],
+}
+const WIC_FACTORY_DECODER_STREAM: u64 = 4
+const WIC_FACTORY_CONVERTER: u64 = 10
+const WIC_FACTORY_SCALER: u64 = 11
+const WIC_DECODER_FRAME: u64 = 13
+const WIC_SOURCE_SIZE: u64 = 3
+const WIC_SOURCE_COPY_PIXELS: u64 = 7
+const WIC_INTERPOLATION: u32 = 4
+const WIC_CONVERTER_INIT: u64 = 8
+const WIC_SCALER_INIT: u64 = 8
+const EXT_MOVEABLE_MEMORY: u32 = 2
+// shortcut: icons are decoded from a 16 MiB in-memory copy; C++ lets WIC open the file by name.
+const EXT_ICON_MAX_BYTES: u64 = 16 << 20
+const TM_PIXEL_BYTES: u32 = 4
+
+const ES_MULTILINE: u32 = 0x0004
+const ES_AUTOVSCROLL: u32 = 0x40
+const ES_WANTRETURN: u32 = 0x1000
+const WS_CHILD_VISIBLE: u32 = 0x5000_0000
+const GWLP_WNDPROC: i32 = -4
+const GWLP_USERDATA: i32 = -21
+const GA_PARENT: u32 = 1
+const EXT_VK_RETURN: u64 = 0x0D
+const EXT_VK_ESCAPE: u64 = 0x1B
+const EXT_VK_CONTROL: i32 = 0x11
+const TILE_BLEND: u32 = 0x01FF_0000
+const TILE_RADIUS: i32 = 10
+const TILE_RING: i32 = 2
+const TILE_GAP: i32 = 12
+const TILE_LABEL_GAP: i32 = 6
+const TILE_TITLE_H: i32 = 18
+const TILE_SUBTITLE_H: i32 = 16
+
+pub struct ExtensionScreen {
+    pub host: ExtensionHost = ExtensionHost {}
+    pub started: bool = false
+    pub loading: bool = false
+    pub failed: bool = false
+    pub error: str = ""
+    pub view: nanocast.extensions.RenderView = nanocast.extensions.RenderView {}
+    pub display: Vec<i32> = []
+    pub last_search: str = ""
+    pub sent_search: bool = false
+    pub extension_dir: str = ""
+    pub form_field: i32 = -1
+    pub icons: Map<str, u64> = Map.new()
+}
+
+pub fn ExtensionScreen.status(screen: ExtensionScreen) -> str {
+    if screen.failed { return screen.error.clone() }
+    if screen.loading { return "Loading..." }
+    ""
+}
+
+pub fn ExtensionScreen.start(mut screen: ExtensionScreen, launch: ExtensionStart, notify_wnd: u64, notify_msg: u32) -> bool
+    needs { Win } {
+    screen.close()
+    if !screen.host.start(launch, notify_wnd, notify_msg) {
+        screen.failed = true
+        screen.error = "Could not start the extension host."
+        return false
+    }
+    screen.extension_dir = launch.extension_dir.clone()
+    screen.started = true
+    screen.loading = true
+    true
+}
+
+pub fn ExtensionScreen.close(mut screen: ExtensionScreen) needs { Win } {
+    screen.host.stop()
+    screen.started = false
+    screen.loading = false
+    screen.failed = false
+    screen.error = ""
+    screen.view = nanocast.extensions.RenderView {}
+    screen.display = []
+    screen.last_search = ""
+    screen.sent_search = false
+    screen.extension_dir = ""
+}
+
+pub fn ExtensionScreen.on_render(mut screen: ExtensionScreen, tree: nanocast.json.Json) needs { std.sys.Fs } {
+    screen.view = nanocast.extensions.map_tree(tree, screen.extension_dir)
+    screen.loading = false
+    screen.failed = false
+    screen.error = ""
+}
+
+pub fn ExtensionScreen.on_error(mut screen: ExtensionScreen, message: str) {
+    screen.failed = true
+    screen.loading = false
+    screen.error = if message.is_empty() { "The extension failed." } else { message.clone() }
+}
+
+pub fn ExtensionScreen.update(mut screen: ExtensionScreen, query: str) needs { Win } {
+    if !screen.started { return }
+    if screen.view.kind == .Form || screen.view.kind == .Detail {
+        screen.display = []
+        for i in 0..screen.view.rows.len() { screen.display.push(i.to_i32()) }
+        return
+    }
+    if screen.view.searchable {
+        if !screen.sent_search || screen.last_search != query {
+            screen.sent_search = true
+            screen.last_search = query.clone()
+            let _ = screen.host.send(nanocast.extensions.request_search(query))
+        }
+    }
+    screen.display = nanocast.extensions.filtered_rows(screen.view, query)
+}
+
+pub fn Launcher.extension_list(mut launcher: Launcher, query: str) -> Vec<Row> needs { App } {
+    launcher.extension.update(query)
+    let rows: Vec<Row> = []
+    if !launcher.extension.status().is_empty() {
+        rows.push(Row { act: .Place(EXTENSION_STATUS), section: "Extensions" })
+        return rows
+    }
+    for i in launcher.extension.display {
+        if i < 0 || i.to_u64() >= launcher.extension.view.rows.len() { continue }
+        rows.push(Row { act: .Place(i.to_u64()), section: "Extensions" })
+    }
+    rows
+}
+
+pub fn Launcher.extension_describe(mut launcher: Launcher, place: u64) -> View needs { App } {
+    let view = View { enter: "Open", glyph: Glyph { code: "\u{EA86}", tint: TINT_GREY } }
+    if place == EXTENSION_STATUS {
+        let status = launcher.extension.status()
+        return View {
+            title: status
+            glyph: Glyph { code: "\u{E946}", tint: TINT_GREY }
+            enter: "Open"
+        }
+    }
+    if place >= launcher.extension.view.rows.len() { return view }
+    let item = launcher.extension.view.rows[place].clone()
+    view.title = item.title.clone()
+    view.sub = item.subtitle.clone()
+    view.detail = item.detail.clone()
+    if !item.icon_path.is_empty() {
+        if launcher.extension.view.kind == .Grid {
+            let content = launcher.palette.grid_content_size()
+            let mode = if launcher.palette.grid_fit == .Fill { ExtensionIconMode.GridFill } else { ExtensionIconMode.GridContain }
+            view.image = launcher.extension.icon_for(item.icon_path, content.cx, content.cy, mode)
+        } else {
+            let side = launcher.palette.scale(ICON)
+            view.image = launcher.extension.icon_for(item.icon_path, side, side, .List)
+        }
+    } else if !item.icon_text.is_empty() {
+        view.lead = item.icon_text.clone()
+    }
+    if !item.runs.is_empty() {
+        view.runs = item.runs.clone()
+        view.md_style = item.md_style
+    }
+    if nanocast.extensions.primary_action(item.actions) is .Some(index) {
+        let action = item.actions[index]
+        if !action.title.is_empty() { view.enter = action.title.clone() }
+    }
+    view
+}
+
+pub fn Launcher.extension_open(mut launcher: Launcher, place: u64) -> Next needs { App } {
+    if place == EXTENSION_STATUS || place >= launcher.extension.view.rows.len() { return .Stay }
+    let item = launcher.extension.view.rows[place].clone()
+    if item.header { return .Stay }
+    if !item.link_url.is_empty() {
+        open_target(item.link_url)
+        return .Stay
+    }
+    if launcher.extension.view.kind == .Form && item.form_field >= 0
+        && item.form_field.to_u64() < launcher.extension.view.fields.len() {
+        let field = launcher.extension.view.fields[item.form_field.to_u64()].clone()
+        if field.kind == "checkbox" {
+            if !field.handler.is_empty() {
+                let arg = if field.value == "true" { "[false]" } else { "[true]" }
+                launcher.extension_send_action(field.handler, arg)
+            }
+            return .Stay
+        }
+        if field.kind == "dropdown" {
+            launcher.open_form_dropdown(field)
+            return .Stay
+        }
+        launcher.begin_form_edit(item.form_field)
+        return .Stay
+    }
+    if nanocast.extensions.primary_action(item.actions) is .Some(index) {
+        let action = item.actions[index]
+        if !action.handler.is_empty() { launcher.extension_send_action(action.handler, "[]") }
+    }
+    .Stay
+}
+
+pub fn Launcher.extension_send(launcher: Launcher, line: str) needs { Win } {
+    let _ = launcher.extension.host.send(line)
+}
+
+pub fn Launcher.extension_send_action(launcher: Launcher, handler: str, args_json: str) needs { Win } {
+    launcher.extension_send(nanocast.extensions.request_action(handler, args_json))
+}
+
+/// Builds the Ctrl+K popover entries for an extension row's own actions.
+pub fn Launcher.open_extension_actions(mut launcher: Launcher, place: u64) needs { App } {
+    if place == EXTENSION_STATUS || place >= launcher.extension.view.rows.len() { return }
+    let item = launcher.extension.view.rows[place].clone()
+    if item.header || item.actions.is_empty() { return }
+    let row_view = launcher.extension_describe(place)
+    let primary = nanocast.extensions.primary_action(item.actions)
+    let entries: Vec<nanocast.actions.Entry> = []
+    let actions: Vec<nanocast.extensions.Action> = []
+    for i in 0..item.actions.len() {
+        let action = item.actions[i].clone()
+        if action.title.is_empty() { continue }
+        let glyph: u32 = if action.title.starts_with("Copy") { 0xE8C8 } else { 0xE76C }
+        let is_primary = match primary {
+            .Some(index) => index == i
+            .None => false
+        }
+        entries.push(nanocast.actions.Entry {
+            glyph
+            label: action.title.clone()
+            keys: if is_primary { .Some("\u{E751}") } else { .None }
+            group: 0
+        })
+        actions.push(action)
+    }
+    if entries.is_empty() { return }
+    launcher.open_action_menu(row_view.title, move entries, [], .Some(.Actions(actions)), launcher.palette.selected,
+        .None)
+}
+
+priv fn Launcher.open_form_dropdown(mut launcher: Launcher, field: nanocast.extensions.FormField) needs { App } {
+    if field.options.is_empty() || field.handler.is_empty() { return }
+    let entries: Vec<nanocast.actions.Entry> = []
+    let values: Vec<str> = []
+    for option in field.options {
+        entries.push(nanocast.actions.Entry {
+            glyph: if option.value == field.value { 0xE73E } else { 0x20 }
+            label: option.title.clone()
+            keys: .None
+            group: 0
+        })
+        values.push(option.value.clone())
+    }
+    launcher.open_action_menu(field.title, move entries, [], .Some(.Dropdown(field.handler.clone(), move values)),
+        launcher.palette.selected, .None)
+}
+
+pub fn edit_text(hwnd: u64) -> str needs { Win } {
+    let length = Win.window_text_length(hwnd)
+    if length <= 0 { return "" }
+    let units: Vec<u16> = Vec.filled((length + 1).to_u64(), 0)
+    let copied = Win.window_text(hwnd, mut units, length + 1)
+    if copied <= 0 { return "" }
+    std.utf16.utf16_to_utf8_lossy(units[0..copied.to_u64()])
+}
+
+pub fn Launcher.stop_form_edit(mut launcher: Launcher) needs { Win } {
+    if launcher.extension.form_field < 0 && launcher.palette.area == 0 { return }
+    launcher.extension.form_field = -1
+    let area = launcher.palette.area
+    if area != 0 {
+        launcher.palette.type_text("")
+        let _ = Win.set_window_text(area, wide(""))
+        drop_edits(launcher.palette.inbox)
+        let _ = Win.destroy_window(area)
+        launcher.palette.area = 0
+        let _ = Win.show_window(launcher.palette.edit, SW_SHOW)
+        launcher.palette.place_edit()
+        launcher.palette.fit()
+        launcher.palette.dirty = true
+        let _ = Win.set_focus(launcher.palette.edit)
+    } else {
+        launcher.palette.type_text("")
+    }
+}
+
+priv fn Launcher.begin_form_edit(mut launcher: Launcher, field_index: i32) needs { Win } {
+    if field_index < 0 || field_index.to_u64() >= launcher.extension.view.fields.len() { return }
+    launcher.stop_form_edit()
+    launcher.extension.form_field = field_index
+    let field = launcher.extension.view.fields[field_index.to_u64()].clone()
+    let mut_edit = launcher.palette.edit
+    if field.kind == "textarea" {
+        if launcher.palette.area == 0 {
+            let style = WS_CHILD_VISIBLE | ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL
+            let area = Win.create_window(0, wide("EDIT"), wide(""), style, 0, 0, 0, 0, launcher.palette.window, 20,
+                Win.module(.None), 0)
+            if area != 0 {
+                let _ = Win.send(area, WM_SETFONT, launcher.palette.fonts.bar, 0)
+                let _ = Win.send(area, EM_LIMITTEXT, 32767, 0)
+                let new_proc = std.ffi.CFn.raw(Win.extension_edit_proc())
+                let old_proc = Win.set_window_long(area, GWLP_WNDPROC, new_proc)
+                let _ = Win.set_window_long(area, GWLP_USERDATA, old_proc)
+                let _ = Win.show_window(launcher.palette.edit, SW_HIDE)
+                launcher.palette.area = area
+            }
+        }
+        if launcher.palette.area != 0 { mut_edit = launcher.palette.area }
+    }
+    if launcher.palette.area != 0 && mut_edit == launcher.palette.area {
+        let _ = Win.set_window_text(mut_edit, wide(field.value))
+        drop_edits(launcher.palette.inbox)
+        let units = std.utf16.utf8_to_utf16(field.value)
+        let end = units.len()
+        let _ = Win.send(mut_edit, EM_SETSEL, end, end.to_i64())
+        launcher.palette.place_edit()
+        launcher.palette.fit()
+    } else {
+        launcher.palette.type_text(field.value)
+    }
+    launcher.palette.dirty = true
+    let _ = Win.set_focus(mut_edit)
+}
+
+pub fn Launcher.form_submit(launcher: Launcher) needs { Win } {
+    if nanocast.extensions.primary_action(launcher.extension.view.form_actions) is .Some(index) {
+        let action = launcher.extension.view.form_actions[index]
+        if !action.handler.is_empty() { launcher.extension_send_action(action.handler, "[]") }
+    }
+}
+
+pub fn Launcher.form_edit_key(mut launcher: Launcher, key: u64) needs { App } {
+    if key == EXT_VK_RETURN {
+        launcher.stop_form_edit()
+        launcher.form_submit()
+    } else if key == EXT_VK_ESCAPE {
+        launcher.stop_form_edit()
+    }
+}
+
+/// An EN_CHANGE in the active form field: forwards the text to the field's handler.
+pub fn Launcher.form_changed(launcher: Launcher, changed: u64) needs { Win } {
+    if launcher.extension.form_field < 0 { return }
+    let index = launcher.extension.form_field.to_u64()
+    if index >= launcher.extension.view.fields.len() { return }
+    let field = launcher.extension.view.fields[index]
+    if field.handler.is_empty() { return }
+    let text = edit_text(changed)
+    let value = if field.kind == "textarea" { nanocast.extensions.normalize_newlines(text) } else { text }
+    let args = "["
+    args.push(nanocast.extensions.json_quote(value))
+    args.push("]")
+    launcher.extension_send_action(field.handler, args)
+}
+
+@c_fn("nanocast_extension_edit_proc")
+pub fn extension_edit_proc(hwnd: u64, id: u32, wparam: u64, lparam: i64) -> i64 needs { Win } {
+    let old = Win.window_long(hwnd, GWLP_USERDATA)
+    if old == 0 { return Win.default_proc(hwnd, id, wparam, lparam) }
+    if id == WM_KEYDOWN {
+        if wparam == EXT_VK_RETURN && Win.key_state(EXT_VK_CONTROL) < 0 {
+            let _ = Win.post(Win.ancestor(hwnd, GA_PARENT), WM_FORM_KEY, wparam, 0)
+            return 0
+        }
+        if wparam == EXT_VK_ESCAPE {
+            let _ = Win.post(Win.ancestor(hwnd, GA_PARENT), WM_FORM_KEY, wparam, 0)
+            return 0
+        }
+    } else if id == WM_CHAR {
+        if wparam == EXT_VK_RETURN && Win.key_state(EXT_VK_CONTROL) < 0 { return 0 }
+        if wparam == EXT_VK_ESCAPE { return 0 }
+    }
+    Win.call_window_proc(old, hwnd, id, wparam, lparam)
+}
+
+/// Forgets the helper, the form editor and every extension icon.
+pub fn Launcher.forget_extension(mut launcher: Launcher) needs { Win } {
+    launcher.stop_form_edit()
+    launcher.extension.close()
+    launcher.extension.clear_icons()
+    launcher.palette.grid_active = false
+    launcher.palette.grid_layout = nanocast.grid.Layout {}
+}
+
+pub fn ExtensionScreen.clear_icons(mut screen: ExtensionScreen) needs { Win } {
+    for key in screen.icons.keys() {
+        let image = screen.icons.get_cloned(key) ?? 0
+        if image != 0 { let _ = Win.delete_object(image) }
+    }
+    screen.icons = Map.new()
+}
+
+@derive(Copy, Eq)
+pub enum ExtensionIconMode { List, GridContain, GridFill }
+
+pub fn ExtensionScreen.icon_for(mut screen: ExtensionScreen, path: str, width: i32, height: i32,
+                                mode: ExtensionIconMode) -> u64 needs { Win, Com, std.sys.Fs } {
+    if path.is_empty() || width <= 0 || height <= 0 { return 0 }
+    let suffix = match mode {
+        .List => "p"
+        .GridFill => "f"
+        .GridContain => "c"
+    }
+    let key = "$path|${width}x${height}$suffix"
+    if screen.icons.get_cloned(key) is .Some(found) { return found }
+    if screen.icons.len() >= EXT_ICON_ROOM { screen.clear_icons() }
+    let bitmap = decode_extension_icon(path, width, height, mode == .GridFill, mode == .List)
+    screen.icons.insert(key, bitmap)
+    bitmap
+}
+
+priv fn decode_extension_icon(path: str, width: i32, height: i32, cover: bool, pad: bool) -> u64
+    needs { Win, Com, std.sys.Fs } {
+    if width <= 0 || height <= 0 { return 0 }
+    let raw = try { std.sys.Fs.read_regular_bounded(path, EXT_ICON_MAX_BYTES)? } catch {
+        std.sys.IoError { .. } => return 0
+    }
+    let data = raw.view_of()
+    if data.is_empty() || data.len() > EXT_ICON_MAX_BYTES { return 0 }
+    let factory: u64 = 0
+    if Win.create_com(WIC_CLSID_FACTORY, 0, INPROC_SERVER, WIC_IID_FACTORY, mut factory) < 0 { return 0 }
+    defer release(factory)
+    let memory = Win.global_alloc(EXT_MOVEABLE_MEMORY, data.len())
+    if memory == 0 { return 0 }
+    let at = Win.global_lock(memory)
+    if at == 0 {
+        let _ = Win.global_free(memory)
+        return 0
+    }
+    let _ = Win.copy_bytes_out(at, data, data.len())
+    let _ = Win.global_unlock(memory)
+    let stream: u64 = 0
+    if Win.stream_on_hglobal(memory, 1, mut stream) < 0 {
+        let _ = Win.global_free(memory)
+        return 0
+    }
+    defer release(stream)
+    let decoder: u64 = 0
+    if Com.call_decoder_from_stream(method(factory, WIC_FACTORY_DECODER_STREAM), factory, stream, .None, 0,
+        mut decoder) < 0 {
+        return 0
+    }
+    defer release(decoder)
+    let frame: u64 = 0
+    if Com.call_frame(method(decoder, WIC_DECODER_FRAME), decoder, 0, mut frame) < 0 { return 0 }
+    defer release(frame)
+    let source_w: u32 = 0
+    let source_h: u32 = 0
+    if Com.call_size(method(frame, WIC_SOURCE_SIZE), frame, mut source_w, mut source_h) < 0 { return 0 }
+    if source_w == 0 || source_h == 0 || source_w > 100000 || source_h > 100000 { return 0 }
+    let mut_scale = std.f64.min(width.to_f64() / source_w.to_f64(), height.to_f64() / source_h.to_f64())
+    if cover && !pad {
+        mut_scale = std.f64.max(width.to_f64() / source_w.to_f64(), height.to_f64() / source_h.to_f64())
+        let longest = std.f64.max(source_w.to_f64(), source_h.to_f64()) * mut_scale
+        let limit = 2.0 * std.f64.max(width.to_f64(), height.to_f64())
+        if longest > limit && longest > 0.0 { mut_scale *= limit / longest }
+    }
+    let mut_target_w = std.num.max(1, (source_w.to_f64() * mut_scale + 0.5).to_u64()).to_u32()
+    let mut_target_h = std.num.max(1, (source_h.to_f64() * mut_scale + 0.5).to_u64()).to_u32()
+    if pad || !cover {
+        mut_target_w = std.num.min(mut_target_w, width.to_u32())
+        mut_target_h = std.num.min(mut_target_h, height.to_u32())
+    }
+    let out_w = if pad { width.to_u32() } else { mut_target_w }
+    let out_h = if pad { height.to_u32() } else { mut_target_h }
+    let converter: u64 = 0
+    if Com.call_out(method(factory, WIC_FACTORY_CONVERTER), factory, mut converter) < 0 { return 0 }
+    defer release(converter)
+    if Com.call_convert_init(method(converter, WIC_CONVERTER_INIT), converter, frame, WIC_PIXEL_PBGRA, 0, 0, 0.0,
+        0) < 0 {
+        return 0
+    }
+    let scaler: u64 = 0
+    if Com.call_out(method(factory, WIC_FACTORY_SCALER), factory, mut scaler) < 0 { return 0 }
+    defer release(scaler)
+    if Com.call_scaler_init(method(scaler, WIC_SCALER_INIT), scaler, converter, mut_target_w, mut_target_h, WIC_INTERPOLATION) < 0 {
+        return 0
+    }
+    let pixel_bytes = mut_target_w.to_u64() * mut_target_h.to_u64() * TM_PIXEL_BYTES.to_u64()
+    if pixel_bytes > MAX_DWORD { return 0 }
+    let pixels: Vec<u8> = Vec.filled(pixel_bytes, 0)
+    if Com.call_copy_pixels(method(scaler, WIC_SOURCE_COPY_PIXELS), scaler, 0, mut_target_w * 4,
+        pixel_bytes.to_u32(), mut pixels) < 0 {
+        return 0
+    }
+    if pad {
+        let canvas: Vec<u8> = Vec.filled(out_w.to_u64() * out_h.to_u64() * 4, 0)
+        let offset_x = (out_w.to_i32() - mut_target_w.to_i32()) / 2
+        let offset_y = (out_h.to_i32() - mut_target_h.to_i32()) / 2
+        for y in 0..mut_target_h.to_u64() {
+            for x in 0..(mut_target_w.to_u64() * 4) {
+                let dst = ((offset_y.to_u64() + y) * out_w.to_u64() + offset_x.to_u64()) * 4 + x
+                canvas[dst] = pixels[y * mut_target_w.to_u64() * 4 + x]
+            }
+        }
+        return image_from_pixels(canvas, out_w.to_i32(), out_h.to_i32())
+    }
+    image_from_pixels(pixels, mut_target_w.to_i32(), mut_target_h.to_i32())
+}
+
+/// Applies the view's Grid state to the palette. Call after rebuilding palette.rows.
+pub fn Launcher.update_grid_state(mut launcher: Launcher) {
+    let active = launcher.screen() == Screen.Extension && launcher.extension.status().is_empty()
+        && launcher.extension.view.kind == .Grid
+    launcher.palette.grid_active = active
+    launcher.palette.grid_layout = nanocast.grid.Layout {}
+    if !active { return }
+    let view = launcher.extension.view.clone()
+    launcher.palette.grid_columns = if view.columns < 1 { 5 } else { std.num.min(view.columns, 8) }
+    launcher.palette.grid_aspect = view.aspect_ratio
+    launcher.palette.grid_fit = if view.fit == .Fill { .Fill } else { .Contain }
+    launcher.palette.grid_inset = match view.inset {
+        .Small => .Small
+        .Medium => .Medium
+        .Large => .Large
+        .Zero => .Zero
+    }
+    let subtitles = false
+    for item in view.rows { if !item.header && !item.subtitle.is_empty() { subtitles = true } }
+    launcher.palette.grid_subtitles = subtitles
+    if launcher.palette.rows.is_empty() { return }
+    let rows = launcher.palette.rows.clone()
+    let count = rows.len().to_i32()
+    let layout = nanocast.grid.build(count, launcher.palette.grid_columns, { i =>
+        if i < 0 || i.to_u64() >= rows.len() { return false }
+        match rows[i.to_u64()].act {
+            Act.Place(place) => place < view.rows.len() && view.rows[place].header
+            _ => false
+        }
+    })
+    launcher.palette.grid_layout = layout
+}
+
+pub fn Launcher.grid_active(launcher: Launcher) -> bool {
+    launcher.screen() == Screen.Extension && launcher.extension.status().is_empty()
+        && launcher.extension.view.kind == .Grid
+}
+
+pub fn Launcher.move_grid(mut launcher: Launcher, dx: i32, dy: i32) {
+    if !launcher.grid_active() || launcher.palette.rows.is_empty() { return }
+    let next = nanocast.grid.move_selection(launcher.palette.grid_layout, launcher.palette.selected, dx, dy)
+    if next == launcher.palette.selected { return }
+    launcher.palette.selected = next
+    if next >= 0 && next.to_u64() < launcher.palette.grid_layout.row_of.len() {
+        let visual = launcher.palette.grid_layout.row_of[next.to_u64()]
+        if visual >= 0 {
+            launcher.palette.scroll = nanocast.listview.reveal(launcher.palette.scroll, visual,
+                launcher.palette.grid_layout.rows.len().to_i32(), GRID_PAGE)
+        }
+    }
+    launcher.palette.dirty = true
+}
+
+priv fn paint_grid_tile(canvas: Canvas, tile: Rect, view: View, selected: bool, hover: bool, dpi: i32,
+                   aspect_ratio: f64, fit: nanocast.grid.Fit, inset: nanocast.grid.Inset) needs { Win } {
+    let width = tile.right - tile.left
+    if width <= 0 { return }
+    let cell_height = nanocast.grid.cell_height(width, aspect_ratio)
+    let cell = Rect { left: tile.left, top: tile.top, right: tile.right, bottom: tile.top + cell_height }
+    let radius = nanocast.grid.px(TILE_RADIUS, dpi)
+    let fill = if selected || hover { COLOR_SELECTED } else { COLOR_KEY }
+    if selected {
+        let ring = nanocast.grid.px(TILE_RING, dpi)
+        canvas.round(cell, radius, COLOR_DIM, COLOR_DIM)
+        let inner = Rect { left: cell.left + ring, top: cell.top + ring, right: cell.right - ring, bottom: cell.bottom - ring }
+        canvas.round(inner, std.num.max(0, radius - ring), fill, fill)
+    } else {
+        canvas.round(cell, radius, fill, fill)
+    }
+    let grid_cell = nanocast.grid.Rect { left: cell.left, top: cell.top, right: cell.right, bottom: cell.bottom }
+    let box = nanocast.grid.content_box(grid_cell, inset)
+    let drawn = false
+    if view.image != 0 {
+        let facts = BitmapFacts {}
+        if Win.bitmap_facts(view.image, BITMAP_BYTES, mut facts) != 0 && facts.width > 0 && facts.height > 0 {
+            let rects = nanocast.grid.fit_image(box, facts.width, facts.height, fit)
+            if rects.valid {
+                let saved = Win.save_dc(canvas.dc)
+                let clip_radius = nanocast.grid.px(if inset == .Zero { TILE_RADIUS } else { 6 }, dpi)
+                let clip_radius = std.num.min(clip_radius,
+                    std.num.min(box.right - box.left, box.bottom - box.top) / 2)
+                let clip = Win.create_round_rect_rgn(box.left, box.top, box.right + 1, box.bottom + 1,
+                    clip_radius * 2, clip_radius * 2)
+                if clip != 0 {
+                    let _ = Win.select_clip_rgn(canvas.dc, clip)
+                } else {
+                    let _ = Win.intersect_clip(canvas.dc, box.left, box.top, box.right, box.bottom)
+                }
+                let memory = Win.memory_dc(canvas.dc)
+                if memory != 0 {
+                    let old = Win.select(memory, view.image)
+                    let dst = rects.dst
+                    let _ = Win.blend(canvas.dc, dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top,
+                        memory, 0, 0, facts.width, facts.height, TILE_BLEND)
+                    let _ = Win.select(memory, old)
+                    let _ = Win.delete_dc(memory)
+                }
+                if clip != 0 {
+                    let _ = Win.select_clip_rgn(canvas.dc, 0)
+                    let _ = Win.delete_object(clip)
+                }
+                if saved != 0 { let _ = Win.restore_dc(canvas.dc, saved) }
+                drawn = true
+            }
+        }
+    }
+    if !drawn {
+        if !view.lead.is_empty() {
+            canvas.line(view.lead, cell, Ink { font: canvas.fonts.bar, color: COLOR_TEXT, align: .Center })
+        } else {
+            canvas.line("\u{E8B9}", cell, Ink { font: canvas.fonts.empty_icon, color: COLOR_FAINT, align: .Center })
+        }
+    }
+    let gap = nanocast.grid.px(TILE_LABEL_GAP, dpi)
+    let title_top = cell.bottom + gap
+    let title_bottom = title_top + nanocast.grid.px(TILE_TITLE_H, dpi)
+    if !view.title.is_empty() {
+        canvas.line(view.title, Rect { left: tile.left, top: title_top, right: tile.right, bottom: title_bottom },
+            Ink { font: canvas.fonts.row, color: COLOR_TEXT, cut: .End })
+    }
+    let subtitle_top = title_bottom
+    if !view.sub.is_empty() && subtitle_top < tile.bottom {
+        let bottom = std.num.min(subtitle_top + nanocast.grid.px(TILE_SUBTITLE_H, dpi), tile.bottom)
+        canvas.line(view.sub, Rect { left: tile.left, top: subtitle_top, right: tile.right, bottom },
+            Ink { font: canvas.fonts.small, color: COLOR_DIM, cut: .End })
+    }
+}
+
+/// Handles one helper line carried in a shared box.
+pub fn Launcher.hear_extension(mut launcher: Launcher, boxed: u64) needs { App } {
+    let reply = match std.hot.try_box_into_inner<ExtReply>(boxed) {
+        .Some(value) => value
+        .None => return
+    }
+    if !launcher.extension.started || reply.host_id != launcher.extension.host.host_id { return }
+    let event = nanocast.extensions.parse_event(reply.line) ?? return
+    match event.kind {
+        .Render => {
+            let previous = launcher.palette.selected
+            let keep_form = launcher.extension.form_field >= 0 && launcher.extension.view.kind == .Form
+            launcher.extension.on_render(event.tree)
+            if launcher.extension.form_field >= 0
+                && (launcher.extension.view.kind != .Form
+                    || launcher.extension.form_field.to_u64() >= launcher.extension.view.fields.len()) {
+                launcher.stop_form_edit()
+            }
+            if launcher.is_shown() && launcher.screen() == Screen.Extension { launcher.find() }
+            if keep_form && launcher.extension.view.kind == .Form && launcher.palette.selected != previous
+                && launcher.palette.selected == 0 && previous < launcher.palette.rows.len().to_i32() {
+                launcher.palette.selected = previous
+                launcher.palette.dirty = true
+            }
+        }
+        .Toast => {
+            if !event.title.is_empty() || !event.message.is_empty() {
+                let title = if event.title.is_empty() { "Extension" } else { event.title.clone() }
+                tray_balloon(launcher.palette.window, title, event.message)
+            }
+        }
+        .ClipboardCopy => copy_text(launcher.palette.window, event.text, .Plain)
+        .ClipboardPaste => {
+            copy_text(launcher.palette.window, event.text, .Internal)
+            launcher.paste()
+        }
+        .Open => {
+            if !event.url.is_empty() { open_target(event.url) }
+            launcher.hide()
+        }
+        .Close => launcher.hide(),
+        .Error => {
+            launcher.extension.on_error(event.message)
+            if launcher.screen() == Screen.Extension {
+                if launcher.is_shown() { launcher.find() }
+            } else {
+                tray_balloon(launcher.palette.window, "Extension error", event.message)
+            }
+        }
+        .Done => {
+            launcher.stop_form_edit()
+            launcher.extension.close()
+        }
+        .Log | .Unknown => ()
+    }
+}

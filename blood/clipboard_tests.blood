@@ -1,0 +1,339 @@
+// tests/clipboard_test.cpp, case for case except the WIC clipimage case (COM/WIC are Windows-only).
+namespace nanocast.clipboard
+
+// Simple reversible layer defined in the test file only, standing in for the Windows DPAPI service.
+priv layer ClipTestCipher: Protector {
+    fn protect(plain: [u8]) -> Vec<u8> fails { CipherError } {
+        let key: u8 = 0x5A
+        let out: Vec<u8> = Vec.with_capacity(plain.len())
+        for b in plain { out.push(b ^ key) }
+        out
+    }
+    fn unprotect(sealed: [u8]) -> Vec<u8> fails { CipherError } {
+        let key: u8 = 0x5A
+        let out: Vec<u8> = Vec.with_capacity(sealed.len())
+        for b in sealed { out.push(b ^ key) }
+        out
+    }
+}
+
+priv fn clip_test_push_units(mut b: std.bytes.Bytes, s: str) {
+    let units = std.utf16.utf8_to_utf16(s)
+    for u in units {
+        b.push_byte((u & 255).to_u8())
+        b.push_byte((u >> 8).to_u8())
+    }
+}
+
+priv fn clip_test_legacy() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(std.f64.to_bits(1.0))
+    b.push_u32_le(std.utf16.utf8_to_utf16("old one").len().to_u32())
+    clip_test_push_units(mut b, "old one")
+    b.push_u64_le(std.f64.to_bits(2.0))
+    b.push_u32_le(std.utf16.utf8_to_utf16("old two").len().to_u32())
+    clip_test_push_units(mut b, "old two")
+    b.into_vec()
+}
+
+priv fn clip_test_tcb2(text: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"TCB2")
+    b.push_u64_le(std.f64.to_bits(42.0))
+    b.push_u64_le(std.f64.to_bits(0.0))
+    b.push_byte(0)
+    b.push_u32_le(std.utf16.utf8_to_utf16(text).len().to_u32())
+    clip_test_push_units(mut b, text)
+    b.into_vec()
+}
+
+test "history bounds, dedupe, blank rejection and cap" {
+    provide { std.sys.MemFs, ClipTestCipher } {
+        let h = History {}
+        assert h.add("first", 1.0)
+        assert h.add("second", 2.0)
+        assert !h.add("  \r\n ", 3.0)                       // blank
+        assert !h.add(std.text.repeat("x", MAX_CHARS + 1), 3.0)  // too long to hold
+        assert h.entries.len() == 2 && h.entries[0].text == "second"
+
+        // Copying something again moves it back on top instead of adding a second row.
+        assert h.add("first", 4.0)
+        assert h.entries.len() == 2 && h.entries[0].text == "first" && h.entries[0].copied_at == 4.0
+
+        // The oldest falls off past the cap.
+        let full = History {}
+        for i in 0..MAX_ENTRIES + 5 { assert full.add("$i", i.to_f64()) }
+        assert full.entries.len() == MAX_ENTRIES && full.entries[full.entries.len() - 1].text == "5"
+    }
+}
+
+test "search is newest first, case and accent blind, and preview and age work" {
+    provide { std.sys.MemFs, ClipTestCipher } {
+        let s = History {}
+        assert s.add("Café au lait", 1.0)
+        assert s.add("git commit -m", 2.0)
+        assert s.add("CAFE order", 3.0)
+        let hits = search(s, "cafe", 10)
+        assert hits.len() == 2 && s.entries[hits[0]].text == "CAFE order" && s.entries[hits[1]].text == "Café au lait"
+        assert search(s, "", 2).len() == 2
+        assert search(s, "zzz", 10).is_empty()
+
+        assert preview("\n\n  hello \t\r\n  world  ") == "hello world"
+        assert age(0.0, 30.0) == "Just now" && age(0.0, 7200.0) == "2 hr ago"
+    }
+}
+
+test "files dedupe case-insensitively, search by path and show a file-count subtitle" {
+    provide { std.sys.MemFs, ClipTestCipher } {
+        let files = History {}
+        let one: Vec<str> = ["C:\\a\\one.txt"]
+        assert files.add_files(one, 1.0)
+        assert files.entries[0].kind == .Files && title(files.entries[0]) == "one.txt"
+        let two: Vec<str> = ["C:\\a\\one.txt", "C:\\b\\two.txt"]
+        assert files.add_files(two, 2.0)
+        assert files.entries.len() == 2 && title(files.entries[0]) == "one.txt +1"
+        assert subtitle(files.entries[0], 10.0) == "2 files"
+        let again: Vec<str> = ["c:\\A\\ONE.TXT"]
+        assert files.add_files(again, 3.0)
+        assert files.entries.len() == 2 && files.entries[0].paths.len() == 1 && files.entries[0].copied_at == 3.0
+        let file_hits = search(files, "two.txt", 10)
+        assert file_hits.len() == 1 && files.entries[file_hits[0]].paths[1] == "C:\\b\\two.txt"
+        assert search(files, "c:\\b", 10).len() == 1
+        let none: Vec<str> = []
+        assert !files.add_files(none, 4.0)
+    }
+}
+
+test "pins sort first in pin order, survive cap and clear, and keep their place" {
+    provide { std.sys.MemFs, ClipTestCipher } {
+        let pins = History {}
+        assert pins.add("a", 1.0)
+        assert pins.add("b", 2.0)
+        assert pins.add("c", 3.0)  // [c, b, a]
+        pins.toggle_pin(1, 10.0)
+        pins.toggle_pin(2, 20.0)  // pins: b then a
+        let order = search(pins, "", 10)
+        assert order.len() == 3 && pins.entries[order[0]].text == "b" && pins.entries[order[1]].text == "a" &&
+            pins.entries[order[2]].text == "c"
+        assert nth_pinned(pins, 0) == 1 && nth_pinned(pins, 1) == 2 && nth_pinned(pins, 2) == -1
+        assert subtitle(pins.entries[order[0]], 30.0).starts_with("Pinned")
+        assert pins.add("b", 30.0)  // copying a pin again leaves its place and time alone
+        assert pins.entries[1].text == "b" && pins.entries[1].copied_at == 2.0 && pins.entries[1].pinned_at == 10.0
+        assert pins.add("d", 40.0)
+        let order2 = search(pins, "", 10)
+        assert pins.entries[order2[0]].text == "b" && pins.entries[order2[1]].text == "a" &&
+            pins.entries[order2[2]].text == "d" && pins.entries[order2[3]].text == "c"
+        pins.clear()
+        assert pins.entries.len() == 2 && pins.entries[0].text == "b" && pins.entries[1].text == "a"
+        assert !pins.has_unpinned()
+
+        let pinned_cap = History {}
+        assert pinned_cap.add("keep", 0.0)
+        pinned_cap.toggle_pin(0, 1.0)
+        for i in 0..MAX_ENTRIES + 5 { assert pinned_cap.add("t$i", (i + 2).to_f64()) }
+        assert pinned_cap.entries.len() == MAX_ENTRIES + 1
+        let last = pinned_cap.entries[pinned_cap.entries.len() - 1]
+        assert last.text == "keep" && last.is_pinned()
+        assert last.copied_at == 0.0
+    }
+}
+
+test "encrypted history round trip, truncated file and legacy layouts" {
+    provide { std.sys.MemFs, ClipTestCipher } {
+        let s = History {}
+        assert s.add("Café au lait", 1.0)
+        assert s.add("git commit -m", 2.0)
+        assert s.add("CAFE order", 3.0)
+        let path = "nanocast_clipboard_test.bin"
+        assert save(s, path)
+        let back = load(path)
+        assert back.entries.len() == 3 && back.entries[2].text == "Café au lait" && back.entries[0].copied_at == 3.0
+        let bytes = serialize(s)
+        let cut = bytes.len() - 1
+        let damaged = deserialize(bytes[..cut].clone())
+        assert damaged.entries.len() == 2
+        assert load("Z:\\does\\not\\exist").entries.is_empty()
+
+        // Legacy clipboard.bin (no version header, text entries only) still loads.
+        let legacy = clip_test_legacy()
+        let legacy_direct = deserialize(legacy)
+        assert legacy_direct.entries.len() == 2 && legacy_direct.entries[0].kind == .Text &&
+            legacy_direct.entries[0].text == "old one" && legacy_direct.entries[1].text == "old two"
+        let legacy_enc = Protector.protect(legacy)?
+        let legacy_path = "nanocast_clipboard_legacy.bin"
+        assert write_bytes_atomic(legacy_path, legacy_enc)
+        let legacy_loaded = load(legacy_path)
+        assert legacy_loaded.entries.len() == 2 && legacy_loaded.entries[1].text == "old two" &&
+            legacy_loaded.entries[1].copied_at == 2.0
+    }
+}
+
+test "image metadata, blobs, eviction cap and clear" {
+    provide { std.sys.MemFs, ClipTestCipher } {
+        let clips_dir = "/clips"
+        std.sys.Fs.create_dir(clips_dir) ?? ()
+        let blob: Vec<u8> = [1, 2, 3, 4]
+        let h1 = hash_bytes(blob)
+        assert h1.len() == 64
+        assert hash_bytes(blob) == h1
+        let wrong: Vec<u8> = [1, 2, 3, 5]
+        assert hash_bytes(wrong) != h1
+        assert write_image(clips_dir, h1, blob)
+        let read_back = read_image(clips_dir, h1)
+        assert read_back is .Some(data) && data == blob
+        assert !write_image(clips_dir, "../bad", blob)
+        assert read_image(clips_dir, "../bad").is_none()
+
+        let im = History {}
+        im.dir = clips_dir.clone()
+        assert im.add_image(h1, 1920, 1080, blob.len().to_u32(), 1.0)
+        assert title(im.entries[0]) == "Image 1920×1080"
+        assert search(im, "1920x1080", 10).len() == 1
+        assert im.add_image(h1, 1920, 1080, blob.len().to_u32(), 5.0)
+        assert im.entries.len() == 1 && im.entries[0].copied_at == 5.0
+        assert !im.add_image(std.text.repeat("a", 64), 10, 10, (MAX_IMAGE_BYTES + 1).to_u32(), 6.0)
+        assert !im.add_image("", 10, 10, 4, 6.0)
+        // Removing an image entry deletes its blob.
+        im.remove(0)
+        assert im.entries.is_empty()
+        assert !(std.sys.Fs.exists(image_path(clips_dir, h1)) ?? true)
+
+        // The image-count cap evicts the oldest unpinned image and deletes its blob; all-pinned keeps new out.
+        let cap = History {}
+        cap.dir = clips_dir.clone()
+        let first_hash = "img0"
+        assert write_image(clips_dir, first_hash, blob)
+        for i in 0..MAX_IMAGES { assert cap.add_image("img$i", 10, 10, 3, i.to_f64()) }
+        assert std.sys.Fs.exists(image_path(clips_dir, first_hash)) ?? false
+        assert cap.add_image("img$MAX_IMAGES", 10, 10, 3, 1000.0)
+        assert cap.entries.len() == MAX_IMAGES
+        assert !(std.sys.Fs.exists(image_path(clips_dir, first_hash)) ?? true)
+        for i in 0..cap.entries.len() { cap.entries[i].pinned_at = 1.0 }  // every image pinned
+        assert !cap.add_image("imgnew", 10, 10, 3, 2000.0)
+
+        // Clear drops unpinned image blobs but keeps pinned ones.
+        let clear_test = History {}
+        clear_test.dir = clips_dir.clone()
+        let blob2: Vec<u8> = [9, 9]
+        let h2 = hash_bytes(blob2)
+        assert write_image(clips_dir, h2, blob2)
+        assert clear_test.add_image(h2, 20, 20, 2, 1.0)
+        clear_test.toggle_pin(0, 2.0)
+        let blob3: Vec<u8> = [8, 8]
+        let h3 = hash_bytes(blob3)
+        assert write_image(clips_dir, h3, blob3)
+        assert clear_test.add_image(h3, 20, 20, 2, 3.0)
+        clear_test.clear()
+        assert clear_test.entries.len() == 1 && clear_test.entries[0].hash == h2
+        assert std.sys.Fs.exists(image_path(clips_dir, h2)) ?? false
+        assert !(std.sys.Fs.exists(image_path(clips_dir, h3)) ?? true)
+        std.sys.Fs.remove(image_path(clips_dir, h2)) ?? ()
+    }
+}
+
+test "full round trip with all three kinds and a pin" {
+    provide { std.sys.MemFs, ClipTestCipher } {
+        let clips_dir = "/clips"
+        std.sys.Fs.create_dir(clips_dir) ?? ()
+        let blob: Vec<u8> = [1, 2, 3, 4]
+        let h1 = hash_bytes(blob)
+        let all = History {}
+        all.dir = clips_dir.clone()
+        assert all.add("hello", 1.0)
+        let two: Vec<str> = ["C:\\a\\one.txt", "C:\\a\\two.txt"]
+        assert all.add_files(two, 2.0)
+        assert all.add_image(h1, 640, 480, blob.len().to_u32(), 3.0)
+        assert write_image(clips_dir, h1, blob)
+        all.toggle_pin(1, 4.0)
+        let all_path = "nanocast_clipboard_all.bin"
+        assert save(all, all_path)
+        let restored = load(all_path)
+        assert restored.entries.len() == 3
+        assert restored.entries[0].kind == .Image && restored.entries[0].hash == h1 &&
+            restored.entries[0].width == 640 && restored.entries[0].height == 480 && restored.entries[0].bytes == 4
+        assert restored.entries[1].kind == .Files && restored.entries[1].paths.len() == 2 &&
+            restored.entries[1].paths[1] == "C:\\a\\two.txt" && restored.entries[1].is_pinned() &&
+            restored.entries[1].pinned_at == 4.0
+        assert restored.entries[2].kind == .Text && restored.entries[2].text == "hello"
+        let restored_order = search(restored, "", 10)
+        assert restored_order.len() == 3 && restored_order[0] == 1
+        std.sys.Fs.remove(image_path(clips_dir, h1)) ?? ()
+    }
+}
+
+test "long text preview blobs, removal and TCB2 migration" {
+    provide { std.sys.MemFs, ClipTestCipher } {
+        let clips_dir = "/clips"
+        std.sys.Fs.create_dir(clips_dir) ?? ()
+        let long_text = "start "
+        long_text.push(std.text.repeat("x", 1000))
+        long_text.push(" tail-marker")
+        let long_h = History {}
+        long_h.dir = clips_dir.clone()
+        assert long_h.add(long_text, 10.0)
+        assert long_h.entries[0].on_disk && long_h.entries[0].length.to_u64() == long_text.len() &&
+            long_h.entries[0].text.len() == PREVIEW_CHARS && long_h.entries[0].hash.len() == 64
+        assert std.sys.Fs.exists(image_path(clips_dir, long_h.entries[0].hash)) ?? false
+        let loaded = long_h.load_text(long_h.entries[0]) ?? ""
+        assert loaded == long_text
+        assert search(long_h, "start", 10).len() == 1 && search(long_h, "tail-marker", 10).is_empty()
+        assert long_h.add(long_text, 11.0)  // dedupe by hash promotes instead of adding a second row
+        assert long_h.entries.len() == 1 && long_h.entries[0].copied_at == 11.0
+        let long_path = "nanocast_clipboard_long.bin"
+        assert save(long_h, long_path)
+        let long_back = load(long_path, clips_dir)
+        assert long_back.entries.len() == 1 && long_back.entries[0].on_disk &&
+            long_back.entries[0].text == long_text[..PREVIEW_CHARS].clone() &&
+            long_back.entries[0].length.to_u64() == long_text.len()
+        let loaded_back = long_back.load_text(long_back.entries[0]) ?? ""
+        assert loaded_back == long_text
+        let long_hash = long_back.entries[0].hash.clone()
+        long_back.remove(0)
+        assert !(std.sys.Fs.exists(image_path(clips_dir, long_hash)) ?? true)
+
+        // Short text stays inline and creates no blob.
+        let short_h = History {}
+        short_h.dir = clips_dir.clone()
+        assert short_h.add("short text", 1.0)
+        assert !short_h.entries[0].on_disk && short_h.entries[0].text == "short text" &&
+            short_h.entries[0].length == 10
+        assert !(std.sys.Fs.exists(image_path(clips_dir, short_h.entries[0].hash)) ?? true)
+
+        // Old TCB2 files with full text migrate long entries to blobs on load; Clear removes the blob.
+        let tcb2 = clip_test_tcb2(long_text)
+        let tcb2_enc = Protector.protect(tcb2)?
+        let tcb2_path = "nanocast_clipboard_tcb2.bin"
+        assert write_bytes_atomic(tcb2_path, tcb2_enc)
+        let migrated = load(tcb2_path, clips_dir)
+        assert migrated.entries.len() == 1 && migrated.entries[0].on_disk &&
+            migrated.entries[0].text.len() == PREVIEW_CHARS &&
+            migrated.entries[0].length.to_u64() == long_text.len() &&
+            migrated.entries[0].copied_at == 42.0
+        let migrated_hash = migrated.entries[0].hash.clone()
+        assert std.sys.Fs.exists(image_path(clips_dir, migrated_hash)) ?? false
+        let loaded_migrated = migrated.load_text(migrated.entries[0]) ?? ""
+        assert loaded_migrated == long_text
+        migrated.clear()
+        assert !(std.sys.Fs.exists(image_path(clips_dir, migrated_hash)) ?? true)
+    }
+}
+
+test "contains is case and accent blind" {
+    assert contains("Hello\r\nWorld", "world")
+    assert contains("Café au lait", "cafe")
+    assert contains("CAFE au lait", "café")
+    assert !contains("co-op", "coop")
+    assert !contains("short", "much longer query")
+    assert contains("a", "A") && !contains("a", "b")
+}
+
+test "privacy flags exclude private clips and honor CanIncludeInClipboardHistory" {
+    // main.cpp: NanoCastInternal, ExcludeClipboardContentFromMonitorProcessing and Clipboard Viewer Ignore skip capture.
+    assert !capture_allowed(CaptureFlags { internal: true })
+    assert !capture_allowed(CaptureFlags { exclude: true })
+    assert !capture_allowed(CaptureFlags { ignore: true })
+    // CanIncludeInClipboardHistory with a zero DWORD skips; absent, short or nonzero allows.
+    assert !capture_allowed(CaptureFlags { can_include: .Some(0) })
+    assert capture_allowed(CaptureFlags { can_include: .Some(1) })
+    assert capture_allowed(CaptureFlags {})
+}

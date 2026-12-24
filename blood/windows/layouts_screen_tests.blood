@@ -1,0 +1,19 @@
+namespace nanocast.windows
+
+priv fn lst_place_of(row: Row) -> u64 {
+    match row.act {
+        Act.Place(place) => place
+        _ => 999
+    }
+}
+
+test "save layout screen lists the typed name and describes it" {
+    let screen = SaveLayoutScreen {}
+    assert screen.list("").is_empty() && screen.name == ""
+    let rows = screen.list("Office")
+    assert rows.len() == 1 && screen.name == "Office" && lst_place_of(rows[0]) == 0
+    assert rows[0].section == "Layouts"
+    let view = screen.describe(0)
+    assert view.title == "Office" && view.detail == "Save layout" && view.enter == "Save Layout"
+    assert view.glyph.code == "\u{E78C}" && view.glyph.tint == TINT_GREEN
+}

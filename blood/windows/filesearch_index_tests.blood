@@ -1,0 +1,21 @@
+// Layout and column-reading decisions of the Windows Search query.
+namespace nanocast.windows
+
+test "the OLE DB and menu structures keep the C layout" {
+    assert std.mem.size_of<DbBinding>() == 88
+    assert std.mem.size_of<FileRow>() == 5144
+    assert std.mem.size_of<Variant>() == 24
+    assert std.mem.size_of<MenuItemInfo>() == 80
+    assert std.mem.size_of<TokenPrivileges>() == 16
+    assert std.mem.size_of<CopyData>() == 24
+}
+
+test "index columns stop at the byte count, the capacity or the first NUL" {
+    let abc: Vec<u16> = ['a', 'b', 'c', 'd']
+    assert column_text(abc, 8, 10) == "abcd"
+    assert column_text(abc, 4, 10) == "ab"
+    assert column_text(abc, 8, 3) == "ab"
+    let zeroed: Vec<u16> = ['x', 0, 'y']
+    assert column_text(zeroed, 6, 10) == "x"
+    assert column_text([], 0, 10) == ""
+}

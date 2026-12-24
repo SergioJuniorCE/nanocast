@@ -1,0 +1,11 @@
+/// The Linux launcher: a GTK 4 palette over the search in `nanocast`.
+Package {
+    name: "nanocast.linux"
+    version: "0.5.0"
+    entry: "nanocast.linux.main"
+    deps: [Dep { name: "nanocast", source: .Path { path: ".." } }]
+    ffi: Ffi {
+        symbols: ["gtk_*", "g_*", "gdk_*", "cairo_*", "nanocast_*", "memcpy"]
+        linux: Link { libs: ["gtk-4", "gio-2.0", "gobject-2.0", "glib-2.0", "cairo"] }
+    }
+}

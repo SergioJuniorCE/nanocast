@@ -1,0 +1,221 @@
+// The window picker that makes or edits a room: one row per open window or app, toggled in order.
+namespace nanocast.windows
+
+const PICKER_APP_ROWS: i32 = 30
+
+pub struct Pick {
+    pub is_app: bool = false
+    pub live: nanocast.rooms.LiveWindow = nanocast.rooms.LiveWindow {}
+    pub app: str = ""
+    pub app_id: str = ""
+    pub app_name: str = ""
+}
+
+pub struct RoomPickRow {
+    pub is_app: bool = false
+    pub live: nanocast.rooms.LiveWindow = nanocast.rooms.LiveWindow {}
+    pub app: str = ""
+    pub app_id: str = ""
+    pub app_name: str = ""
+    pub picked: bool = false
+    pub pick_number: i32 = 0
+}
+
+pub struct RoomPicker {
+    pub name: str = ""
+    pub editing: str = ""
+    pub picks: Vec<Pick> = []
+    pub loaded: bool = false
+    pub windows: Vec<nanocast.rooms.LiveWindow> = []
+    pub rows: Vec<RoomPickRow> = []
+}
+
+pub fn same_room_pick(lhs: Pick, rhs: Pick) -> bool {
+    if lhs.is_app != rhs.is_app { return false }
+    if !lhs.is_app { return lhs.live.hwnd != 0 && lhs.live.hwnd == rhs.live.hwnd }
+    nanocast.rooms.app_key(lhs.app, lhs.app_id, lhs.app_name) ==
+        nanocast.rooms.app_key(rhs.app, rhs.app_id, rhs.app_name)
+}
+
+pub fn same_pick_as_row(pick: Pick, row: RoomPickRow) -> bool {
+    if pick.is_app != row.is_app { return false }
+    if !pick.is_app { return pick.live.hwnd != 0 && pick.live.hwnd == row.live.hwnd }
+    nanocast.rooms.app_key(pick.app, pick.app_id, pick.app_name) ==
+        nanocast.rooms.app_key(row.app, row.app_id, row.app_name)
+}
+
+priv fn picker_picked_number(picks: [Pick], row: RoomPickRow) -> i32 {
+    for i in 0..picks.len() {
+        if same_pick_as_row(picks[i], row) { return i.to_i32() + 1 }
+    }
+    0
+}
+
+priv fn picker_text_matches(query: str, folded_query: str, text: str) -> bool {
+    query.is_empty() || nanocast.layouts.folded(text).contains(folded_query)
+}
+
+priv fn RoomPicker.add_app_row(mut picker: RoomPicker, app: str, app_id: str, app_name: str) -> bool {
+    let key = nanocast.rooms.app_key(app, app_id, app_name)
+    for existing in picker.rows {
+        if !existing.is_app { continue }
+        if nanocast.rooms.app_key(existing.app, existing.app_id, existing.app_name) == key { return false }
+    }
+    let row = RoomPickRow { is_app: true, app: app.clone(), app_id: app_id.clone(), app_name: app_name.clone() }
+    row.pick_number = picker_picked_number(picker.picks, row)
+    row.picked = row.pick_number > 0
+    picker.rows.push(move row)
+    true
+}
+
+priv fn load_picker_snapshot(mut picker: RoomPicker, rooms: [nanocast.rooms.Room]) needs { Win, Com } {
+    picker.windows = snapshot_room_windows()
+    picker.picks = []
+    picker.loaded = true
+    if picker.editing.is_empty() { return }
+    let room_index = nanocast.rooms.find_by_name(rooms, picker.editing)
+    if room_index < 0 { return }
+    let room = rooms[room_index.to_u64()].clone()
+    let claimed = nanocast.rooms.claimed_hwnds(rooms, room.name)
+    let assignment = nanocast.rooms.match_windows(room.windows, picker.windows, claimed)
+    for i in 0..room.windows.len() {
+        let member = room.windows[i].clone()
+        let pick = if assignment[i] >= 0 {
+            let live = picker.windows[assignment[i].to_u64()].clone()
+            Pick {
+                is_app: false
+                live: live.clone()
+                app: live.app.clone()
+                app_id: live.app_id.clone()
+                app_name: live.app_name.clone()
+            }
+        } else {
+            Pick {
+                is_app: true
+                app: member.app.clone()
+                app_id: member.app_id.clone()
+                app_name: member.app_name.clone()
+            }
+        }
+        let duplicate = false
+        for existing in picker.picks {
+            if same_room_pick(existing, pick) { duplicate = true }
+        }
+        if !duplicate { picker.picks.push(pick) }
+    }
+}
+
+pub fn RoomPicker.list(mut picker: RoomPicker, rooms: [nanocast.rooms.Room], apps: [nanocast.launch.Item],
+                       query: str) -> Vec<Row> needs { Win, Com } {
+    if !picker.loaded { load_picker_snapshot(mut picker, rooms) }
+    picker.rows = []
+    let folded_query = nanocast.layouts.folded(query)
+    for window in picker.windows {
+        if !picker_text_matches(query, folded_query, window.title) &&
+            !picker_text_matches(query, folded_query, window.app_name) {
+            continue
+        }
+        let row = RoomPickRow {
+            is_app: false
+            live: window.clone()
+            app: window.app.clone()
+            app_id: window.app_id.clone()
+            app_name: window.app_name.clone()
+        }
+        row.pick_number = picker_picked_number(picker.picks, row)
+        row.picked = row.pick_number > 0
+        picker.rows.push(row)
+    }
+    for pick in picker.picks {
+        if pick.is_app && picker_text_matches(query, folded_query, pick.app_name) {
+            let _ = picker.add_app_row(pick.app, pick.app_id, pick.app_name)
+        }
+    }
+    if !query.is_empty() {
+        let added: i32 = 0
+        for app in apps {
+            if added >= PICKER_APP_ROWS { break }
+            if !picker_text_matches(query, folded_query, app.name) { continue }
+            let open = for window in picker.windows {
+                if window.app_id == app.id || std.text.eq_fold(window.app_name, app.name) { break true }
+            } else { false }
+            if open { continue }
+            if picker.add_app_row("", app.id, app.name) { added += 1 }
+        }
+    }
+    let places: Vec<u64> = []
+    for i in 0..picker.rows.len() { places.push(i) }
+    place_rows(places, "Windows & Apps")
+}
+
+pub fn RoomPicker.describe(picker: RoomPicker, place: u64) -> View {
+    let pick = picker.rows[place].clone()
+    let detail = if pick.is_app { "App" } else { pick.app_name.clone() }
+    let title = if pick.is_app {
+        pick.app_name.clone()
+    } else if pick.live.title.is_empty() {
+        pick.app_name.clone()
+    } else {
+        pick.live.title.clone()
+    }
+    let shown = detail.clone()
+    if pick.picked {
+        let base = if shown.is_empty() { "" } else { " · $shown" }
+        detail = "#${pick.pick_number}$base"
+    }
+    let glyph = if pick.picked {
+        Glyph { code: "\u{E73E}", tint: TINT_GREEN }
+    } else if pick.is_app {
+        Glyph { code: "\u{E71D}", tint: TINT_GREY }
+    } else {
+        Glyph { code: "\u{E7C4}", tint: TINT_GREY }
+    }
+    View {
+        title
+        detail
+        glyph
+        enter: if pick.picked { "Remove" } else { "Add" }
+    }
+}
+
+pub fn RoomPicker.toggle(mut picker: RoomPicker, place: u64) {
+    if place >= picker.rows.len() { return }
+    let row = picker.rows[place].clone()
+    let found: i64 = -1
+    for i in 0..picker.picks.len() {
+        if same_pick_as_row(picker.picks[i], row) { found = i.to_i64() }
+    }
+    if found >= 0 {
+        let kept: Vec<Pick> = []
+        for i in 0..picker.picks.len() {
+            if i != found.to_u64() { kept.push(picker.picks[i].clone()) }
+        }
+        picker.picks = move kept
+    } else {
+        picker.picks.push(Pick {
+            is_app: row.is_app
+            live: row.live.clone()
+            app: row.app.clone()
+            app_id: row.app_id.clone()
+            app_name: row.app_name.clone()
+        })
+    }
+}
+
+pub fn Launcher.clear_room_picker(mut launcher: Launcher) {
+    launcher.room_picker = RoomPicker {}
+}
+
+/// Resets the snapshot but keeps what is being edited when the picker screen is entered.
+pub fn Launcher.reload_room_picker(mut launcher: Launcher) {
+    launcher.room_picker.loaded = false
+    launcher.room_picker.windows = []
+    launcher.room_picker.rows = []
+}
+
+pub fn Launcher.open_room_picker(mut launcher: Launcher, editing: str, name: str) needs { App } {
+    launcher.clear_room_picker()
+    launcher.room_picker.editing = editing.clone()
+    launcher.room_picker.name = nanocast.layouts.trim(name)
+    launcher.go(Screen.RoomPicker)
+}

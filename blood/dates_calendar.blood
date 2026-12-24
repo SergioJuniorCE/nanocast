@@ -1,0 +1,610 @@
+// Port of src/dates.h calendar, holiday, duration and text helpers from Tinycast.
+// AGPL-3.0, as Tinycast. Pure: no clock, locale, zone database or I/O.
+// shortcut: nationality-specific holidays on the Chinese, Islamic and Hebrew calendars are not derived
+// (they need ICU's calendar data); fixed and Easter-derived holidays are.
+namespace nanocast.dates
+
+@derive(Copy, Eq, Ord)
+pub struct Date {
+    pub y: i32 = 1970
+    pub m: i32 = 1
+    pub d: i32 = 1
+}
+
+@derive(Copy, Eq)
+pub struct Civil {
+    pub year: i32 = 1970
+    pub month: i32 = 1
+    pub day: i32 = 1
+    pub hour: i32 = 0
+    pub minute: i32 = 0
+    pub second: i32 = 0
+}
+
+pub fn date_of(c: Civil) -> Date { Date { y: c.year, m: c.month, d: c.day } }
+
+pub fn civil_at(d: Date, hour: i32 = 0, minute: i32 = 0, second: i32 = 0) -> Civil {
+    Civil { year: d.y, month: d.m, day: d.d, hour, minute, second }
+}
+
+priv fn d_is_blank(c: u32) -> bool {
+    c == ' ' || (c >= 9 && c <= 13) || c == 0xA0 || (c >= 0x2000 && c <= 0x200A) || c == 0x202F
+        || c == 0x205F || c == 0x3000
+}
+
+priv fn d_trim(s: str) -> str {
+    let units: Vec<u32> = []
+    for c in s.chars() {
+        let u: u32 = c
+        units.push(u)
+    }
+    let from: u64 = 0
+    let to = units.len()
+    while from < to && d_is_blank(units[from]) { from += 1 }
+    while to > from && d_is_blank(units[to - 1]) { to -= 1 }
+    let out: str = ""
+    for i in from..to { out.push_scalar(units[i]) }
+    out
+}
+
+priv fn d_words_of(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let current: str = ""
+    for c in s.chars() {
+        let u: u32 = c
+        if d_is_blank(u) {
+            if !current.is_empty() {
+                out.push(current.clone())
+                current = ""
+            }
+        } else {
+            current.push_scalar(u)
+        }
+    }
+    if !current.is_empty() { out.push(current.clone()) }
+    out
+}
+
+priv fn d_join_words(words: [str], from: u64, to: u64, sep: str) -> str {
+    let out: str = ""
+    for i in from..to {
+        if i > from { out.push(sep) }
+        out.push(words[i])
+    }
+    out
+}
+
+priv fn d_join_all(words: [str], sep: str = " ") -> str {
+    d_join_words(words, 0, words.len(), sep)
+}
+
+priv fn d_lower_text(s: str) -> str { std.text.lower(s) }
+
+priv fn d_fold_lower(s: str) -> str { nanocast.fold.string(s) }
+
+priv fn d_has_blank_char(s: str) -> bool {
+    for c in s.chars() {
+        let u: u32 = c
+        if d_is_blank(u) { return true }
+    }
+    false
+}
+
+priv fn d_all_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for c in s.chars() {
+        let u: u32 = c
+        if u < '0' || u > '9' { return false }
+    }
+    true
+}
+
+priv fn d_parse_int_full(s: str) -> Option<i32> {
+    if s.is_empty() { return .None }
+    let i: u64 = 0
+    let neg = false
+    let first = s.byte(0)
+    if first == '-' || first == '+' {
+        neg = first == '-'
+        i = 1
+    }
+    if i >= s.len() { return .None }
+    let v: i64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return .None }
+        v = v * 10 + (c - '0').to_i64()
+        if v > 1000000000000i64 { return .None }
+        i += 1
+    }
+    if neg { v = -v }
+    if v < -2147483648i64 || v > 2147483647i64 { return .None }
+    .Some(v.to_i32())
+}
+
+priv fn d_parse_double_full(s: str) -> Option<f64> {
+    if s.is_empty() { return .None }
+    let value: f64 = try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => return .None }
+    if !std.f64.is_finite(value) { return .None }
+    .Some(value)
+}
+
+priv fn d_leap_year(y: i32) -> bool { y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) }
+
+priv fn d_days_in_month(y: i32, m: i32) -> i32 {
+    if m < 1 || m > 12 { return 0 }
+    if m == 2 && d_leap_year(y) { return 29 }
+    let days: [i32; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    days[(m - 1).to_u64()]
+}
+
+priv fn d_valid_date(d: Date) -> bool {
+    d.y >= 1 && d.y <= 9999 && d.m >= 1 && d.m <= 12 && d.d >= 1 && d.d <= d_days_in_month(d.y, d.m)
+}
+
+priv fn d_make_date(y: i32, m: i32, day: i32) -> Option<Date> {
+    let candidate = Date { y, m, d: day }
+    if !d_valid_date(candidate) { return .None }
+    .Some(candidate)
+}
+
+// Howard Hinnant's civil date algorithms: days relative to 1970-01-01, proleptic Gregorian.
+priv fn d_days_from_civil(d: Date) -> i64 {
+    let y = d.y.to_i64()
+    let m = d.m.to_i64()
+    let day = d.d.to_i64()
+    if m <= 2 { y -= 1 }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let doy = (153 * (m + (if m > 2 { -3 } else { 9 })) + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn d_civil_from_days(z_in: i64) -> Date {
+    let z = z_in + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let mut_y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let m = mp + (if mp < 10 { 3 } else { -9 })
+    if m <= 2 { mut_y += 1 }
+    Date { y: mut_y.to_i32(), m: m.to_i32(), d: day.to_i32() }
+}
+
+priv fn d_add_days(d: Date, n: i64) -> Option<Date> {
+    if !d_valid_date(d) { return .None }
+    let base = d_days_from_civil(d)
+    // Checked arithmetic guards the C++ overflow tests without trapping.
+    let target = try { base.checked_add(n)? } catch { std.Overflow { .. } => return .None }
+    let result = d_civil_from_days(target)
+    if result.y < 1 || result.y > 9999 { return .None }
+    .Some(result)
+}
+
+priv fn d_add_months(d: Date, n: i64) -> Option<Date> {
+    if !d_valid_date(d) || n < -100000000 || n > 100000000 { return .None }
+    let month = d.y.to_i64() * 12 + (d.m - 1).to_i64() + n
+    let mut_y = month / 12
+    let mut_m = month % 12
+    if mut_m < 0 {
+        mut_m += 12
+        mut_y -= 1
+    }
+    if mut_y < 1 || mut_y > 9999 { return .None }
+    let ny = mut_y.to_i32()
+    let nm = mut_m.to_i32() + 1
+    let nd = std.num.min(d.d, d_days_in_month(ny, nm))
+    .Some(Date { y: ny, m: nm, d: nd })
+}
+
+priv fn d_add_years(d: Date, n: i64) -> Option<Date> {
+    if !d_valid_date(d) || n < -100000 || n > 100000 { return .None }
+    let y = d.y.to_i64() + n
+    if y < 1 || y > 9999 { return .None }
+    let nd = std.num.min(d.d, d_days_in_month(y.to_i32(), d.m))
+    .Some(Date { y: y.to_i32(), m: d.m, d: nd })
+}
+
+// Sunday = 1 through Saturday = 7, as Foundation's Calendar.component(.weekday).
+priv fn d_weekday(d: Date) -> i32 {
+    let days = d_days_from_civil(d)
+    let mut_w = ((days + 4) % 7).to_i32()
+    if mut_w < 0 { mut_w += 7 }
+    mut_w + 1
+}
+
+priv fn d_is_weekend(d: Date) -> bool {
+    let w = d_weekday(d)
+    w == 1 || w == 7
+}
+
+priv fn d_day_of_year(d: Date) -> i32 {
+    (d_days_from_civil(d) - d_days_from_civil(Date { y: d.y, m: 1, d: 1 })).to_i32() + 1
+}
+
+// Weeks start on Sunday and week 1 contains January 1, matching upstream's en_US calendar tests.
+priv fn d_week_of_year(d: Date) -> i32 {
+    let jan1 = d_weekday(Date { y: d.y, m: 1, d: 1 })
+    (d_day_of_year(d) - 1 + (jan1 - 1)) / 7 + 1
+}
+
+priv fn d_weeks_in_year(y: i32) -> i32 { d_week_of_year(Date { y, m: 12, d: 31 }) }
+
+priv fn d_week_start(d: Date) -> Date {
+    let offset = d_weekday(d) - 1
+    d_add_days(d, -offset.to_i64()) ?? d
+}
+
+priv fn d_epoch_from_civil(c: Civil) -> f64 {
+    let days = d_days_from_civil(Date { y: c.year, m: c.month, d: c.day })
+    days.to_f64() * 86400.0 + (c.hour * 3600 + c.minute * 60 + c.second).to_f64()
+}
+
+priv fn d_civil_from_epoch(seconds: f64) -> Option<Civil> {
+    if !std.f64.is_finite(seconds) || seconds.abs() > 4.0e11 { return .None }
+    let total = std.f64.floor(seconds).to_i64()
+    let mut_days = total / 86400
+    let mut_rem = total % 86400
+    if mut_rem < 0 {
+        mut_rem += 86400
+        mut_days -= 1
+    }
+    let d = d_civil_from_days(mut_days)
+    if d.y < 1 || d.y > 9999 { return .None }
+    let hour = mut_rem / 3600
+    mut_rem %= 3600
+    let minute = mut_rem / 60
+    let second = mut_rem % 60
+    .Some(Civil {
+        year: d.y, month: d.m, day: d.d,
+        hour: hour.to_i32(), minute: minute.to_i32(), second: second.to_i32(),
+    })
+}
+
+priv fn d_clock_seconds(c: Civil) -> i64 {
+    c.hour.to_i64() * 3600 + c.minute.to_i64() * 60 + c.second.to_i64()
+}
+
+// --- Holidays -----------------------------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum HolidayKind { Fixed, Easter, OrthodoxEaster }
+
+@derive(Eq)
+priv struct HolidayDef {
+    name: str
+    kind: HolidayKind
+    month: i32
+    day: i32
+    offset: i32
+}
+
+priv const D_HOLIDAYS: [HolidayDef; 30] = [
+    HolidayDef { name: "christmas", kind: .Fixed, month: 12, day: 25, offset: 0 },
+    HolidayDef { name: "christmas day", kind: .Fixed, month: 12, day: 25, offset: 0 },
+    HolidayDef { name: "xmas", kind: .Fixed, month: 12, day: 25, offset: 0 },
+    HolidayDef { name: "christmas eve", kind: .Fixed, month: 12, day: 24, offset: 0 },
+    HolidayDef { name: "boxing day", kind: .Fixed, month: 12, day: 26, offset: 0 },
+    HolidayDef { name: "new year", kind: .Fixed, month: 1, day: 1, offset: 0 },
+    HolidayDef { name: "new years", kind: .Fixed, month: 1, day: 1, offset: 0 },
+    HolidayDef { name: "new years day", kind: .Fixed, month: 1, day: 1, offset: 0 },
+    HolidayDef { name: "new years eve", kind: .Fixed, month: 12, day: 31, offset: 0 },
+    HolidayDef { name: "nye", kind: .Fixed, month: 12, day: 31, offset: 0 },
+    HolidayDef { name: "halloween", kind: .Fixed, month: 10, day: 31, offset: 0 },
+    HolidayDef { name: "valentines", kind: .Fixed, month: 2, day: 14, offset: 0 },
+    HolidayDef { name: "valentines day", kind: .Fixed, month: 2, day: 14, offset: 0 },
+    HolidayDef { name: "valentine", kind: .Fixed, month: 2, day: 14, offset: 0 },
+    HolidayDef { name: "valentine day", kind: .Fixed, month: 2, day: 14, offset: 0 },
+    HolidayDef { name: "orthodox christmas", kind: .Fixed, month: 1, day: 7, offset: 0 },
+    HolidayDef { name: "orthodox christmas day", kind: .Fixed, month: 1, day: 7, offset: 0 },
+    HolidayDef { name: "easter", kind: .Easter, month: 0, day: 0, offset: 0 },
+    HolidayDef { name: "easter sunday", kind: .Easter, month: 0, day: 0, offset: 0 },
+    HolidayDef { name: "good friday", kind: .Easter, month: 0, day: 0, offset: -2 },
+    HolidayDef { name: "holy friday", kind: .Easter, month: 0, day: 0, offset: -2 },
+    HolidayDef { name: "holy saturday", kind: .Easter, month: 0, day: 0, offset: -1 },
+    HolidayDef { name: "easter saturday", kind: .Easter, month: 0, day: 0, offset: -1 },
+    HolidayDef { name: "easter eve", kind: .Easter, month: 0, day: 0, offset: -1 },
+    HolidayDef { name: "easter monday", kind: .Easter, month: 0, day: 0, offset: 1 },
+    HolidayDef { name: "orthodox easter", kind: .OrthodoxEaster, month: 0, day: 0, offset: 0 },
+    HolidayDef { name: "orthodox easter sunday", kind: .OrthodoxEaster, month: 0, day: 0, offset: 0 },
+    HolidayDef { name: "orthodox pascha", kind: .OrthodoxEaster, month: 0, day: 0, offset: 0 },
+    HolidayDef { name: "orthodox good friday", kind: .OrthodoxEaster, month: 0, day: 0, offset: -2 },
+    HolidayDef { name: "christmas eve day", kind: .Fixed, month: 12, day: 24, offset: 0 },
+]
+
+priv fn d_find_holiday(name: str) -> Option<HolidayDef> {
+    for h in D_HOLIDAYS {
+        if name == h.name { return .Some(h.clone()) }
+    }
+    .None
+}
+
+priv fn d_gregorian_easter(year: i32) -> (i32, i32) {
+    let a = year % 19
+    let b = year / 100
+    let c = year % 100
+    let d = b / 4
+    let e = b % 4
+    let g = (b - (b + 8) / 25 + 1) / 3
+    let h = (19 * a + b - d - g + 15) % 30
+    let i = c / 4
+    let k = c % 4
+    let l = (32 + 2 * e + 2 * i - h - k) % 7
+    let m = (a + 11 * h + 22 * l) / 451
+    let f = h + l - 7 * m + 114
+    (f / 31, f % 31 + 1)
+}
+
+priv fn d_julian_easter(year: i32) -> (i32, i32) {
+    let a = year % 4
+    let b = year % 7
+    let c = year % 19
+    let d = (19 * c + 15) % 30
+    let e = (2 * a + 4 * b - d + 34) % 7
+    let f = d + e + 114
+    (f / 31, f % 31 + 1)
+}
+
+priv fn d_holiday_date(name: str, year: i32) -> Option<Date> {
+    let h = d_find_holiday(name)?
+    if year < 1583 || year > 9999 { return .None }
+    if h.kind == .Fixed {
+        return d_make_date(year, h.month, h.day)
+    }
+    let month: i32 = 0
+    let day: i32 = 0
+    let shift: i32 = 0
+    if h.kind == .Easter {
+        let (mo, da) = d_gregorian_easter(year)
+        month = mo
+        day = da
+        shift = h.offset
+    } else {
+        let (mo, da) = d_julian_easter(year)
+        month = mo
+        day = da
+        shift = year / 100 - year / 400 - 2 + h.offset
+    }
+    let d = d_make_date(year, month, day)?
+    d_add_days(d, shift.to_i64())
+}
+
+priv fn d_is_holiday_signal_word(word: str) -> bool {
+    match word {
+        "christmas" | "xmas" | "boxing" | "nye" | "halloween" | "valentines" | "valentine"
+            | "orthodox" | "easter" | "pascha" => true
+        _ => false
+    }
+}
+
+// --- Month, weekday and atom helpers ------------------------------------------------------------------------
+
+priv fn d_month_by_name(w: str) -> i32 {
+    match w {
+        "january" | "jan" => 1
+        "february" | "feb" => 2
+        "march" | "mar" => 3
+        "april" | "apr" => 4
+        "may" => 5
+        "june" | "jun" => 6
+        "july" | "jul" => 7
+        "august" | "aug" => 8
+        "september" | "sep" | "sept" => 9
+        "october" | "oct" => 10
+        "november" | "nov" => 11
+        "december" | "dec" => 12
+        _ => 0
+    }
+}
+
+priv fn d_weekday_by_name(w: str) -> i32 {
+    match w {
+        "sunday" | "sun" => 1
+        "monday" | "mon" => 2
+        "tuesday" | "tue" | "tues" => 3
+        "wednesday" | "wed" => 4
+        "thursday" | "thu" | "thurs" => 5
+        "friday" | "fri" => 6
+        "saturday" | "sat" => 7
+        _ => 0
+    }
+}
+
+priv fn d_business_day_phrase(name: str) -> bool {
+    match name {
+        "businessday" | "businessdays" | "workday" | "workdays" | "workingday" | "workingdays"
+            | "weekday" | "weekdays" => true
+        _ => false
+    }
+}
+
+// Split into letter runs and number runs; ":", "/", "-", "." stay inside a number run.
+priv fn d_atomize(text: str) -> Vec<str> {
+    let atoms: Vec<str> = []
+    let current: str = ""
+    let current_is_number = false
+    for c in text.chars() {
+        let ch: u32 = c
+        if d_is_blank(ch) {
+            if !current.is_empty() {
+                atoms.push(current.clone())
+                current = ""
+            }
+            continue
+        }
+        let is_numeric = (ch >= '0' && ch <= '9') || ch == ':' || ch == '/' || ch == '-' || ch == '.'
+        let is_letter = std.text.is_alphabetic(std.text.Char(ch))
+        if current.is_empty() {
+            current.push_scalar(ch)
+            current_is_number = is_numeric && !is_letter
+        } else if is_letter && current_is_number {
+            atoms.push(current.clone())
+            current = ""
+            current.push_scalar(ch)
+            current_is_number = false
+        } else if is_numeric && !is_letter && !current_is_number {
+            atoms.push(current.clone())
+            current = ""
+            current.push_scalar(ch)
+            current_is_number = true
+        } else {
+            current.push_scalar(ch)
+        }
+    }
+    if !current.is_empty() { atoms.push(current.clone()) }
+    // Fold ordinals: "29th of october" reads as "29 october".
+    let folded: Vec<str> = []
+    for index in 0..atoms.len() {
+        let atom = atoms[index]
+        let has_next = index + 1 < atoms.len()
+        let after_day = !folded.is_empty() && d_all_digits(folded[folded.len() - 1])
+        if after_day && (atom == "st" || atom == "nd" || atom == "rd" || atom == "th") { continue }
+        if after_day && atom == "of" && has_next && d_month_by_name(atoms[index + 1]) != 0 { continue }
+        if atom == "the" && has_next && !atoms[index + 1].is_empty() {
+            let first = atoms[index + 1].byte(0)
+            if first >= '0' && first <= '9' { continue }
+        }
+        folded.push(atom.clone())
+    }
+    folded
+}
+
+priv fn d_ordinal_day(atom: str) -> i32 {
+    let text = if atom.ends_with(".") { atom[..atom.len() - 1].clone() } else { atom.clone() }
+    let v = d_parse_int_full(text) ?? -1
+    if v >= 0 { v } else { -1 }
+}
+
+priv fn d_is_dotted_date(atoms: [str]) -> bool {
+    if atoms.len() != 1 { return false }
+    let only = atoms[0]
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..=only.len() {
+        if i == only.len() || only.byte(i) == '.' {
+            parts.push(only[start..i].clone())
+            start = i + 1
+        }
+    }
+    if parts.len() != 3 { return false }
+    if !(parts[2].len() == 2 || parts[2].len() == 4) { return false }
+    for p in parts {
+        if d_parse_int_full(p) is .None { return false }
+    }
+    true
+}
+
+// --- Durations ----------------------------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum DurKind { Seconds, Days, Months, Years, BusinessDays }
+
+@derive(Copy)
+priv struct Dur {
+    pub count: i32 = 0
+    pub kind: DurKind = .Days
+}
+
+priv fn d_dur_sub_day(d: Dur) -> bool { d.kind == .Seconds }
+
+priv fn d_parse_durations(phrase: str) -> Option<Vec<Dur>> {
+    let atoms = d_atomize(phrase)
+    let durations: Vec<Dur> = []
+    let index: u64 = 0
+    while index + 1 < atoms.len() {
+        let amount = d_parse_double_full(atoms[index])?
+        let name: str = atoms[index + 1].clone()
+        index += 2
+        if index < atoms.len() && d_business_day_phrase("$name${atoms[index]}") {
+            name.push(atoms[index])
+            index += 1
+        }
+        let dur = Dur {}
+        if d_business_day_phrase(name) {
+            dur.kind = .BusinessDays
+            if amount != std.f64.trunc(amount) || amount < -100000000.0 || amount > 100000000.0 {
+                return .None
+            }
+            dur.count = amount.to_i32()
+        } else if name == "mo" || name == "month" || name == "months" || name == "yr" || name == "year"
+            || name == "years" {
+            if amount != std.f64.trunc(amount) || amount < -100000000.0 || amount > 100000000.0 {
+                return .None
+            }
+            dur.kind = if name.starts_with("mo") { .Months } else { .Years }
+            dur.count = amount.to_i32()
+            if dur.count == -2147483648 { return .None }
+        } else {
+            let seconds: f64 = 0.0
+            let sub_day = false
+            if name == "s" || name == "sec" || name == "secs" || name == "second" || name == "seconds" {
+                seconds = 1.0
+                sub_day = true
+            } else if name == "min" || name == "mins" || name == "minute" || name == "minutes" {
+                seconds = 60.0
+                sub_day = true
+            } else if name == "h" || name == "hr" || name == "hrs" || name == "hour" || name == "hours" {
+                seconds = 3600.0
+                sub_day = true
+            } else if name == "d" || name == "day" || name == "days" {
+                seconds = 86400.0
+            } else if name == "wk" || name == "week" || name == "weeks" {
+                seconds = 604800.0
+            } else {
+                return .None
+            }
+            let count = if sub_day { amount * seconds } else { amount * (seconds / 86400.0) }
+            if !std.f64.is_finite(count) || count != std.f64.trunc(count) || count < -100000000.0
+                || count > 100000000.0 {
+                return .None
+            }
+            dur.kind = if sub_day { .Seconds } else { .Days }
+            dur.count = count.to_i32()
+            if dur.count == -2147483648 { return .None }
+        }
+        durations.push(dur)
+    }
+    if index != atoms.len() || durations.is_empty() { return .None }
+    .Some(durations)
+}
+
+priv fn d_add_business_days(count: i32, date: Date) -> Option<Date> {
+    if count < -10000 || count > 10000 { return .None }
+    let step: i64 = if count < 0 { -1 } else { 1 }
+    let remaining = std.i32.abs(count)
+    let cursor = date
+    while remaining > 0 && d_is_weekend(cursor) {
+        let next = d_add_days(cursor, step)?
+        cursor = next
+        if !d_is_weekend(cursor) { remaining -= 1 }
+    }
+    let jumped = d_add_days(cursor, (remaining / 5).to_i64() * 7 * step)?
+    cursor = jumped
+    remaining %= 5
+    while remaining > 0 {
+        let next = d_add_days(cursor, step)?
+        cursor = next
+        if !d_is_weekend(cursor) { remaining -= 1 }
+    }
+    .Some(cursor)
+}
+
+priv fn d_business_days_between(start: Date, end: Date) -> Option<i32> {
+    let first = if start < end { start } else { end }
+    let last = if start < end { end } else { start }
+    if !d_valid_date(first) || !d_valid_date(last) { return .None }
+    let length = d_days_from_civil(last) - d_days_from_civil(first)
+    if length > 10000 { return .None }
+    let cursor = d_add_days(first, (length / 7) * 7)?
+    let mut_count = ((length / 7) * 5).to_i32()
+    for _ in 0..(length % 7) {
+        if !d_is_weekend(cursor) { mut_count += 1 }
+        let next = d_add_days(cursor, 1)?
+        cursor = next
+    }
+    if start <= end { .Some(mut_count) } else { .Some(-mut_count) }
+}

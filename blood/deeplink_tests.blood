@@ -1,0 +1,98 @@
+// tests/deeplink_test.cpp, case for case.
+namespace nanocast.deeplink
+
+priv fn parsed_link(url: str) -> Link {
+    match parse(url) {
+        .Some(link) => link,
+        .None => {
+            assert false
+            Link {}
+        }
+    }
+}
+
+test "commands deeplinks" {
+    let link = parsed_link("nanocast://commands/clipboard")
+    assert link.kind == .Command && link.target == "nanocast:clipboard"
+
+    let link = parsed_link("nanocast://commands/window-left-half")
+    assert link.kind == .Command && link.target == "nanocast:window-left-half"
+
+    let link = parsed_link("nanocast://commands/nanocast:clipboard")
+    assert link.target == "nanocast:clipboard"
+
+    let link = parsed_link("nanocast://commands/layout:Office")
+    assert link.kind == .Command && link.target == "layout:Office"
+    let link = parsed_link("nanocast://commands/layout:My%20Office")
+    assert link.kind == .Command && link.target == "layout:My Office"
+    let link = parsed_link("nanocast://commands/room:Build")
+    assert link.kind == .Command && link.target == "room:Build"
+
+    let link = parsed_link("NANOCAST://Commands/Clipboard")
+    assert link.kind == .Command && link.target == "nanocast:Clipboard"
+}
+
+test "open deeplinks decode the query" {
+    let link = parsed_link("nanocast://open?query=visual%20studio%20code")
+    assert link.kind == .Open && link.query == "visual studio code"
+
+    let link = parsed_link("nanocast://Open?Query=a%26b%3Dc&other=x")
+    assert link.kind == .Open && link.query == "a&b=c"
+
+    let link = parsed_link("nanocast://open?query=caf%C3%A9")
+    assert link.kind == .Open && link.query == "café"
+
+    let link = parsed_link("nanocast://open?query=%E2%9C%93")
+    assert link.kind == .Open && link.query == "✓"
+
+    let link = parsed_link("nanocast://open?query=café")
+    assert link.kind == .Open && link.query == "café"
+
+    let link = parsed_link("nanocast://open?query=a#frag")
+    assert link.kind == .Open && link.query == "a"
+
+    let link = parsed_link("nanocast://open?query=")
+    assert link.kind == .Open && link.query.is_empty()
+
+    let link = parsed_link("nanocast://open")
+    assert link.kind == .Open && link.query.is_empty()
+
+    let link = parsed_link("nanocast://")
+    assert link.kind == .Open && link.query.is_empty()
+}
+
+test "apps deeplinks" {
+    let link = parsed_link("nanocast://apps/Microsoft.WindowsTerminal_8wekyb3d8bbwe!App")
+    assert link.kind == .App && link.target == "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App"
+
+    let link = parsed_link("nanocast://apps/Windows%20Terminal")
+    assert link.kind == .App && link.target == "Windows Terminal"
+}
+
+test "malformed or unknown links never produce a link to run" {
+    assert parse("").is_none()
+    assert parse("nanocast:").is_none()
+    assert parse("http://commands/clipboard").is_none()
+    assert parse("nanocast://unknown/thing").is_none()
+    assert parse("nanocast://commands").is_none()
+    assert parse("nanocast://commands/").is_none()
+    assert parse("nanocast://apps").is_none()
+    assert parse("nanocast://apps/").is_none()
+    assert parse("nanocast://open/extra?query=x").is_none()
+    assert parse("nanocast://commands/%").is_none()
+    assert parse("nanocast://commands/%2").is_none()
+    assert parse("nanocast://commands/%GG").is_none()
+    assert parse("nanocast://commands/%00").is_none()
+    assert parse("nanocast://commands/%FF").is_none()       // invalid UTF-8
+    assert parse("nanocast://commands/%C3%28").is_none()    // truncated UTF-8
+    assert parse("nanocast://open?query=%ZZ").is_none()
+    assert parse("nanocast://open?%ZZ=x").is_none()
+    let long = "nanocast://"
+    long.push(std.text.repeat("a", MAX_LENGTH))
+    assert parse(long).is_none()
+}
+
+test "the registry command line quotes the exe" {
+    assert open_command("C:\\Program Files\\NanoCast\\nanocast.exe")
+        == "\"C:\\Program Files\\NanoCast\\nanocast.exe\" \"%1\""
+}

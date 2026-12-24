@@ -1,0 +1,581 @@
+// The palette window: its size, its rows and how they are painted. Port of layout and paint in main.cpp.
+// It knows nothing about apps or commands: the launcher hands it rows, and a `View` for each one on screen.
+namespace nanocast.windows
+
+pub const WIDTH: i32 = 750
+const BAR: i32 = 66
+/// How many lines a form's tall edit box shows.
+const AREA_LINES: i32 = 4
+const ROW: i32 = 38
+const PAD: i32 = 8
+/// How wide a row's icon is.
+pub const ICON: i32 = 20
+const HEADER: i32 = 26
+const FOOTER: i32 = 42
+/// The "No results" panel's height.
+const EMPTY: i32 = 112
+/// The calculator card's slot.
+const CARD: i32 = 148
+pub const PAGE: i32 = 9
+/// The bar's right margin when the Quick AI hint shows.
+const HINT_ROOM: i32 = 150
+
+pub const NORMAL_ICON: u32 = 3
+const TRANSPARENT: i32 = 1
+const NO_MOVE: u32 = 0x2
+const NO_ORDER: u32 = 0x4
+const NO_ACTIVATE: u32 = 0x10
+/// NanoCast's own icon, in its resources.
+pub const APP_ICON: u64 = 1
+
+pub struct Palette {
+    pub window: u64 = 0
+    pub edit: u64 = 0
+    pub inbox: u64 = 0
+    pub dpi: i32 = 0
+    pub faces: Faces
+    pub fonts: Fonts = Fonts {}
+    pub logo: u64 = 0
+    pub edit_height: i32 = 0
+    /// The multi-line form editor, when one is open; it takes the whole bar.
+    pub area: u64 = 0
+    pub size: Size = Size {}
+    /// Black over the blurred desktop, or else the theme's own.
+    pub background: u32 = COLOR_BACK
+    /// Whether to draw the edge: Windows 10 draws none itself.
+    pub edge: bool = false
+    pub picture: Picture = Picture {}
+    /// The window no longer shows what it should; the loop paints it before it waits again.
+    pub dirty: bool = false
+    pub rows: Vec<Row> = []
+    /// The calculator's answer, when the first row is one worth a card.
+    pub card: Option<Card> = .None
+    /// -1 when no row is.
+    pub selected: i32 = -1
+    pub hovered: i32 = -1
+    pub scroll: i32 = 0
+    /// Extension Grid state, recomputed when the rows are rebuilt.
+    pub grid_active: bool = false
+    pub grid_layout: nanocast.grid.Layout = nanocast.grid.Layout {}
+    pub grid_columns: i32 = 5
+    pub grid_aspect: f64 = 1.0
+    pub grid_fit: nanocast.grid.Fit = .Contain
+    pub grid_inset: nanocast.grid.Inset = .Zero
+    pub grid_subtitles: bool = false
+    /// The Ctrl+K popover is up, so the footer's Actions button reads as pressed.
+    pub actions_open: bool = false
+    /// Where the footer's Actions button is, in client pixels, for its click.
+    pub actions_rect: Rect = Rect {}
+    /// Whether the bar says "Quick AI  Tab".
+    pub hint: bool = false
+    /// The AI chat's conversation, between the search box and the rows.
+    pub talk: Talk = Talk {}
+    /// What Enter does while there are no rows, for the footer.
+    pub enter: str = ""
+    /// The height from the palette's top to the end of its monitor, or 0 before it has shown.
+    pub room: i32 = 0
+    pub cue: str = ""
+}
+
+/// The bitmap the palette is painted in, and the device context it is selected into.
+@derive(Copy, Default)
+pub struct Picture {
+    pub dc: u64 = 0
+    pub bitmap: u64 = 0
+    pub old: u64 = 0
+    pub size: Size = Size {}
+}
+
+/// The typed expression and its answer, side by side, each over a small label.
+pub struct Card {
+    pub typed: str
+    pub typed_label: str
+    pub answer: str
+    pub answer_label: str
+    pub note: str = ""
+}
+
+/// What an empty list says: nothing matched, or how to fill it.
+pub struct Empty {
+    pub glyph: str
+    pub title: str
+    pub hint: str
+}
+
+pub fn Palette.scale(palette: Palette, value: i32) -> i32 { scaled(value, palette.dpi) }
+
+pub fn Palette.is_card(palette: Palette, row: i32) -> bool { row == 0 && palette.card.is_some() }
+
+pub fn Palette.bar_height(palette: Palette) -> i32 {
+    if palette.area != 0 {
+        palette.scale(PAD) * 2 + palette.edit_height * AREA_LINES + palette.scale(8)
+    } else {
+        palette.scale(BAR)
+    }
+}
+
+pub fn Palette.grid_tile(palette: Palette) -> nanocast.grid.Size {
+    nanocast.grid.tile_size(palette.scale(WIDTH), palette.grid_columns, palette.dpi,
+        nanocast.grid.TileOptions { subtitles: palette.grid_subtitles, aspect_ratio: palette.grid_aspect })
+}
+
+pub fn Palette.grid_content_size(palette: Palette) -> Size {
+    let tile = palette.grid_tile()
+    let content = nanocast.grid.content_size(tile.cx, nanocast.grid.cell_height(tile.cx, palette.grid_aspect),
+        palette.grid_inset)
+    Size { cx: content.cx, cy: content.cy }
+}
+
+priv fn Palette.grid_tile_left(palette: Palette, column: i32) -> i32 {
+    let tile = palette.grid_tile()
+    let gap = nanocast.grid.px(nanocast.grid.GAP, palette.dpi)
+    let columns = if palette.grid_columns <= 0 { 5 } else { std.num.min(palette.grid_columns, 8) }
+    (palette.scale(WIDTH) - (columns * tile.cx + (columns - 1) * gap)) / 2 + column * (tile.cx + gap)
+}
+
+/// The rows and headings on screen.
+pub fn Palette.slots(palette: Palette) -> Vec<nanocast.listview.Slot> {
+    if palette.grid_active {
+        let slots: Vec<nanocast.listview.Slot> = []
+        let total = palette.grid_layout.rows.len().to_i32()
+        let top = palette.bar_height() + palette.scale(PAD)
+        let tile_height = palette.grid_tile().cy + nanocast.grid.px(nanocast.grid.GAP, palette.dpi)
+        let end = std.num.min(total, palette.scroll + GRID_PAGE)
+        if palette.scroll < end {
+            for i in palette.scroll..end {
+                let row = palette.grid_layout.rows[i.to_u64()]
+                let height = if row.header { palette.scale(HEADER) } else { tile_height }
+                slots.push(nanocast.listview.Slot { row: row.first, top, height, header: row.header })
+                top += height
+            }
+        }
+        return slots
+    }
+    let window = nanocast.listview.Window {
+        scroll: palette.scroll
+        count: palette.rows.len().to_i32()
+        page: PAGE
+        header_height: palette.scale(HEADER)
+        top: palette.bar_height() + palette.talk.view + palette.scale(PAD)
+    }
+    nanocast.listview.layout(window, { row => palette.scale(if palette.is_card(row) { CARD } else { ROW }) },
+        { a, b => palette.rows[a.to_u64()].section == palette.rows[b.to_u64()].section })
+}
+
+/// How many rows `slot` shows from its own on: a grid's line of tiles has several.
+pub fn Palette.rows_in(palette: Palette, slot: nanocast.listview.Slot) -> i32 {
+    if !palette.grid_active || slot.header { return 1 }
+    palette.grid_layout.rows[palette.grid_layout.row_of[slot.row.to_u64()].to_u64()].count
+}
+
+/// Sizes the window to its rows.
+pub fn Palette.fit(mut palette: Palette) needs { Win } {
+    let rows = if palette.rows.is_empty() { 0 } else { palette.scale(PAD) * 2 + nanocast.listview.height_of(palette.slots()) }
+    let height = palette.bar_height() + palette.scale(FOOTER) + rows + palette.fit_talk(rows)
+    // An empty list gets room to say why, rather than collapsing to the bar.
+    if rows == 0 && !palette.talk.shown { height += palette.scale(EMPTY) }
+    let size = Size { cx: palette.scale(WIDTH), cy: height }
+    if size != palette.size {
+        palette.size = size
+        let _ = Win.position(palette.window, 0, 0, 0, size.cx, size.cy, NO_MOVE | NO_ORDER | NO_ACTIVATE)
+    }
+    palette.dirty = true
+}
+
+pub fn Palette.set_dpi(mut palette: Palette, dpi: i32) needs { Win } {
+    if dpi == palette.dpi { return }
+    palette.dpi = dpi
+    palette.drop_talk()
+    free_fonts(palette.fonts)
+    palette.fonts = make_fonts(palette.faces, dpi)
+    if palette.logo != 0 { let _ = Win.destroy_icon(palette.logo) }
+    palette.logo = 0
+    let side = palette.scale(ICON)
+    let _ = Win.load_icon(Win.module(.None), APP_ICON, side, side, mut palette.logo)
+    let _ = Win.send(palette.edit, WM_SETFONT, palette.fonts.bar, 0)
+    palette.edit_height = font_height(palette.edit, palette.fonts.bar)
+    if palette.area != 0 { let _ = Win.send(palette.area, WM_SETFONT, palette.fonts.bar, 0) }
+    palette.place_edit()
+    palette.size = Size {}
+    palette.free_picture()
+    palette.fit()
+}
+
+priv fn font_height(window: u64, font: u64) -> i32 needs { Win } {
+    let dc = Win.window_dc(window)
+    let old = Win.select(dc, font)
+    let metrics = TextMetrics {}
+    let _ = Win.text_metrics(dc, mut metrics)
+    let _ = Win.select(dc, old)
+    let _ = Win.release_dc(window, dc)
+    metrics.height
+}
+
+/// What is typed in the search box.
+pub fn Palette.typed(palette: Palette) -> str needs { Win } {
+    let room = Win.window_text_length(palette.edit) + 1
+    let units: Vec<u16> = Vec.filled(room.to_u64(), 0)
+    let length = Win.window_text(palette.edit, mut units, room)
+    std.utf16.utf16_to_utf8_lossy(units[0..length.to_u64()])
+}
+
+/// Puts `text` in the search box with the caret after it. Nothing refilters: the caller does.
+pub fn Palette.type_text(mut palette: Palette, text: str) needs { Win } {
+    let units = wide(text)
+    let end = units.len() - 1
+    let _ = Win.set_window_text(palette.edit, units)
+    let _ = Win.send(palette.edit, EM_SETSEL, end, end.to_i64())
+    drop_edits(palette.inbox)
+}
+
+/// Sizes the search box for the Quick AI hint's room, when that changes.
+pub fn Palette.set_hint(mut palette: Palette, hint: bool) needs { Win } {
+    if palette.hint == hint { return }
+    palette.hint = hint
+    palette.place_edit()
+}
+
+/// Puts the search box, or the form's tall one over it, in the bar.
+pub fn Palette.place_edit(palette: Palette) needs { Win } {
+    if palette.area != 0 {
+        let height = palette.edit_height * AREA_LINES + palette.scale(8)
+        let _ = Win.position(palette.area, 0, palette.scale(20), (palette.bar_height() - height) / 2,
+            palette.scale(WIDTH) - palette.scale(40), height, NO_ORDER | NO_ACTIVATE)
+        return
+    }
+    // Search text starts right of the logo.
+    let left = palette.scale(48)
+    let right = palette.scale(WIDTH) - palette.scale(if palette.hint { HINT_ROOM } else { 20 })
+    let _ = Win.position(palette.edit, 0, left, (palette.scale(BAR) - palette.edit_height) / 2,
+        right - left, palette.edit_height, NO_ORDER | NO_ACTIVATE)
+}
+
+pub fn Palette.set_cue(mut palette: Palette, cue: str) needs { Win } {
+    if palette.cue == cue { return }
+    palette.cue = cue.clone()
+    let _ = Win.send_text(palette.edit, EM_SETCUEBANNER, 1, wide(cue))
+}
+
+pub fn Palette.select(mut palette: Palette, row: i32) {
+    if row < 0 || row >= palette.rows.len().to_i32() { return }
+    palette.selected = row
+    palette.scroll = nanocast.listview.reveal(palette.scroll, row, palette.rows.len().to_i32(), PAGE)
+}
+
+/// The row at client point `x`, `y`.
+pub fn Palette.row_at(palette: Palette, x: i32, y: i32) -> i32 {
+    if palette.rows.is_empty() { return -1 }
+    if !palette.grid_active { return nanocast.listview.hit_slot(palette.slots(), y) ?? -1 }
+    let slots = palette.slots()
+    let tile = palette.grid_tile()
+    let gap = nanocast.grid.px(nanocast.grid.GAP, palette.dpi)
+    for slot in slots {
+        if slot.header || y < slot.top || y >= slot.top + slot.height { continue }
+        let relative = x - palette.grid_tile_left(0)
+        if relative < 0 { return -1 }
+        let column = relative / (tile.cx + gap)
+        if relative - column * (tile.cx + gap) >= tile.cx { return -1 }
+        if slot.row < 0 || slot.row.to_u64() >= palette.grid_layout.row_of.len() { return -1 }
+        let visual = palette.grid_layout.row_of[slot.row.to_u64()]
+        if visual < 0 { return -1 }
+        let row = palette.grid_layout.rows[visual.to_u64()]
+        if column >= row.count { return -1 }
+        return row.first + column
+    }
+    -1
+}
+
+/// Whether `x`, `y` is inside the footer's Actions button.
+pub fn Palette.actions_hit(palette: Palette, x: i32, y: i32) -> bool {
+    let area = palette.actions_rect
+    if area.right <= area.left || area.bottom <= area.top { return false }
+    x >= area.left && x < area.right && y >= area.top && y < area.bottom
+}
+
+/// Drops the picture, so that a hidden palette holds no memory for it.
+pub fn Palette.free_picture(mut palette: Palette) needs { Win } {
+    let picture = palette.picture
+    palette.picture = Picture {}
+    set_picture(palette.inbox, 0, Size {})
+    if picture.dc == 0 { return }
+    let _ = Win.select(picture.dc, picture.old)
+    let _ = Win.delete_object(picture.bitmap)
+    let _ = Win.delete_dc(picture.dc)
+}
+
+priv fn Palette.need_picture(mut palette: Palette) needs { Win } {
+    if palette.picture.dc != 0 && palette.picture.size == palette.size { return }
+    palette.free_picture()
+    let screen = Win.window_dc(palette.window)
+    let dc = Win.memory_dc(screen)
+    let bitmap = Win.create_bitmap(screen, palette.size.cx, palette.size.cy)
+    let _ = Win.release_dc(palette.window, screen)
+    if dc == 0 || bitmap == 0 {
+        if dc != 0 { let _ = Win.delete_dc(dc) }
+        if bitmap != 0 { let _ = Win.delete_object(bitmap) }
+        return
+    }
+    palette.picture = Picture { dc, bitmap, old: Win.select(dc, bitmap), size: palette.size }
+}
+
+/// Paints the palette and shows it. `views` holds one entry for each row of each slot, headings included, in order.
+pub fn Palette.paint(mut palette: Palette, views: [View], empty: Empty) needs { Win } {
+    palette.dirty = false
+    palette.need_picture()
+    if palette.picture.dc == 0 { return }
+    let canvas = Canvas { dc: palette.picture.dc, dpi: palette.dpi, fonts: palette.fonts.clone() }
+    let _ = Win.back_mode(canvas.dc, TRANSPARENT)
+    palette.paint_frame(canvas)
+    if palette.talk.shown { palette.paint_talk(canvas) }
+    if palette.rows.is_empty() {
+        if !palette.talk.shown { palette.paint_empty(canvas, empty) }
+    } else {
+        let at: u64 = 0
+        for slot in palette.slots() {
+            let end = at + palette.rows_in(slot).to_u64()
+            palette.paint_slot(canvas, slot, views[at..end])
+            at = end
+        }
+        palette.paint_thumb(canvas)
+    }
+    let chosen = palette.selected_view(views)
+    palette.paint_footer(canvas, chosen)
+    set_picture(palette.inbox, canvas.dc, palette.size)
+    let _ = Win.invalidate(palette.window, 0, 0)
+}
+
+/// What Enter does to the selected row, or "" while none is on screen.
+priv fn Palette.selected_view(palette: Palette, views: [View]) -> str {
+    if palette.rows.is_empty() { return palette.enter.clone() }
+    let at: u64 = 0
+    for slot in palette.slots() {
+        let count = palette.rows_in(slot)
+        if !slot.header && palette.selected >= slot.row && palette.selected < slot.row + count {
+            return views[at + (palette.selected - slot.row).to_u64()].enter.clone()
+        }
+        at += count.to_u64()
+    }
+    ""
+}
+
+priv fn Palette.footer_top(palette: Palette) -> i32 { palette.size.cy - palette.scale(FOOTER) }
+
+priv fn Palette.paint_frame(palette: Palette, canvas: Canvas) needs { Win } {
+    let right = palette.size.cx
+    let bottom = palette.size.cy
+    canvas.fill(Rect { left: 0, top: 0, right, bottom }, palette.background)
+    if palette.edge {
+        let edge = Rect { left: 0, top: 0, right, bottom }
+        canvas.fill(Rect { bottom: 1, ..edge }, COLOR_BORDER)
+        canvas.fill(Rect { top: bottom - 1, ..edge }, COLOR_BORDER)
+        canvas.fill(Rect { right: 1, ..edge }, COLOR_BORDER)
+        canvas.fill(Rect { left: right - 1, ..edge }, COLOR_BORDER)
+    }
+    let bar = palette.bar_height()
+    let footer = palette.footer_top()
+    canvas.fill(Rect { left: 0, top: bar - 1, right, bottom: bar }, COLOR_DIVIDER)
+    canvas.fill(Rect { left: 0, top: footer, right, bottom: footer + 1 }, COLOR_DIVIDER)
+    if palette.logo != 0 && palette.area == 0 {
+        let side = palette.scale(ICON)
+        let _ = Win.draw_icon(canvas.dc, palette.scale(16), (bar - side) / 2, palette.logo, side, side, 0, 0, NORMAL_ICON)
+    }
+    if palette.hint {
+        let middle = bar / 2
+        let right = palette.size.cx - palette.scale(16)
+        let left = canvas.key_before(right, middle, "Tab", canvas.fonts.small) - canvas.scale(8)
+        let room = Rect { left: palette.size.cx - palette.scale(HINT_ROOM), top: 0, right: left, bottom: bar }
+        canvas.line("Quick AI", room, Ink { font: canvas.fonts.row, color: COLOR_DIM, align: .Right })
+    }
+}
+
+priv fn Palette.paint_slot(palette: Palette, canvas: Canvas, slot: nanocast.listview.Slot, views: [View]) needs { Win } {
+    let area = Rect { left: 0, top: slot.top, right: palette.size.cx, bottom: slot.top + slot.height }
+    let side = canvas.scale(16)
+    if slot.header {
+        let label = if palette.grid_active { views[0].title.clone() } else { palette.rows[slot.row.to_u64()].section.clone() }
+        canvas.line(label, Rect { left: side, right: area.right - side, ..area },
+            Ink { font: canvas.fonts.small, color: COLOR_DIM })
+        return
+    }
+    if palette.grid_active {
+        let tile = palette.grid_tile()
+        for i in 0..views.len() {
+            let row = slot.row + i.to_i32()
+            let left = palette.grid_tile_left(i.to_i32())
+            paint_grid_tile(canvas, Rect { left, top: slot.top, right: left + tile.cx, bottom: slot.top + tile.cy },
+                views[i], row == palette.selected, row == palette.hovered, palette.dpi, palette.grid_aspect,
+                palette.grid_fit, palette.grid_inset)
+        }
+        return
+    }
+    let selected = slot.row == palette.selected
+    if palette.is_card(slot.row) && palette.card is .Some(card) {
+        let inset = canvas.scale(4)
+        let pad = canvas.scale(PAD)
+        paint_card(canvas, card, Rect { left: pad, top: area.top + inset, right: area.right - pad, bottom: area.bottom - inset },
+            if selected { COLOR_SELECTED } else { COLOR_KEY })
+        return
+    }
+    if selected || slot.row == palette.hovered {
+        let fill = if selected { COLOR_SELECTED } else { COLOR_HOVER }
+        let pad = canvas.scale(PAD)
+        canvas.round(Rect { left: pad, right: area.right - pad, ..area }, side, fill, fill)
+    }
+    paint_row(canvas, area, views[0])
+}
+
+priv fn paint_row(canvas: Canvas, area: Rect, view: View) needs { Win } {
+    let side = canvas.scale(16)
+    let icon = canvas.scale(ICON)
+    let icon_top = area.top + (area.bottom - area.top - icon) / 2
+    let gutter = Rect { left: side, top: icon_top, right: side + icon, bottom: icon_top + icon }
+    if !view.lead.is_empty() {
+        canvas.line(view.lead, gutter, Ink { font: canvas.fonts.row, color: COLOR_TEXT, align: .Center })
+    } else if view.image != 0 {
+        canvas.image(gutter, view.image)
+    } else {
+        canvas.tile(gutter, view.glyph.code, view.glyph.tint)
+    }
+    // The detail takes the width it needs, up to half the row, so the title keeps the rest.
+    let detail_left = area.right - side
+    if !view.detail.is_empty() {
+        detail_left = std.num.max(detail_left - canvas.width(view.detail, canvas.fonts.row), area.right / 2)
+        let detail = canvas.shorter_path(view.detail, canvas.fonts.row, area.right - side - detail_left)
+        canvas.line(detail, Rect { left: detail_left, right: area.right - side, ..area },
+            Ink { font: canvas.fonts.row, color: COLOR_DIM, align: .Right, cut: .End })
+    }
+    // Title in semibold, then the row's hotkey as keycaps, then the dim subtitle in what is left.
+    let left = canvas.scale(48)
+    let right = detail_left - canvas.scale(12)
+    let room = std.num.max(0, right - left)
+    if !view.runs.is_empty() && view.sub.is_empty() {
+        let x = left
+        for run in view.runs {
+            if x >= right || run.text.is_empty() { continue }
+            let bold = run.bold || view.md_style == .Heading2 || view.md_style == .Heading3
+            let font = if view.md_style == .Heading1 {
+                canvas.fonts.bar
+            } else if run.code || view.md_style == .Code {
+                canvas.fonts.code
+            } else if bold {
+                canvas.fonts.bold
+            } else {
+                canvas.fonts.row
+            }
+            let color = if !run.url.is_empty() { rgb(110, 170, 255) } else { COLOR_TEXT }
+            let width = canvas.width(run.text, font)
+            canvas.line(run.text, Rect { left: x, right, top: area.top, bottom: area.bottom },
+                Ink { font, color, cut: .End })
+            x += width
+        }
+        return
+    }
+    let alone = view.sub.is_empty() && view.hotkey.is_empty()
+    let title_room = if alone { room } else { std.num.min(room, std.num.max(room * 3 / 5, left)) }
+    let title_width = std.num.min(canvas.width(view.title, canvas.fonts.bold), title_room)
+    if title_width > 0 {
+        canvas.line(view.title, Rect { left, right: left + title_width, ..area },
+            Ink { font: canvas.fonts.bold, color: COLOR_TEXT, cut: .End })
+    }
+    let x = left + title_width + canvas.scale(10)
+    for key in split_keys(view.hotkey) {
+        if x + icon > right { break }
+        x = canvas.key(x, (area.top + area.bottom) / 2, key, canvas.fonts.small) + canvas.scale(4)
+    }
+    if !view.sub.is_empty() && x < right {
+        if !view.hotkey.is_empty() { x += canvas.scale(6) }
+        canvas.line(view.sub, Rect { left: x, right, ..area }, Ink { font: canvas.fonts.row, color: COLOR_DIM, cut: .End })
+    }
+}
+
+priv fn paint_card(canvas: Canvas, card: Card, area: Rect, fill: u32) needs { Win } {
+    canvas.round(area, canvas.scale(16), fill, if fill == COLOR_SELECTED { COLOR_KEY_EDGE } else { fill })
+    let middle = (area.left + area.right) / 2
+    let centre = (area.top + area.bottom) / 2
+    canvas.fill(Rect { left: middle, top: area.top + canvas.scale(16), right: middle + std.num.max(1, canvas.scale(1)), bottom: area.bottom - canvas.scale(16) }, COLOR_BORDER)
+    let radius = canvas.scale(14)
+    let arrow = Rect { left: middle - radius, top: centre - radius, right: middle + radius, bottom: centre + radius }
+    canvas.round(arrow, radius * 2, fill, COLOR_BORDER)
+    canvas.line("→", arrow, Ink { font: canvas.fonts.row, color: COLOR_DIM, align: .Center })
+    let chip = mix(COLOR_TEXT, fill, 8)
+    paint_half(canvas, Rect { right: middle, ..area }, card.typed, card.typed_label, chip)
+    let gap = canvas.scale(8)
+    paint_half(canvas, Rect { left: middle + gap, right: area.right + gap, ..area }, card.answer, card.answer_label, chip)
+    if card.note.is_empty() { return }
+    let inset = canvas.scale(16)
+    canvas.line(card.note, Rect { left: middle + inset, top: area.top + canvas.scale(108), right: area.right - inset, bottom: area.top + canvas.scale(128) },
+        Ink { font: canvas.fonts.small, color: COLOR_FAINT, align: .Center, cut: .End })
+}
+
+priv fn paint_half(canvas: Canvas, area: Rect, text: str, label: str, chip: u32) needs { Win } {
+    let big = Rect { left: area.left + canvas.scale(16), top: area.top + canvas.scale(18), right: area.right - canvas.scale(24), bottom: area.top + canvas.scale(70) }
+    canvas.line(text, big, Ink { font: canvas.fonts.answer, color: COLOR_TEXT, align: .Center, cut: .End })
+    let width = canvas.width(label, canvas.fonts.small) + canvas.scale(16)
+    let left = (big.left + big.right - width) / 2
+    let tag = Rect { left, top: area.top + canvas.scale(80), right: left + width, bottom: area.top + canvas.scale(102) }
+    canvas.round(tag, canvas.scale(22), chip, chip)
+    canvas.line(label, tag, Ink { font: canvas.fonts.small, color: COLOR_DIM, align: .Center })
+}
+
+/// A thin thumb in the right margin shows where the visible slice sits.
+priv fn Palette.paint_thumb(palette: Palette, canvas: Canvas) needs { Win } {
+    let count = if palette.grid_active { palette.grid_layout.rows.len().to_i32() } else { palette.rows.len().to_i32() }
+    let page = if palette.grid_active { GRID_PAGE } else { PAGE }
+    if count <= page { return }
+    let top = palette.bar_height() + palette.talk.view + palette.scale(PAD)
+    let track = palette.footer_top() - palette.scale(PAD) - top
+    let height = std.num.max(canvas.scale(24), track * page / count)
+    let at = top + (track - height) * palette.scroll / (count - page)
+    let right = palette.size.cx
+    canvas.round(Rect { left: right - canvas.scale(6), top: at, right: right - canvas.scale(2), bottom: at + height },
+        canvas.scale(4), COLOR_THUMB, COLOR_THUMB)
+}
+
+priv fn Palette.paint_empty(palette: Palette, canvas: Canvas, empty: Empty) needs { Win } {
+    let bar = palette.bar_height()
+    let middle = bar + (palette.footer_top() - bar) / 2
+    let right = palette.size.cx
+    let side = canvas.scale(20)
+    canvas.line(empty.glyph, Rect { left: 0, top: middle - canvas.scale(40), right, bottom: middle - canvas.scale(4) },
+        Ink { font: canvas.fonts.empty_icon, color: COLOR_FAINT, align: .Center })
+    canvas.line(empty.title, Rect { left: side, top: middle, right: right - side, bottom: middle + canvas.scale(24) },
+        Ink { font: canvas.fonts.row, color: COLOR_TEXT, align: .Center })
+    canvas.line(empty.hint, Rect { left: side, top: middle + canvas.scale(24), right: right - side, bottom: middle + canvas.scale(44) },
+        Ink { font: canvas.fonts.row, color: COLOR_DIM, align: .Center, cut: .End })
+}
+
+priv fn paint_footer_label(canvas: Canvas, area: Rect, right: i32, text: str, font: u64, color: u32) -> i32 needs { Win } {
+    let width = canvas.width(text, font)
+    canvas.line(text, Rect { left: right - width, right, ..area }, Ink { font, color, align: .Right })
+    right - width
+}
+
+/// A menu glyph at the left; at the right what Enter does to the selected row, then Actions with its keycaps.
+priv fn Palette.paint_footer(mut palette: Palette, canvas: Canvas, enter: str) needs { Win } {
+    let area = Rect { left: 0, top: palette.footer_top(), right: palette.size.cx, bottom: palette.size.cy }
+    let side = canvas.scale(16)
+    canvas.line("\u{E700}", Rect { left: side, right: side + canvas.scale(20), ..area }, Ink { font: canvas.fonts.icon, color: COLOR_DIM })
+    let middle = area.top + canvas.scale(FOOTER) / 2
+    let right = palette.size.cx - side
+    if palette.actions_open {
+        // A pill behind "Actions" and its keycaps, measured the way they are painted below.
+        let key_width = std.num.max(canvas.width("K", canvas.fonts.small) + canvas.scale(10), canvas.scale(20))
+        let ctrl_width = std.num.max(canvas.width("Ctrl", canvas.fonts.small) + canvas.scale(10), canvas.scale(20))
+        let label_width = canvas.width("Actions", canvas.fonts.small)
+        let left = right - key_width - canvas.scale(4) - ctrl_width - canvas.scale(8) - label_width
+        canvas.round(Rect { left: left - canvas.scale(10), top: middle - canvas.scale(14), right: right + canvas.scale(6),
+            bottom: middle + canvas.scale(14) }, canvas.scale(12), COLOR_SELECTED, COLOR_SELECTED)
+    }
+    let x = canvas.key_before(right, middle, "K", canvas.fonts.small) - canvas.scale(4)
+    x = canvas.key_before(x, middle, "Ctrl", canvas.fonts.small) - canvas.scale(8)
+    let actions_left = paint_footer_label(canvas, area, x, "Actions", canvas.fonts.small, COLOR_DIM)
+    palette.actions_rect = Rect { left: actions_left - canvas.scale(8), top: area.top, right: palette.size.cx - canvas.scale(4),
+        bottom: area.bottom }
+    if enter.is_empty() { return }
+    let divider = actions_left - canvas.scale(12)
+    canvas.fill(Rect { left: divider - std.num.max(1, canvas.scale(1)), top: middle - canvas.scale(8), right: divider,
+        bottom: middle + canvas.scale(8) }, COLOR_BORDER)
+    // The Return key's glyph.
+    let return_right = canvas.key_before(divider - canvas.scale(12), middle, "\u{E751}", canvas.fonts.key_icon) - canvas.scale(8)
+    let _ = paint_footer_label(canvas, area, return_right, enter, canvas.fonts.footer, COLOR_TEXT)
+}

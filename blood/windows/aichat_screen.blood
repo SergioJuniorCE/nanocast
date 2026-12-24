@@ -1,0 +1,796 @@
+// The AI chat, inside the palette: the search box is where the user writes, the conversation shows under it, and what
+// the user has to decide (a tool's approval, a deletion) are rows. Quick AI opens it on a new chat, AI Chat on the one
+// it was left at. The rules of src/aiui.h without its window; it goes on answering while the palette is hidden.
+namespace nanocast.windows
+
+/// Posted to the palette with a boxed message in lparam.
+pub const WM_CHAT_DELTA: u32 = 0x8020
+pub const WM_CHAT_DONE: u32 = 0x8021
+pub const WM_CHAT_TOOLS_READY: u32 = 0x8022
+pub const WM_CHAT_TOOL_DONE: u32 = 0x8023
+
+/// Gathers the text that streams in, so that the palette is not laid out again for every word.
+pub const CHAT_TIMER: u64 = 12
+/// Stops the tools' servers once the chat has been away for a while.
+pub const CHAT_IDLE_TIMER: u64 = 13
+const CHAT_TIMER_MS: u32 = 50
+const CHAT_IDLE_MS: u32 = 300_000
+const CHAT_MAX_TOOL_ROUNDS: i32 = 8
+/// The most the search box takes while it is for writing to the AI.
+const CHAT_EDIT_LIMIT: u64 = 30_000
+const CHAT_SCROLL: i32 = 48
+
+// Rows that are not a place in the list of saved chats.
+const CHAT_ASK: u64 = 0xFFFF_FFFF_0000_0001
+const CHAT_DENY: u64 = 0xFFFF_FFFF_0000_0002
+const CHAT_ALLOW: u64 = 0xFFFF_FFFF_0000_0003
+const CHAT_ALWAYS: u64 = 0xFFFF_FFFF_0000_0004
+const CHAT_KEEP: u64 = 0xFFFF_FFFF_0000_0005
+const CHAT_DELETE: u64 = 0xFFFF_FFFF_0000_0006
+
+pub struct ChatToolsReadyMsg {
+    pub generation: u64 = 0
+    pub tools: Vec<nanocast.ai.Tool> = []
+    pub bindings: Vec<ToolBinding> = []
+    pub warning: str = ""
+}
+
+pub struct ChatToolDoneMsg {
+    pub generation: u64 = 0
+    pub call: nanocast.ai.ToolCall = nanocast.ai.ToolCall {}
+    pub content: str = ""
+    pub is_error: bool = false
+}
+
+/// A saved chat as the list shows it.
+pub struct SavedChat {
+    pub id: str
+    pub title: str
+    pub updated: i64
+}
+
+pub struct ChatState {
+    /// The chat's screen is open.
+    pub here: bool = false
+    /// Stays while the palette is hidden, so that AI Chat goes on where it was.
+    pub current: nanocast.aichat.Conversation = nanocast.aichat.Conversation {}
+    /// The saved chats, newest first, once a new chat has listed them.
+    pub saved: Vec<SavedChat> = []
+    pub listed: bool = false
+    /// The cancellable request cell of the running stream, or 0.
+    pub stream: u64 = 0
+    pub generation: u64 = 0
+    /// Text has streamed in since the palette was last laid out.
+    pub behind: bool = false
+    pub mcp_servers: Vec<nanocast.mcp.Server> = []
+    /// Shared box handle of the MCP session, or 0.
+    pub session: u64 = 0
+    pub ai_tools: Vec<nanocast.ai.Tool> = []
+    pub bindings: Vec<ToolBinding> = []
+    pub pending_calls: Vec<nanocast.ai.ToolCall> = []
+    pub pending_index: u64 = 0
+    pub tool_round: i32 = 0
+    pub preparing: bool = false
+    pub awaiting_approval: bool = false
+    pub tool_running: bool = false
+    /// The tools the user always allows, by the chat they were allowed in. Never saved.
+    pub always_allowed: Map<str, Vec<str>> = Map.new()
+    /// The chat the user is asked whether to delete, or "".
+    pub deleting: str = ""
+}
+
+// ---- Reading the state ------------------------------------------------------
+
+@overflow(wrap)
+priv fn chat_id_mix(time: u64, process: u64, serial: u64) -> u64 {
+    time ^ (process << 32) ^ (serial * 0x9E3779B97F4A7C15)
+}
+
+priv fn chat_hex(value: u64, digits: u64) -> str {
+    let out = ""
+    let shift = digits
+    while shift > 0 {
+        shift -= 1
+        let nibble = (value >> shift * 4) & 0xF
+        out.push("0123456789abcdef"[nibble..nibble + 1])
+    }
+    out
+}
+
+priv fn chat_ticks() -> u64 needs { Win } {
+    let ticks: u64 = 0
+    Win.file_time_now(mut ticks)
+    ticks
+}
+
+pub fn chat_now_seconds() -> i64 needs { Win } { ((chat_ticks() - 116_444_736_000_000_000) / 10_000_000).to_i64() }
+
+pub fn chat_new_id() -> str needs { Win } {
+    let value = chat_id_mix(chat_ticks(), Win.this_process().to_u64(), std.sync.next_unique_id())
+    "${chat_hex(value, 16)}${chat_hex(Win.this_thread().to_u64() & 0xFFFF_FFFF, 8)}"
+}
+
+pub fn chat_server_enabled(launcher: Launcher, slug: str) -> bool needs { std.sys.Fs } {
+    let bytes: Vec<u8> = try { std.sys.Fs.read(launcher.paths.settings)? } catch { std.sys.IoError { .. } => return false }
+    let text = nanocast.ini.decode(bytes)
+    nanocast.mcp.setting_enabled(nanocast.ini.value(text, "MCP", nanocast.mcp.tools_setting_key(slug)))
+}
+
+/// How long ago a chat was last used.
+pub fn chat_age(seconds: i64) -> str {
+    if seconds < 60 { return "Just now" }
+    if seconds < 3600 { return "${seconds / 60} min ago" }
+    if seconds < 86_400 { return "${seconds / 3600} h ago" }
+    let days = seconds / 86_400
+    if days == 1 { return "Yesterday" }
+    if days < 14 { return "$days days ago" }
+    if days < 60 { return "${days / 7} weeks ago" }
+    if days < 730 { "${days / 30} months ago" } else { "${days / 365} years ago" }
+}
+
+pub fn chat_find_binding(chat: ChatState, name: str) -> Option<ToolBinding> {
+    for binding in chat.bindings {
+        if binding.ai_name == name { return .Some(binding.clone()) }
+    }
+    .None
+}
+
+/// The AI is at work: writing, or waiting for tools.
+pub fn ChatState.busy(chat: ChatState) -> bool { chat.stream != 0 || chat.preparing || chat.tool_running }
+
+/// The last answer with text in it, or "" when an error took its place.
+pub fn ChatState.answer(chat: ChatState) -> str {
+    let answer: str = ""
+    for message in chat.current.messages {
+        if message.role == "assistant" && !message.text.is_empty() {
+            answer = if message.state == "failed" { "" } else { message.text.clone() }
+        }
+    }
+    answer
+}
+
+/// What the user waits for, or "" when the conversation itself shows it.
+pub fn ChatState.status(chat: ChatState) -> str {
+    if chat.preparing { return "Connecting to tools…" }
+    if chat.tool_running && chat.pending_index < chat.pending_calls.len() {
+        return "Running ${talk_tool_name(chat.pending_calls[chat.pending_index].name)}…"
+    }
+    if chat.stream == 0 { return "" }
+    let count = chat.current.messages.len()
+    if count > 0 && chat.current.messages[count - 1].text.is_empty() { "Thinking…" } else { "" }
+}
+
+pub fn chat_build_request(chat: ChatState) -> nanocast.ai.Request {
+    let request = nanocast.ai.Request {}
+    request.tools = chat.ai_tools.clone()
+    for message in chat.current.messages {
+        if message.role == "user" {
+            if message.text.is_empty() { continue }
+            request.messages.push(nanocast.ai.Message { role: "user", text: message.text.clone() })
+        } else if message.role == "assistant" {
+            if message.state != "complete" { continue }
+            if message.text.is_empty() && message.tool_calls.is_empty() { continue }
+            let out = nanocast.ai.Message { role: "assistant", text: message.text.clone() }
+            for call in message.tool_calls {
+                out.tool_calls.push(nanocast.ai.ToolCall { id: call.id.clone(), name: call.name.clone(),
+                    arguments_json: call.arguments.clone() })
+            }
+            request.messages.push(out)
+        } else if message.role == "tool" {
+            if message.state != "complete" || message.tool_call_id.is_empty() { continue }
+            request.messages.push(nanocast.ai.Message { role: "tool", text: message.text.clone(),
+                tool_call_id: message.tool_call_id.clone(), tool_error: message.tool_error })
+        }
+    }
+    request
+}
+
+// ---- On screen --------------------------------------------------------------
+
+/// Whether the open screen is the chat.
+pub fn Launcher.on_chat(launcher: Launcher) -> bool {
+    let screen = launcher.screen()
+    screen == Screen.QuickAI || screen == Screen.Chat
+}
+
+/// The chat's screen has opened: Quick AI always starts anew.
+pub fn Launcher.chat_arrive(mut launcher: Launcher) needs { Win, std.sys.Fs } {
+    let _ = Win.kill_timer(launcher.palette.window, CHAT_IDLE_TIMER)
+    launcher.chat.here = true
+    launcher.chat.deleting = ""
+    // A session keeps the places of the servers it was made with.
+    if launcher.chat.session == 0 {
+        launcher.chat.mcp_servers = nanocast.mcp.load_config_file(ai_mcp_config_path(launcher.paths))
+    }
+    if launcher.screen() == Screen.QuickAI { launcher.chat_new() }
+}
+
+/// The palette has left the chat's screen. What the AI is doing goes on.
+pub fn Launcher.chat_depart(mut launcher: Launcher) needs { Win } {
+    if !launcher.chat.here { return }
+    launcher.chat.here = false
+    launcher.palette.drop_talk()
+    launcher.chat.saved = []
+    launcher.chat.listed = false
+    if launcher.chat.session != 0 { let _ = Win.set_timer(launcher.palette.window, CHAT_IDLE_TIMER, CHAT_IDLE_MS, 0) }
+}
+
+/// Lists the chat's rows and lays out the conversation above them.
+pub fn Launcher.chat_list(mut launcher: Launcher, query: str) -> Vec<Row> needs { Win, std.sys.Fs } {
+    let started = !launcher.chat.current.messages.is_empty()
+    launcher.palette.set_cue(if started { "Ask a follow-up…" } else { cue_of(launcher.screen()) })
+    if started {
+        launcher.palette.show_talk(launcher.chat.current.messages, launcher.chat.status(), launcher.chat.awaiting_approval)
+    } else {
+        launcher.palette.drop_talk()
+        launcher.chat_list_saved()
+    }
+    if !launcher.chat.deleting.is_empty() {
+        return place_rows([CHAT_KEEP, CHAT_DELETE], "Delete “${launcher.chat_title(launcher.chat.deleting)}”?")
+    }
+    if launcher.chat.awaiting_approval && launcher.chat.pending_index < launcher.chat.pending_calls.len() {
+        let call = launcher.chat.pending_calls[launcher.chat.pending_index].clone()
+        let asked = if chat_find_binding(launcher.chat, call.name) is .Some(binding) {
+            "Allow ${binding.mcp_name} from ${binding.server_name}?"
+        } else {
+            "Allow ${call.name}?"
+        }
+        return place_rows([CHAT_DENY, CHAT_ALLOW, CHAT_ALWAYS], asked)
+    }
+    if started { return [] }
+    let rows = if query.is_empty() { [] } else { place_rows([CHAT_ASK], "AI") }
+    for i in 0..launcher.chat.saved.len() {
+        if mcp_contains(launcher.chat.saved[i].title, query) { rows.push(Row { act: .Place(i), section: "Recent chats" }) }
+    }
+    rows
+}
+
+priv fn Launcher.chat_list_saved(mut launcher: Launcher) needs { std.sys.Fs } {
+    if launcher.chat.listed { return }
+    launcher.chat.listed = true
+    launcher.chat.saved = [SavedChat { id: chat.id.clone(), title: nanocast.aichat.display_title(chat), updated: chat.updated }
+        for chat in nanocast.aichat.list_conversations(ai_chats_dir(launcher.paths))]
+}
+
+priv fn Launcher.chat_title(launcher: Launcher, id: str) -> str {
+    for chat in launcher.chat.saved { if chat.id == id { return chat.title.clone() } }
+    nanocast.aichat.display_title(launcher.chat.current)
+}
+
+pub fn Launcher.chat_describe(launcher: Launcher, place: u64) -> View needs { Win } {
+    match place {
+        CHAT_ASK => View { title: "Ask AI", sub: single_line(launcher.query), glyph: launcher.palette.faces.glyph_of("nanocast:quick-ai"), enter: "Send" }
+        CHAT_DENY => View { title: "Deny", glyph: Glyph { code: "\u{E711}", tint: TINT_RED }, enter: "Deny" }
+        CHAT_ALLOW => View { title: "Allow once", glyph: Glyph { code: "\u{E73E}", tint: TINT_GREEN }, enter: "Allow Once" }
+        CHAT_ALWAYS => View { title: "Always allow in this chat", glyph: Glyph { code: "\u{E73E}", tint: TINT_GREEN }, enter: "Always Allow" }
+        CHAT_KEEP => View { title: "Keep chat", glyph: Glyph { code: "\u{E72B}", tint: TINT_GREY }, enter: "Keep Chat" }
+        CHAT_DELETE => View { title: "Delete chat", glyph: Glyph { code: "\u{E74D}", tint: TINT_RED }, enter: "Delete Chat" }
+        _ => {
+            if place >= launcher.chat.saved.len() { return View { enter: "" } }
+            let chat = launcher.chat.saved[place].clone()
+            View {
+                title: chat.title.clone()
+                detail: chat_age(chat_now_seconds() - chat.updated)
+                glyph: launcher.palette.faces.glyph_of("nanocast:ai-chat")
+                enter: "Open Chat"
+            }
+        }
+    }
+}
+
+/// Opens a row of the chat's screen.
+pub fn Launcher.chat_open(mut launcher: Launcher, place: u64) -> Next needs { Win, std.sys.Fs } {
+    match place {
+        CHAT_ASK => {
+            let text = launcher.query.clone()
+            launcher.chat_send(text)
+            .Stay
+        }
+        CHAT_DENY | CHAT_ALLOW | CHAT_ALWAYS => {
+            launcher.chat_decide(place)
+            .Stay
+        }
+        CHAT_KEEP => {
+            launcher.chat.deleting = ""
+            .Again
+        }
+        CHAT_DELETE => {
+            launcher.chat_delete()
+            .Type("")
+        }
+        _ => {
+            if place >= launcher.chat.saved.len() { return .Stay }
+            let id = launcher.chat.saved[place].id.clone()
+            let chat = nanocast.aichat.load_conversation(ai_chats_dir(launcher.paths), id) ?? return .Stay
+            launcher.chat.current = chat
+            launcher.palette.talk.held = false
+            .Type("")
+        }
+    }
+}
+
+/// What Enter does when the chat shows no rows.
+pub fn Launcher.chat_enter(mut launcher: Launcher) needs { App } {
+    if launcher.chat.busy() {
+        // What is being typed stays until the AI is done.
+        if launcher.query.is_empty() { launcher.chat_stop() }
+        return
+    }
+    if !launcher.query.is_empty() {
+        let text = launcher.query.clone()
+        launcher.chat_send(text)
+        return
+    }
+    let answer = launcher.chat.answer()
+    if !answer.is_empty() { launcher.follow(.Copy(answer), false) }
+}
+
+/// The footer's word for that.
+pub fn Launcher.chat_enter_label(launcher: Launcher) -> str {
+    if !launcher.on_chat() { return "" }
+    if launcher.chat.busy() { return if launcher.query.is_empty() { "Stop" } else { "" } }
+    if !launcher.query.is_empty() { return "Send" }
+    if launcher.chat.answer().is_empty() { "" } else { "Copy Answer" }
+}
+
+/// The chat's own keys: Ctrl+N, and the arrows and Page keys while there are no rows to pick.
+pub fn Launcher.chat_press(mut launcher: Launcher, key: u64) -> bool needs { App } {
+    if key == 'N' && Win.key_state(VK_CONTROL) < 0 {
+        launcher.chat_new()
+        launcher.type_and_find("")
+        return true
+    }
+    if !launcher.palette.rows.is_empty() { return false }
+    let page = launcher.palette.talk.view - launcher.palette.scale(CHAT_SCROLL)
+    match key {
+        VK_UP => { let _ = launcher.palette.scroll_talk(-launcher.palette.scale(CHAT_SCROLL)) }
+        VK_DOWN => { let _ = launcher.palette.scroll_talk(launcher.palette.scale(CHAT_SCROLL)) }
+        VK_PRIOR => { let _ = launcher.palette.scroll_talk(-page) }
+        VK_NEXT => { let _ = launcher.palette.scroll_talk(page) }
+        VK_RETURN => launcher.chat_enter()
+        _ => return false
+    }
+    true
+}
+
+/// Shows what has changed, without touching what the user types or has open. A question for the user starts at its
+/// first, harmless answer.
+pub fn Launcher.chat_refresh(mut launcher: Launcher) needs { Win, std.sys.Fs } {
+    if launcher.chat.behind {
+        let _ = Win.kill_timer(launcher.palette.window, CHAT_TIMER)
+        launcher.chat.behind = false
+    }
+    if !launcher.on_chat() || !launcher.is_shown() { return }
+    let query = launcher.query.clone()
+    let rows = launcher.chat_list(query)
+    let same = rows.len() == launcher.palette.rows.len()
+    for i in 0..rows.len() {
+        if !same { break }
+        same = rows[i].act is .Place(a) && launcher.palette.rows[i].act is .Place(b) && a == b && rows[i].section == launcher.palette.rows[i].section
+    }
+    if !same {
+        launcher.close_actions()
+        launcher.palette.rows = move rows
+        launcher.palette.selected = 0
+        launcher.palette.hovered = -1
+        launcher.palette.scroll = 0
+    }
+    launcher.palette.fit()
+}
+
+// ---- Ctrl+K -----------------------------------------------------------------
+
+/// The saved chat of the row at `row`, when it is one.
+priv fn Launcher.chat_of_row(launcher: Launcher, row: i32) -> Option<SavedChat> {
+    if row < 0 || row >= launcher.palette.rows.len().to_i32() { return .None }
+    if launcher.palette.rows[row.to_u64()].act is .Place(place) && place < launcher.chat.saved.len() {
+        return .Some(launcher.chat.saved[place].clone())
+    }
+    .None
+}
+
+pub fn Launcher.chat_action_target(launcher: Launcher, row: i32) -> Option<ActionTarget> {
+    if !launcher.chat.deleting.is_empty() || launcher.chat.awaiting_approval { return .None }
+    if launcher.chat_of_row(row) is .Some(chat) {
+        return .Some(ActionTarget { kind: nanocast.actions.Kind.SavedChat, title: chat.title.clone() })
+    }
+    .Some(ActionTarget { kind: nanocast.actions.Kind.Chat, title: nanocast.aichat.display_title(launcher.chat.current) })
+}
+
+/// The chat's actions, and a switch for the tools of every server in mcp.json.
+pub fn Launcher.chat_action_items(launcher: Launcher, kind: nanocast.actions.Kind) -> Vec<nanocast.actions.Item> needs { std.sys.Fs } {
+    let answer = launcher.chat.answer()
+    let items = nanocast.actions.items_for(kind, nanocast.actions.Options {
+        chat_started: !launcher.chat.current.messages.is_empty()
+        chat_answered: !answer.is_empty()
+        chat_has_code: !talk_last_code(answer).is_empty()
+    })
+    for i in 0..launcher.chat.mcp_servers.len() {
+        let server = launcher.chat.mcp_servers[i].clone()
+        if !server.enabled { continue }
+        let turn = if chat_server_enabled(launcher, server.slug) { "off" } else { "on" }
+        items.push(nanocast.actions.Item { id: .ToggleTools(i), label: "Turn $turn ${std.text.replace(server.name, "&", "&&")} tools" })
+    }
+    // The menu draws a line where the group changes, and what deletes comes last.
+    items.sort_by { a, b => nanocast.actions.group(a.id).cmp(nanocast.actions.group(b.id)) }
+    items
+}
+
+pub fn Launcher.chat_action(mut launcher: Launcher, row: i32, id: nanocast.actions.Id) -> Option<Next> needs { Win, std.sys.Fs } {
+    match id {
+        nanocast.actions.Id.CopyAnswer => .Some(.Copy(launcher.chat.answer()))
+        nanocast.actions.Id.PasteAnswer => .Some(.Paste(launcher.chat.answer()))
+        nanocast.actions.Id.CopyCode => .Some(.Copy(talk_last_code(launcher.chat.answer())))
+        nanocast.actions.Id.NewChat => {
+            launcher.chat_new()
+            .Some(.Type(""))
+        }
+        nanocast.actions.Id.DeleteChat => {
+            launcher.chat.deleting = if launcher.chat_of_row(row) is .Some(chat) { chat.id.clone() } else { launcher.chat.current.id.clone() }
+            .Some(.Again)
+        }
+        nanocast.actions.Id.ToggleTools(i) => {
+            launcher.chat_toggle_tools(i)
+            .Some(.Stay)
+        }
+        _ => .None
+    }
+}
+
+priv fn Launcher.chat_toggle_tools(launcher: Launcher, i: u64) needs { Win, std.sys.Fs } {
+    if i >= launcher.chat.mcp_servers.len() { return }
+    let slug = launcher.chat.mcp_servers[i].slug.clone()
+    let value = if chat_server_enabled(launcher, slug) { "0" } else { "1" }
+    let change = nanocast.userlists.Pair { first: nanocast.mcp.tools_setting_key(slug), second: value }
+    if !write_settings(launcher.paths.settings, "MCP", [change]) { ai_alert(launcher.palette.window, "Couldn't write settings.ini.", "NanoCast") }
+}
+
+// ---- Asking and answering ---------------------------------------------------
+
+/// Opens a new chat and asks `question` in it.
+pub fn Launcher.start_quick_ai(mut launcher: Launcher, question: str) needs { App } {
+    launcher.go(Screen.QuickAI)
+    launcher.chat_send(question)
+}
+
+priv fn Launcher.chat_save(mut launcher: Launcher) needs { Win, std.sys.Fs } {
+    if launcher.chat.current.id.is_empty() { return }
+    launcher.chat.current.updated = chat_now_seconds()
+    let _ = nanocast.aichat.save_conversation(ai_chats_dir(launcher.paths), launcher.chat.current)
+}
+
+priv fn Launcher.chat_cancel_stream(mut launcher: Launcher) needs { Win } {
+    if launcher.chat.stream != 0 {
+        let cell = launcher.chat.stream
+        launcher.chat.stream = 0
+        ai_stream_cancel(cell)
+        ai_stream_release(cell)
+    }
+    launcher.chat.generation += 1
+}
+
+/// Ends what the AI is doing, and leaves the conversation as one that can go on.
+priv fn Launcher.chat_interrupt(mut launcher: Launcher) needs { Win } {
+    launcher.chat_cancel_stream()
+    let count = launcher.chat.current.messages.len()
+    if count > 0 && launcher.chat.current.messages[count - 1].state == "streaming" {
+        if launcher.chat.current.messages[count - 1].text.is_empty() {
+            launcher.chat.current.messages[count - 1].state = "failed"
+            launcher.chat.current.messages[count - 1].text = "Response interrupted."
+        } else {
+            // Like a failed one, it is not sent again; but there is an answer to copy.
+            launcher.chat.current.messages[count - 1].state = "stopped"
+        }
+    }
+    for i in launcher.chat.pending_index..std.num.max(launcher.chat.pending_index, launcher.chat.pending_calls.len()) {
+        let call = launcher.chat.pending_calls[i].clone()
+        launcher.chat.current.messages.push(nanocast.aichat.Message {
+            role: "tool"
+            text: "Cancelled by the user."
+            state: "complete"
+            tool_call_id: call.id.clone()
+            tool_name: call.name.clone()
+            tool_error: true
+        })
+    }
+    launcher.chat.preparing = false
+    launcher.chat.tool_running = false
+    launcher.chat.awaiting_approval = false
+    launcher.chat.pending_calls = []
+    launcher.chat.pending_index = 0
+    launcher.chat.tool_round = 0
+}
+
+/// Ends what the AI is doing and saves the chat.
+pub fn Launcher.chat_settle(mut launcher: Launcher) needs { Win, std.sys.Fs } {
+    if launcher.chat.current.id.is_empty() { return }
+    let was_open = launcher.chat.busy() || launcher.chat.awaiting_approval
+    launcher.chat_interrupt()
+    if was_open { launcher.chat_save() }
+}
+
+priv fn Launcher.chat_stop(mut launcher: Launcher) needs { Win, std.sys.Fs } {
+    launcher.chat_settle()
+    launcher.chat_refresh()
+}
+
+priv fn Launcher.chat_new(mut launcher: Launcher) needs { Win, std.sys.Fs } {
+    launcher.chat_settle()
+    launcher.chat.current = nanocast.aichat.Conversation {}
+    launcher.chat.deleting = ""
+    launcher.chat.listed = false
+    launcher.palette.talk.held = false
+}
+
+priv fn Launcher.chat_delete(mut launcher: Launcher) needs { Win, std.sys.Fs } {
+    let id = launcher.chat.deleting.clone()
+    launcher.chat.deleting = ""
+    if id.is_empty() { return }
+    if launcher.chat.current.id == id {
+        launcher.chat_interrupt()
+        launcher.chat.current = nanocast.aichat.Conversation {}
+    }
+    let _ = nanocast.aichat.delete_conversation(ai_chats_dir(launcher.paths), id)
+    let _ = launcher.chat.always_allowed.remove(id)
+    launcher.chat.listed = false
+}
+
+priv fn Launcher.chat_start_stream(mut launcher: Launcher) needs { Win } {
+    launcher.chat_cancel_stream()
+    let cell = ai_stream_new()
+    launcher.chat.stream = cell
+    launcher.jobs.push(.AiStream(AiJob {
+        window: launcher.palette.window
+        generation: launcher.chat.generation
+        cancel: cell
+        delta_message: WM_CHAT_DELTA
+        done_message: WM_CHAT_DONE
+        config: launcher.ai_config.clone()
+        request: chat_build_request(launcher.chat)
+    }))
+}
+
+/// Sends `text` in the open chat, and empties the search box for the next message.
+pub fn Launcher.chat_send(mut launcher: Launcher, text: str) needs { Win, std.sys.Fs } {
+    let said = nanocast.userlists.trim(text)
+    if launcher.chat.busy() || launcher.chat.awaiting_approval || said.is_empty() { return }
+    if launcher.chat.current.id.is_empty() {
+        let now = chat_now_seconds()
+        launcher.chat.current = nanocast.aichat.Conversation { id: chat_new_id(), created: now, updated: now }
+    }
+    if launcher.chat.current.title.is_empty() { launcher.chat.current.title = nanocast.aichat.title_from(said) }
+    launcher.chat.current.messages.push(nanocast.aichat.Message { role: "user", text: said, state: "complete" })
+    launcher.chat.current.messages.push(nanocast.aichat.Message { role: "assistant", state: "streaming" })
+    launcher.chat.pending_calls = []
+    launcher.chat.pending_index = 0
+    launcher.chat.tool_round = 0
+    launcher.chat.ai_tools = []
+    launcher.chat.bindings = []
+    launcher.chat_save()
+    launcher.palette.type_text("")
+    launcher.query = ""
+    launcher.palette.talk.held = false
+    let enabled: Vec<u64> = []
+    for i in 0..launcher.chat.mcp_servers.len() {
+        if launcher.chat.mcp_servers[i].enabled && chat_server_enabled(launcher, launcher.chat.mcp_servers[i].slug) { enabled.push(i) }
+    }
+    if enabled.is_empty() {
+        launcher.chat_drop_session()
+        launcher.chat_start_stream()
+    } else {
+        if launcher.chat.session == 0 {
+            launcher.chat.session = std.hot.box_new_shared<McpSession>(mcp_session_new(launcher.chat.mcp_servers))
+        }
+        launcher.chat.preparing = true
+        launcher.jobs.push(.McpTools(McpToolsJob {
+            window: launcher.palette.window
+            generation: launcher.chat.generation
+            session: launcher.chat.session
+            indices: enabled
+        }))
+    }
+    launcher.chat_refresh()
+}
+
+priv fn Launcher.chat_append_result(mut launcher: Launcher, call: nanocast.ai.ToolCall, content: str, is_error: bool) needs { Win, std.sys.Fs } {
+    launcher.chat.current.messages.push(nanocast.aichat.Message {
+        role: "tool"
+        text: content.clone()
+        state: "complete"
+        tool_call_id: call.id.clone()
+        tool_name: call.name.clone()
+        tool_error: is_error
+    })
+    launcher.chat.pending_index += 1
+    launcher.chat_save()
+}
+
+priv fn Launcher.chat_run_tool(mut launcher: Launcher, call: nanocast.ai.ToolCall, binding: ToolBinding) needs { Win } {
+    launcher.chat.tool_running = true
+    launcher.jobs.push(.McpTool(McpToolJob {
+        window: launcher.palette.window
+        generation: launcher.chat.generation
+        session: launcher.chat.session
+        call: call.clone()
+        binding: binding.clone()
+    }))
+}
+
+/// Goes on with the tools the AI asked for: runs the next one, asks the user about it, or hands the results back.
+priv fn Launcher.chat_advance(mut launcher: Launcher) needs { Win, std.sys.Fs } {
+    while launcher.chat.pending_index < launcher.chat.pending_calls.len() {
+        let call = launcher.chat.pending_calls[launcher.chat.pending_index].clone()
+        let binding = match chat_find_binding(launcher.chat, call.name) {
+            .Some(found) => found
+            .None => {
+                launcher.chat_append_result(call, "Unknown tool: ${call.name}", true)
+                continue
+            }
+        }
+        let allowed = launcher.chat.always_allowed.get_cloned(launcher.chat.current.id) ?? []
+        if allowed.contains(call.name.clone()) { launcher.chat_run_tool(call, binding) } else { launcher.chat.awaiting_approval = true }
+        launcher.chat_refresh()
+        return
+    }
+    launcher.chat.pending_calls = []
+    launcher.chat.pending_index = 0
+    launcher.chat.current.messages.push(nanocast.aichat.Message { role: "assistant", state: "streaming" })
+    launcher.chat_save()
+    launcher.chat_start_stream()
+    launcher.chat_refresh()
+}
+
+/// The user's word about the tool that waits for it.
+priv fn Launcher.chat_decide(mut launcher: Launcher, place: u64) needs { Win, std.sys.Fs } {
+    if !launcher.chat.awaiting_approval || launcher.chat.pending_index >= launcher.chat.pending_calls.len() { return }
+    let call = launcher.chat.pending_calls[launcher.chat.pending_index].clone()
+    launcher.chat.awaiting_approval = false
+    if place != CHAT_ALLOW && place != CHAT_ALWAYS {
+        launcher.chat_append_result(call, "Denied by the user.", true)
+        launcher.chat_advance()
+        return
+    }
+    if place == CHAT_ALWAYS {
+        let id = launcher.chat.current.id.clone()
+        let allowed = launcher.chat.always_allowed.get_cloned(id) ?? []
+        if !allowed.contains(call.name.clone()) { allowed.push(call.name.clone()) }
+        launcher.chat.always_allowed.insert(id, allowed)
+    }
+    if chat_find_binding(launcher.chat, call.name) is .Some(binding) {
+        launcher.chat_run_tool(call, binding)
+        launcher.chat_refresh()
+        return
+    }
+    launcher.chat_append_result(call, "Unknown tool: ${call.name}", true)
+    launcher.chat_advance()
+}
+
+priv fn Launcher.chat_hear_delta(mut launcher: Launcher, generation: u64, text: str) needs { Win } {
+    if generation != launcher.chat.generation || launcher.chat.stream == 0 { return }
+    let count = launcher.chat.current.messages.len()
+    if count == 0 || launcher.chat.current.messages[count - 1].state != "streaming" { return }
+    launcher.chat.current.messages[count - 1].text.push(text)
+    if launcher.chat.behind { return }
+    launcher.chat.behind = true
+    let _ = Win.set_timer(launcher.palette.window, CHAT_TIMER, CHAT_TIMER_MS, 0)
+}
+
+priv fn Launcher.chat_hear_done(mut launcher: Launcher, generation: u64, error: str, calls: Vec<nanocast.ai.ToolCall>) needs { Win, std.sys.Fs } {
+    if generation != launcher.chat.generation || launcher.chat.stream == 0 { return }
+    let cell = launcher.chat.stream
+    launcher.chat.stream = 0
+    ai_stream_release(cell)
+    let count = launcher.chat.current.messages.len()
+    let with_tools = false
+    if count > 0 && launcher.chat.current.messages[count - 1].state == "streaming" {
+        let last = count - 1
+        let trouble: str = ""
+        if error == nanocast.ai.CANCELLED {
+            if launcher.chat.current.messages[last].text.is_empty() { trouble = "Response interrupted." }
+        } else if !error.is_empty() {
+            trouble = error.clone()
+        } else if !calls.is_empty() && launcher.chat.tool_round >= CHAT_MAX_TOOL_ROUNDS {
+            trouble = "Stopped after $CHAT_MAX_TOOL_ROUNDS tool rounds."
+        }
+        if !trouble.is_empty() {
+            if !launcher.chat.current.messages[last].text.is_empty() { launcher.chat.current.messages[last].text.push("\n\n") }
+            launcher.chat.current.messages[last].text.push(trouble)
+        }
+        let fine = error.is_empty() && trouble.is_empty()
+        launcher.chat.current.messages[last].state = if fine { "complete" } else { "failed" }
+        if fine {
+            for call in calls {
+                launcher.chat.current.messages[last].tool_calls.push(nanocast.aichat.ToolCall { id: call.id.clone(), name: call.name.clone(),
+                    arguments: call.arguments_json.clone() })
+            }
+            with_tools = !calls.is_empty()
+        }
+    }
+    launcher.chat_save()
+    if with_tools {
+        launcher.chat.tool_round += 1
+        launcher.chat.pending_calls = calls.clone()
+        launcher.chat.pending_index = 0
+        launcher.chat_advance()
+    } else {
+        launcher.chat_refresh()
+    }
+}
+
+priv fn Launcher.chat_hear_tools(mut launcher: Launcher, ready: ChatToolsReadyMsg) needs { Win, std.sys.Fs } {
+    if ready.generation != launcher.chat.generation || !launcher.chat.preparing { return }
+    launcher.chat.preparing = false
+    launcher.chat.ai_tools = ready.tools.clone()
+    launcher.chat.bindings = ready.bindings.clone()
+    if !ready.warning.is_empty() {
+        // Before the answer that is about to stream into the last message.
+        let count = launcher.chat.current.messages.len()
+        let streaming = count > 0 && launcher.chat.current.messages[count - 1].state == "streaming"
+        if streaming { launcher.chat.current.messages.truncate(count - 1) }
+        launcher.chat.current.messages.push(nanocast.aichat.Message { role: "tool", text: ready.warning.clone(), state: "failed",
+            tool_name: "MCP", tool_error: true })
+        if streaming { launcher.chat.current.messages.push(nanocast.aichat.Message { role: "assistant", state: "streaming" }) }
+        launcher.chat_save()
+    }
+    launcher.chat_start_stream()
+    launcher.chat_refresh()
+}
+
+/// Takes in what a worker posted to the palette for the chat.
+pub fn Launcher.hear_chat(mut launcher: Launcher, id: u32, lparam: i64) needs { Win, std.sys.Fs } {
+    if lparam == 0 { return }
+    let handle = lparam.to_u64()
+    match id {
+        WM_CHAT_DELTA => if std.hot.try_box_into_inner<AiStreamDelta>(handle) is .Some(delta) { launcher.chat_hear_delta(delta.generation, delta.text) }
+        WM_CHAT_DONE => if std.hot.try_box_into_inner<AiStreamDone>(handle) is .Some(done) { launcher.chat_hear_done(done.generation, done.error, done.tool_calls) }
+        WM_CHAT_TOOLS_READY => if std.hot.try_box_into_inner<ChatToolsReadyMsg>(handle) is .Some(ready) { launcher.chat_hear_tools(ready) }
+        WM_CHAT_TOOL_DONE => if std.hot.try_box_into_inner<ChatToolDoneMsg>(handle) is .Some(done) {
+            if done.generation == launcher.chat.generation && launcher.chat.tool_running {
+                launcher.chat.tool_running = false
+                launcher.chat_append_result(done.call, done.content, done.is_error)
+                launcher.chat_advance()
+            }
+        }
+        _ => ()
+    }
+}
+
+// ---- Tools' servers ---------------------------------------------------------
+
+/// The chat has been away for a while: its servers stop, unless one is at work or about to be.
+pub fn Launcher.chat_idle(mut launcher: Launcher) needs { Win } {
+    let away = !launcher.is_shown() || !launcher.on_chat()
+    if away && (launcher.chat.busy() || launcher.chat.awaiting_approval) { return }
+    let _ = Win.kill_timer(launcher.palette.window, CHAT_IDLE_TIMER)
+    if away { launcher.chat_drop_session() }
+}
+
+priv fn Launcher.chat_drop_session(mut launcher: Launcher) needs { Win } {
+    let session = launcher.chat.session
+    launcher.chat.session = 0
+    launcher.chat_release_session(session)
+}
+
+/// Stops the servers of a session now, or as soon as the worker that has it lets go.
+pub fn Launcher.chat_release_session(mut launcher: Launcher, handle: u64) needs { Win } {
+    if handle == 0 { return }
+    if std.hot.try_box_into_inner<McpSession>(handle) is .Some(held) {
+        let session = held
+        session.manager.disconnect_all()
+    } else {
+        launcher.orphan_sessions.push(handle)
+    }
+}
+
+/// Tries again to stop what a worker still had when its chat or screen went away.
+pub fn Launcher.drop_orphans(mut launcher: Launcher) needs { Win } {
+    if launcher.orphan_sessions.is_empty() && launcher.orphan_clients.is_empty() { return }
+    for handle in std.mem.take(mut launcher.orphan_sessions) { launcher.chat_release_session(handle) }
+    for handle in std.mem.take(mut launcher.orphan_clients) { launcher.release_mcp_client(handle) }
+}
+
+/// Saves the chat and stops its servers, for the end of NanoCast.
+pub fn Launcher.close_chat(mut launcher: Launcher) needs { Win, std.sys.Fs } {
+    launcher.chat_settle()
+    launcher.chat_drop_session()
+}

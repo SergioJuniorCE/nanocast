@@ -1,0 +1,843 @@
+// The sync cases of tests/sync_test.cpp: identity, debounce, state, two-machine push/pull,
+// exclusions, last-writer-wins and tombstones, plus path-safety and damaged-file cases.
+namespace nanocast.sync
+
+priv const SYNC_TEST_STAMP: str = "20260102-030405"
+
+priv layer SyncTestCipher: nanocast.clipboard.Protector {
+    fn protect(plain: [u8]) -> Vec<u8> fails { nanocast.clipboard.CipherError } {
+        let key: u8 = 0x5A
+        let out: Vec<u8> = Vec.with_capacity(plain.len())
+        for b in plain { out.push(b ^ key) }
+        out
+    }
+    fn unprotect(sealed: [u8]) -> Vec<u8> fails { nanocast.clipboard.CipherError } {
+        let key: u8 = 0x5A
+        let out: Vec<u8> = Vec.with_capacity(sealed.len())
+        for b in sealed { out.push(b ^ key) }
+        out
+    }
+}
+
+// Another user's key: nothing opens.
+priv layer SyncTestBroken: nanocast.clipboard.Protector {
+    fn protect(plain: [u8]) -> Vec<u8> fails { nanocast.clipboard.CipherError } { fail nanocast.clipboard.CipherError {} }
+    fn unprotect(sealed: [u8]) -> Vec<u8> fails { nanocast.clipboard.CipherError } { fail nanocast.clipboard.CipherError {} }
+}
+
+// A deterministic stream that moves on between calls, so two identities in one test differ.
+priv layer SyncTestRandom: std.sys.Random {
+    let state: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        let seed: u64 = 0
+        std.sync.Shared.with_mutex<u64, ()>(state, |mut c: u64| {
+            c += 1
+            seed = c
+        })
+        std.rand.stream_bytes(seed, n)
+    }
+}
+
+priv fn sync_test_write(path: str, text: str) -> bool needs { std.sys.Fs } {
+    nanocast.backup.write_file_text_atomic(path, text, .Utf8)
+}
+
+priv fn sync_test_set_mtime(path: str, seconds: i64) needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed } {
+    let text = nanocast.backuparchive.iso_time(seconds.to_f64())
+    let ts = std.time.parse_rfc3339(text)?
+    std.sys.Fs.set_times(path, std.sys.FileTime.Omit, std.sys.FileTime.At { value: ts })?
+}
+
+priv fn sync_test_read(path: str) -> str needs { std.sys.Fs } {
+    let bytes = nanocast.backup.read_file_all(path, 16 << 20) ?? []
+    nanocast.ini.decode(bytes)
+}
+
+priv fn sync_test_dirs(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out }
+    for entry in entries {
+        if entry.kind is std.sys.FileKind.Dir { out.push(entry.name.clone()) }
+    }
+    out
+}
+
+priv fn sync_test_machine(root: str, name: str, quicklink: str, snippet: str) -> str
+    needs { std.sys.Fs } {
+    let dir = std.path.join(root, name)
+    std.sys.Fs.make_dir_all(std.path.join(dir, "notes")) ?? ()
+    assert sync_test_write(std.path.join(dir, "settings.ini"),
+        "[General]\r\nhotkey=Alt+Space\r\n\r\n[Quicklinks]\r\n$quicklink\n")
+    assert sync_test_write(std.path.join(dir, "snippets.ini"), snippet)
+    assert sync_test_write(std.path.join(std.path.join(dir, "notes"), "${name}.md"), "note from $name")
+    dir
+}
+
+priv fn sync_test_find_snippet(list: Vec<nanocast.snippets.Snippet>, name: str) -> Option<nanocast.snippets.Snippet> {
+    for snippet in list {
+        if snippet.name == name { return .Some(snippet.clone()) }
+    }
+    .None
+}
+
+test "identity is created once and reloaded" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, SyncTestRandom } {
+        let id_dir = "/nanocast_sync_identity"
+        std.sys.Fs.make_dir_all(id_dir) ?? ()
+        let a = load_or_create_identity(id_dir)
+        assert valid_machine_id(a.id)
+        assert !a.name.is_empty()
+        assert std.sys.Fs.exists(identity_path(id_dir)) ?? false
+        let again = load_or_create_identity(id_dir)
+        assert again.id == a.id && again.name == a.name
+    }
+}
+
+test "debounce waits sixty seconds after the last edit" {
+    let d = Debouncer {}
+    assert !d.due(100.0)
+    d.note(100.0)
+    assert !d.due(159.9)
+    assert d.due(160.0)
+    d.note(170.0)
+    assert !d.due(200.0)
+    assert d.due(230.0)
+    d.clear()
+    assert !d.due(1000.0)
+}
+
+test "state file round-trips and malformed state is rejected" {
+    provide { std.sys.MemFs } {
+        let dir = "/nanocast_sync_state"
+        std.sys.Fs.make_dir_all(dir) ?? ()
+        let s = State {}
+        s.last_push_hash = "abc123"
+        s.last_push_at = 111.0
+        s.last_pull_at = 222.0
+        s.last_error = "none"
+        s.peers.insert("peer-one", PeerState { hash: "hash1", mtime: 123456789, name: "Laptop", last_seen: 333.0 })
+        s.tombstones.insert("note:gone.md", Tombstone { at: 444.0, by: "pc-one" })
+        s.known.insert("note:kept.md")
+        assert save_state(dir, s)
+        assert load_state(dir) is .Some(_)
+        let loaded = load_state(dir) ?? State {}
+        assert loaded.last_push_hash == s.last_push_hash
+        assert loaded.last_push_at == s.last_push_at && loaded.last_pull_at == s.last_pull_at
+        assert loaded.last_error == s.last_error
+        assert loaded.peers.len() == 1
+        let peer = loaded.peers.lookup("peer-one") ?? PeerState {}
+        assert peer.hash == "hash1" && peer.mtime == 123456789 && peer.name == "Laptop"
+        assert loaded.tombstones.len() == 1
+        let tomb = loaded.tombstones.lookup("note:gone.md") ?? Tombstone {}
+        assert tomb.at == 444.0 && tomb.by == "pc-one"
+        assert loaded.known.len() == 1 && loaded.known.contains("note:kept.md")
+        assert parse_state("{not json").is_none()
+        assert sync_test_write(state_path(dir), "{broken")
+        assert load_state(dir).is_none()
+    }
+}
+
+test "two machines push and pull and converge, keeping local-only items" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, SyncTestRandom, SyncTestCipher } {
+        let root = "/nanocast_sync_flow"
+        std.sys.Fs.make_dir_all(root) ?? ()
+        let folder = std.path.join(root, "shared")
+        std.sys.Fs.make_dir_all(folder) ?? ()
+        let data_a = sync_test_machine(root, "a", "Alpha=https://alpha.example", "[SigA]\r\n---\r\nhello A\r\n===\r\n")
+        let data_b = sync_test_machine(root, "b", "Beta=https://beta.example", "[SigB]\r\n---\r\nhello B\r\n===\r\n")
+        std.sys.Fs.make_dir_all(std.path.join(data_a, "notes")) ?? ()
+        std.sys.Fs.make_dir_all(std.path.join(data_b, "notes")) ?? ()
+        std.sys.Fs.make_dir_all(std.path.join(data_a, "backups")) ?? ()
+        std.sys.Fs.make_dir_all(std.path.join(data_b, "backups")) ?? ()
+        let ia = load_or_create_identity(data_a)
+        let ib = load_or_create_identity(data_b)
+        assert ia.id != ib.id
+
+        let sa = State {}
+        let sb = State {}
+        let push_a = push(data_a, folder, "test", 1000.0, ia, mut sa)
+        assert push_a.ok && push_a.written
+        assert std.sys.Fs.exists(own_file_path(folder, ia.id)) ?? false
+
+        // Own file is ignored: A pulling from a folder that only has A's file changes nothing and makes no backup.
+        let own = pull(data_a, folder, 1050.0, SYNC_TEST_STAMP, ia, mut sa)
+        assert own.error.is_empty() && !own.changed && own.peers_applied == 0
+        assert sa.peers.is_empty()
+        assert sync_test_dirs(std.path.join(data_a, "backups")).is_empty()
+
+        // B pulls A: gets A's quicklink, snippet and note alongside its own; copies current files to backups first.
+        let from_a = pull(data_b, folder, 1100.0, SYNC_TEST_STAMP, ib, mut sb)
+        assert from_a.error.is_empty()
+        assert from_a.changed && from_a.peers_applied == 1 && !from_a.backup_dir.is_empty()
+        let settings_b = sync_test_read(std.path.join(data_b, "settings.ini"))
+        assert settings_b.contains("Alpha=https://alpha.example")
+        assert settings_b.contains("Beta=https://beta.example")
+        let snippets_b = nanocast.snippets.load(std.path.join(data_b, "snippets.ini"))
+        assert sync_test_find_snippet(snippets_b, "SigA") is .Some(_)
+        assert sync_test_find_snippet(snippets_b, "SigB") is .Some(_)
+        assert (sync_test_find_snippet(snippets_b, "SigA") ?? nanocast.snippets.Snippet {}).text == "hello A"
+        assert (sync_test_find_snippet(snippets_b, "SigB") ?? nanocast.snippets.Snippet {}).text == "hello B"
+        assert sync_test_read(std.path.join(std.path.join(data_b, "notes"), "a.md")).contains("note from a")
+        assert sync_test_read(std.path.join(std.path.join(data_b, "notes"), "b.md")).contains("note from b")
+        assert !sync_test_dirs(std.path.join(data_b, "backups")).is_empty()
+        assert sb.peers.contains(ia.id)
+        assert (sb.peers.lookup(ia.id) ?? PeerState {}).name == ia.name
+
+        // Same peer file is not applied twice (no new backup folder).
+        let backups_before = sync_test_dirs(std.path.join(data_b, "backups")).len()
+        let again = pull(data_b, folder, 1110.0, SYNC_TEST_STAMP, ib, mut sb)
+        assert again.error.is_empty() && !again.changed && again.peers_applied == 0
+        assert sync_test_dirs(std.path.join(data_b, "backups")).len() == backups_before
+
+        // B pushes, A pulls: both hold the union.
+        let push_b = push(data_b, folder, "test", 1200.0, ib, mut sb)
+        assert push_b.ok && push_b.written
+        let from_b = pull(data_a, folder, 1300.0, SYNC_TEST_STAMP, ia, mut sa)
+        assert from_b.error.is_empty() && from_b.changed
+        let settings_a = sync_test_read(std.path.join(data_a, "settings.ini"))
+        assert settings_a.contains("Alpha=https://alpha.example")
+        assert settings_a.contains("Beta=https://beta.example")
+        assert nanocast.snippets.load(std.path.join(data_a, "snippets.ini")).len() == 2
+        assert sync_test_read(std.path.join(std.path.join(data_a, "notes"), "b.md")).contains("note from b")
+        assert sa.peers.contains(ib.id)
+    }
+}
+
+test "custom commands and ranking never travel in a sync push or import" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, SyncTestRandom, SyncTestCipher } {
+        let root = "/nanocast_sync_excluded"
+        std.sys.Fs.make_dir_all(root) ?? ()
+        let data_c = sync_test_machine(root, "c", "Gamma=https://gamma.example", "")
+        assert sync_test_write(std.path.join(data_c, "settings.ini"),
+            "[General]\r\nhotkey=Alt+Space\r\n\r\n[Quicklinks]\r\nGamma=https://gamma.example\r\n\r\n[Commands]\r\nEvil=calc.exe\r\n")
+        assert sync_test_write(std.path.join(data_c, "launcher-ranking.tsv"), "9999999999\t9999999999\tapp.id\r\n")
+        let ic = load_or_create_identity(data_c)
+        let sc = State {}
+        let shared_c = std.path.join(root, "shared_c")
+        std.sys.Fs.make_dir_all(shared_c) ?? ()
+        let pc = push(data_c, shared_c, "test", 1000.0, ic, mut sc)
+        assert pc.ok
+        let bytes = nanocast.backup.read_file_all(own_file_path(shared_c, ic.id)) ?? []
+        let files = nanocast.backuparchive.unpack(bytes) ?? []
+        assert !files.is_empty()
+        let manifest = match nanocast.backup.read_manifest(files) {
+            .Ok(value) => value
+            .Err(_) => {
+                assert false
+                nanocast.backup.Manifest {}
+            }
+        }
+        assert manifest.count("customCommands") == 0
+        assert manifest.count("learning") == 0
+        assert manifest.count("clipboard") == 0
+        assert manifest_device(files) == ic.name
+
+        // Even a peer file carrying commands must not import them.
+        let data_d = sync_test_machine(root, "d", "Delta=https://delta.example", "")
+        let id_d = load_or_create_identity(data_d)
+        let sd = State {}
+        let peer_folder = std.path.join(root, "shared_evil")
+        std.sys.Fs.make_dir_all(std.path.join(peer_folder, "NanoCast")) ?? ()
+        let evil_source = std.path.join(root, "evil_source.tinycast")
+        match nanocast.backup.export_to_file(data_c, evil_source, 1000.0, "test") {
+            .Ok(_) => ()
+            .Err(_) => assert false
+        }
+        let evil_bytes = nanocast.backup.read_file_all(evil_source) ?? []
+        assert nanocast.backup.write_file_bytes_atomic(std.path.join(std.path.join(peer_folder, "NanoCast"), "peerX.tinycast"), evil_bytes)
+        let evil_pull = pull(data_d, peer_folder, 1500.0, SYNC_TEST_STAMP, id_d, mut sd)
+        assert evil_pull.error.is_empty()
+        assert !sync_test_read(std.path.join(data_d, "settings.ini")).contains("Evil")
+    }
+}
+
+test "snippet same name replaces only when newer and local newer survives" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, SyncTestRandom, SyncTestCipher } {
+        let root = "/nanocast_sync_snippets"
+        std.sys.Fs.make_dir_all(root) ?? ()
+        let shared = std.path.join(root, "shared_ef")
+        std.sys.Fs.make_dir_all(shared) ?? ()
+        let data_e = sync_test_machine(root, "e", "E=https://e.example", "[Shared]\r\n---\r\nnew body\r\n===\r\n")
+        let data_f = sync_test_machine(root, "f", "F=https://f.example", "[Shared]\r\n---\r\nold body\r\n===\r\n")
+        sync_test_set_mtime(std.path.join(data_e, "snippets.ini"), 500)?
+        sync_test_set_mtime(std.path.join(data_f, "snippets.ini"), 400)?
+        let ie = load_or_create_identity(data_e)
+        let if_ = load_or_create_identity(data_f)
+        let se = State {}
+        let sf = State {}
+        let pe = push(data_e, shared, "test", 1000.0, ie, mut se)
+        assert pe.ok
+        let pulled = pull(data_f, shared, 1100.0, SYNC_TEST_STAMP, if_, mut sf)
+        assert pulled.error.is_empty()
+        let list = nanocast.snippets.load(std.path.join(data_f, "snippets.ini"))
+        let shared_count: i64 = 0
+        for snippet in list {
+            if snippet.name == "Shared" {
+                shared_count += 1
+                assert snippet.text == "new body"
+            }
+        }
+        assert shared_count == 1
+
+        // Now F has a newer local snippet than another peer's file: that older file must not overwrite it.
+        assert sync_test_write(std.path.join(data_f, "snippets.ini"), "[Shared]\r\n---\r\nlocal newer\r\n===\r\n")
+        sync_test_set_mtime(std.path.join(data_f, "snippets.ini"), 3000)?
+        let data_g0 = sync_test_machine(root, "g0", "G0=https://g0.example", "[Shared]\r\n---\r\nold peer\r\n===\r\n")
+        let ig0 = load_or_create_identity(data_g0)
+        let sg0 = State {}
+        let pg0 = push(data_g0, shared, "test", 2500.0, ig0, mut sg0)
+        assert pg0.ok
+        let pulled2 = pull(data_f, shared, 2600.0, SYNC_TEST_STAMP, if_, mut sf)
+        assert pulled2.error.is_empty()
+        let list2 = nanocast.snippets.load(std.path.join(data_f, "snippets.ini"))
+        for snippet in list2 {
+            if snippet.name == "Shared" { assert snippet.text == "local newer" }
+        }
+    }
+}
+
+test "notes use their own mtime for last-writer-wins" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, SyncTestRandom, SyncTestCipher } {
+        let root = "/nanocast_sync_notes"
+        std.sys.Fs.make_dir_all(root) ?? ()
+        let shared = std.path.join(root, "shared_gh")
+        std.sys.Fs.make_dir_all(shared) ?? ()
+        let data_g = sync_test_machine(root, "g", "G=https://g.example", "")
+        let data_h = sync_test_machine(root, "h", "H=https://h.example", "")
+        assert sync_test_write(std.path.join(std.path.join(data_g, "notes"), "same.md"), "from G newer")
+        assert sync_test_write(std.path.join(std.path.join(data_h, "notes"), "same.md"), "from H older")
+        sync_test_set_mtime(std.path.join(std.path.join(data_g, "notes"), "same.md"), 500)?
+        sync_test_set_mtime(std.path.join(std.path.join(data_h, "notes"), "same.md"), 400)?
+        let ig = load_or_create_identity(data_g)
+        let ih = load_or_create_identity(data_h)
+        let sg = State {}
+        let sh = State {}
+        let pg = push(data_g, shared, "test", 1000.0, ig, mut sg)
+        assert pg.ok
+        let pulled = pull(data_h, shared, 1100.0, SYNC_TEST_STAMP, ih, mut sh)
+        assert pulled.error.is_empty() && pulled.changed
+        assert sync_test_read(std.path.join(std.path.join(data_h, "notes"), "same.md")).contains("from G newer")
+
+        // Local note newer than the peer's: keep local.
+        let data_i = sync_test_machine(root, "i", "I=https://i.example", "")
+        assert sync_test_write(std.path.join(std.path.join(data_i, "notes"), "same.md"), "from I even newer")
+        sync_test_set_mtime(std.path.join(std.path.join(data_i, "notes"), "same.md"), 900)?
+        let ii = load_or_create_identity(data_i)
+        let si = State {}
+        let pulled2 = pull(data_i, shared, 1200.0, SYNC_TEST_STAMP, ii, mut si)
+        assert pulled2.error.is_empty()
+        assert sync_test_read(std.path.join(std.path.join(data_i, "notes"), "same.md")).contains("from I even newer")
+    }
+}
+
+test "local change detection sees settings snippets and notes and ignores ranking" {
+    provide { std.sys.MemFs } {
+        let root = "/nanocast_sync_scan"
+        std.sys.Fs.make_dir_all(root) ?? ()
+        let data_k = sync_test_machine(root, "k", "K=https://k.example", "")
+        let s1 = scan_local(data_k)
+        assert s1.same(scan_local(data_k))
+        assert sync_test_write(std.path.join(std.path.join(data_k, "notes"), "n.md"), "x")
+        let s2 = scan_local(data_k)
+        assert !s1.same(s2)
+        assert sync_test_write(std.path.join(data_k, "launcher-ranking.tsv"), "1\t2\tid\r\n")
+        assert s2.same(scan_local(data_k))
+    }
+}
+
+test "equal timestamps break ties by PC id" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, SyncTestRandom, SyncTestCipher } {
+        let root = "/nanocast_sync_tie"
+        std.sys.Fs.make_dir_all(root) ?? ()
+        let shared = std.path.join(root, "shared_tie")
+        std.sys.Fs.make_dir_all(shared) ?? ()
+        let T: f64 = 4000000000.0
+        let data_local = sync_test_machine(root, "tieA", "Conflict=fromLocal", "")
+        let data_peer = sync_test_machine(root, "tieB", "Conflict=fromPeer", "")
+        sync_test_set_mtime(std.path.join(data_local, "settings.ini"), 4000000000)?
+        sync_test_set_mtime(std.path.join(data_peer, "settings.ini"), 4000000000)?
+        let local_id = Identity { id: "pc1", name: "PC1" }
+        let peer_id = Identity { id: "pc2", name: "PC2" }
+        let sl = State {}
+        let sp = State {}
+        let pp = push(data_peer, shared, "test", T, peer_id, mut sp)
+        assert pp.ok
+        let pulled = pull(data_local, shared, T + 1.0, SYNC_TEST_STAMP, local_id, mut sl)
+        assert pulled.error.is_empty()
+        assert sync_test_read(std.path.join(data_local, "settings.ini")).contains("Conflict=fromPeer")
+
+        // With the larger PC id locally, the same timestamp keeps the local value.
+        let data_local2 = sync_test_machine(root, "tieC", "Conflict=fromLocalZ", "")
+        sync_test_set_mtime(std.path.join(data_local2, "settings.ini"), 4000000000)?
+        let local_z = Identity { id: "pc3", name: "PC3" }
+        let sz = State {}
+        let pulled2 = pull(data_local2, shared, T + 2.0, SYNC_TEST_STAMP, local_z, mut sz)
+        assert pulled2.error.is_empty()
+        assert sync_test_read(std.path.join(data_local2, "settings.ini")).contains("Conflict=fromLocalZ")
+    }
+}
+
+test "tombstones expire after about ninety days" {
+    let tombs: Map<str, Tombstone> = Map.new()
+    tombs.insert("note:old.md", Tombstone { at: 1000.0, by: "pc" })
+    tombs.insert("note:recent.md", Tombstone { at: 1000.0 + TOMBSTONE_SECONDS, by: "pc" })
+    prune_tombstones(mut tombs, 1000.0 + TOMBSTONE_SECONDS + 1.0)
+    assert tombs.len() == 1 && tombs.contains("note:recent.md")
+}
+
+test "tombstones delete items, stale peer copies do not revive them, and newer recreation wins" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, SyncTestRandom, SyncTestCipher } {
+        let root = "/nanocast_sync_tombstone"
+        std.sys.Fs.make_dir_all(root) ?? ()
+        let T: f64 = 4000000000.0
+        let data_del_a = sync_test_machine(root, "delA", "QA=https://qa.example", "[SigA]\r\n---\r\nhello A\r\n===\r\n")
+        let data_del_b = sync_test_machine(root, "delB", "QB=https://qb.example", "[SigB]\r\n---\r\nhello B\r\n===\r\n")
+        assert sync_test_write(std.path.join(data_del_a, "settings.ini"),
+            "[General]\r\nhotkey=Alt+Space\r\n\r\n[Quicklinks]\r\nQA=https://qa.example\r\n\r\n[Aliases]\r\nal=alpha\r\n\r\n[Favorites]\r\n1=AppOne\r\n")
+        let clips_del_a = nanocast.clipboard.History {}
+        assert clips_del_a.add("pinned secret", T - 1000.0)
+        clips_del_a.toggle_pin(0, T - 500.0)
+        assert nanocast.clipboard.save(clips_del_a, std.path.join(data_del_a, "clipboard.bin"))
+        let id_del_a = load_or_create_identity(data_del_a)
+        let id_del_b = load_or_create_identity(data_del_b)
+        let state_del_a = State {}
+        let state_del_b = State {}
+        let shared = std.path.join(root, "shared_del")
+        std.sys.Fs.make_dir_all(shared) ?? ()
+        let push_del_a = push(data_del_a, shared, "test", T, id_del_a, mut state_del_a)
+        assert push_del_a.ok
+        let pull_b = pull(data_del_b, shared, T + 100.0, SYNC_TEST_STAMP, id_del_b, mut state_del_b)
+        assert pull_b.error.is_empty()
+        assert sync_test_read(std.path.join(data_del_b, "settings.ini")).contains("al=alpha")
+        assert sync_test_read(std.path.join(data_del_b, "settings.ini")).contains("1=AppOne")
+        assert nanocast.snippets.load(std.path.join(data_del_b, "snippets.ini")).len() == 2
+        let clips_del_b = nanocast.clipboard.load(std.path.join(data_del_b, "clipboard.bin"), "")
+        assert clips_del_b.entries.len() == 1 && clips_del_b.entries[0].is_pinned()
+        assert clips_del_b.entries[0].text == "pinned secret"
+        let push_del_b = push(data_del_b, shared, "test", T + 200.0, id_del_b, mut state_del_b)
+        assert push_del_b.ok
+        let pull_a = pull(data_del_a, shared, T + 300.0, SYNC_TEST_STAMP, id_del_a, mut state_del_a)
+        assert pull_a.error.is_empty()
+        // Keep a stale peer copy from before the delete, as an older client would have written.
+        let stale_bytes = nanocast.backup.read_file_all(own_file_path(shared, id_del_b.id)) ?? []
+        assert nanocast.backup.write_file_bytes_atomic(std.path.join(std.path.join(shared, "NanoCast"), "oldpc.tinycast"), stale_bytes)
+
+        // Delete note, snippet, quicklink, alias, favorite and pinned clip on A.
+        std.sys.Fs.remove(std.path.join(std.path.join(data_del_a, "notes"), "delA.md")) ?? ()
+        assert sync_test_write(std.path.join(data_del_a, "snippets.ini"), "[SigB]\r\n---\r\nhello B\r\n===\r\n")
+        assert sync_test_write(std.path.join(data_del_a, "settings.ini"),
+            "[General]\r\nhotkey=Alt+Space\r\n\r\n[Quicklinks]\r\nQB=https://qb.example\r\n")
+        let clips_del_a2 = nanocast.clipboard.load(std.path.join(data_del_a, "clipboard.bin"), "")
+        assert clips_del_a2.entries.len() == 1
+        clips_del_a2.remove(0)
+        assert nanocast.clipboard.save(clips_del_a2, std.path.join(data_del_a, "clipboard.bin"))
+        let push_del_a2 = push(data_del_a, shared, "test", T + 400.0, id_del_a, mut state_del_a)
+        assert push_del_a2.ok
+        assert state_del_a.tombstones.len() >= 6
+
+        // B pulls A's tombstones and the stale copy in the same pass: deleted items stay gone.
+        let pull_b2 = pull(data_del_b, shared, T + 500.0, SYNC_TEST_STAMP, id_del_b, mut state_del_b)
+        assert pull_b2.error.is_empty()
+        let settings_now_b = sync_test_read(std.path.join(data_del_b, "settings.ini"))
+        assert !settings_now_b.contains("QA=")
+        assert !settings_now_b.contains("al=alpha")
+        assert !settings_now_b.contains("AppOne")
+        assert settings_now_b.contains("QB=https://qb.example")
+        let snippets_now_b = nanocast.snippets.load(std.path.join(data_del_b, "snippets.ini"))
+        assert snippets_now_b.len() == 1 && snippets_now_b[0].name == "SigB"
+        assert !(std.sys.Fs.exists(std.path.join(std.path.join(data_del_b, "notes"), "delA.md")) ?? false)
+        assert std.sys.Fs.exists(std.path.join(std.path.join(data_del_b, "notes"), "delB.md")) ?? false
+        let clips_now_b = nanocast.clipboard.load(std.path.join(data_del_b, "clipboard.bin"), "")
+        assert clips_now_b.entries.is_empty()
+        assert state_del_b.tombstones.contains(snippet_key("SigA"))
+
+        // Deleted items on A are not brought back by old peer files either.
+        let pull_a2 = pull(data_del_a, shared, T + 600.0, SYNC_TEST_STAMP, id_del_a, mut state_del_a)
+        assert pull_a2.error.is_empty()
+        assert !(std.sys.Fs.exists(std.path.join(std.path.join(data_del_a, "notes"), "delA.md")) ?? false)
+        assert !sync_test_read(std.path.join(data_del_a, "settings.ini")).contains("QA=")
+        assert !sync_test_read(std.path.join(data_del_a, "settings.ini")).contains("al=alpha")
+
+        // A newer recreation beats the tombstone on both sides.
+        assert sync_test_write(std.path.join(data_del_b, "snippets.ini"),
+            "[SigB]\r\n---\r\nhello B\r\n===\r\n\r\n[SigA]\r\n---\r\nreborn\r\n===\r\n")
+        sync_test_set_mtime(std.path.join(data_del_b, "snippets.ini"), (T + 1000.0).to_i64())?
+        let push_del_b2 = push(data_del_b, shared, "test", T + 1100.0, id_del_b, mut state_del_b)
+        assert push_del_b2.ok
+        assert !state_del_b.tombstones.contains(snippet_key("SigA"))
+        let pull_a3 = pull(data_del_a, shared, T + 1200.0, SYNC_TEST_STAMP, id_del_a, mut state_del_a)
+        assert pull_a3.error.is_empty()
+        let snippets_now_a = nanocast.snippets.load(std.path.join(data_del_a, "snippets.ini"))
+        let reborn = sync_test_find_snippet(snippets_now_a, "SigA")
+        assert reborn is .Some(_)
+        assert (reborn ?? nanocast.snippets.Snippet {}).text == "reborn"
+        assert !state_del_a.tombstones.contains(snippet_key("SigA"))
+    }
+}
+
+priv layer SyncTestLockFs: std.sys.Fs needs { std.sys.Fs } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } {
+        let locked = try { std.sys.Fs.exists("${path}.lock")? } catch { std.sys.IoError { .. } => false }
+        if locked { return std.sys.Fs.read("${path}.missing")? }
+        std.sys.Fs.read(path)?
+    }
+    ..
+}
+
+test "partial, empty and unreadable peer files are skipped and retried" {
+    provide { std.sys.MemFs, SyncTestLockFs, std.sys.Env.Test, std.sys.Clock.Fixed, SyncTestRandom, SyncTestCipher } {
+        let root = "/nanocast_sync_partial"
+        std.sys.Fs.make_dir_all(root) ?? ()
+        let data_j = sync_test_machine(root, "j", "J=https://j.example", "[J]\r\n---\r\nj\r\n===\r\n")
+        let ij = load_or_create_identity(data_j)
+        let sj = State {}
+        let shared = std.path.join(root, "shared_partial")
+        std.sys.Fs.make_dir_all(std.path.join(shared, "NanoCast")) ?? ()
+        let data_src = sync_test_machine(root, "src", "Alpha=https://alpha.example", "[Src]\r\n---\r\ns\r\n===\r\n")
+        let id_src = load_or_create_identity(data_src)
+        let state_src = State {}
+        let shared_src = std.path.join(root, "shared_src")
+        std.sys.Fs.make_dir_all(shared_src) ?? ()
+        let pushed = push(data_src, shared_src, "test", 900.0, id_src, mut state_src)
+        assert pushed.ok
+        let valid = nanocast.backup.read_file_all(own_file_path(shared_src, id_src.id)) ?? []
+        let nano = std.path.join(shared, "NanoCast")
+        let partial = valid.slice(0, valid.len() / 2)
+        let peer1 = std.path.join(nano, "peer1.tinycast")
+        assert nanocast.backup.write_file_bytes_atomic(peer1, partial)
+        let skipped = pull(data_j, shared, 1000.0, SYNC_TEST_STAMP, ij, mut sj)
+        assert skipped.error.is_empty() && !skipped.changed && skipped.peers_skipped == 1
+        assert !sj.peers.contains("peer1")
+        // Complete file arrives: retried and applied.
+        assert nanocast.backup.write_file_bytes_atomic(peer1, valid)
+        let applied = pull(data_j, shared, 1100.0, SYNC_TEST_STAMP, ij, mut sj)
+        assert applied.error.is_empty() && applied.changed && applied.peers_applied == 1
+        assert sj.peers.contains("peer1")
+        assert sync_test_read(std.path.join(data_j, "settings.ini")).contains("Alpha=https://alpha.example")
+
+        // Empty file is skipped too.
+        let peer_empty = std.path.join(nano, "peer0.tinycast")
+        assert nanocast.backup.write_file_bytes_atomic(peer_empty, [])
+        let empty_pull = pull(data_j, shared, 1150.0, SYNC_TEST_STAMP, ij, mut sj)
+        assert empty_pull.error.is_empty() && empty_pull.peers_skipped == 1 && !sj.peers.contains("peer0")
+        std.sys.Fs.remove(peer_empty) ?? ()
+
+        // Locked file (read fails): skipped, then applied once unlocked.
+        let peer2 = std.path.join(nano, "peer2.tinycast")
+        assert nanocast.backup.write_file_bytes_atomic(peer2, valid)
+        assert nanocast.backup.write_file_bytes_atomic("${peer2}.lock", "1")
+        let locked = pull(data_j, shared, 1200.0, SYNC_TEST_STAMP, ij, mut sj)
+        assert locked.error.is_empty() && locked.peers_skipped == 1 && !sj.peers.contains("peer2")
+        std.sys.Fs.remove("${peer2}.lock") ?? ()
+        let unlocked = pull(data_j, shared, 1300.0, SYNC_TEST_STAMP, ij, mut sj)
+        assert unlocked.error.is_empty() && unlocked.peers_applied == 1 && sj.peers.contains("peer2")
+    }
+}
+
+test "machine ids and folder file names cannot escape the sync folder" {
+    let id64 = ""
+    for _ in 0..64 { id64.push("a") }
+    assert valid_machine_id("abc-123_X")
+    assert valid_machine_id(id64)
+    id64.push("a")
+    assert !valid_machine_id(id64)
+    assert !valid_machine_id("")
+    assert !valid_machine_id("..")
+    assert !valid_machine_id("../evil")
+    assert !valid_machine_id("a/b")
+    assert !valid_machine_id("a\\b")
+    assert !valid_machine_id(".hidden")
+    assert !valid_machine_id("a b")
+    assert !valid_machine_id("café")
+
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, SyncTestRandom, SyncTestCipher } {
+        let root = "/nanocast_sync_escape"
+        std.sys.Fs.make_dir_all(root) ?? ()
+        let data = sync_test_machine(root, "host", "H=https://h.example", "")
+        let identity = load_or_create_identity(data)
+        let state = State {}
+        let folder = std.path.join(root, "shared")
+        let nano = std.path.join(folder, "NanoCast")
+        std.sys.Fs.make_dir_all(nano) ?? ()
+        let src_dir = sync_test_machine(root, "src", "S=https://s.example", "[S]\r\n---\r\ns\r\n===\r\n")
+        let src_id = load_or_create_identity(src_dir)
+        let src_state = State {}
+        let src_shared = std.path.join(root, "src_shared")
+        std.sys.Fs.make_dir_all(src_shared) ?? ()
+        assert push(src_dir, src_shared, "test", 1000.0, src_id, mut src_state).ok
+        let bytes = nanocast.backup.read_file_all(own_file_path(src_shared, src_id.id)) ?? []
+        for bad in ["bad name.tinycast", "..tinycast", ".tinycast", "a..b.tinycast", "café.tinycast"] {
+            assert nanocast.backup.write_file_bytes_atomic(std.path.join(nano, bad), bytes)
+        }
+        assert nanocast.backup.write_file_bytes_atomic(std.path.join(nano, "x.txt"), bytes)
+        let own_name = "${identity.id}.tinycast"
+        assert nanocast.backup.write_file_bytes_atomic(std.path.join(nano, own_name), bytes)
+        let good = std.path.join(nano, "good.tinycast")
+        assert nanocast.backup.write_file_bytes_atomic(good, bytes)
+        let pulled = pull(data, folder, 1100.0, SYNC_TEST_STAMP, identity, mut state)
+        assert pulled.error.is_empty()
+        assert pulled.peers_applied == 1 && pulled.peers_skipped == 0
+        assert state.peers.len() == 1 && state.peers.contains("good")
+        assert !(std.sys.Fs.exists(std.path.join(root, "evil.tinycast")) ?? false)
+        assert !(std.sys.Fs.exists(std.path.join(root, "shared.tinycast")) ?? false)
+
+        // Push and pull refuse an identity whose id is not a safe file name.
+        let bad_id = Identity { id: "../outside", name: "Bad" }
+        let bad_state = State {}
+        let bad_push = push(data, folder, "test", 1200.0, bad_id, mut bad_state)
+        assert !bad_push.ok && bad_push.error == "Sync folder isn't set."
+        let bad_pull = pull(data, folder, 1200.0, SYNC_TEST_STAMP, bad_id, mut bad_state)
+        assert bad_pull.error == "Sync folder isn't set." && !bad_pull.changed
+    }
+}
+
+test "hostile note names stay inside notes and invalid identity files are replaced" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, SyncTestRandom, SyncTestCipher } {
+        let root = "/nanocast_sync_hostile"
+        std.sys.Fs.make_dir_all(root) ?? ()
+        let id_dir = std.path.join(root, "id")
+        std.sys.Fs.make_dir_all(id_dir) ?? ()
+        assert sync_test_write(identity_path(id_dir), "{\"id\":\"../escape\",\"name\":\"x\"}")
+        assert load_identity(id_dir).is_none()
+        let made = load_or_create_identity(id_dir)
+        assert valid_machine_id(made.id)
+
+        let data = std.path.join(root, "data")
+        let notes = std.path.join(data, "notes")
+        std.sys.Fs.make_dir_all(notes) ?? ()
+        let outside = std.path.join(data, "escape.md")
+        assert sync_test_write(outside, "keep me")
+        let plan = MergePlan {}
+        plan.update_notes.push(nanocast.backup.NoteFile { name: "../escape.md", data: std.bytes.of_str("evil"), mtime: 0 })
+        plan.update_notes.push(nanocast.backup.NoteFile { name: "..\\escape.md", data: std.bytes.of_str("evil"), mtime: 0 })
+        plan.update_notes.push(nanocast.backup.NoteFile { name: "CON.md", data: std.bytes.of_str("evil"), mtime: 0 })
+        plan.update_notes.push(nanocast.backup.NoteFile { name: "ok.md", data: std.bytes.of_str("ok"), mtime: 0 })
+        plan.delete_notes.push("../escape.md")
+        plan.delete_notes.push("..\\escape.md")
+        match apply_plan(data, plan, 100.0, SYNC_TEST_STAMP) {
+            .Ok(_) => ()
+            .Err(_) => assert false
+        }
+        assert sync_test_read(outside) == "keep me"
+        assert sync_test_read(std.path.join(notes, "ok.md")) == "ok"
+        assert !(std.sys.Fs.exists(std.path.join(notes, "CON.md")) ?? false)
+        assert !(std.sys.Fs.exists(std.path.join(root, "escape.md")) ?? false)
+    }
+}
+
+test "status rows list sorted peers and the tombstone ledger ignores bad entries" {
+    let state = State {}
+    state.last_push_at = 1700000000.0
+    state.last_pull_at = 0.0
+    state.last_error = "disk full"
+    state.peers.insert("peer-two", PeerState { hash: "h2", mtime: 0, name: "Laptop", last_seen: 1700000001.0 })
+    state.peers.insert("peer-one", PeerState { hash: "h1", mtime: 0, name: "", last_seen: 1700000002.0 })
+    let identity = Identity { id: "pc-1", name: "Desktop" }
+    let rows = status_rows(state, identity, "C:\\Sync", true)
+    assert rows.len() == 8
+    assert rows[0].title == "Sync" && rows[0].detail == "On"
+    assert rows[1].title == "This PC" && rows[1].detail == "Desktop (pc-1)"
+    assert rows[2].title == "Folder" && rows[2].detail == "C:\\Sync"
+    assert rows[3].title == "Last push" && rows[3].detail == "2023-11-14T22:13:20Z"
+    assert rows[4].title == "Last pull" && rows[4].detail == "Never"
+    assert rows[5].title == "Peer: peer-one" && rows[5].detail == "peer-one, last seen 2023-11-14T22:13:22Z"
+    assert rows[6].title == "Peer: Laptop" && rows[6].detail == "peer-two, last seen 2023-11-14T22:13:21Z"
+    assert rows[7].title == "Last error" && rows[7].detail == "disk full"
+    assert status_text(state, identity, "C:\\Sync", true).contains("\nPeer: Laptop: peer-two, last seen")
+    let off = status_rows(State {}, identity, "", false)
+    assert off.len() == 6
+    assert off[0].detail == "Off" && off[2].detail == "Not set" && off[5].title == "Peers" && off[5].detail == "None yet"
+
+    let tombs: Map<str, Tombstone> = Map.new()
+    tombs.insert("note:old", Tombstone { at: 100.0, by: "mine" })
+    let long_key = ""
+    for _ in 0..513 { long_key.push("k") }
+    let text = "{\"tombstones\":{\"note:old\":{\"at\":200,\"by\":\"peerY\"},\"note:new\":{\"at\":50},\"note:zero\":{\"at\":0},\"note:bad\":{\"at\":10,\"by\":\"\"},\"$long_key\":{\"at\":300}}}"
+    parse_tombstones(std.bytes.of_str(text), "peerX", mut tombs)
+    assert (tombs.lookup("note:old") ?? Tombstone {}).at == 200.0 && (tombs.lookup("note:old") ?? Tombstone {}).by == "peerY"
+    assert (tombs.lookup("note:new") ?? Tombstone {}).by == "peerX"
+    assert (tombs.lookup("note:bad") ?? Tombstone {}).by == "peerX"
+    assert !tombs.contains("note:zero") && !tombs.contains(long_key)
+    parse_tombstones(std.bytes.of_str("not json"), "peerX", mut tombs)
+    assert tombs.len() == 3
+}
+
+test "missing sync folder is clean and push recreates it or reports failure" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, SyncTestRandom, SyncTestCipher } {
+        let root = "/nanocast_sync_vanished"
+        std.sys.Fs.make_dir_all(root) ?? ()
+        let data = sync_test_machine(root, "host", "H=https://h.example", "")
+        let identity = load_or_create_identity(data)
+        let state = State {}
+        state.last_error = "stale error"
+        let folder = std.path.join(root, "vanished")
+        std.sys.Fs.make_dir_all(folder) ?? ()
+        let pull_missing = pull(data, folder, 1000.0, SYNC_TEST_STAMP, identity, mut state)
+        assert pull_missing.error.is_empty() && !pull_missing.changed
+        assert state.last_pull_at == 1000.0 && state.last_error.is_empty()
+        let saved = load_state(data) ?? State {}
+        assert saved.last_pull_at == 1000.0 && saved.last_error.is_empty()
+
+        let pushed = push(data, folder, "test", 1100.0, identity, mut state)
+        assert pushed.ok && pushed.written
+        assert std.sys.Fs.exists(own_file_path(folder, identity.id)) ?? false
+        std.sys.Fs.remove_tree(std.path.join(folder, nanocast.sync.SUBFOLDER)) ?? ()
+        let pull_again = pull(data, folder, 1200.0, SYNC_TEST_STAMP, identity, mut state)
+        assert pull_again.error.is_empty() && !pull_again.changed && state.last_pull_at == 1200.0
+
+        // A folder path that is a file cannot have NanoCast created inside it.
+        let blocked = std.path.join(root, "blocked")
+        assert nanocast.backup.write_file_bytes_atomic(blocked, [1u8, 2])
+        let failed = push(data, blocked, "test", 1300.0, identity, mut state)
+        assert !failed.ok && failed.error == "Couldn't create the sync folder."
+    }
+}
+
+test "pinned long clipboard text syncs through the encrypted blob" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, SyncTestRandom, SyncTestCipher } {
+        let root = "/nanocast_sync_clip"
+        std.sys.Fs.make_dir_all(root) ?? ()
+        let shared = std.path.join(root, "shared_clip")
+        std.sys.Fs.make_dir_all(shared) ?? ()
+        let data_x = sync_test_machine(root, "x", "X=https://x.example", "")
+        let clips_x = std.path.join(data_x, "clips")
+        std.sys.Fs.make_dir_all(clips_x) ?? ()
+        let long = ""
+        for _ in 0..600 { long.push("a") }
+        let history = nanocast.clipboard.History {}
+        history.dir = clips_x.clone()
+        assert history.add(long, 1000.0)
+        assert history.entries[0].on_disk
+        history.toggle_pin(0, 1000.0)
+        assert nanocast.clipboard.save(history, std.path.join(data_x, "clipboard.bin"))
+        let id_x = load_or_create_identity(data_x)
+        let sx = State {}
+        assert push(data_x, shared, "test", 1000.0, id_x, mut sx).ok
+        let data_y = sync_test_machine(root, "y", "Y=https://y.example", "")
+        let id_y = load_or_create_identity(data_y)
+        let sy = State {}
+        let pulled = pull(data_y, shared, 1100.0, SYNC_TEST_STAMP, id_y, mut sy)
+        assert pulled.error.is_empty() && pulled.changed && !pulled.clips.is_empty()
+        let loaded = nanocast.clipboard.load(std.path.join(data_y, "clipboard.bin"), std.path.join(data_y, "clips"))
+        assert loaded.entries.len() == 1 && loaded.entries[0].is_pinned() && loaded.entries[0].on_disk
+        assert (loaded.load_text(loaded.entries[0]) ?? "") == long
+    }
+}
+
+test "a pass's clip changes keep what was copied meanwhile, and the same pin is no change" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, SyncTestRandom, SyncTestCipher } {
+        let root = "/nanocast_sync_live"
+        let shared = std.path.join(root, "shared")
+        std.sys.Fs.make_dir_all(shared) ?? ()
+        let data_a = sync_test_machine(root, "a", "A=https://a.example", "")
+        let data_b = sync_test_machine(root, "b", "B=https://b.example", "")
+        // B's id is the larger one, so it would win a tie.
+        let id_a = Identity { id: "aaa", name: "A" }
+        let id_b = Identity { id: "bbb", name: "B" }
+        let sa = State {}
+        let sb = State {}
+        let there = nanocast.clipboard.History { dir: std.path.join(data_b, "clips") }
+        assert there.add("pinned on B", 1000.0)
+        there.toggle_pin(0, 1000.0)
+        assert nanocast.clipboard.save(there, std.path.join(data_b, "clipboard.bin"))
+        assert push(data_b, shared, "test", 1000.0, id_b, mut sb).ok
+
+        let live = nanocast.clipboard.History { dir: std.path.join(data_a, "clips") }
+        assert live.add("before the pass", 900.0)
+        assert nanocast.clipboard.save(live, std.path.join(data_a, "clipboard.bin"))
+        let pulled = pull(data_a, shared, 1100.0, SYNC_TEST_STAMP, id_a, mut sa)
+        assert pulled.error.is_empty() && pulled.clips.len() == 1
+        assert live.add("during the pass", 1100.0)
+        for _ in 0..2 {
+            for change in pulled.clips { assert merge_clips(mut live, change) is .Ok(_) }
+            assert live.entries.len() == 3
+            assert live.find_text("before the pass").is_some() && live.find_text("during the pass").is_some()
+            let at = live.find_text("pinned on B") ?? 9
+            assert live.entries[at].pinned_at == 1000.0
+        }
+
+        // B pushes again without a change: A has nothing to do, and makes no copy of its files.
+        let copies = sync_test_dirs(std.path.join(data_a, "backups")).len()
+        assert push(data_b, shared, "test", 1200.0, id_b, mut sb).written
+        let again = pull(data_a, shared, 1300.0, SYNC_TEST_STAMP, id_a, mut sa)
+        assert again.error.is_empty() && again.peers_applied == 1 && again.merged_items == 0
+        assert sync_test_dirs(std.path.join(data_a, "backups")).len() == copies
+    }
+}
+
+test "files that cannot be read end the pass instead of counting as deletions" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, SyncTestRandom } {
+        let root = "/nanocast_sync_unread"
+        let shared = std.path.join(root, "shared")
+        std.sys.Fs.make_dir_all(shared) ?? ()
+        let data = sync_test_machine(root, "a", "A=https://a.example", "")
+        let identity = Identity { id: "aaa", name: "A" }
+        let state = State {}
+        provide { SyncTestCipher } {
+            let history = nanocast.clipboard.History {}
+            assert history.add("kept", 1000.0)
+            history.toggle_pin(0, 1000.0)
+            assert nanocast.clipboard.save(history, std.path.join(data, "clipboard.bin"))
+            assert push(data, shared, "test", 1000.0, identity, mut state).ok
+            assert state.known.contains(clip_key_material("text\nkept"))
+        }
+        provide { SyncTestBroken } {
+            let pushed = push(data, shared, "test", 1100.0, identity, mut state)
+            assert !pushed.ok && pushed.error == "Couldn't read clipboard.bin."
+            assert pull(data, shared, 1100.0, SYNC_TEST_STAMP, identity, mut state).error == "Couldn't read clipboard.bin."
+        }
+        assert state.tombstones.is_empty()
+    }
+}
+
+test "a lost clipboard history is not a deletion, and its pins come back from the other PC" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, SyncTestRandom, SyncTestCipher } {
+        let root = "/nanocast_sync_lost"
+        let shared = std.path.join(root, "shared")
+        std.sys.Fs.make_dir_all(shared) ?? ()
+        let data_a = sync_test_machine(root, "a", "A=https://a.example", "")
+        let data_b = sync_test_machine(root, "b", "B=https://b.example", "")
+        let id_a = Identity { id: "aaa", name: "A" }
+        let id_b = Identity { id: "bbb", name: "B" }
+        let sa = State {}
+        let sb = State {}
+        let clips_a = std.path.join(data_a, "clips")
+        let file_a = std.path.join(data_a, "clipboard.bin")
+        std.sys.Fs.make_dir_all(clips_a) ?? ()
+        let long = ""
+        for _ in 0..600 { long.push("a") }
+        let history = nanocast.clipboard.History { dir: clips_a.clone() }
+        assert history.add(long, 1000.0)
+        history.toggle_pin(0, 1000.0)
+        assert nanocast.clipboard.save(history, file_a)
+        assert push(data_a, shared, "test", 1000.0, id_a, mut sa).ok
+        assert pull(data_b, shared, 1100.0, SYNC_TEST_STAMP, id_b, mut sb).error.is_empty()
+        assert push(data_b, shared, "test", 1200.0, id_b, mut sb).ok
+        let key = clip_key_material("text\n$long")
+        assert sa.known.contains(key)
+
+        // The pinned text's blob is gone: its clip is not reported as deleted.
+        std.sys.Fs.remove_tree(nanocast.clipboard.image_path(clips_a, history.entries[0].hash)) ?? ()
+        assert push(data_a, shared, "test", 1300.0, id_a, mut sa).ok
+        assert sa.tombstones.is_empty() && sa.known.contains(key)
+
+        // The whole history is lost and a new one started, as the launcher does after telling sync.
+        forget_clips(mut sa)
+        assert !sa.known.contains(key) && sa.known.contains(note_key("a.md"))
+        let fresh = nanocast.clipboard.History { dir: clips_a.clone() }
+        assert fresh.add("new copy", 1400.0)
+        assert nanocast.clipboard.save(fresh, file_a)
+        assert pull(data_a, shared, 1500.0, SYNC_TEST_STAMP, id_a, mut sa).error.is_empty()
+        assert push(data_a, shared, "test", 1600.0, id_a, mut sa).ok
+        assert sa.tombstones.is_empty()
+        assert nanocast.clipboard.load(file_a, clips_a).entries.len() == 2
+        assert pull(data_b, shared, 1700.0, SYNC_TEST_STAMP, id_b, mut sb).error.is_empty()
+        let kept = nanocast.clipboard.load(std.path.join(data_b, "clipboard.bin"), std.path.join(data_b, "clips"))
+        assert kept.entries.len() == 1 && kept.entries[0].is_pinned()
+    }
+}
+
+test "keys fold names as the C++ version does" {
+    assert note_key("Plan ÉTÉ.md") == "note:plan ÉtÉ.md"
+}

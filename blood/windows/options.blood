@@ -1,0 +1,271 @@
+// settings.ini, the global hotkeys it asks for and the tray icon. Port of applySettings, applyBindings, tryHotkey and
+// trayIcon in main.cpp, for what is ported.
+namespace nanocast.windows
+
+pub const LAUNCHER_HOTKEY: i32 = 1
+pub const CLIPBOARD_HOTKEY: i32 = 2
+/// The first ID of the [Hotkeys] section's keys; the rest follow in order.
+pub const FIRST_BOUND: i32 = 100
+
+const NO_REPEAT: u32 = 0x4000
+const TRAY_ID: u32 = 1
+/// Message, icon and tip are set.
+const TRAY_FIELDS: u32 = 0x7
+pub const TRAY_ADD: u32 = 0
+pub const TRAY_CHANGE: u32 = 1
+pub const TRAY_REMOVE: u32 = 2
+const TIP_ROOM: u64 = 127
+const SMALL_ICON_WIDTH: i32 = 49
+
+/// Changes settings of `section` and leaves the rest of settings.ini as it is. A file that is there but cannot be read
+/// stays untouched.
+pub fn write_settings(path: str, section: str, changes: [nanocast.userlists.Pair]) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let text = match nanocast.backup.read_file_all(path, 16 << 20) {
+        .Some(bytes) => nanocast.ini.decode(bytes)
+        .None => {
+            let there = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => true }
+            if there { return false }
+            ""
+        }
+    }
+    let lines = nanocast.ini.lines(text)
+    for change in changes { nanocast.ini.set(mut lines, section, change.first, change.second) }
+    nanocast.backup.write_file_text_atomic(path, nanocast.ini.join(lines), .Utf16Le)
+}
+
+/// Reads the user's files again and takes up what changed.
+pub fn Launcher.read_settings(mut launcher: Launcher) needs { App } {
+    launcher.settings = nanocast.ini.decode(std.sys.Fs.read(launcher.paths.settings) ?? [])
+    launcher.apply_backdrop()
+    if clips_enabled(launcher.settings) { launcher.clipboard.listen() } else { launcher.clipboard.unlisten() }
+    let text = launcher.settings.clone()
+    launcher.answers.currency.on = nanocast.currency.setting_enabled(nanocast.ini.value(text, "Calculator", "currency"))
+    if !launcher.answers.currency.on {
+        launcher.answers.currency.rates = nanocast.currency.Rates {}
+        launcher.answers.currency.loaded = false
+        launcher.answers.currency.offline = false
+    }
+    launcher.updates.check_updates = nanocast.updates.setting_enabled(nanocast.ini.value(text, "General", "checkUpdates"))
+    let _ = Win.kill_timer(launcher.palette.window, UPDATE_TIMER)
+    if launcher.updates.check_updates {
+        let _ = Win.set_timer(launcher.palette.window, UPDATE_TIMER, 3_600_000, 0)
+        launcher.start_update_check(true)
+    }
+    launcher.confirm.set(nanocast.system.confirm_enabled(nanocast.ini.value(text, "General", "confirmSystemCommands")))
+    let config = nanocast.ai.Config {}
+    nanocast.ai.parse_settings(ai_settings_section(text, "AI"), mut config)
+    nanocast.ai.load_stored_key(mut config, ai_keys_path(launcher.paths))
+    launcher.ai_config = config
+    launcher.mcp_on = nanocast.mcp.enabled_from_section(ai_settings_section(text, "MCP"))
+    if !launcher.mcp_on {
+        launcher.mcp_clear()
+        if launcher.is_shown() && launcher.screen() == Screen.Mcp { launcher.hide() }
+    }
+    launcher.library.aliases = nanocast.userlists.parse_aliases(nanocast.ini.section_text(text, "Aliases"))
+    launcher.library.favorites = nanocast.userlists.parse_favorites(nanocast.ini.section_text(text, "Favorites"))
+    launcher.window_sizes = nanocast.windowsizes.parse_section(nanocast.ini.section_text(text, "WindowSizes"))
+    launcher.layouts.items = nanocast.layouts.load(launcher.paths.layouts)
+    launcher.rooms = nanocast.rooms.load_rooms(launcher.paths.rooms)
+    if !launcher.current_room.is_empty() && nanocast.rooms.find_by_name(launcher.rooms, launcher.current_room) < 0 {
+        launcher.current_room = ""
+    }
+    launcher.room_minimums = nanocast.rooms.MinimumStore.load(launcher.paths.minimums)
+    launcher.window_gap = parse_window_gap(nanocast.ini.value(text, "General", "windowGap"))
+    launcher.scripts = nanocast.customcommands.parse_section(nanocast.ini.section_text(text, "Commands"))
+    nanocast.customcommands.append_scripts(mut launcher.scripts, launcher.paths.scripts)
+    launcher.quick_actions_on = nanocast.quickactions.enabled(nanocast.ini.value(text, "QuickActions", "enabled"))
+    let dictation_settings = nanocast.dictation.parse_settings(nanocast.ini.section_text(text, "Dictation"))
+    launcher.dictation.enabled = dictation_settings.enabled
+    launcher.dictation.language = dictation_settings.language.clone()
+    if !launcher.dictation.enabled && launcher.dictation.active { launcher.cancel_dictation() }
+    launcher.camera.enabled = nanocast.camera.enabled_from_section(section_nul(text, "Camera"))
+    let extensions_switch = nanocast.ini.value(text, "Extensions", "enabled")
+    let extensions_on = std.text.eq_fold(extensions_switch, "1") || std.text.eq_fold(extensions_switch, "on")
+        || std.text.eq_fold(extensions_switch, "true")
+    launcher.extension_commands = if extensions_on && !launcher.paths.extensions.is_empty() {
+        nanocast.extensions.scan_extensions(launcher.paths.extensions)
+    } else { [] }
+    launcher.collect()
+    let links: Vec<nanocast.fallbacks.Quicklink> = []
+    for i in 0..launcher.opens.len() {
+        if launcher.opens[i] is .Quicklink(_) {
+            let item = launcher.library.items[i]
+            links.push(nanocast.fallbacks.Quicklink { id: item.id.clone(), takes_argument: item.takes_argument })
+        }
+    }
+    launcher.fallbacks = nanocast.fallbacks.resolve(nanocast.ini.value(text, "Fallbacks", "items"), launcher.ai_config.enabled, links)
+    let problem = launcher.take_hotkeys(text)
+    let uninstall = uninstall_key_from(text)
+    launcher.uninstall = uninstall.key
+    problem.push(uninstall.problem)
+    launcher.tray(TRAY_CHANGE)
+    let quiet = launcher.quiet
+    launcher.quiet = false
+    if !problem.is_empty() && !quiet {
+        let _ = Win.message_box(0, wide("${nanocast.userlists.trim(problem)}\n\nChange it with Settings or Open settings.ini in the tray menu."), wide("NanoCast"), MB_ICONWARNING)
+    }
+    if !launcher.quick_actions_on { launcher.cancel_quick_action() }
+    let keywords_on = nanocast.snippets.keywords_enabled(nanocast.ini.value(text, "General", "snippetKeywords"))
+    if keywords_on && launcher.start_snippet_hooks() {
+        launcher.load_snippets()
+    } else {
+        launcher.stop_snippet_hooks()
+        launcher.snippets_screen.forget()
+    }
+    launcher.apply_sync_settings()
+}
+
+/// A section as GetPrivateProfileSectionW returns it: NUL-separated "key=value" lines.
+pub fn section_nul(text: str, section: str) -> str {
+    let out = ""
+    let inside = false
+    for line in nanocast.ini.lines(text) {
+        if nanocast.ini.header(line) is .Some(name) {
+            inside = std.text.eq_fold(name, section)
+        } else if inside && !nanocast.ini.is_blank_or_comment(line) {
+            if nanocast.ini.key_value(line) is .Some(entry) {
+                out.push(entry.first)
+                out.push("=")
+                out.push(entry.second)
+                out.push_scalar(0)
+            }
+        }
+    }
+    out
+}
+
+/// Registers the launcher's key and the [Hotkeys] ones. Returns what the user should know, or "".
+priv fn Launcher.take_hotkeys(mut launcher: Launcher, text: str) -> str needs { Win } {
+    let window = launcher.palette.window
+    let _ = update_win_hook(mut launcher, false)
+    let _ = Win.unregister_hotkey(window, LAUNCHER_HOTKEY)
+    let _ = Win.unregister_hotkey(window, CLIPBOARD_HOTKEY)
+    for i in 0..launcher.bound.len() { let _ = Win.unregister_hotkey(window, FIRST_BOUND + i.to_i32()) }
+    let problem = ""
+    let clip_keys = nanocast.ini.value(text, "General", "clipboardHotkey")
+    if clips_enabled(text) && !clip_keys.is_empty() && !register(window, CLIPBOARD_HOTKEY, clip_keys) {
+        problem.push(hotkey_problem(clip_keys))
+    }
+    let saved = nanocast.ini.value(text, "General", "hotkey")
+    let refused = !saved.is_empty() && !launcher.take_launcher_hotkey(saved)
+    if refused {
+        problem.push(if nanocast.hotkey.win_only(saved) { "Could not listen for the Windows key.\n" } else { hotkey_problem(saved) })
+    }
+    if saved.is_empty() || refused {
+        // Alt+Space is usually held by Raycast or PowerToys Run; fall back so both can run side by side.
+        if !launcher.take_launcher_hotkey("Alt+Space") && !launcher.take_launcher_hotkey("Ctrl+Alt+Space") {
+            launcher.hotkey = ""
+            problem.push("Alt+Space and Ctrl+Alt+Space are taken by other apps, so there is no hotkey: click the tray icon to open NanoCast.\n")
+        } else if refused {
+            problem.push("Using ${launcher.hotkey} for now.\n")
+        }
+    }
+    launcher.hotkey_notice = hotkey_notice(saved, launcher.hotkey)
+    let parsed = nanocast.bindings.parse_section(nanocast.ini.section_text(text, "Hotkeys"))
+    for line in parsed.invalid { problem.push("[Hotkeys] line \"$line\" is not one NanoCast can read.\n") }
+    launcher.bound = []
+    for binding in parsed.bindings {
+        if register(window, FIRST_BOUND + launcher.bound.len().to_i32(), binding.hotkey_text) {
+            launcher.bound.push(Bound { target: binding.target.clone(), keys: binding.hotkey_text.clone() })
+        } else {
+            problem.push(hotkey_problem(binding.hotkey_text))
+        }
+        // The apps are listed in the background, so before they are, nothing can be said to be missing.
+        if !launcher.apps.is_empty() && launcher.resolve_binding(binding.target).is_none() {
+            problem.push("The hotkey \"${binding.hotkey_text}\" is for \"${binding.target}\", which matches no app or command.\n")
+        }
+    }
+    problem
+}
+
+/// What the wizard says about a launcher hotkey that is not the one asked for.
+pub fn hotkey_notice(asked: str, taken: str) -> str {
+    if taken.is_empty() {
+        "Alt+Space and Ctrl+Alt+Space are taken by other apps. Pick another shortcut, or open NanoCast from the tray."
+    } else if !asked.is_empty() && !std.text.eq_fold(asked, taken) {
+        "\"$asked\" isn't available, so NanoCast is using $taken for now."
+    } else if asked.is_empty() && !std.text.eq_fold(taken, "Alt+Space") {
+        "Alt+Space is taken, so NanoCast is using $taken."
+    } else {
+        ""
+    }
+}
+
+pub fn same_hotkey(a: str, b: str) -> bool {
+    let first = nanocast.hotkey.parse(a) ?? return false
+    let second = nanocast.hotkey.parse(b) ?? return false
+    first.mods == second.mods && first.vk == second.vk
+}
+
+/// Whether `keys` can be the launcher's or the clipboard's: NanoCast has them already, or Windows gives them.
+pub fn Launcher.hotkey_free(launcher: Launcher, keys: str) -> bool needs { Win } {
+    if nanocast.hotkey.win_only(keys) || same_hotkey(keys, launcher.hotkey) { return true }
+    if launcher.uses_for_clipboard(keys) { return true }
+    let key = nanocast.hotkey.parse(keys) ?? return false
+    let probe: i32 = 0x7FF0
+    if Win.register_hotkey(0, probe, key.mods | NO_REPEAT, key.vk) == 0 { return false }
+    let _ = Win.unregister_hotkey(0, probe)
+    true
+}
+
+pub fn Launcher.uses_for_clipboard(launcher: Launcher, keys: str) -> bool {
+    clips_enabled(launcher.settings) && same_hotkey(keys, nanocast.ini.value(launcher.settings, "General", "clipboardHotkey"))
+}
+
+/// Makes `keys` open the launcher; false when Windows refuses them.
+priv fn Launcher.take_launcher_hotkey(mut launcher: Launcher, keys: str) -> bool needs { Win } {
+    let taken = if nanocast.hotkey.win_only(keys) {
+        update_win_hook(mut launcher, true)
+    } else {
+        register(launcher.palette.window, LAUNCHER_HOTKEY, keys)
+    }
+    if taken { launcher.hotkey = keys.clone() }
+    taken
+}
+
+priv fn register(window: u64, id: i32, keys: str) -> bool needs { Win } {
+    let key = nanocast.hotkey.parse(keys) ?? return false
+    Win.register_hotkey(window, id, key.mods | NO_REPEAT, key.vk) != 0
+}
+
+priv fn hotkey_problem(keys: str) -> str {
+    if nanocast.hotkey.parse(keys).is_some() { return "The hotkey \"$keys\" is taken by another app.\n" }
+    "The hotkey \"$keys\" in settings.ini is not one NanoCast can read.\n"
+}
+
+/// What [General] uninstallKey asks for: Delete when missing, off when empty or unreadable.
+pub struct UninstallKey {
+    pub key: nanocast.hotkey.Hotkey = nanocast.hotkey.Hotkey {}
+    pub problem: str = ""
+}
+
+pub fn uninstall_key_from(settings: str) -> UninstallKey {
+    let text = nanocast.ini.find(settings, "General", "uninstallKey") ?? "Delete"
+    let parsed = nanocast.hotkey.parse(text)
+    let problem = if !text.is_empty() && parsed.is_none() {
+        "uninstallKey=$text is not a key, so it is off.\n"
+    } else {
+        ""
+    }
+    UninstallKey { key: parsed ?? nanocast.hotkey.Hotkey {}, problem }
+}
+
+/// Adds, changes or removes the icon by the clock.
+pub fn Launcher.tray(mut launcher: Launcher, action: u32) needs { Win } {
+    if launcher.tray_icon == 0 {
+        let side = Win.system_metric(SMALL_ICON_WIDTH)
+        let _ = Win.load_icon(Win.module(.None), APP_ICON, side, side, mut launcher.tray_icon)
+    }
+    let tip = if launcher.hotkey.is_empty() { "NanoCast (no hotkey: click to open)" } else { "NanoCast (${launcher.hotkey})" }
+    let data = TrayData {
+        hwnd: launcher.palette.window
+        id: TRAY_ID
+        flags: TRAY_FIELDS
+        callback_message: WM_TRAY
+        icon: launcher.tray_icon
+    }
+    let units = std.utf16.utf8_to_utf16(tip)
+    for i in 0..std.num.min(units.len(), TIP_ROOM) { data.tip[i] = units[i] }
+    let _ = Win.tray(action, data)
+}

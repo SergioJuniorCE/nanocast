@@ -1,0 +1,80 @@
+namespace nanocast.windows
+
+priv fn cal_screen_days(y: i32, m: i32, d: i32) -> i64 {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let y64 = yy.to_i64()
+    let m64 = m.to_i64()
+    let d64 = d.to_i64()
+    let era = if y64 >= 0 { y64 / 400 } else { (y64 - 399) / 400 }
+    let yoe = y64 - era * 400
+    let doy = (153 * (m64 + (if m64 > 2 { -3 } else { 9 })) + 2) / 5 + d64 - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn cal_screen_event(title: str, day: i32, hour: i32, linked: bool) -> nanocast.calendar.Event {
+    let start = cal_screen_days(2026, 12, day).to_f64() * 86400.0 + hour.to_f64() * 3600.0
+    let local = nanocast.dates.Civil { year: 2026, month: 12, day, hour, minute: 0, second: 0 }
+    let end_local = nanocast.dates.Civil { year: 2026, month: 12, day, hour: hour + 1, minute: 0, second: 0 }
+    let event = nanocast.calendar.Event {
+        id: title.clone()
+        title: title.clone()
+        calendar_name: "Work"
+        local_start: local
+        local_end: end_local
+        start
+        end: start + 3600.0
+    }
+    if linked {
+        event.link = .Some(nanocast.calendar.Link {
+            provider: nanocast.calendar.Provider.Zoom
+            url: "https://zoom.us/j/1"
+        })
+    }
+    event
+}
+
+test "calendar screen lists loading, notices and day groups" {
+    let screen = CalendarScreen {}
+    let loading = screen.list("", 0.0, nanocast.dates.Context {}, 0)
+    assert loading.len() == 1 && screen.rows[0].header && screen.rows[0].label == "Loading calendar…"
+
+    screen.loaded = true
+    screen.available = false
+    screen.notice = "No calendar available. Add a calendar account in Windows Settings or install Outlook."
+    let unavailable = screen.list("", 0.0, nanocast.dates.Context {}, 0)
+    assert unavailable.len() == 1 && screen.rows[0].label == screen.notice
+
+    screen.available = true
+    screen.notice = "Nothing scheduled in the next 7 days"
+    let now = cal_screen_days(2026, 12, 14).to_f64() * 86400.0 + 9.0 * 3600.0
+    let today = cal_screen_days(2026, 12, 14)
+    screen.events = [cal_screen_event("Standup", 15, 9, true), cal_screen_event("Review", 16, 13, false)]
+    let rows = screen.list("", now, nanocast.dates.Context {}, today)
+    assert rows.len() == 4
+    assert screen.rows[0].header && screen.rows[0].label == "Tomorrow, Dec 15"
+    assert !screen.rows[1].header && screen.rows[1].event == 0
+    assert screen.rows[2].header && screen.rows[2].label == "Wednesday"
+    assert screen.rows[3].event == 1
+    let standup = screen.describe(1)
+    assert standup.title == "9:00 AM – 10:00 AM  Standup"
+    assert standup.detail == "Zoom" && standup.enter == "Open"
+    let review = screen.describe(3)
+    assert review.title == "1:00 PM – 2:00 PM  Review"
+    assert review.detail == "" && review.enter == "Open"
+    match screen.open(1) {
+        .OpenLink(url) => assert url == "https://zoom.us/j/1"
+        _ => assert false
+    }
+    assert screen.open(3) is .Stay
+    assert screen.open(0) is .Stay
+
+    let filtered = screen.list("review", now, nanocast.dates.Context {}, today)
+    assert filtered.len() == 2 && screen.rows[1].event == 1
+    let none = screen.list("missing", now, nanocast.dates.Context {}, today)
+    assert none.len() == 1 && screen.rows[0].header && screen.rows[0].label == "No matching meetings"
+
+    screen.forget()
+    assert screen.events.is_empty() && screen.rows.is_empty() && screen.notice.is_empty()
+    assert !screen.loaded && !screen.loading && !screen.available && screen.generation == 1
+}

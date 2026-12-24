@@ -1,0 +1,629 @@
+// Window layouts: saved arrangements of windows on displays. Pure model, geometry, matching and
+// layouts.ini format, ported from Tinycast's Features/WindowManagement Model (WindowLayout*,
+// WindowLayoutPlan, WindowLayoutGeometry, RoomWindowMatcher). AGPL-3.0, as Tinycast.
+// shortcut: at most 64 windows per layout and 128 layouts; raise if anyone needs more.
+namespace nanocast.layouts
+
+pub const MAX_ENTRIES: i32 = 64
+pub const MAX_LAYOUTS: u64 = 128
+
+@derive(Copy, Eq)
+pub enum WindowState { Normal, Maximized, Minimized }
+
+pub fn state_name(s: WindowState) -> str {
+    match s {
+        .Maximized => "maximized"
+        .Minimized => "minimized"
+        .Normal => "normal"
+    }
+}
+
+pub fn parse_state(text: str) -> WindowState {
+    if std.text.eq_fold(text, "maximized") { return .Maximized }
+    if std.text.eq_fold(text, "minimized") { return .Minimized }
+    .Normal
+}
+
+priv fn ly_is_trim_byte(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+pub fn trim(s: str) -> str {
+    let a: u64 = 0
+    while a < s.len() && ly_is_trim_byte(s.byte(a)) { a += 1 }
+    if a == s.len() { return "" }
+    let b = s.len()
+    while b > a && ly_is_trim_byte(s.byte(b - 1)) { b -= 1 }
+    s[a..b].clone()
+}
+
+pub fn folded(s: str) -> str { std.text.lower(s) }
+
+// Rect relative to a work area, as fractions of its width and height.
+@derive(Copy, Eq)
+pub struct NormRect {
+    pub x0: f64 = 0.0
+    pub y0: f64 = 0.0
+    pub x1: f64 = 1.0
+    pub y1: f64 = 1.0
+}
+
+pub fn sanitize(n: NormRect) -> NormRect {
+    let x0 = if !std.f64.is_finite(n.x0) { 0.0 } else { std.f64.min(1.0, std.f64.max(0.0, n.x0)) }
+    let y0 = if !std.f64.is_finite(n.y0) { 0.0 } else { std.f64.min(1.0, std.f64.max(0.0, n.y0)) }
+    let x1 = if !std.f64.is_finite(n.x1) { 1.0 } else { std.f64.min(1.0, std.f64.max(0.0, n.x1)) }
+    let y1 = if !std.f64.is_finite(n.y1) { 1.0 } else { std.f64.min(1.0, std.f64.max(0.0, n.y1)) }
+    let a0 = if x1 < x0 { x1 } else { x0 }
+    let a1 = if x1 < x0 { x0 } else { x1 }
+    let b0 = if y1 < y0 { y1 } else { y0 }
+    let b1 = if y1 < y0 { y0 } else { y1 }
+    NormRect { x0: a0, y0: b0, x1: a1, y1: b1 }
+}
+
+pub fn normalize(r: nanocast.windowlayout.Rect, work: nanocast.windowlayout.Rect) -> NormRect {
+    let w = nanocast.windowlayout.width(work)
+    let h = nanocast.windowlayout.height(work)
+    if w <= 0 || h <= 0 { return NormRect {} }
+    let dw = w.to_f64()
+    let dh = h.to_f64()
+    sanitize(NormRect {
+        x0: (r.left - work.left).to_f64() / dw
+        y0: (r.top - work.top).to_f64() / dh
+        x1: (r.right - work.left).to_f64() / dw
+        y1: (r.bottom - work.top).to_f64() / dh
+    })
+}
+
+pub fn denormalize(n: NormRect, work: nanocast.windowlayout.Rect) -> nanocast.windowlayout.Rect {
+    let w = nanocast.windowlayout.width(work)
+    let h = nanocast.windowlayout.height(work)
+    if w <= 0 || h <= 0 { return nanocast.windowlayout.Rect {} }
+    let f = sanitize(n)
+    let dw = w.to_f64()
+    let dh = h.to_f64()
+    let r = nanocast.windowlayout.rounded(work.left.to_f64() + f.x0 * dw, work.top.to_f64() + f.y0 * dh,
+                                          work.left.to_f64() + f.x1 * dw, work.top.to_f64() + f.y1 * dh)
+    let right = if r.right <= r.left { r.left + 1 } else { r.right }
+    let bottom = if r.bottom <= r.top { r.top + 1 } else { r.bottom }
+    nanocast.windowlayout.clamped(nanocast.windowlayout.Rect { left: r.left, top: r.top, right, bottom }, work)
+}
+
+pub struct Entry {
+    pub app: str = ""          // executable path
+    pub app_id: str = ""       // AppUserModelID, when the window exposes one
+    pub title: str = ""
+    pub display: str = ""      // monitor device name, such as \\.\DISPLAY1
+    pub work: nanocast.windowlayout.Rect = nanocast.windowlayout.Rect {}  // work area when saved
+    pub x0: f64 = 0.0
+    pub y0: f64 = 0.0
+    pub x1: f64 = 1.0
+    pub y1: f64 = 1.0
+    pub state: WindowState = .Normal
+}
+
+pub fn Entry.rect(e: Entry) -> NormRect {
+    sanitize(NormRect { x0: e.x0, y0: e.y0, x1: e.x1, y1: e.y1 })
+}
+
+pub fn Entry.set_rect(mut e: Entry, n: NormRect) {
+    let r = sanitize(n)
+    e.x0 = r.x0
+    e.y0 = r.y0
+    e.x1 = r.x1
+    e.y1 = r.y1
+}
+
+pub struct Layout {
+    pub name: str = ""
+    pub entries: Vec<Entry> = []
+}
+
+pub struct Display {
+    pub device: str = ""
+    pub work: nanocast.windowlayout.Rect = nanocast.windowlayout.Rect {}
+}
+
+// A connected display: exact identity, then same device at a new resolution, then same work
+// area, then the nearest display by centre; -1 when nothing is connected.
+pub fn match_display(entry: Entry, displays: [Display]) -> i64 {
+    if displays.is_empty() { return -1 }
+    if !entry.display.is_empty() {
+        for i in 0..displays.len() {
+            if std.text.eq_fold(displays[i].device, entry.display) && displays[i].work == entry.work {
+                return i.to_i64()
+            }
+        }
+        for i in 0..displays.len() {
+            if std.text.eq_fold(displays[i].device, entry.display) { return i.to_i64() }
+        }
+    }
+    for i in 0..displays.len() {
+        if displays[i].work == entry.work { return i.to_i64() }
+    }
+    let ex = entry.work.left.to_i64() + entry.work.right.to_i64()
+    let ey = entry.work.top.to_i64() + entry.work.bottom.to_i64()
+    let best: i64 = std.i64.MAX
+    let best_index: i64 = 0
+    for i in 0..displays.len() {
+        let dx = ex - (displays[i].work.left.to_i64() + displays[i].work.right.to_i64())
+        let dy = ey - (displays[i].work.top.to_i64() + displays[i].work.bottom.to_i64())
+        let distance = std.i64.abs(dx) + std.i64.abs(dy)
+        if distance < best {
+            best = distance
+            best_index = i.to_i64()
+        }
+    }
+    best_index
+}
+
+pub fn display_for_rect(r: nanocast.windowlayout.Rect, displays: [Display]) -> i64 {
+    if displays.is_empty() { return -1 }
+    let best: i64 = -1
+    let best_area: i64 = 0
+    for i in 0..displays.len() {
+        let o = nanocast.windowlayout.intersect(displays[i].work, r)
+        let area = nanocast.windowlayout.width(o).to_i64() * nanocast.windowlayout.height(o).to_i64()
+        if area > best_area {
+            best = i.to_i64()
+            best_area = area
+        }
+    }
+    if best >= 0 { return best }
+    let cx = r.left + nanocast.windowlayout.width(r) / 2
+    let cy = r.top + nanocast.windowlayout.height(r) / 2
+    for i in 0..displays.len() {
+        if nanocast.windowlayout.contains(displays[i].work, cx, cy) { return i.to_i64() }
+    }
+    let ex = cx.to_i64() * 2
+    let ey = cy.to_i64() * 2
+    let nearest = std.i64.MAX
+    let index: i64 = 0
+    for i in 0..displays.len() {
+        let dx = ex - (displays[i].work.left.to_i64() + displays[i].work.right.to_i64())
+        let dy = ey - (displays[i].work.top.to_i64() + displays[i].work.bottom.to_i64())
+        let d = std.i64.abs(dx) + std.i64.abs(dy)
+        if d < nearest {
+            nearest = d
+            index = i.to_i64()
+        }
+    }
+    index
+}
+
+@derive(Copy)
+pub struct Identity {
+    pub app: view str
+    pub app_id: view str
+}
+
+pub fn same_identity(a: Identity, b: Identity) -> bool {
+    if !a.app_id.is_empty() && !b.app_id.is_empty() && std.text.eq_fold(a.app_id, b.app_id) { return true }
+    !a.app.is_empty() && !b.app.is_empty() && std.text.eq_fold(a.app, b.app)
+}
+
+pub fn same_app(a: Entry, b: Entry) -> bool {
+    same_identity(Identity { app: a.app, app_id: a.app_id }, Identity { app: b.app, app_id: b.app_id })
+}
+
+pub struct LiveWindow {
+    pub handle: i64 = 0  // opaque to the pure layer, such as a Win32 HWND cast to intptr_t
+    pub app: str = ""
+    pub app_id: str = ""
+    pub title: str = ""
+}
+
+pub fn same_app_window(entry: Entry, window: LiveWindow) -> bool {
+    same_identity(Identity { app: entry.app, app_id: entry.app_id }, Identity { app: window.app, app_id: window.app_id })
+}
+
+priv fn ly_units_contains(hay: [u32], needle: [u32]) -> bool {
+    if needle.len() > hay.len() { return false }
+    let found = for i in 0..=hay.len() - needle.len() {
+        if hay[i..i + needle.len()] == needle { break true }
+    } else {
+        false
+    }
+    found
+}
+
+// Port of RoomWindowMatcher.isSimilar: titles sharing a meaningful part, folded for case,
+// diacritics and width.
+pub fn similar_title(lhs: str, rhs: str) -> bool {
+    let left = nanocast.fold.text(lhs)
+    let right = nanocast.fold.text(rhs)
+    if left.len() < 4 || right.len() < 4 { return false }
+    if ly_units_contains(left, right) || ly_units_contains(right, left) { return true }
+    let common: u64 = 0
+    while common < left.len() && common < right.len() && left[common] == right[common] { common += 1 }
+    let limit = std.num.min(12u64, std.num.min(left.len(), right.len()) * 2 / 3)
+    common >= limit
+}
+
+// Greedy multi-pass assignment: exact title, then similar title, then any window of the app.
+// Every entry and every live window is used at most once. `used` pre-claims live windows.
+pub fn match_all(entries: [Entry], live: [LiveWindow]) -> Vec<i64> {
+    match_all_with_preclaimed(entries, live, [])
+}
+
+pub fn match_all_with_preclaimed(entries: [Entry], live: [LiveWindow], preclaimed: [bool]) -> Vec<i64> {
+    let result: Vec<i64> = []
+    for _ in 0..entries.len() { result.push(-1) }
+    let used: Vec<bool> = []
+    for _ in 0..live.len() { used.push(false) }
+    for i in 0..live.len() {
+        if i < preclaimed.len() { used[i] = preclaimed[i] }
+    }
+    for pass in 0..3u64 {
+        for e in 0..entries.len() {
+            if result[e] >= 0 { continue }
+            for l in 0..live.len() {
+                if used[l] { continue }
+                if !same_app_window(entries[e], live[l]) { continue }
+                let accepted = if pass == 0 {
+                    !entries[e].title.is_empty() && entries[e].title == live[l].title
+                } else if pass == 1 {
+                    similar_title(entries[e].title, live[l].title)
+                } else {
+                    true
+                }
+                if accepted {
+                    result[e] = l.to_i64()
+                    used[l] = true
+                    break
+                }
+            }
+        }
+    }
+    result
+}
+
+// Single entry lookup against unclaimed live windows, same pass order as matchAll.
+pub fn find_window(entry: Entry, live: [LiveWindow]) -> i64 {
+    find_window_with_used(entry, live, [])
+}
+
+pub fn find_window_with_used(entry: Entry, live: [LiveWindow], used: [bool]) -> i64 {
+    for pass in 0..3u64 {
+        for l in 0..live.len() {
+            if l < used.len() && used[l] { continue }
+            if !same_app_window(entry, live[l]) { continue }
+            let ok = if pass == 0 {
+                !entry.title.is_empty() && entry.title == live[l].title
+            } else if pass == 1 {
+                similar_title(entry.title, live[l].title)
+            } else {
+                true
+            }
+            if ok { return l.to_i64() }
+        }
+    }
+    -1
+}
+
+@derive(Copy)
+pub struct PlanItem {
+    pub entry: i64 = -1
+    pub display: i64 = -1
+    pub target: nanocast.windowlayout.Rect = nanocast.windowlayout.Rect {}
+    pub state: WindowState = .Normal
+    pub live: i64 = -1  // index into the live vector; -1: launch the app
+}
+
+// Decides every write before any Win32 call. Missing displays map to the closest one.
+pub fn plan(layout: Layout, displays: [Display], live: [LiveWindow]) -> Vec<PlanItem> {
+    let out: Vec<PlanItem> = []
+    if displays.is_empty() { return out }
+    let matched = match_all(layout.entries, live)
+    for i in 0..layout.entries.len() {
+        let d = match_display(layout.entries[i], displays)
+        if d < 0 { continue }
+        let target = denormalize(layout.entries[i].rect(), displays[d.to_u64()].work)
+        out.push(PlanItem {
+            entry: i.to_i64()
+            display: d
+            target
+            state: layout.entries[i].state
+            live: matched[i]
+        })
+    }
+    out
+}
+
+// ---- layouts.ini -------------------------------------------------------------
+
+pub fn one_line(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        let unit: u32 = c
+        if unit == 0 { continue }
+        if unit == '\r' || unit == '\n' { out.push(" ") } else { out.push_scalar(unit) }
+    }
+    trim(out)
+}
+
+pub fn parse_number(text: str) -> Option<f64> {
+    let s = trim(text)
+    if s.is_empty() { return .None }
+    let v = std.num.parse_f64(s) ?? std.f64.NAN
+    if !std.f64.is_finite(v) { return .None }
+    .Some(v)
+}
+
+pub fn parse_int(text: str) -> Option<i32> {
+    let s = trim(text)
+    if s.is_empty() { return .None }
+    let v = try {
+        std.num.parse_i32(s)?
+    } catch {
+        std.Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(v)
+}
+
+pub fn comma_fields(text: str) -> Vec<str> {
+    let pieces = std.text.split(text, ",")
+    let parts: Vec<str> = []
+    for piece in pieces { parts.push(trim(piece)) }
+    parts
+}
+
+pub fn parse_rect(text: str) -> Option<NormRect> {
+    let parts = comma_fields(text)
+    if parts.len() != 4 { return .None }
+    let .Some(x0) = parse_number(parts[0]) else { return .None }
+    let .Some(y0) = parse_number(parts[1]) else { return .None }
+    let .Some(x1) = parse_number(parts[2]) else { return .None }
+    let .Some(y1) = parse_number(parts[3]) else { return .None }
+    .Some(NormRect { x0, y0, x1, y1 })
+}
+
+pub fn parse_work(text: str) -> Option<nanocast.windowlayout.Rect> {
+    let parts = comma_fields(text)
+    if parts.len() != 4 { return .None }
+    let .Some(left) = parse_int(parts[0]) else { return .None }
+    let .Some(top) = parse_int(parts[1]) else { return .None }
+    let .Some(right) = parse_int(parts[2]) else { return .None }
+    let .Some(bottom) = parse_int(parts[3]) else { return .None }
+    let work = nanocast.windowlayout.Rect { left, top, right, bottom }
+    if nanocast.windowlayout.width(work) > 0 && nanocast.windowlayout.height(work) > 0 { .Some(work) } else { .None }
+}
+
+pub fn format_fraction(v: f64) -> str {
+    if !std.f64.is_finite(v) { return "0" }
+    let x = if v == 0.0 { 0.0 } else { v }
+    let s = std.text.fmt_f64_fixed(x, 6)
+    let end = s.len()
+    while end > 1 && s.byte(end - 1) == '0' && s.byte(end - 2) != '.' { end -= 1 }
+    let out = s[..end].clone()
+    if !out.is_empty() && out.byte(out.len() - 1) == '.' { return out[..out.len() - 1].clone() }
+    out
+}
+
+pub fn write(all: [Layout]) -> str {
+    let out = "; NanoCast window layouts. One layout per [Name] section.\n"
+    out.push("; Each window has app (exe path) and/or appId, optional title, display,\n")
+    out.push("; work=left,top,right,bottom, rect=x0,y0,x1,y1 (fractions of the work area)\n")
+    out.push("; and state=normal|maximized|minimized.\n")
+    for layout in all {
+        out.push("\n[${one_line(layout.name)}]\n")
+        let index: u64 = 0
+        for e in layout.entries {
+            let p = "${index + 1}."
+            if !e.app.is_empty() { out.push("${p}app=${one_line(e.app)}\n") }
+            if !e.app_id.is_empty() { out.push("${p}appId=${one_line(e.app_id)}\n") }
+            if !e.title.is_empty() { out.push("${p}title=${one_line(e.title)}\n") }
+            if !e.display.is_empty() { out.push("${p}display=${one_line(e.display)}\n") }
+            out.push("${p}work=${e.work.left},${e.work.top},${e.work.right},${e.work.bottom}\n")
+            let r = sanitize(e.rect())
+            out.push("${p}rect=${format_fraction(r.x0)},${format_fraction(r.y0)},${format_fraction(r.x1)},${format_fraction(r.y1)}\n")
+            out.push("${p}state=${state_name(e.state)}\n")
+            index += 1
+        }
+    }
+    out
+}
+
+priv struct LyBuilder {
+    name: str
+    entries: Vec<Entry>
+}
+
+priv fn ly_has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == '\0' { return true }
+    }
+    false
+}
+
+priv fn ly_new_builder(name: str) -> LyBuilder {
+    let entries: Vec<Entry> = Vec.with_capacity(65)
+    for _ in 0..65u64 { entries.push(Entry {}) }
+    LyBuilder { name: name.clone(), entries }
+}
+
+pub fn parse(input: str) -> Vec<Layout> {
+    let raw: Vec<LyBuilder> = []
+    let current: i64 = -1
+    let pos: u64 = if input.starts_with("\u{FEFF}") { 3 } else { 0 }
+    while pos < input.len() {
+        let end = pos
+        while end < input.len() && input.byte(end) != '\n' && input.byte(end) != '\r' { end += 1 }
+        let line = trim(input[pos..end])
+        let last = end >= input.len()
+        pos = end
+        if !last {
+            pos = end + 1
+            if input.byte(end) == '\r' && pos < input.len() && input.byte(pos) == '\n' { pos += 1 }
+        }
+        if line.is_empty() || line.byte(0) == ';' || line.byte(0) == '#' {
+            if last { break }
+            continue
+        }
+        if line.len() >= 2 && line.byte(0) == '[' && line.byte(line.len() - 1) == ']' {
+            let name = trim(line[1..line.len() - 1])
+            if !name.is_empty() && !ly_has_nul(name) {
+                raw.push(ly_new_builder(name))
+                current = (raw.len() - 1).to_i64()
+            } else {
+                current = -1
+            }
+            continue
+        }
+        if current < 0 { continue }
+        let eq = line.find("=") ?? line.len()
+        if eq >= line.len() { continue }
+        let key = trim(line[..eq])
+        let value = trim(line[eq + 1..])
+        if ly_has_nul(value) { continue }
+        let dot = key.find(".") ?? key.len()
+        if dot >= key.len() { continue }
+        let .Some(number) = parse_int(key[..dot]) else { continue }
+        if number < 1 || number > MAX_ENTRIES { continue }
+        let ci = current.to_u64()
+        let idx = number.to_u64()
+        let field = key[dot + 1..].clone()
+        if std.text.eq_fold(field, "app") {
+            raw[ci].entries[idx].app = value.clone()
+        } else if std.text.eq_fold(field, "appId") || std.text.eq_fold(field, "aumid") {
+            raw[ci].entries[idx].app_id = value.clone()
+        } else if std.text.eq_fold(field, "title") {
+            raw[ci].entries[idx].title = value.clone()
+        } else if std.text.eq_fold(field, "display") {
+            raw[ci].entries[idx].display = value.clone()
+        } else if std.text.eq_fold(field, "work") {
+            if parse_work(value) is .Some(work) { raw[ci].entries[idx].work = work }
+        } else if std.text.eq_fold(field, "rect") {
+            if parse_rect(value) is .Some(rect) {
+                let r = sanitize(rect)
+                raw[ci].entries[idx].x0 = r.x0
+                raw[ci].entries[idx].y0 = r.y0
+                raw[ci].entries[idx].x1 = r.x1
+                raw[ci].entries[idx].y1 = r.y1
+            }
+        } else if std.text.eq_fold(field, "state") {
+            raw[ci].entries[idx].state = parse_state(value)
+        }
+    }
+    let cleaned: Vec<Layout> = []
+    let names: Set<str> = Set.new()
+    for b in raw {
+        let entries: Vec<Entry> = []
+        for number in 1..65u64 {
+            let entry = Entry {
+                app: one_line(b.entries[number].app)
+                app_id: one_line(b.entries[number].app_id)
+                title: one_line(b.entries[number].title)
+                display: one_line(b.entries[number].display)
+                work: b.entries[number].work
+                x0: b.entries[number].x0
+                y0: b.entries[number].y0
+                x1: b.entries[number].x1
+                y1: b.entries[number].y1
+                state: b.entries[number].state
+            }
+            if entry.app.is_empty() && entry.app_id.is_empty() { continue }
+            if nanocast.windowlayout.width(entry.work) <= 0 || nanocast.windowlayout.height(entry.work) <= 0 { continue }
+            let rect = entry.rect()
+            entry.set_rect(rect)
+            entries.push(entry)
+        }
+        let layout_name = trim(b.name)
+        if layout_name.is_empty() || ly_has_nul(layout_name) || entries.is_empty() { continue }
+        if !names.insert(folded(layout_name)) { continue }
+        cleaned.push(Layout { name: layout_name, entries })
+    }
+    cleaned.sort_by { a, b => folded(a.name).cmp(folded(b.name)) }
+    if cleaned.len() > MAX_LAYOUTS { cleaned.truncate(MAX_LAYOUTS) }
+    cleaned
+}
+
+pub fn summary(layout: Layout) -> str {
+    let displays: Set<str> = Set.new()
+    for entry in layout.entries { displays.insert(folded(entry.display)) }
+    let text = "${layout.entries.len()} windows"
+    if displays.len() > 1 { text.push(" · ${displays.len()} displays") }
+    text
+}
+
+pub fn id(name: str) -> str { "layout:${name}" }
+
+pub fn find_by_name(all: [Layout], name: str) -> i64 {
+    for i in 0..all.len() {
+        if std.text.eq_fold(all[i].name, name) { return i.to_i64() }
+    }
+    -1
+}
+
+pub fn find_by_id(all: [Layout], command_id: str) -> i64 {
+    for i in 0..all.len() {
+        if std.text.eq_fold(id(all[i].name), command_id) { return i.to_i64() }
+    }
+    -1
+}
+
+pub fn search(all: [Layout], query: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if trim(query).is_empty() {
+        for i in 0..all.len() { out.push(i) }
+        return out
+    }
+    let q = nanocast.matching.text(query)
+    let hits: Vec<(i64, u64)> = []
+    for i in 0..all.len() {
+        let o = nanocast.matching.find(q, nanocast.matching.text(all[i].name))
+        if o is .Some(hit) && nanocast.matching.accepts(hit, q.units.len()) {
+            hits.push((hit.value(), i))
+        }
+    }
+    hits.sort_by { a, b => b.0.cmp(a.0) }
+    for hit in hits { out.push(hit.1) }
+    out
+}
+
+// ShellExecute target for a missing app: packaged AppUserModelIDs open through AppsFolder, classic
+// apps by path with an AppsFolder fallback.
+pub fn launch_target(entry: Entry) -> str {
+    if !entry.app_id.is_empty() && entry.app_id.contains("!") {
+        return "shell:AppsFolder\\${entry.app_id}"
+    }
+    if !entry.app.is_empty() { return entry.app.clone() }
+    if !entry.app_id.is_empty() { return "shell:AppsFolder\\${entry.app_id}" }
+    ""
+}
+
+// UTF-8 text files with an optional BOM, capped so a stray huge file cannot cost memory.
+pub fn read_text_file(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return "" }
+    let bytes = try {
+        std.sys.Fs.read_regular_bounded(path, 1048576)?
+    } catch {
+        std.sys.IoError { .. } => return ""
+    }
+    let text = std.text.from_utf8_lossy(bytes.view_of())
+    if text.starts_with("\u{FEFF}") { return text[3..].clone() }
+    text
+}
+
+pub fn write_text_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let tmp = "$path.tmp"
+    let buffer = std.bytes.Bytes.with_capacity(text.len() + 3)
+    buffer.push_byte(0xEF)
+    buffer.push_byte(0xBB)
+    buffer.push_byte(0xBF)
+    buffer.push_str(text)
+    let bytes = std.bytes.Bytes.into_vec(move buffer)
+    try {
+        std.sys.Fs.write(tmp, bytes)?
+        std.sys.Fs.rename(tmp, path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+// shortcut: layouts.ini is capped at 1 MB; move to a streaming format if layouts ever get huge.
+pub fn load(path: str) -> Vec<Layout> needs { std.sys.Fs } { parse(read_text_file(path)) }
+
+pub fn save(all: [Layout], path: str) -> bool needs { std.sys.Fs } {
+    write_text_file(path, write(all))
+}

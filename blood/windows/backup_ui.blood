@@ -1,0 +1,163 @@
+// Export Backup and Restore Backup: the file dialog, prompts and messages, and reloading afterwards.
+// Port of chooseBackupPath, exportBackup and restoreBackup in main.cpp. AGPL-3.0, as NanoCast.
+namespace nanocast.windows
+
+@derive(Copy, Eq)
+pub enum BackupPathKind { Save, Open }
+
+priv fn padded(value: u64, width: u64) -> str {
+    let digits = ""
+    std.text.push_u64(mut digits, value)
+    let out = ""
+    if digits.len() < width { for _ in 0..width - digits.len() { out.push("0") } }
+    out.push(digits)
+    out
+}
+
+/// The local time as `yyyymmdd-hhmmss`, as backup folders and Raycast file copies name it.
+pub fn local_stamp(time: SystemTime) -> str {
+    "${padded(time.year.to_u64(), 4)}${padded(time.month.to_u64(), 2)}${padded(time.day.to_u64(), 2)}-${padded(time.hour.to_u64(), 2)}${padded(time.minute.to_u64(), 2)}${padded(time.second.to_u64(), 2)}"
+}
+
+pub fn current_stamp() -> str needs { Win } {
+    let time = SystemTime {}
+    Win.local_time(mut time)
+    local_stamp(time)
+}
+
+/// The name the save dialog starts with: `NanoCast-YYYY-MM-DD.nanocast`.
+pub fn backup_default_name(time: SystemTime) -> str {
+    "NanoCast-${padded(time.year.to_u64(), 4)}-${padded(time.month.to_u64(), 2)}-${padded(time.day.to_u64(), 2)}.nanocast"
+}
+
+pub fn choose_backup_path(owner: u64, kind: BackupPathKind) -> Result<Option<str>, str> needs { Win, Com } {
+    let dialog_kind = match kind {
+        BackupPathKind.Save => DialogKind.Save
+        BackupPathKind.Open => DialogKind.Open
+    }
+    let dialog = FileDialog.open(dialog_kind) ?? return .Err("Couldn't open the file dialog.")
+    dialog.set_types([DialogFilter { name: "NanoCast Backup", pattern: "*.nanocast" }])
+    dialog.set_file_type_index(1)
+    dialog.set_default_extension("nanocast")
+    if kind is .Save {
+        let time = SystemTime {}
+        Win.local_time(mut time)
+        dialog.set_file_name(backup_default_name(time))
+        dialog.set_options(SAVE_OPTIONS)
+    } else {
+        dialog.set_options(OPEN_OPTIONS)
+    }
+    let result: Option<str> = if dialog.show(owner) { dialog.result() } else { .None }
+    dialog.close()
+    .Ok(result)
+}
+
+/// The warning shown before a restore replaces or merges files.
+pub fn restore_prompt_text(m: nanocast.backup.Manifest) -> str {
+    let prompt = "Restoring this backup will:\n\n"
+    if m.has("configuration") {
+        prompt.push("• Replace settings, hotkeys, aliases and favorites.\n")
+    }
+    if m.has("quicklinks") {
+        prompt.push("• Replace quicklinks (")
+        std.text.push_i64(mut prompt, m.count("quicklinks"))
+        prompt.push(").\n")
+    }
+    if m.has("customCommands") {
+        prompt.push("• Replace custom commands (")
+        std.text.push_i64(mut prompt, m.count("customCommands"))
+        prompt.push("). Custom commands can run arbitrary programs.\n")
+    }
+    if m.has("clipboard") {
+        prompt.push("• Merge clipboard history (")
+        std.text.push_i64(mut prompt, m.count("clipboard"))
+        prompt.push(" clips).\n")
+    }
+    if m.has("snippets") {
+        prompt.push("• Merge snippets (")
+        std.text.push_i64(mut prompt, m.count("snippets"))
+        prompt.push(").\n")
+    }
+    if m.has("notes") {
+        prompt.push("• Merge notes (")
+        std.text.push_i64(mut prompt, m.count("notes"))
+        prompt.push(").\n")
+    }
+    if m.has("learning") {
+        prompt.push("• Replace launcher ranking (")
+        std.text.push_i64(mut prompt, m.count("learning"))
+        prompt.push(" records).\n")
+    }
+    if m.has("windowManagement") && m.count("windowManagement") > 0 {
+        prompt.push("• Window layouts, rooms and sizes aren't supported on Windows and will be skipped.\n")
+    }
+    prompt.push("\nYour current files will first be copied to %APPDATA%\\NanoCast\\backups\\<timestamp>\\.\n\nContinue?")
+    prompt
+}
+
+/// Takes up what a restore changed: settings, ranking, clipboard history and snippets.
+pub fn Launcher.reload_after_restore(mut launcher: Launcher) needs { App } {
+    launcher.read_settings()
+    launcher.library.visits = nanocast.ranking.load(launcher.paths.ranking, now())
+    let (history, clips_lost) = load_clips(launcher.paths)
+    launcher.clipboard.history = history
+    if clips_lost { launcher.forget_synced_clips() }
+    launcher.clipboard.dirty = false
+    launcher.clipboard.written = false
+    launcher.snippets_screen.dirty = true
+}
+
+/// Lets the user choose a backup file and writes it from the data folder.
+pub fn Launcher.export_backup(mut launcher: Launcher) needs { App } {
+    let path = match choose_backup_path(launcher.palette.window, .Save) {
+        .Ok(value) => value,
+        .Err(message) => {
+            show_error("Export Failed", message)
+            return
+        }
+    }
+    let chosen = path ?? return
+    // The backup is made from the files.
+    launcher.settle_clips()
+    match nanocast.backup.export_to_file(launcher.paths.folder, chosen, now(), APP_VERSION) {
+        .Err(message) => show_error("Export Failed", message)
+        .Ok(summary) => show_info("Backup Exported", nanocast.backup.export_summary_text(summary))
+    }
+}
+
+/// Lets the user choose a backup file, warns what it changes, copies the current files aside and restores it.
+pub fn Launcher.restore_backup(mut launcher: Launcher) needs { App } {
+    let path = match choose_backup_path(launcher.palette.window, .Open) {
+        .Ok(value) => value,
+        .Err(message) => {
+            show_error("Restore Failed", message)
+            return
+        }
+    }
+    let chosen = path ?? return
+    let prepared = match nanocast.backup.prepare_restore_file(chosen) {
+        .Ok(value) => value,
+        .Err(message) => {
+            show_error("Restore Failed", message)
+            return
+        }
+    }
+    let prompt = restore_prompt_text(prepared.manifest)
+    let answer: i32 = Win.message_box(0, wide(prompt), wide("Restore Backup"),
+        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2)
+    if answer != IDYES { return }
+    let stamp = current_stamp()
+    launcher.settle_clips()
+    match nanocast.backup.apply_restore_disk(launcher.paths.folder, prepared, now(), stamp) {
+        .Err(message) => show_error("Restore Failed", message)
+        .Ok(outcome) => {
+            launcher.reload_after_restore()
+            let text = nanocast.backup.restore_summary_text(outcome.summary)
+            if !outcome.backup_dir.is_empty() {
+                text.push("\n\nPrevious files were copied to:\n")
+                text.push(outcome.backup_dir)
+            }
+            show_info("Backup Restored", text)
+        }
+    }
+}

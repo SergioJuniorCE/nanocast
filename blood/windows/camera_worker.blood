@@ -1,0 +1,498 @@
+// Media Foundation camera worker: enumerates the default webcam, streams RGB32 preview frames, switches
+// devices and captures a still through a second source reader. Port of the camera parts of src/cameraui.h.
+namespace nanocast.windows
+
+const CAMERA_MULTITHREADED: u32 = 0
+const CAMERA_MF_VERSION: u32 = 0x0002_0070
+const CAMERA_ALL_STREAMS: u32 = 0xFFFF_FFFE
+const CAMERA_FIRST_VIDEO_STREAM: u32 = 0xFFFF_FFFC
+const CAMERA_ENDOFSTREAM: u32 = 0x2
+const CAMERA_STREAMTICK: u32 = 0x100
+const CAMERA_MAX_SIDE: i32 = 16384
+const CAMERA_MAX_FRAME_BYTES: u64 = 256 << 20
+const CAMERA_NATIVE_ATTEMPTS: u64 = 10
+
+const IID_IMFSOURCE: Guid = Guid { a: 0x279a808d, b: 0xaec7, c: 0x40c8, d: [0x9c, 0x6b, 0xa6, 0xb4, 0x92, 0xc7, 0x8a, 0x66] }
+const IID_IMF2DBUFFER: Guid = Guid { a: 0x7dc9d5f9, b: 0x9ed9, c: 0x44ec, d: [0x9b, 0xbf, 0x06, 0x00, 0xbb, 0x58, 0x9f, 0xbb] }
+
+const MF_MT_MAJOR_TYPE: Guid = Guid { a: 0x48eba18e, b: 0xf8c9, c: 0x4687, d: [0xbf, 0x11, 0x0a, 0x74, 0xc9, 0xf9, 0x6a, 0x8f] }
+const MF_MT_SUBTYPE: Guid = Guid { a: 0xf7e34c9a, b: 0x42e8, c: 0x4714, d: [0xb7, 0x4b, 0xcb, 0x29, 0xd7, 0x2c, 0x35, 0xe5] }
+const MF_MEDIA_TYPE_VIDEO: Guid = Guid { a: 0x73646976, b: 0x0000, c: 0x0010, d: [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71] }
+const MF_VIDEO_FORMAT_RGB32: Guid = Guid { a: 0x00000016, b: 0x0000, c: 0x0010, d: [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71] }
+const MF_MT_FRAME_SIZE_KEY: Guid = Guid { a: 0x1652c33d, b: 0xd6b2, c: 0x4012, d: [0xb8, 0x34, 0x72, 0x03, 0x08, 0x49, 0xa3, 0x7d] }
+const MF_MT_DEFAULT_STRIDE_KEY: Guid = Guid { a: 0x644b4e48, b: 0x1e02, c: 0x4516, d: [0xb0, 0xeb, 0xc0, 0x1c, 0xa9, 0xd4, 0x9a, 0xc6] }
+const MF_DEVSOURCE_SOURCE_TYPE: Guid = Guid { a: 0xc60ac5fe, b: 0x252a, c: 0x478f, d: [0xa0, 0xef, 0xbc, 0x8f, 0xa5, 0xf7, 0xca, 0xd3] }
+const MF_DEVSOURCE_SOURCE_TYPE_VIDCAP: Guid = Guid { a: 0x8ac3587a, b: 0x4ae7, c: 0x42d8, d: [0x99, 0xe0, 0x0a, 0x60, 0x13, 0xee, 0xf9, 0x0f] }
+const MF_READER_ENABLE_VIDEO_PROCESSING: Guid = Guid { a: 0xfb394f3d, b: 0xccf1, c: 0x42ee, d: [0xbb, 0xb3, 0xf9, 0xb8, 0x45, 0xd5, 0x68, 0x1d] }
+
+const ATTR_GET_UINT32: u64 = 7
+const ATTR_GET_UINT64: u64 = 8
+const ATTR_SET_UINT32: u64 = 21
+const ATTR_SET_UINT64: u64 = 22
+const ATTR_SET_GUID: u64 = 24
+const ACTIVATE_OBJECT: u64 = 33
+const READER_SET_STREAM_SELECTION: u64 = 4
+const READER_GET_NATIVE_MEDIA_TYPE: u64 = 5
+const READER_GET_CURRENT_MEDIA_TYPE: u64 = 6
+const READER_SET_CURRENT_MEDIA_TYPE: u64 = 7
+const READER_READ_SAMPLE: u64 = 9
+const SAMPLE_TO_BUFFER: u64 = 41
+const BUFFER_LOCK: u64 = 3
+const BUFFER_UNLOCK: u64 = 4
+const BUFFER2D_LOCK: u64 = 3
+const BUFFER2D_UNLOCK: u64 = 4
+
+@derive(Copy)
+pub struct CameraSignals {
+    pub generation: u64 = 0
+    pub stop: u64 = 0
+    pub switch_cam: u64 = 0
+    pub photo: u64 = 0
+    pub taken: u64 = 0
+    pub stopped: u64 = 0
+}
+
+@derive(Copy)
+struct OpenResult {
+    pub ok: bool = false
+    pub source: u64 = 0
+    pub reader: u64 = 0
+    pub width: i32 = 0
+    pub height: i32 = 0
+    pub stride: i32 = 0
+    pub status: nanocast.camera.Status = .Ok
+}
+
+@derive(Copy)
+struct ReadResult {
+    pub hr: i32 = 0
+    pub flags: u32 = 0
+    pub sample: u64 = 0
+}
+
+priv fn camera_failure(hr: u32) -> nanocast.camera.Status {
+    let status = nanocast.camera.classify(hr)
+    if status == .Ok { .Failed } else { status }
+}
+
+priv fn camera_bytes_needed(width: i32, height: i32, stride: i32) -> Option<u64> {
+    if width <= 0 || height <= 0 || stride == 0 || width > CAMERA_MAX_SIDE || height > CAMERA_MAX_SIDE {
+        return .None
+    }
+    let abs_stride: i64 = if stride < 0 { -stride.to_i64() } else { stride.to_i64() }
+    let row_bytes = width.to_u64() * 4
+    if abs_stride.to_u64() < row_bytes { return .None }
+    let total = row_bytes * height.to_u64()
+    if total > CAMERA_MAX_FRAME_BYTES { return .None }
+    .Some((height - 1).to_u64() * abs_stride.to_u64() + row_bytes)
+}
+
+priv fn current_geometry(reader: u64, mut width: i32, mut height: i32, mut stride: i32) -> bool needs { Win, Com } {
+    width = 0
+    height = 0
+    stride = 0
+    let current: u64 = 0
+    if Com.call_get(method(reader, READER_GET_CURRENT_MEDIA_TYPE), reader, CAMERA_FIRST_VIDEO_STREAM,
+        mut current) < 0 || current == 0 {
+        return false
+    }
+    defer release(current)
+    let size: u64 = 0
+    if Com.call_guid_u64_out(method(current, ATTR_GET_UINT64), current, MF_MT_FRAME_SIZE_KEY, mut size) >= 0 {
+        width = (size >> 32).to_i32()
+        height = (size & 0xFFFF_FFFF).to_i32()
+    }
+    let default_stride: u32 = 0
+    if Com.call_guid_u32_out(method(current, ATTR_GET_UINT32), current, MF_MT_DEFAULT_STRIDE_KEY,
+        mut default_stride) >= 0 {
+        stride = default_stride.to_i32()
+    }
+    width > 0 && height > 0
+}
+
+priv fn open_device(devices: [u64], index: i32) -> OpenResult needs { Win, Com } {
+    if index < 0 || index.to_u64() >= devices.len() {
+        return OpenResult { status: .NoCamera }
+    }
+    let device = devices[index.to_u64()]
+    let source: u64 = 0
+    let activated = Com.call_query(method(device, ACTIVATE_OBJECT), device, IID_IMFSOURCE, mut source)
+    if activated < 0 || source == 0 {
+        if source != 0 { release(source) }
+        return OpenResult { status: camera_failure(activated.to_u32()) }
+    }
+    let attrs: u64 = 0
+    let _ = Win.mf_create_attributes(mut attrs, 1)
+    if attrs != 0 {
+        let _ = Com.call_guid_u32(method(attrs, ATTR_SET_UINT32), attrs, MF_READER_ENABLE_VIDEO_PROCESSING, 1)
+    }
+    let reader: u64 = 0
+    let created = Win.mf_create_source_reader(source, attrs, mut reader)
+    if attrs != 0 { release(attrs) }
+    if created < 0 || reader == 0 {
+        if reader != 0 { release(reader) }
+        release(source)
+        return OpenResult { status: camera_failure(created.to_u32()) }
+    }
+    let _ = Com.call_stream_select(method(reader, READER_SET_STREAM_SELECTION), reader, CAMERA_ALL_STREAMS, 0)
+    let _ = Com.call_stream_select(method(reader, READER_SET_STREAM_SELECTION), reader,
+        CAMERA_FIRST_VIDEO_STREAM, 1)
+    let kind: u64 = 0
+    let hr = E_OUTOFMEMORY_HR
+    if Win.mf_create_media_type(mut kind) >= 0 && kind != 0 {
+        let _ = Com.call_guid_pair(method(kind, ATTR_SET_GUID), kind, MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_VIDEO)
+        let _ = Com.call_guid_pair(method(kind, ATTR_SET_GUID), kind, MF_MT_SUBTYPE, MF_VIDEO_FORMAT_RGB32)
+        hr = Com.call_media_type(method(reader, READER_SET_CURRENT_MEDIA_TYPE), reader, CAMERA_FIRST_VIDEO_STREAM,
+            0, kind)
+        release(kind)
+    }
+    if hr < 0 {
+        release(reader)
+        release(source)
+        return OpenResult { status: camera_failure(hr.to_u32()) }
+    }
+    let width: i32 = 0
+    let height: i32 = 0
+    let stride: i32 = 0
+    if !current_geometry(reader, mut width, mut height, mut stride) {
+        release(reader)
+        release(source)
+        return OpenResult { status: .Failed }
+    }
+    OpenResult {
+        ok: true
+        source
+        reader
+        width
+        height
+        stride: if stride != 0 { stride } else { width * 4 }
+        status: .Ok
+    }
+}
+
+priv fn read_one(reader: u64) -> ReadResult needs { Win, Com } {
+    let index: u32 = 0
+    let flags: u32 = 0
+    let timestamp: i64 = 0
+    let sample: u64 = 0
+    let hr = Com.call_read_sample(method(reader, READER_READ_SAMPLE), reader, CAMERA_FIRST_VIDEO_STREAM, 0,
+        mut index, mut flags, mut timestamp, mut sample)
+    ReadResult { hr, flags, sample }
+}
+
+priv fn release_open(opened: OpenResult) needs { Win, Com } {
+    if opened.reader != 0 { release(opened.reader) }
+    if opened.source != 0 { release(opened.source) }
+}
+
+priv fn sample_to_frame(sample: u64, width: i32, height: i32, default_stride: i32) -> Option<nanocast.camera.Frame>
+    needs { Win, Com } {
+    let buffer: u64 = 0
+    if Com.call_out(method(sample, SAMPLE_TO_BUFFER), sample, mut buffer) < 0 || buffer == 0 {
+        if buffer != 0 { release(buffer) }
+        return .None
+    }
+    defer release(buffer)
+    let buffer2d: u64 = 0
+    let as2d = Com.call_query(method(buffer, 0), buffer, IID_IMF2DBUFFER, mut buffer2d)
+    if as2d >= 0 && buffer2d != 0 {
+        defer release(buffer2d)
+        let top: u64 = 0
+        let pitch: i32 = 0
+        if Com.call_lock2d(method(buffer2d, BUFFER2D_LOCK), buffer2d, mut top, mut pitch) < 0 {
+            return .None
+        }
+        defer { let _ = Com.call(method(buffer2d, BUFFER2D_UNLOCK), buffer2d) }
+        let needed = camera_bytes_needed(width, height, pitch) ?? return .None
+        let base_signed: i64 = if pitch < 0 {
+            top.to_i64() + (height - 1).to_i64() * pitch.to_i64()
+        } else {
+            top.to_i64()
+        }
+        if base_signed <= 0 { return .None }
+        let data: Vec<u8> = Vec.filled(needed, 0)
+        let _ = Win.copy(mut data, base_signed.to_u64(), needed)
+        return nanocast.camera.convert_to_frame(data, width, height, pitch, false)
+    }
+    let at: u64 = 0
+    let max_bytes: u32 = 0
+    let cur_bytes: u32 = 0
+    if Com.call_lock(method(buffer, BUFFER_LOCK), buffer, mut at, mut max_bytes, mut cur_bytes) < 0 || at == 0 {
+        return .None
+    }
+    defer { let _ = Com.call(method(buffer, BUFFER_UNLOCK), buffer) }
+    let stride = if default_stride != 0 { default_stride } else { width * 4 }
+    let needed = camera_bytes_needed(width, height, stride) ?? return .None
+    if needed > max_bytes.to_u64() { return .None }
+    let data: Vec<u8> = Vec.filled(needed, 0)
+    let _ = Win.copy(mut data, at, needed)
+    nanocast.camera.convert_to_frame(data, width, height, stride, false)
+}
+
+priv fn set_still_type(reader: u64, size: Option<nanocast.camera.FrameSize>) -> i32 needs { Win, Com } {
+    let kind: u64 = 0
+    if Win.mf_create_media_type(mut kind) < 0 || kind == 0 { return E_OUTOFMEMORY_HR }
+    let r1 = Com.call_guid_pair(method(kind, ATTR_SET_GUID), kind, MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_VIDEO)
+    if r1 < 0 {
+        release(kind)
+        return r1
+    }
+    let r2 = Com.call_guid_pair(method(kind, ATTR_SET_GUID), kind, MF_MT_SUBTYPE, MF_VIDEO_FORMAT_RGB32)
+    if r2 < 0 {
+        release(kind)
+        return r2
+    }
+    if size is .Some(frame) {
+        let packed = frame.width.to_u32().to_u64() << 32 | frame.height.to_u32().to_u64()
+        let r3 = Com.call_guid_u64(method(kind, ATTR_SET_UINT64), kind, MF_MT_FRAME_SIZE_KEY, packed)
+        if r3 < 0 {
+            release(kind)
+            return r3
+        }
+    }
+    let result = Com.call_media_type(method(reader, READER_SET_CURRENT_MEDIA_TYPE), reader,
+        CAMERA_FIRST_VIDEO_STREAM, 0, kind)
+    release(kind)
+    result
+}
+
+/// Opens a second source reader on the device and grabs one frame at the largest native size.
+priv fn capture_still(devices: [u64], index: i32) -> Option<nanocast.camera.Frame> needs { Win, Com } {
+    if index < 0 || index.to_u64() >= devices.len() { return .None }
+    let device = devices[index.to_u64()]
+    let source: u64 = 0
+    let activated = Com.call_query(method(device, ACTIVATE_OBJECT), device, IID_IMFSOURCE, mut source)
+    if activated < 0 || source == 0 {
+        if source != 0 { release(source) }
+        return .None
+    }
+    defer release(source)
+    let attrs: u64 = 0
+    let _ = Win.mf_create_attributes(mut attrs, 1)
+    if attrs != 0 {
+        let _ = Com.call_guid_u32(method(attrs, ATTR_SET_UINT32), attrs, MF_READER_ENABLE_VIDEO_PROCESSING, 1)
+    }
+    let reader: u64 = 0
+    let created = Win.mf_create_source_reader(source, attrs, mut reader)
+    if attrs != 0 { release(attrs) }
+    if created < 0 || reader == 0 {
+        if reader != 0 { release(reader) }
+        return .None
+    }
+    defer release(reader)
+    let _ = Com.call_stream_select(method(reader, READER_SET_STREAM_SELECTION), reader, CAMERA_ALL_STREAMS, 0)
+    let _ = Com.call_stream_select(method(reader, READER_SET_STREAM_SELECTION), reader,
+        CAMERA_FIRST_VIDEO_STREAM, 1)
+    let sizes: Vec<nanocast.camera.FrameSize> = []
+    let i: u32 = 0
+    loop {
+        let native: u64 = 0
+        if Com.call_type_at(method(reader, READER_GET_NATIVE_MEDIA_TYPE), reader, CAMERA_FIRST_VIDEO_STREAM,
+            i, mut native) < 0 || native == 0 {
+            if native != 0 { release(native) }
+            break
+        }
+        let size: u64 = 0
+        if Com.call_guid_u64_out(method(native, ATTR_GET_UINT64), native, MF_MT_FRAME_SIZE_KEY, mut size) >= 0 {
+            let width = (size >> 32).to_i32()
+            let height = (size & 0xFFFF_FFFF).to_i32()
+            if width > 0 && height > 0 && width <= CAMERA_MAX_SIDE && height <= CAMERA_MAX_SIDE {
+                let bytes = width.to_u64() * height.to_u64() * 4
+                if bytes <= CAMERA_MAX_FRAME_BYTES {
+                    sizes.push(nanocast.camera.FrameSize { width, height })
+                }
+            }
+        }
+        release(native)
+        i += 1
+    }
+    let best = nanocast.camera.largest_frame(sizes)
+    let hr = if best.width > 0 { set_still_type(reader, .Some(best)) } else { E_FAIL_HR }
+    let final_hr = if hr < 0 { set_still_type(reader, .None) } else { hr }
+    if final_hr < 0 { return .None }
+    let width: i32 = 0
+    let height: i32 = 0
+    let stride: i32 = 0
+    if !current_geometry(reader, mut width, mut height, mut stride) { return .None }
+    let sample: u64 = 0
+    for _ in 0..CAMERA_NATIVE_ATTEMPTS {
+        if sample != 0 { break }
+        let result = read_one(reader)
+        if result.hr < 0 || result.flags & CAMERA_ENDOFSTREAM != 0 {
+            if result.sample != 0 { release(result.sample) }
+            break
+        }
+        sample = result.sample
+        if result.flags & CAMERA_STREAMTICK != 0 && sample != 0 {
+            release(sample)
+            sample = 0
+        }
+    }
+    if sample == 0 { return .None }
+    let frame = sample_to_frame(sample, width, height, stride)
+    release(sample)
+    frame
+}
+
+priv fn camera_send_status(gen: u64, status: nanocast.camera.Status, devices: u32, live: bool, window: u64,
+    answers: std.sync.Channel<Done>) needs { Win } {
+    let _ = answers.try_send(Done.CameraStatus(gen, status, devices, live))
+    let _ = Win.post(window, WM_DONE, 0, 0)
+}
+
+pub fn camera_job(signals: CameraSignals, window: u64, answers: std.sync.Channel<Done>) needs { Win, Com } {
+    let gen = signals.generation
+    if signals.stop != 0 && Win.wait_for_single(signals.stop, 0) == 0 {
+        let _ = Win.set_event(signals.stopped)
+        return
+    }
+    let com = Win.com_start(0, CAMERA_MULTITHREADED) >= 0
+    let devices: Vec<u64> = []
+    let status = nanocast.camera.Status.Ok
+    let device_index: i32 = 0
+    let source: u64 = 0
+    let reader: u64 = 0
+    let stream_w: i32 = 0
+    let stream_h: i32 = 0
+    let stream_stride: i32 = 0
+    let live = false
+    let started = false
+    let mf_hr = Win.mf_startup(CAMERA_MF_VERSION, 0)
+    if mf_hr < 0 {
+        status = camera_failure(mf_hr.to_u32())
+        started = true
+    } else {
+        let attrs: u64 = 0
+        let _ = Win.mf_create_attributes(mut attrs, 1)
+        let raw: u64 = 0
+        let count: u32 = 0
+        let hr = E_OUTOFMEMORY_HR
+        if attrs != 0 {
+            let _ = Com.call_guid_pair(method(attrs, ATTR_SET_GUID), attrs, MF_DEVSOURCE_SOURCE_TYPE,
+                MF_DEVSOURCE_SOURCE_TYPE_VIDCAP)
+            hr = Win.mf_enum_device_sources(attrs, mut raw, mut count)
+        }
+        if attrs != 0 { release(attrs) }
+        if hr < 0 {
+            if raw != 0 { Win.com_free(raw) }
+            status = camera_failure(hr.to_u32())
+            started = true
+        } else {
+            for i in 0..count.to_u64() {
+                let device = word_at(raw + i * 8)
+                if device != 0 { devices.push(device) }
+            }
+            if raw != 0 { Win.com_free(raw) }
+            if devices.is_empty() {
+                status = .NoCamera
+            } else {
+                let opened = open_device(devices, 0)
+                if opened.ok {
+                    source = opened.source
+                    reader = opened.reader
+                    stream_w = opened.width
+                    stream_h = opened.height
+                    stream_stride = opened.stride
+                    status = .Ok
+                    live = true
+                    device_index = 0
+                } else {
+                    status = opened.status
+                }
+            }
+            started = true
+        }
+    }
+    let device_count = devices.len().to_u32()
+    if started {
+        camera_send_status(gen, status, device_count, live, window, answers)
+    }
+    let ended = false
+    loop {
+        if signals.stop != 0 && Win.wait_for_single(signals.stop, 0) == 0 { break }
+        if !live {
+            if signals.stop == 0 { break }
+            let _ = Win.wait_for_single(signals.stop, 0xFFFF_FFFF)
+            break
+        }
+        if signals.switch_cam != 0 && Win.wait_for_single(signals.switch_cam, 0) == 0 {
+            if reader != 0 { release(reader); reader = 0 }
+            if source != 0 { release(source); source = 0 }
+            live = false
+            let next = (device_index + 1) % device_count.to_i32()
+            let opened = open_device(devices, next)
+            if opened.ok {
+                source = opened.source
+                reader = opened.reader
+                stream_w = opened.width
+                stream_h = opened.height
+                stream_stride = opened.stride
+                device_index = next
+                status = .Ok
+                live = true
+                ended = false
+            } else {
+                status = opened.status
+            }
+            camera_send_status(gen, status, device_count, live, window, answers)
+            continue
+        }
+        if signals.photo != 0 && Win.wait_for_single(signals.photo, 0) == 0 {
+            if reader != 0 { release(reader); reader = 0 }
+            if source != 0 { release(source); source = 0 }
+            live = false
+            let photo = capture_still(devices, device_index)
+            let reopened = open_device(devices, device_index)
+            if reopened.ok {
+                source = reopened.source
+                reader = reopened.reader
+                stream_w = reopened.width
+                stream_h = reopened.height
+                stream_stride = reopened.stride
+                status = .Ok
+                live = true
+                ended = false
+            } else {
+                status = reopened.status
+            }
+            let _ = answers.try_send(Done.CameraPhoto(gen, photo))
+            let _ = Win.post(window, WM_DONE, 0, 0)
+            camera_send_status(gen, status, device_count, live, window, answers)
+            continue
+        }
+        if ended {
+            let _ = Win.wait_for_single(signals.stop, 50)
+            continue
+        }
+        let result = read_one(reader)
+        if result.hr < 0 {
+            if result.sample != 0 { release(result.sample) }
+            if signals.stop != 0 && Win.wait_for_single(signals.stop, 0) == 0 { break }
+            if reader != 0 { release(reader); reader = 0 }
+            if source != 0 { release(source); source = 0 }
+            live = false
+            status = camera_failure(result.hr.to_u32())
+            camera_send_status(gen, status, device_count, live, window, answers)
+            continue
+        }
+        if result.flags & CAMERA_ENDOFSTREAM != 0 {
+            if result.sample != 0 { release(result.sample) }
+            ended = true
+            continue
+        }
+        if result.sample == 0 { continue }
+        let frame = sample_to_frame(result.sample, stream_w, stream_h, stream_stride)
+        release(result.sample)
+        if frame is .Some(value) && (signals.taken == 0 || Win.wait_for_single(signals.taken, 0) == 0) {
+            let _ = answers.try_send(Done.CameraFrame(gen, value))
+            let _ = Win.post(window, WM_DONE, 0, 0)
+        }
+    }
+    if reader != 0 { release(reader) }
+    if source != 0 { release(source) }
+    for device in devices { release(device) }
+    if mf_hr >= 0 { let _ = Win.mf_shutdown() }
+    Win.com_free_unused(0, 0)
+    if com { Win.com_stop() }
+    let _ = Win.set_event(signals.stopped)
+}

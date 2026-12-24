@@ -1,0 +1,164 @@
+// What the launcher's first screen finds: apps, commands, quicklinks and scripts in one ranked list, or the home view
+// while nothing is typed. Port of appsCompute in main.cpp. AGPL-3.0, as Tinycast.
+namespace nanocast.launch
+
+/// The most rows a search lists.
+pub const SEARCH_ROWS: u64 = 50
+const HOME_RECENT: u64 = 5
+const HOME_SUGGESTIONS: u64 = 4
+/// Places to start, for the home view. The first few that exist are shown.
+const SUGGESTIONS: [str; 6] = ["nanocast:clipboard", "nanocast:files", "nanocast:window", "nanocast:quick-ai", "nanocast:emoji", "nanocast:settings"]
+
+/// Something that opens by name.
+pub struct Item {
+    pub name: str
+    pub id: str
+    /// The heading its row goes under.
+    pub group: str
+    /// Whether text typed after its name is passed to it.
+    pub takes_argument: bool = false
+    pub text: nanocast.matching.SearchText
+}
+
+/// Everything that opens by name, and what the user's lists and history say about it. When two items share a name,
+/// the earlier one answers to it.
+pub struct Library {
+    pub items: Vec<Item> = []
+    pub aliases: Vec<nanocast.userlists.Alias> = []
+    pub favorites: Vec<str> = []
+    pub visits: Map<str, nanocast.ranking.Visit> = Map.new()
+}
+
+/// A row: the item at `item`, under `section`.
+pub struct Hit {
+    pub item: u64
+    pub section: str
+    pub argument: str = ""
+}
+
+impl nanocast.userlists.Named for Item {
+    fn app_id(x: Self) -> str { x.id.clone() }
+    fn app_name(x: Self) -> str { x.name.clone() }
+}
+
+pub fn item(name: str, id: str, group: str) -> Item {
+    Item { name: name.clone(), id: id.clone(), group: group.clone(), text: nanocast.matching.text(name) }
+}
+
+/// The item `target` names, by ID or by name, whatever its case.
+pub fn Library.resolve(library: Library, target: str) -> Option<u64> {
+    nanocast.userlists.resolve(library.items, target)
+}
+
+/// The rows for what is `typed`: the home view when that is blank.
+pub fn Library.find(library: Library, typed: str, now: f64) -> Vec<Hit> {
+    let query = nanocast.userlists.trim(typed)
+    let text = nanocast.matching.text(query)
+    if text.units.is_empty() { library.home() } else { library.search(query, text, now) }
+}
+
+/// Favorites, then what was opened lately, then a few places to start.
+priv fn Library.home(library: Library) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    for target in library.favorites { let _ = library.add_home(mut hits, target, "Favorites") }
+    let recent: u64 = 0
+    for id in nanocast.ranking.most_recent(library.visits) {
+        if recent == HOME_RECENT { break }
+        if library.add_home(mut hits, id, "Recent") { recent += 1 }
+    }
+    let suggested: u64 = 0
+    for id in SUGGESTIONS {
+        if suggested == HOME_SUGGESTIONS { break }
+        if library.add_home(mut hits, id, "Suggestions") { suggested += 1 }
+    }
+    hits
+}
+
+/// Whether `target` names something that is not listed yet; if so it now is.
+priv fn Library.add_home(library: Library, mut hits: Vec<Hit>, target: str, section: str) -> bool {
+    let found = library.resolve(target) ?? return false
+    for hit in hits { if hit.item == found { return false } }
+    hits.push(Hit { item: found, section: section.clone() })
+    true
+}
+
+priv struct Scored {
+    candidate: nanocast.ranking.Candidate
+    item: u64
+}
+
+priv fn Library.search(library: Library, query: str, text: nanocast.matching.SearchText, now: f64) -> Vec<Hit> {
+    let hits = library.arguments(query)
+    let aliases: Map<u64, nanocast.matching.SearchText> = Map.new()
+    for alias in library.aliases {
+        // The first alias listed for an item wins.
+        if library.resolve(alias.target) is .Some(i) && !aliases.contains(i) {
+            aliases.insert(i, nanocast.matching.text(alias.name))
+        }
+    }
+    let term = nanocast.fold.show(text.units)
+    let scored: Vec<Scored> = []
+    for i in 0..library.items.len() {
+        let candidate = score(library.items[i], aliases.get_cloned(i), text, term) ?? continue
+        if library.visits.get_view(library.items[i].id) is .Some(visit) {
+            candidate.frecency = nanocast.ranking.frecency(visit.anchor, now)
+            if nanocast.ranking.terms_count(visit, now) { candidate.term = nanocast.ranking.term_hit(visit.terms, term) }
+        }
+        scored.push(Scored { candidate, item: i })
+    }
+    let length = text.units.len()
+    scored.sort_by { a, b =>
+        let order = nanocast.ranking.compare(a.candidate, b.candidate, length)
+        if order == .Equal { a.item.cmp(b.item) } else { order }
+    }
+    for i in 0..std.num.min(scored.len(), SEARCH_ROWS) {
+        let found = scored[i].item
+        hits.push(Hit { item: found, section: library.items[found].group.clone() })
+    }
+    hits
+}
+
+/// Items typed with something after their name, one per group: the text runs them, so it leads the ranked rows.
+priv fn Library.arguments(library: Library, query: str) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    for i in 0..library.items.len() {
+        let group = library.items[i].group.clone()
+        if !library.items[i].takes_argument || hits.any({ hit => hit.section == group }) { continue }
+        let argument = nanocast.quicklinks.argument_for(query, library.items[i].name) ?? continue
+        if !argument.is_empty() { hits.push(Hit { item: i, section: group, argument }) }
+    }
+    hits
+}
+
+/// How well `query` finds `item` by its name or its alias, or none when it does not.
+priv fn score(item: Item, alias: Option<nanocast.matching.SearchText>, query: nanocast.matching.SearchText, term: str) -> Option<nanocast.ranking.Candidate> {
+    let length = query.units.len()
+    let title = nanocast.matching.find(query, item.text)
+    let found = title is .Some(o) && nanocast.matching.accepts(o, length)
+    let hit = nanocast.ranking.AliasHit.None
+    // An alias that is neither an exact nor a prefix hit still counts as one more title, as upstream's alternates do.
+    let other: Option<nanocast.matching.Outcome> = .None
+    let prefix = nanocast.fold.show(item.text.units).starts_with(term)
+    if alias is .Some(text) {
+        hit = nanocast.ranking.alias_hit(nanocast.fold.show(text.units), term)
+        if hit == .None {
+            other = nanocast.matching.find(query, text)
+            found = found || (other is .Some(o) && nanocast.matching.accepts(o, length))
+        }
+    }
+    if hit == .None && !found { return .None }
+    .Some(nanocast.ranking.Candidate {
+        title: std.num.max(value_of(title), value_of(other))
+        title_exact: is_exact(title) || is_exact(other)
+        title_prefix: prefix
+        name: item.name.clone()
+        alias: hit
+        has_alias: alias.is_some()
+    })
+}
+
+priv fn value_of(outcome: Option<nanocast.matching.Outcome>) -> i64 {
+    if outcome is .Some(o) { o.value() } else { std.i64.MIN }
+}
+
+priv fn is_exact(outcome: Option<nanocast.matching.Outcome>) -> bool { outcome is .Some(o) && o.exact }

@@ -1,0 +1,80 @@
+// Search Notes: the notes and what is written in them. A note opens in the editor of notes_editor.blood, which lives
+// on when the screen is left. Port of the notes screen in src/main.cpp and of trashNote in src/notes.h.
+namespace nanocast.windows
+
+const FO_DELETE: u32 = 3
+/// FOF_ALLOWUNDO, FOF_SILENT, FOF_NOCONFIRMATION and FOF_NOERRORUI: to the Recycle Bin without a word.
+const TRASH_QUIETLY: u16 = 0x0040 | 0x0004 | 0x0010 | 0x0400
+
+pub struct NotesScreen {
+    pub items: Vec<nanocast.notes.Summary> = []
+    /// The notes' text while the screen is open.
+    pub cache: nanocast.notes.SearchCache = nanocast.notes.SearchCache {}
+    pub ui: NotesUi = NotesUi {}
+}
+
+pub fn NotesScreen.list(mut screen: NotesScreen, query: str) -> Vec<Row> needs { std.sys.Fs } {
+    screen.items = nanocast.notes.search_cached(screen.ui.dir, mut screen.cache, query)
+    let places: Vec<u64> = [i for i in 0..screen.items.len()]
+    place_rows(places, "Notes")
+}
+
+pub fn NotesScreen.describe(screen: NotesScreen, place: u64) -> View {
+    if place >= screen.items.len() { return View { enter: "" } }
+    View {
+        title: screen.items[place].display_title()
+        detail: "Note"
+        glyph: Glyph { code: "\u{E70B}", tint: TINT_GREY }
+        enter: "Open Note"
+    }
+}
+
+pub fn NotesScreen.open(mut screen: NotesScreen, place: u64) -> Next needs { Win, std.sys.Fs } {
+    if place >= screen.items.len() { return .Stay }
+    let id = screen.items[place].id.clone()
+    screen.ui.open_note(id)
+    .Hide
+}
+
+pub fn NotesScreen.forget(mut screen: NotesScreen) {
+    screen.items = []
+    screen.cache.clear()
+}
+
+/// What the actions menu offers on the note at `place`.
+pub fn Launcher.note_action_target(launcher: Launcher, place: u64) -> Option<ActionTarget> needs { std.sys.Fs } {
+    if place >= launcher.notes.items.len() { return .None }
+    let note = launcher.notes.items[place].clone()
+    let text = nanocast.notes.read_note(launcher.notes.ui.dir, note.id) ?? ""
+    .Some(ActionTarget { kind: .Note, title: note.display_title(), note_text: .Some(text) })
+}
+
+pub fn Launcher.note_action(mut launcher: Launcher, place: u64, id: nanocast.actions.Id) -> Option<Next> needs { Win } {
+    if id != .DeleteNote || place >= launcher.notes.items.len() { return .None }
+    let note = launcher.notes.items[place].clone()
+    let question = "Move \"${note.display_title()}\" to the Recycle Bin?"
+    if Win.message_box(launcher.palette.window, wide(question), wide("NanoCast"), MB_OKCANCEL | MB_ICONQUESTION) != IDOK {
+        return .Some(.Stay)
+    }
+    if !trash_note(launcher.notes.ui.dir, note.id) { return .Some(.Stay) }
+    launcher.notes.cache.clear()
+    .Some(.Again)
+}
+
+/// Moves a note to the Recycle Bin the way Explorer does.
+pub fn trash_note(dir: str, id: str) -> bool needs { Win } {
+    if !nanocast.notes.valid_note_id(id) { return false }
+    let path = wide(std.path.join(dir, id))
+    let full: Vec<u16> = Vec.filled(32768, 0)
+    let length = Win.full_path(path, full.len().to_u32(), mut full, 0)
+    if length == 0 || length.to_u64() >= full.len() { return false }
+    full.truncate(length.to_u64())
+    // A list of names, each with its NUL, and one more to end the list.
+    full.push(0)
+    full.push(0)
+    let operation = ShFileOp { operation: FO_DELETE, from: Win.address(full, 0, 0), flags: TRASH_QUIETLY }
+    let failed = Win.file_operation(mut operation) != 0 || operation.aborted != 0
+    // The list has to live until here.
+    full.clear()
+    !failed
+}

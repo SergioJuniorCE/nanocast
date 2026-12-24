@@ -1,0 +1,497 @@
+// Update checking and installation from GitHub Releases, ported from Tinycast's Features/Updates.
+// AGPL-3.0, as Tinycast. Pure logic first (semver, release JSON, checksum, schedule); Win32 stays out.
+// shortcut: WinHTTP, BCrypt, Shell zip extraction and the executable swap stay with the Windows port;
+// the checksum decision they feed is verify_download / verify_download_file below.
+namespace nanocast.updates
+
+pub const API_URL: str = "https://api.github.com/repos/SergioJuniorCE/nanocast/releases/latest"
+pub const RELEASE_PAGE: str = "https://github.com/SergioJuniorCE/nanocast/releases"
+pub const USER_AGENT: str = "NanoCast-Windows"
+pub const CHECK_INTERVAL_SECONDS: i64 = 12 * 60 * 60
+pub const CHECK_FILE_NAME: str = "update-check.txt"
+pub const UPDATE_READY_TITLE: str = "NanoCast update ready"
+pub const MSI_FILE_NAME: str = "download.msi"
+pub const PENDING_MSI_FILE_NAME: str = "pending-msi.txt"
+
+// Port of upstream AppVersion: MAJOR.MINOR.PATCH, optionally -beta.N.
+@derive(Copy, Eq)
+pub struct Version {
+    pub major: i32 = 0
+    pub minor: i32 = 0
+    pub patch: i32 = 0
+    /// -1 for a stable release.
+    pub beta: i32 = -1
+}
+
+pub fn is_prerelease(v: Version) -> bool { v.beta >= 0 }
+
+impl std.Ord for Version {
+    fn cmp(a: Version, b: Version) -> Ordering {
+        if a.major != b.major { return a.major.cmp(b.major) }
+        if a.minor != b.minor { return a.minor.cmp(b.minor) }
+        if a.patch != b.patch { return a.patch.cmp(b.patch) }
+        // A prerelease leads to its release, so it sorts below the stable triple.
+        if a.beta < 0 && b.beta < 0 { return Ordering.Equal }
+        if a.beta >= 0 && b.beta < 0 { return Ordering.Less }
+        if a.beta < 0 { return Ordering.Greater }
+        a.beta.cmp(b.beta)
+    }
+    fn unordered(v: Version) -> bool {
+        let _ = v
+        false
+    }
+}
+
+pub fn version_string(v: Version) -> str {
+    let s = "${v.major}.${v.minor}.${v.patch}"
+    if v.beta >= 0 { s.push("-beta.${v.beta}") }
+    s
+}
+
+priv fn upd_parse_number(text: str) -> Option<i32> {
+    if text.is_empty() { return .None }
+    let value: i64 = 0
+    for c in text.chars() {
+        let u: u32 = c
+        if u < '0' || u > '9' { return .None }
+        let digit = (u - '0').to_i64()
+        if value > (2147483647i64 - digit) / 10 { return .None }
+        value = value * 10 + digit
+    }
+    .Some(value.to_i32())
+}
+
+priv fn upd_split_char(s: str, separator: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == separator {
+            out.push(s[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    out.push(s[start..s.len()].clone())
+    out
+}
+
+pub fn parse_version(text_in: str) -> Option<Version> {
+    let text = std.text.trim(text_in)
+    let body = if !text.is_empty() && text.byte(0) == 'v' { text[1..].clone() } else { text.clone() }
+
+    let dash: Option<u64> = .None
+    let i: u64 = 0
+    while i < body.len() {
+        if body.byte(i) == '-' {
+            dash = .Some(i)
+            break
+        }
+        i += 1
+    }
+    let base = if dash is .Some(at) { body[0..at].clone() } else { body.clone() }
+    let fields = upd_split_char(base, '.')
+    if fields.len() != 3 { return .None }
+    let major = upd_parse_number(fields[0]) ?? return .None
+    let minor = upd_parse_number(fields[1]) ?? return .None
+    let patch = upd_parse_number(fields[2]) ?? return .None
+
+    let beta: i32 = -1
+    if dash is .Some(at) {
+        let suffix = upd_split_char(body[at + 1..].clone(), '.')
+        if suffix.len() != 2 || suffix[0] != "beta" { return .None }
+        let number = upd_parse_number(suffix[1]) ?? return .None
+        beta = number
+    }
+    .Some(Version { major, minor, patch, beta })
+}
+
+// [General] checkUpdates: opt-in, so only 1/on/true/yes turns automatic checks on.
+pub fn setting_enabled(value: str) -> bool {
+    let v = std.text.ascii_lower_str(std.text.trim(value))
+    v == "1" || v == "on" || v == "true" || v == "yes"
+}
+
+// Twice a day at most: 12 hours since the last successful check. A future stamp means the clock
+// moved back, so check again rather than waiting out the skew.
+pub fn check_due(last_checked_unix: i64, now_unix: i64) -> bool {
+    if last_checked_unix <= 0 { return true }
+    if last_checked_unix > now_unix { return true }
+    now_unix - last_checked_unix >= CHECK_INTERVAL_SECONDS
+}
+
+pub fn parse_unix_time(text_in: str) -> i64 {
+    let text = std.text.trim(text_in)
+    if text.is_empty() { return 0 }
+    let value: i64 = 0
+    for c in text.chars() {
+        let u: u32 = c
+        if u < '0' || u > '9' { return 0 }
+        let digit = (u - '0').to_i64()
+        if value > (std.i64.MAX - digit) / 10 { return 0 }
+        value = value * 10 + digit
+    }
+    value
+}
+
+priv fn upd_is_space(c: u32) -> bool {
+    c == ' ' || (c >= 9 && c <= 13) || c == 0xA0 || (c >= 0x2000 && c <= 0x200A) || c == 0x202F
+        || c == 0x205F || c == 0x3000
+}
+
+priv fn upd_hex_digit(c: u32) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        .Some((c - '0').to_u8())
+    } else if c >= 'a' && c <= 'f' {
+        .Some((c - 'a' + 10).to_u8())
+    } else if c >= 'A' && c <= 'F' {
+        .Some((c - 'A' + 10).to_u8())
+    } else {
+        .None
+    }
+}
+
+// First line of a sha256sum-style file: 64 hex digits, then whitespace or the end.
+pub fn parse_checksum(text: str) -> Option<[u8; 32]> {
+    let units: Vec<u32> = []
+    for c in text.chars() {
+        let u: u32 = c
+        units.push(u)
+    }
+    let i: u64 = 0
+    while i < units.len() && upd_is_space(units[i]) { i += 1 }
+    let digest: [u8; 32] = [0u8; 32]
+    for k in 0..64 {
+        if i >= units.len() { return .None }
+        let .Some(digit) = upd_hex_digit(units[i]) else { return .None }
+        i += 1
+        let slot = k / 2
+        if k % 2 == 0 {
+            digest[slot] = (digit.to_u32() << 4).to_u8()
+        } else {
+            digest[slot] |= digit
+        }
+    }
+    if i < units.len() && !upd_is_space(units[i]) { return .None }
+    .Some(digest)
+}
+
+pub struct Release {
+    pub version: Version = Version {}
+    pub version_text: str = ""
+    pub tag: str = ""
+    pub html_url: str = ""
+    pub asset_name: str = ""
+    pub asset_url: str = ""
+    /// Empty when the release has no .sha256 asset.
+    pub checksum_url: str = ""
+    pub asset_size: i64 = 0
+}
+
+pub fn release_page(release: Release) -> str {
+    if release.html_url.is_empty() { RELEASE_PAGE.clone() } else { release.html_url.clone() }
+}
+
+pub fn is_newer(release: Release, running: Version) -> bool { running < release.version }
+
+priv fn upd_equals_ignore_case(a: str, b: str) -> bool { std.text.eq_fold(a, b) }
+
+priv fn upd_ends_with_ignore_case(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() { return false }
+    let start = s.len() - suffix.len()
+    if !s.is_char_boundary(start) { return false }
+    std.text.eq_fold(s[start..].clone(), suffix)
+}
+
+priv struct RawAsset {
+    name: str = ""
+    url: str = ""
+    size: i64 = 0
+}
+
+priv fn upd_json_strict_int(value: nanocast.json.Json) -> Option<i64> {
+    if value is .Int(number) { .Some(number) } else { .None }
+}
+
+priv fn upd_parse_assets(value: nanocast.json.Json) -> Option<Vec<RawAsset>> {
+    if !value.is_list() { return .None }
+    let out: Vec<RawAsset> = []
+    for item in value.items() {
+        if !item.is_object() { return .None }
+        let asset = RawAsset {}
+        for field in item.fields() {
+            if field.name == "name" {
+                let .Some(text) = field.value.as_text() else { return .None }
+                asset.name = text
+            } else if field.name == "browser_download_url" {
+                let .Some(text) = field.value.as_text() else { return .None }
+                asset.url = text
+            } else if field.name == "size" {
+                let .Some(size) = upd_json_strict_int(field.value) else { return .None }
+                asset.size = size
+            }
+        }
+        out.push(asset)
+    }
+    .Some(out)
+}
+
+priv fn upd_pick_asset(assets: [RawAsset], tag: str, extension: str) -> Option<RawAsset> {
+    let preferred = "nanocast-$tag-x64$extension"
+    for asset in assets {
+        if upd_equals_ignore_case(asset.name, preferred) { return .Some(asset.clone()) }
+    }
+    for asset in assets {
+        if upd_ends_with_ignore_case(asset.name, extension) { return .Some(asset.clone()) }
+    }
+    .None
+}
+
+// Parses one release object from /releases/latest. Drafts, prereleases and releases without the
+// requested asset (.zip for portable copies, .msi for MSI installs) are unusable (upstream
+// ReleaseFeed.release, stable channel only).
+pub fn parse_release_json(json_text: str, prefer_msi: bool = false) -> Option<Release> {
+    let root = nanocast.json.parse(json_text) ?? return .None
+    if !root.is_object() { return .None }
+    let tag = ""
+    let html_url = ""
+    let draft = false
+    let prerelease = false
+    let assets: Vec<RawAsset> = []
+    for field in root.fields() {
+        if field.name == "tag_name" {
+            let .Some(text) = field.value.as_text() else { return .None }
+            tag = text
+        } else if field.name == "html_url" {
+            let .Some(text) = field.value.as_text() else { return .None }
+            html_url = text
+        } else if field.name == "draft" {
+            let .Some(flag) = field.value.as_bool() else { return .None }
+            draft = flag
+        } else if field.name == "prerelease" {
+            let .Some(flag) = field.value.as_bool() else { return .None }
+            prerelease = flag
+        } else if field.name == "assets" {
+            let parsed = upd_parse_assets(field.value) ?? return .None
+            assets = parsed
+        }
+    }
+
+    let version = parse_version(tag) ?? return .None
+    if draft || prerelease || is_prerelease(version) { return .None }
+    let extension = if prefer_msi { ".msi" } else { ".zip" }
+    let asset = upd_pick_asset(assets, tag, extension) ?? return .None
+    if asset.url.is_empty() { return .None }
+    let checksum_url = ""
+    for other in assets {
+        if upd_equals_ignore_case(other.name, "${asset.name}.sha256") {
+            checksum_url = other.url.clone()
+            break
+        }
+    }
+    .Some(Release {
+        version
+        version_text: version_string(version)
+        tag: tag.clone()
+        html_url
+        asset_name: asset.name.clone()
+        asset_url: asset.url.clone()
+        checksum_url
+        asset_size: asset.size
+    })
+}
+
+// True when exePath is under <localAppData>\Programs\NanoCast, where the per-user MSI installs.
+pub fn is_msi_install(exe_path: str, local_app_data: str) -> bool {
+    if exe_path.is_empty() || local_app_data.is_empty() { return false }
+    let root = upd_normalize_path(local_app_data)
+    while root.ends_with("\\") { root = root[0..root.len() - 1].clone() }
+    root.push("\\programs\\nanocast\\")
+    upd_normalize_path(exe_path).starts_with(root)
+}
+
+priv fn upd_normalize_path(path: str) -> str {
+    let slashed = path.replace("/", "\\")
+    std.text.ascii_lower_str(slashed)
+}
+
+// Balloon wording for hands-off updates staged by an automatic check.
+pub fn auto_msi_balloon_text(version: str) -> str {
+    "Version $version is ready and will install when NanoCast quits."
+}
+
+pub fn auto_portable_balloon_text(version: str) -> str {
+    "Version $version is installed. The new version starts the next time you open NanoCast, or restart now."
+}
+
+// Marker for an MSI staged by an automatic update: install it only when the marker is newer than the
+// running exe and the file is still there, so a finished or stale install never loops.
+pub fn pending_msi_version(marker_text: str, running_version_text: str, msi_exists: bool) -> Option<Version> {
+    if !msi_exists { return .None }
+    let marked = parse_version(marker_text) ?? return .None
+    let running = parse_version(running_version_text) ?? return .None
+    if !(running < marked) { return .None }
+    .Some(marked)
+}
+
+// True when the release needs no second download because a newer (or equal) version is already staged.
+// A portable exe that was swapped once must not be swapped again from the same running process.
+pub fn release_already_staged(staged_version_text: str, msi: bool, release: Release) -> bool {
+    if staged_version_text.is_empty() { return false }
+    if !msi { return true }
+    let staged = parse_version(staged_version_text) ?? return false
+    !(staged < release.version)
+}
+
+pub fn staged_msi_path(update_dir: str) -> str {
+    if update_dir.is_empty() { return "" }
+    let path = update_dir.clone()
+    path.push("\\")
+    path.push(MSI_FILE_NAME)
+    path
+}
+
+pub fn pending_msi_marker_path(update_dir: str) -> str {
+    if update_dir.is_empty() { return "" }
+    let path = update_dir.clone()
+    path.push("\\")
+    path.push(PENDING_MSI_FILE_NAME)
+    path
+}
+
+/// Why a downloaded update is refused; text matches the Windows dialogs from downloadVerified.
+@derive(Copy, Eq)
+pub enum DownloadIssue {
+    NoChecksum
+    UnreadableChecksum
+    ChecksumMismatch
+}
+
+pub fn DownloadIssue.message(issue: DownloadIssue) -> str {
+    match issue {
+        .NoChecksum => "This release has no SHA-256 checksum file, so NanoCast will not install it."
+        .UnreadableChecksum => "The update checksum file could not be read."
+        .ChecksumMismatch => "The downloaded update did not match its SHA-256 checksum, so it was discarded."
+    }
+}
+
+pub fn digest_matches(expected: [u8; 32], actual: [u8; 32]) -> bool { expected == actual }
+
+priv fn upd_verify(release: Release, checksum_text: str, actual: Option<[u8; 32]>) -> Option<DownloadIssue> {
+    if release.checksum_url.is_empty() { return .Some(.NoChecksum) }
+    let expected = parse_checksum(checksum_text) ?? return .Some(.UnreadableChecksum)
+    let .Some(digest) = actual else { return .Some(.ChecksumMismatch) }
+    if !digest_matches(expected, digest) { return .Some(.ChecksumMismatch) }
+    .None
+}
+
+/// The pure decision of downloadVerified after the checksum body and update bytes have arrived.
+pub fn verify_download(release: Release, checksum_text: str, downloaded: [u8]) -> Option<DownloadIssue> {
+    upd_verify(release, checksum_text, .Some(std.crypto.sha256(downloaded)))
+}
+
+pub fn sha256_file(path: str) -> Option<[u8; 32]> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    .Some(std.crypto.sha256(bytes))
+}
+
+pub fn verify_download_file(release: Release, checksum_text: str, path: str) -> Option<DownloadIssue> needs { std.sys.Fs } {
+    upd_verify(release, checksum_text, sha256_file(path))
+}
+
+pub fn folder_of(path: str) -> str {
+    let sep: Option<u64> = .None
+    let i: u64 = 0
+    while i < path.len() {
+        let c = path.byte(i)
+        if c == '\\' || c == '/' { sep = .Some(i) }
+        i += 1
+    }
+    let .Some(at) = sep else { return "" }
+    if at == 0 { return path[0..1].clone() }
+    if at == 2 && path.len() > 2 && path.byte(1) == ':' { return path[0..3].clone() }
+    path[0..at].clone()
+}
+
+pub fn ensure_directory(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    try {
+        std.sys.Fs.make_dir_all(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn remove_tree(dir: str) needs { std.sys.Fs } {
+    if dir.is_empty() { return }
+    let _ = try { std.sys.Fs.remove_tree(dir)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return false }
+    !(st.kind is .Dir)
+}
+
+pub fn read_last_check(path: str) -> i64 needs { std.sys.Fs } {
+    if path.is_empty() { return 0 }
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return 0 }
+    let raw: [u8] = bytes.view_of()
+    let kept = std.num.min(raw.len(), 63)
+    let text = try { std.text.from_utf8_slice(raw[0..kept])? } catch {
+        std.Malformed { .. } => return 0
+    }
+    parse_unix_time(text)
+}
+
+pub fn write_last_check(path: str, unix_time: i64) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let bytes = std.bytes.of_str("$unix_time")
+    try {
+        std.sys.Fs.write(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn read_marker(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return "" }
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return "" }
+    let raw: [u8] = bytes.view_of()
+    let kept = std.num.min(raw.len(), 63)
+    let text: Option<str> = try { .Some(std.text.from_utf8_slice(raw[0..kept])?) } catch {
+        std.Malformed { .. } => .None
+    }
+    text ?? ""
+}
+
+pub fn write_marker(path: str, text: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    let bytes: Vec<u8> = []
+    for c in text.chars() {
+        let u: u32 = c
+        if u < 0x80 { bytes.push(u.to_u8()) } else { bytes.push('?') }
+    }
+    try {
+        std.sys.Fs.write(path, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn remove_old_exe(exe_path: str) needs { std.sys.Fs } {
+    if exe_path.is_empty() { return }
+    let _ = try { std.sys.Fs.remove("${exe_path}.old")?; true } catch { std.sys.IoError { .. } => false }
+    let folder = folder_of(exe_path)
+    if !folder.is_empty() {
+        let _ = try {
+            std.sys.Fs.remove("$folder\\nanocast-ext.exe.old")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+}

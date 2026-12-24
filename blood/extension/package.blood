@@ -1,0 +1,48 @@
+/// nanocast-ext.exe: the QuickJS extension host in Blood. One process per extension command,
+/// line-delimited JSON on stdin/stdout. AGPL-3.0, as Tinycast; QuickJS is MIT (quickjs/).
+Package {
+    name: "nanocast.extension"
+    version: "0.5.0"
+    entry: "nanocast.extension.main"
+    deps: [Dep { name: "nanocast", source: .Path { path: ".." } }]
+    ffi: Ffi {
+        symbols: [
+            "qjs_*",
+            "blood_*",
+            "ext_http_*",
+            "ext_input_*",
+            "ext_batch_*",
+            "GetStdHandle",
+            "WriteFile",
+            "ReadFile",
+            "CreateFileW",
+            "CloseHandle",
+            "GetFileSizeEx",
+            "CreateDirectoryW",
+            "GetFileAttributesW",
+            "GetFullPathNameW",
+            "GetLastError",
+            "BCryptGenRandom",
+            "GetCommandLineW",
+            "CommandLineToArgvW",
+            "LocalFree",
+            "memcpy",
+        ]
+        windows: Link {
+            c_sources: [
+                "quickjs/quickjs.c",
+                "quickjs/libregexp.c",
+                "quickjs/libunicode.c",
+                "quickjs/dtoa.c",
+                "quickjs_shim.c",
+                "extension_http.c",
+                "extension_input.c",
+            ]
+            include_dirs: ["quickjs", "win_headers"]
+            c_flags: [
+                "-std=c11", "-O1", "-DWIN32_LEAN_AND_MEAN", "-D_WIN32_WINNT=0x0601",
+                "-D_GNU_SOURCE", "-DQUICKJS_NG_BUILD",
+            ]
+        }
+    }
+}

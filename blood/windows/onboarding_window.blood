@@ -1,0 +1,762 @@
+// The onboarding wizard: a welcome page, importing from Raycast and the launcher shortcut.
+// Port of src/onboardingui.h. AGPL-3.0, as Tinycast.
+namespace nanocast.windows
+
+/// Where the open onboarding window lives.
+@derive(Copy)
+pub struct OnboardingUi {
+    pub hwnd: u64 = 0
+    pub box: u64 = 0
+    pub inbox: u64 = 0
+}
+
+const ONBOARDING_CLASS: str = "NanoCastOnboarding"
+const ONBOARDING_TITLE: str = "Welcome to NanoCast"
+const ONBOARDING_CLIENT_W: i32 = 660
+const ONBOARDING_CLIENT_H: i32 = 460
+const ONBOARDING_FOOTER_H: i32 = 58
+
+const ONBOARDING_ID_IMPORT: u64 = 201
+const ONBOARDING_ID_HOTKEY: u64 = 202
+const ONBOARDING_ID_TRY: u64 = 203
+const ONBOARDING_ID_LOGIN: u64 = 204
+const ONBOARDING_ID_NOTICE: u64 = 205
+const ONBOARDING_ID_BACK: u64 = 210
+const ONBOARDING_ID_SKIP: u64 = 211
+const ONBOARDING_ID_NEXT: u64 = 1
+
+const ONBOARDING_WINDOW_STYLE: u32 = UI_OVERLAPPED | UI_CAPTION | UI_SYSMENU | UI_CLIP_CHILDREN
+
+pub struct OnboardingFeature {
+    pub glyph: str
+    pub tint: u32
+    pub name: str
+    pub desc: str
+}
+
+pub const ONBOARDING_FEATURES: [OnboardingFeature; 6] = [
+    OnboardingFeature { glyph: "\u{E8EF}", tint: TINT_ORANGE, name: "Calculator", desc: "Math, units, dates, currency" },
+    OnboardingFeature { glyph: "\u{E77F}", tint: TINT_ORANGE, name: "Clipboard History", desc: "Search and paste your copies" },
+    OnboardingFeature { glyph: "\u{E943}", tint: TINT_ORANGE, name: "Snippets", desc: "Expand saved text anywhere" },
+    OnboardingFeature { glyph: "\u{E70B}", tint: TINT_YELLOW, name: "Notes", desc: "Markdown notes that float" },
+    OnboardingFeature { glyph: "\u{EA86}", tint: TINT_BLUE, name: "Extensions", desc: "Run Raycast extensions" },
+    OnboardingFeature { glyph: "\u{E7C4}", tint: TINT_GREEN, name: "Rooms", desc: "Save and restore windows" },
+]
+
+pub struct OnboardingLayout {
+    pub title: Rect = Rect {}
+    pub subtitle: Rect = Rect {}
+    pub cards: Vec<Rect> = []
+    pub tiles: Vec<Rect> = []
+    pub feature_titles: Vec<Rect> = []
+    pub feature_descs: Vec<Rect> = []
+    pub import_button: Rect = Rect {}
+    pub import_caption: Rect = Rect {}
+    pub keycap: Rect = Rect {}
+    pub notice: Rect = Rect {}
+    pub try_button: Rect = Rect {}
+    pub login: Rect = Rect {}
+    pub footer_line: Rect = Rect {}
+    pub back: Rect = Rect {}
+    pub skip: Rect = Rect {}
+    pub next: Rect = Rect {}
+    pub dots: Rect = Rect {}
+}
+
+pub struct OnboardingView {
+    pub step: nanocast.onboarding.Step = .Welcome
+    pub hotkey: str = ""
+    pub notice: str = ""
+    pub notice_error: bool = false
+    pub login_on: bool = false
+}
+
+pub struct OnboardingState {
+    pub hwnd: u64 = 0
+    pub import_btn: u64 = 0
+    pub hotkey: u64 = 0
+    pub try_btn: u64 = 0
+    pub login: u64 = 0
+    pub notice: u64 = 0
+    pub back: u64 = 0
+    pub skip: u64 = 0
+    pub next: u64 = 0
+    pub fonts: UiFonts = UiFonts {}
+    pub faces: Faces = Faces { text: "", display: "", icons: "", sparkle: "" }
+    pub dpi: i32 = 96
+    pub view: OnboardingView = OnboardingView {}
+    pub layout: OnboardingLayout = OnboardingLayout {}
+    pub buttons: Vec<UiButton> = []
+    pub fields: Vec<UiField> = []
+    pub all: Vec<u64> = []
+    pub focus: u64 = 0
+    pub closing: bool = false
+}
+
+priv fn onboarding_dip(x: i32, y: i32, width: i32, height: i32, dpi: i32) -> Rect {
+    Rect { left: scaled(x, dpi), top: scaled(y, dpi), right: scaled(x + width, dpi),
+        bottom: scaled(y + height, dpi) }
+}
+
+pub fn onboarding_layout_for(width: i32, height: i32, dpi: i32) -> OnboardingLayout {
+    let layout = OnboardingLayout {}
+    layout.title = onboarding_dip(30, 44, 600, 38, dpi)
+    layout.subtitle = onboarding_dip(50, 88, 560, 42, dpi)
+    let card_w = 282
+    let card_h = 58
+    let gap_x = 16
+    let gap_y = 10
+    let start_x = 40
+    let start_y = 154
+    for i in 0..6 {
+        let number = i.to_i32()
+        let col = number % 2
+        let row = number / 2
+        let x = start_x + col * (card_w + gap_x)
+        let y = start_y + row * (card_h + gap_y)
+        layout.cards.push(onboarding_dip(x, y, card_w, card_h, dpi))
+        layout.tiles.push(onboarding_dip(x + 12, y + 13, 32, 32, dpi))
+        layout.feature_titles.push(onboarding_dip(x + 54, y + 8, card_w - 66, 20, dpi))
+        layout.feature_descs.push(onboarding_dip(x + 54, y + 29, card_w - 66, 18, dpi))
+    }
+    layout.import_button = onboarding_dip(225, 206, 210, 36, dpi)
+    layout.import_caption = onboarding_dip(60, 258, 540, 44, dpi)
+    layout.keycap = onboarding_dip(200, 132, 260, 36, dpi)
+    layout.notice = onboarding_dip(50, 176, 560, 34, dpi)
+    layout.try_button = onboarding_dip(282, 220, 96, 32, dpi)
+    layout.login = onboarding_dip(130, 272, 400, 42, dpi)
+    let footer_top = height - scaled(ONBOARDING_FOOTER_H, dpi)
+    let button_h = scaled(30, dpi)
+    let button_y = footer_top + (scaled(ONBOARDING_FOOTER_H, dpi) - button_h) / 2
+    let right = width - scaled(24, dpi)
+    let next_w = scaled(104, dpi)
+    layout.next = Rect { left: right - next_w, top: button_y, right, bottom: button_y + button_h }
+    layout.skip = Rect { left: layout.next.left - scaled(8, dpi) - scaled(72, dpi), top: button_y,
+        right: layout.next.left - scaled(8, dpi), bottom: button_y + button_h }
+    layout.back = Rect { left: scaled(24, dpi), top: button_y, right: scaled(24, dpi) + scaled(80, dpi),
+        bottom: button_y + button_h }
+    layout.footer_line = Rect { left: 0, top: footer_top, right: width, bottom: footer_top + 1 }
+    layout.dots = Rect { left: 0, top: footer_top, right: width, bottom: footer_top + scaled(ONBOARDING_FOOTER_H, dpi) }
+    layout
+}
+
+pub fn onboarding_page_title(step: nanocast.onboarding.Step) -> str {
+    match step {
+        .Import => "Import from Raycast"
+        .Shortcut => "Set Up Your Launcher"
+        .Welcome => "Welcome to NanoCast"
+    }
+}
+
+pub fn onboarding_subtitle(step: nanocast.onboarding.Step) -> str {
+    match step {
+        .Import => "Bring your shortcuts, favorites and clipboard history along.\nOptional — you can import later from the launcher."
+        .Shortcut => "Choose the shortcut that opens NanoCast from anywhere."
+        .Welcome => "Everything on your PC, one keystroke away."
+    }
+}
+
+priv fn onboarding_create_controls(mut state: OnboardingState) needs { Win } {
+    let h = state.hwnd
+    state.import_btn = add_child(h, "BUTTON", "Import from Raycast...", UI_TABSTOP | UI_BS_OWNERDRAW,
+        ONBOARDING_ID_IMPORT)
+    add_button(mut state.buttons, state.import_btn, .Push, "")
+    state.hotkey = add_child(h, "EDIT", "", UI_TABSTOP | UI_ES_AUTOHSCROLL, ONBOARDING_ID_HOTKEY)
+    set_cue(state.hotkey, "Press a shortcut")
+    keycap_field(state.hotkey, UI_BG)
+    state.try_btn = add_child(h, "BUTTON", "Try it", UI_TABSTOP | UI_BS_OWNERDRAW, ONBOARDING_ID_TRY)
+    add_button(mut state.buttons, state.try_btn, .Push, "")
+    state.login = add_child(h, "BUTTON", "Launch at login", UI_TABSTOP | UI_BS_OWNERDRAW, ONBOARDING_ID_LOGIN)
+    add_button(mut state.buttons, state.login, .Toggle, "Open NanoCast in the background when you sign in.")
+    state.notice = add_child(h, "STATIC", "", UI_SS_CENTER | UI_SS_NOPREFIX, ONBOARDING_ID_NOTICE)
+    set_tone(state.notice, 3)
+    state.back = add_child(h, "BUTTON", "Back", UI_TABSTOP | UI_BS_OWNERDRAW, ONBOARDING_ID_BACK)
+    add_button(mut state.buttons, state.back, .Push, "")
+    state.skip = add_child(h, "BUTTON", "Skip", UI_TABSTOP | UI_BS_OWNERDRAW, ONBOARDING_ID_SKIP)
+    add_button(mut state.buttons, state.skip, .Push, "")
+    state.next = add_child(h, "BUTTON", "Next", UI_TABSTOP | UI_BS_OWNERDRAW, ONBOARDING_ID_NEXT)
+    add_button(mut state.buttons, state.next, .Primary, "")
+    for child in [state.import_btn, state.hotkey, state.try_btn, state.login, state.notice, state.back, state.skip,
+                  state.next] {
+        state.all.push(child)
+        set_control_font(child, state.fonts.body)
+    }
+    set_control_font(state.notice, state.fonts.small)
+}
+
+priv fn onboarding_apply_view_state(mut state: OnboardingState) needs { Win } {
+    let view = state.view.clone()
+    let at = button_index(state.buttons, state.login)
+    if at >= 0 { state.buttons[at.to_u64()].checked = view.login_on }
+    let shortcut = view.step == .Shortcut
+    show_control(state.import_btn, view.step == .Import)
+    show_control(state.hotkey, shortcut)
+    show_control(state.try_btn, shortcut)
+    show_control(state.login, shortcut)
+    show_control(state.notice, shortcut && !view.notice.is_empty())
+    show_control(state.back, view.step != .Welcome)
+    show_control(state.skip, nanocast.onboarding.shows_skip(view.step))
+    // The C++ window lays Next out and focuses it, but never calls ShowWindow on it; keeping it visible is the
+    // intended wizard behaviour and the only way to move on without Enter.
+    show_control(state.next, true)
+    set_text(state.next, if nanocast.onboarding.is_last(view.step) { "Get Started" } else { "Next" })
+    set_text(state.hotkey, view.hotkey)
+    set_text(state.notice, view.notice)
+    set_tone(state.notice, if view.notice_error { 2 } else { 3 })
+    let _ = Win.invalidate(state.login, 0, 0)
+    let _ = Win.invalidate(state.hwnd, 0, 0)
+}
+
+priv fn onboarding_layout_state(mut state: OnboardingState) needs { Win } {
+    if state.hwnd == 0 { return }
+    let client = Rect {}
+    let _ = Win.client_rect(state.hwnd, mut client)
+    let layout = onboarding_layout_for(client.right, client.bottom, state.dpi)
+    let _ = Win.move_window(state.import_btn, layout.import_button.left, layout.import_button.top,
+        layout.import_button.right - layout.import_button.left,
+        layout.import_button.bottom - layout.import_button.top, 1)
+    let _ = Win.move_window(state.try_btn, layout.try_button.left, layout.try_button.top,
+        layout.try_button.right - layout.try_button.left, layout.try_button.bottom - layout.try_button.top, 1)
+    let _ = Win.move_window(state.login, layout.login.left, layout.login.top,
+        layout.login.right - layout.login.left, layout.login.bottom - layout.login.top, 1)
+    let _ = Win.move_window(state.notice, layout.notice.left, layout.notice.top,
+        layout.notice.right - layout.notice.left, layout.notice.bottom - layout.notice.top, 1)
+    let _ = Win.move_window(state.back, layout.back.left, layout.back.top,
+        layout.back.right - layout.back.left, layout.back.bottom - layout.back.top, 1)
+    let _ = Win.move_window(state.skip, layout.skip.left, layout.skip.top,
+        layout.skip.right - layout.skip.left, layout.skip.bottom - layout.skip.top, 1)
+    let _ = Win.move_window(state.next, layout.next.left, layout.next.top,
+        layout.next.right - layout.next.left, layout.next.bottom - layout.next.top, 1)
+    place_keycap(state.hotkey, layout.keycap, state.dpi)
+    state.layout = layout
+    let _ = Win.invalidate(state.hwnd, 0, 0)
+}
+
+// ---- Box-level UI operations ----
+
+priv fn onboarding_apply_view_box(box: u64) needs { Win } {
+    let state = std.hot.box_take<OnboardingState>(box)
+    let view = state.view.clone()
+    let at = button_index(state.buttons, state.login)
+    if at >= 0 { state.buttons[at.to_u64()].checked = view.login_on }
+    let shortcut = view.step == .Shortcut
+    let import_btn = state.import_btn
+    let hotkey = state.hotkey
+    let try_btn = state.try_btn
+    let login = state.login
+    let notice = state.notice
+    let back = state.back
+    let skip = state.skip
+    let next = state.next
+    let hwnd = state.hwnd
+    std.hot.box_put(box, move state)
+    show_control(import_btn, view.step == .Import)
+    show_control(hotkey, shortcut)
+    show_control(try_btn, shortcut)
+    show_control(login, shortcut)
+    show_control(notice, shortcut && !view.notice.is_empty())
+    show_control(back, view.step != .Welcome)
+    show_control(skip, nanocast.onboarding.shows_skip(view.step))
+    show_control(next, true)
+    set_text(next, if nanocast.onboarding.is_last(view.step) { "Get Started" } else { "Next" })
+    set_text(hotkey, view.hotkey)
+    set_text(notice, view.notice)
+    set_tone(notice, if view.notice_error { 2 } else { 3 })
+    let _ = Win.invalidate(login, 0, 0)
+    let _ = Win.invalidate(hwnd, 0, 0)
+}
+
+priv fn onboarding_layout_box(box: u64) needs { Win } {
+    if box == 0 { return }
+    let state = std.hot.box_take<OnboardingState>(box)
+    onboarding_layout_state(mut state)
+    std.hot.box_put(box, move state)
+}
+
+priv fn onboarding_set_step(box: u64, mut launcher: Launcher, step: nanocast.onboarding.Step) needs { Win } {
+    if step == .Shortcut {
+        let state = std.hot.box_take<OnboardingState>(box)
+        state.view.hotkey = launcher.hotkey.clone()
+        state.view.notice = launcher.hotkey_notice.clone()
+        state.view.notice_error = false
+        state.view.login_on = starts_at_login()
+        std.hot.box_put(box, move state)
+    }
+    let state = std.hot.box_take<OnboardingState>(box)
+    state.view.step = step
+    let hotkey = state.hotkey
+    let next = state.next
+    std.hot.box_put(box, move state)
+    onboarding_apply_view_box(box)
+    onboarding_layout_box(box)
+    if step == .Shortcut {
+        let _ = Win.set_focus(hotkey)
+    } else if next != 0 {
+        let _ = Win.set_focus(next)
+    }
+}
+
+priv fn onboarding_set_notice(box: u64, text: str, error: bool) needs { Win } {
+    let state = std.hot.box_take<OnboardingState>(box)
+    state.view.notice = text.clone()
+    state.view.notice_error = error
+    let notice = state.notice
+    let shortcut = state.view.step == .Shortcut
+    let hwnd = state.hwnd
+    std.hot.box_put(box, move state)
+    set_text(notice, text)
+    set_tone(notice, if error { 2 } else { 3 })
+    show_control(notice, shortcut && !text.is_empty())
+    let _ = Win.invalidate(hwnd, 0, 0)
+}
+
+priv fn onboarding_is_hotkey_edit(box: u64, hwnd: u64) -> bool {
+    if box == 0 || hwnd == 0 { return false }
+    let state = std.hot.box_take<OnboardingState>(box)
+    let matches = hwnd == state.hotkey
+    std.hot.box_put(box, move state)
+    matches
+}
+
+priv fn onboarding_press_enter(box: u64) needs { Win } {
+    let state = std.hot.box_take<OnboardingState>(box)
+    let buttons = state.buttons.clone()
+    let hwnd = state.hwnd
+    std.hot.box_put(box, move state)
+    let _ = press_enter(buttons, hwnd)
+}
+
+// ---- Painting ----
+
+priv fn onboarding_paint(state: OnboardingState, dc: u64) needs { Win } {
+    let client = Rect {}
+    let _ = Win.client_rect(state.hwnd, mut client)
+    let canvas = Canvas { dc, dpi: state.dpi, fonts: Fonts {} }
+    let dpi = state.dpi
+    canvas.fill(client, UI_BG)
+    canvas.fill(state.layout.footer_line, UI_DIVIDER)
+    let view = state.view.clone()
+    let layout = state.layout.clone()
+    ui_text(canvas, onboarding_page_title(view.step), layout.title, UI_TEXT, state.fonts.display,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+    match view.step {
+        .Welcome => {
+            ui_text(canvas, onboarding_subtitle(view.step), layout.subtitle, UI_SUB, state.fonts.subtitle,
+                DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOPREFIX)
+            for i in 0..6 {
+                let feature = ONBOARDING_FEATURES[i]
+                ui_shape(canvas, layout.cards[i], scaled(10, dpi), UI_CARD, UI_CARD_EDGE,
+                    std.num.max(1, scaled(1, dpi)))
+                ui_shape(canvas, layout.tiles[i], scaled(8, dpi), ui_mix(feature.tint, UI_BG, 22), 0, 0)
+                ui_text(canvas, feature.glyph, layout.tiles[i], feature.tint, state.fonts.glyph,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX)
+                ui_text(canvas, feature.name, layout.feature_titles[i], UI_TEXT, state.fonts.feature,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX)
+                ui_text(canvas, feature.desc, layout.feature_descs[i], UI_SUB, state.fonts.small,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX)
+            }
+        }
+        .Import => {
+            ui_text(canvas, onboarding_subtitle(view.step), layout.subtitle, UI_SUB, state.fonts.subtitle,
+                DT_CENTER | DT_TOP | DT_WORDBREAK | DT_NOPREFIX)
+        }
+        .Shortcut => {
+            ui_text(canvas, onboarding_subtitle(view.step), layout.subtitle, UI_SUB, state.fonts.subtitle,
+                DT_CENTER | DT_TOP | DT_SINGLELINE | DT_NOPREFIX)
+        }
+    }
+    // Dots: one per page, the current one stretched and accented.
+    let active_w = scaled(18, dpi)
+    let dot_w = scaled(6, dpi)
+    let dot_h = scaled(4, dpi)
+    let gap = scaled(6, dpi)
+    let current = match view.step {
+        .Welcome => 0
+        .Import => 1
+        .Shortcut => 2
+    }
+    let total: i32 = 0
+    for i in 0..3 {
+        let at = i.to_i32()
+        total += (if at == current { active_w } else { dot_w }) + (if at > 0 { gap } else { 0 })
+    }
+    let x = (layout.dots.left + layout.dots.right - total) / 2
+    let y = (layout.dots.top + layout.dots.bottom - dot_h) / 2
+    let cx = x
+    for i in 0..3 {
+        let at = i.to_i32()
+        let w = if at == current { active_w } else { dot_w }
+        ui_shape(canvas, Rect { left: cx, top: y, right: cx + w, bottom: y + dot_h }, dot_h / 2,
+            if at == current { UI_ACCENT } else { UI_DOT_OFF }, 0, 0)
+        cx += w + gap
+    }
+}
+
+// ---- Window procedure ----
+
+priv fn onboarding_draw_item(handle: u64, lparam: i64) needs { Win } {
+    let di = read_draw_item(lparam.to_u64())
+    // The main loop may hold the state while Windows draws from inside one of its calls: draw a little later then.
+    let .Some(state) = std.hot.try_box_take<OnboardingState>(handle) else {
+        let _ = Win.invalidate(di.item, 0, 0)
+        return
+    }
+    if di.kind == ODT_BUTTON {
+        let at = button_index(state.buttons, di.item)
+        if at >= 0 {
+            let button = state.buttons[at.to_u64()]
+            let canvas = Canvas { dc: di.dc, dpi: state.dpi, fonts: Fonts {} }
+            paint_button(canvas, di.area, di.item, button.kind, button.checked, button.desc, di.state, UI_BG,
+                state.dpi)
+        }
+    }
+    std.hot.box_put(handle, move state)
+}
+
+@c_fn("nanocast_onboarding_proc")
+pub fn onboarding_proc(hwnd: u64, message: u32, wparam: u64, lparam: i64) -> i64 needs { Win } {
+    let handle = Win.window_long(hwnd, UI_USER_DATA)
+    if handle == 0 { return Win.default_proc(hwnd, message, wparam, lparam) }
+    match message {
+        WM_PAINT => {
+            let info = PaintInfo {}
+            let dc = Win.begin_paint(hwnd, mut info)
+            let held = std.hot.try_box_take<OnboardingState>(handle)
+            let drawn = held.is_some()
+            if held is .Some(state) {
+                let client = Rect {}
+                let _ = Win.client_rect(hwnd, mut client)
+                let buffer = back_buffer(dc, client)
+                onboarding_paint(state, buffer.dc)
+                show_buffer(buffer, client)
+                std.hot.box_put(handle, move state)
+            }
+            let _ = Win.end_paint(hwnd, info)
+            if !drawn { let _ = Win.invalidate(hwnd, 0, 0) }
+            0
+        }
+        WM_ERASEBKGND => 1
+        WM_CTLCOLORSTATIC => {
+            let ctl = lparam.to_u64()
+            let tone = Win.window_long(ctl, UI_USER_DATA)
+            let _ = Win.text_color(wparam, tone_color(tone))
+            let _ = Win.back_color(wparam, UI_BG)
+            let _ = Win.brush_color(wparam, UI_BG)
+            Win.stock(STOCK_DC_BRUSH).to_i64()
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            let _ = Win.text_color(wparam, UI_TEXT)
+            let _ = Win.back_color(wparam, UI_BG)
+            let _ = Win.brush_color(wparam, UI_BG)
+            Win.stock(STOCK_DC_BRUSH).to_i64()
+        }
+        WM_CTLCOLORBTN => {
+            let _ = Win.brush_color(wparam, UI_BG)
+            Win.stock(STOCK_DC_BRUSH).to_i64()
+        }
+        WM_DRAWITEM => {
+            onboarding_draw_item(handle, lparam)
+            1
+        }
+        WM_DPICHANGED => {
+            let at = lparam.to_u64()
+            let left = i32_at(at)
+            let top = i32_at(at + 4)
+            let right = i32_at(at + 8)
+            let bottom = i32_at(at + 12)
+            let _ = Win.position(hwnd, 0, left, top, right - left, bottom - top, 4 | 0x10)
+            window_events_leave(hwnd, Event { id: message, wparam, lparam: 0 })
+            0
+        }
+        WM_SIZE | WM_CLOSE | WM_COMMAND => {
+            window_events_leave(hwnd, Event { id: message, wparam, lparam })
+            0
+        }
+        WM_NOTIFY => 0
+        WM_DESTROY => {
+            window_events_drop(hwnd)
+            let state = std.hot.box_into_inner<OnboardingState>(handle)
+            free_ui_fonts(state.fonts)
+            0
+        }
+        _ => Win.default_proc(hwnd, message, wparam, lparam)
+    }
+}
+
+// ---- Opening, closing and the hotkey hook ----
+
+pub fn Launcher.open_onboarding(mut launcher: Launcher) needs { Win } {
+    let existing = launcher.onboarding_window.hwnd
+    if existing != 0 && Win.is_window(existing) != 0 {
+        if Win.is_minimized(existing) != 0 { let _ = Win.show_window(existing, UI_SW_RESTORE) }
+        let _ = Win.show_window(existing, UI_SW_SHOWNORMAL)
+        let _ = Win.set_foreground(existing)
+        return
+    }
+    launcher.onboarding_window = OnboardingUi {}
+    let (_, dpi, work) = cursor_monitor()
+    register_window_class(wide(ONBOARDING_CLASS), Win.onboarding_proc())
+    let client = Rect { left: 0, top: 0, right: scaled(ONBOARDING_CLIENT_W, dpi),
+        bottom: scaled(ONBOARDING_CLIENT_H, dpi) }
+    let adjusted = client
+    let _ = Win.adjust_window_rect(mut adjusted, ONBOARDING_WINDOW_STYLE, 0, UI_EX_APPWINDOW, dpi.to_u32())
+    let width = adjusted.right - adjusted.left
+    let height = adjusted.bottom - adjusted.top
+    let (x, y) = center_rect(work, width, height)
+    let hwnd = Win.create_window(UI_EX_APPWINDOW, wide(ONBOARDING_CLASS), wide(ONBOARDING_TITLE),
+        ONBOARDING_WINDOW_STYLE, x, y, width, height, 0, 0, Win.module(.None), 0)
+    if hwnd == 0 { return }
+    ai_dark_frame(hwnd)
+    let state = OnboardingState { hwnd, dpi, faces: launcher.palette.faces.clone() }
+    state.fonts = make_onboarding_fonts(dpi, state.faces.clone())
+    onboarding_create_controls(mut state)
+    state.view.hotkey = launcher.hotkey.clone()
+    state.view.notice = launcher.hotkey_notice.clone()
+    state.view.login_on = starts_at_login()
+    state.view.step = .Welcome
+    state.view.notice_error = false
+    onboarding_apply_view_state(mut state)
+    onboarding_layout_state(mut state)
+    let box = std.hot.box_new<OnboardingState>(move state)
+    let inbox = window_events_new()
+    let _ = Win.set_window_long(hwnd, UI_USER_DATA, box)
+    window_events_attach(hwnd, inbox)
+    launcher.onboarding_window = OnboardingUi { hwnd, box, inbox }
+    let _ = Win.show_window(hwnd, UI_SW_SHOWNORMAL)
+    let _ = Win.set_foreground(hwnd)
+    let state = std.hot.box_take<OnboardingState>(box)
+    let next = state.next
+    std.hot.box_put(box, move state)
+    let _ = Win.set_focus(next)
+}
+
+/// Closes the wizard, marking the profile onboarded and opening what comes next.
+pub fn Launcher.close_onboarding(mut launcher: Launcher, notify: bool) needs { App } {
+    let hwnd = launcher.onboarding_window.hwnd
+    if hwnd == 0 { return }
+    let box = launcher.onboarding_window.box
+    if box != 0 {
+        let state = std.hot.box_take<OnboardingState>(box)
+        let already = state.closing
+        state.closing = true
+        std.hot.box_put(box, move state)
+        if already { return }
+    }
+    let _ = Win.destroy_window(hwnd)
+    launcher.onboarding_window = OnboardingUi {}
+    if notify {
+        let _ = nanocast.onboarding.finish_onboarding(launcher.paths.folder)
+        if !launcher.deferred_link.is_empty() {
+            let link = launcher.deferred_link.clone()
+            launcher.deferred_link = ""
+            launcher.open_link(link)
+        } else {
+            launcher.show(Screen.Search)
+        }
+    }
+}
+
+/// Tries a shortcut picked in the wizard: validates it, writes [General] hotkey in place and applies it.
+pub fn Launcher.onboarding_set_hotkey(mut launcher: Launcher, text: str) -> str needs { App } {
+    if nanocast.hotkey.parse(text).is_none() { return "Not a hotkey NanoCast can read." }
+    if launcher.uses_for_clipboard(text) {
+        return "Already used by Clipboard History."
+    }
+    if !launcher.hotkey_free(text) { return "That hotkey is taken by another app." }
+    if !launcher.paths.settings.is_empty() {
+        let existing = nanocast.settings.read_text(launcher.paths.settings)
+        let parts = nanocast.ini.lines(existing.text)
+        nanocast.ini.set(mut parts, "General", "hotkey", text)
+        if !nanocast.listeditors.write_settings_text(launcher.paths.settings, nanocast.ini.join(parts)) {
+            return "Couldn't write settings.ini."
+        }
+    }
+    launcher.read_settings()
+    if !std.text.eq_fold(launcher.hotkey, text) { return "That hotkey couldn't be registered." }
+    ""
+}
+
+priv fn onboarding_capture_key(mut launcher: Launcher, box: u64, vk: u64) needs { App } {
+    let held: u32 = 0
+    if Win.key_state(UI_KEY_CONTROL) < 0 { held |= nanocast.hotkey.MOD_CONTROL }
+    if Win.key_state(UI_KEY_MENU) < 0 { held |= nanocast.hotkey.MOD_ALT }
+    if Win.key_state(UI_KEY_SHIFT) < 0 { held |= nanocast.hotkey.MOD_SHIFT }
+    if Win.key_state(UI_KEY_LWIN) < 0 || Win.key_state(UI_KEY_RWIN) < 0 { held |= nanocast.hotkey.MOD_WIN }
+    let text = nanocast.settings.format_hotkey(held, vk.to_u32())
+    if text.is_empty() { return }
+    let has_mod = (held & (nanocast.hotkey.MOD_CONTROL | nanocast.hotkey.MOD_ALT | nanocast.hotkey.MOD_SHIFT
+        | nanocast.hotkey.MOD_WIN)) != 0
+    let function_key = vk >= 0x70 && vk <= 0x87
+    if !has_mod && !function_key {
+        onboarding_set_notice(box, "Include Ctrl, Alt, Shift or Win with the key.", true)
+        return
+    }
+    let error = launcher.onboarding_set_hotkey(text)
+    if !error.is_empty() {
+        onboarding_set_notice(box, error, true)
+        return
+    }
+    let state = std.hot.box_take<OnboardingState>(box)
+    state.view.hotkey = text.clone()
+    state.view.notice = launcher.hotkey_notice.clone()
+    state.view.notice_error = false
+    let hotkey = state.hotkey
+    let notice = state.notice
+    let shortcut = state.view.step == .Shortcut
+    let hwnd = state.hwnd
+    std.hot.box_put(box, move state)
+    set_text(hotkey, text)
+    set_text(notice, launcher.hotkey_notice)
+    set_tone(notice, 3)
+    show_control(notice, shortcut && !launcher.hotkey_notice.is_empty())
+    let _ = Win.invalidate(hwnd, 0, 0)
+}
+
+priv fn onboarding_primary_action(box: u64, mut launcher: Launcher) needs { App } {
+    let state = std.hot.box_take<OnboardingState>(box)
+    let step = state.view.step
+    std.hot.box_put(box, move state)
+    if nanocast.onboarding.is_last(step) {
+        launcher.close_onboarding(true)
+    } else {
+        onboarding_set_step(box, mut launcher, nanocast.onboarding.next(step))
+    }
+}
+
+priv fn onboarding_dpi_changed(box: u64, dpi: i32) needs { Win } {
+    let state = std.hot.box_take<OnboardingState>(box)
+    if dpi == state.dpi {
+        std.hot.box_put(box, move state)
+        return
+    }
+    state.dpi = dpi
+    let faces = state.faces.clone()
+    free_ui_fonts(state.fonts)
+    state.fonts = make_onboarding_fonts(dpi, faces)
+    let all = state.all.clone()
+    let notice = state.notice
+    let body = state.fonts.body
+    let small = state.fonts.small
+    std.hot.box_put(box, move state)
+    for child in all {
+        if child == notice {
+            set_control_font(child, small)
+        } else {
+            set_control_font(child, body)
+        }
+    }
+    onboarding_layout_box(box)
+}
+
+pub fn Launcher.onboarding_key(mut launcher: Launcher, message: Message) -> bool needs { App } {
+    let hwnd = launcher.onboarding_window.hwnd
+    if hwnd == 0 { return false }
+    if message.hwnd != hwnd && Win.is_child(hwnd, message.hwnd) == 0 { return false }
+    let box = launcher.onboarding_window.box
+    if message.id == WM_INBOX { return true }
+    if (message.id == WM_KEYDOWN || message.id == WM_SYSKEYDOWN)
+        && onboarding_is_hotkey_edit(box, message.hwnd)
+        && message.wparam != VK_TAB && message.wparam != VK_ESCAPE {
+        onboarding_capture_key(mut launcher, box, message.wparam)
+        return true
+    }
+    if message.id == WM_CHAR || message.id == WM_PASTE || message.id == WM_CUT || message.id == WM_CLEAR {
+        if onboarding_is_hotkey_edit(box, message.hwnd) { return true }
+    }
+    if message.id == WM_KEYDOWN {
+        if message.wparam == VK_TAB {
+            focus_step(hwnd, Win.key_state(UI_KEY_SHIFT) < 0)
+            return true
+        }
+        if message.wparam == VK_ESCAPE {
+            launcher.close_onboarding(true)
+            return true
+        }
+        if message.wparam == VK_RETURN {
+            onboarding_press_enter(box)
+            return true
+        }
+    }
+    if (message.id == WM_SYSKEYDOWN || message.id == WM_KEYDOWN) && Win.key_state(UI_KEY_MENU) < 0 {
+        let vk = message.wparam.to_u32()
+        if vk >= 65 && vk <= 90 {
+            if press_mnemonic(hwnd, vk) { return true }
+        }
+    }
+    false
+}
+
+pub fn Launcher.onboarding_event(mut launcher: Launcher, event: Event) needs { App } {
+    let box = launcher.onboarding_window.box
+    if box == 0 { return }
+    if event.id == WM_CLOSE {
+        launcher.close_onboarding(true)
+        return
+    }
+    if event.id == WM_SIZE {
+        onboarding_layout_box(box)
+        return
+    }
+    if event.id == WM_DPICHANGED {
+        onboarding_dpi_changed(box, (event.wparam >> 16).to_i32())
+        return
+    }
+    if event.id != WM_COMMAND { return }
+    let id = event.wparam & 0xFFFF
+    let code = (event.wparam >> 16) & 0xFFFF
+    if id == 1 {
+        onboarding_primary_action(box, mut launcher)
+        return
+    }
+    if id == 2 {
+        launcher.close_onboarding(true)
+        return
+    }
+    if code != BN_CLICKED { return }
+    match id {
+        ONBOARDING_ID_BACK => {
+            let state = std.hot.box_take<OnboardingState>(box)
+            let step = state.view.step
+            std.hot.box_put(box, move state)
+            onboarding_set_step(box, mut launcher, nanocast.onboarding.previous(step))
+        }
+        ONBOARDING_ID_SKIP => {
+            let state = std.hot.box_take<OnboardingState>(box)
+            let step = state.view.step
+            std.hot.box_put(box, move state)
+            onboarding_set_step(box, mut launcher, nanocast.onboarding.next(step))
+        }
+        ONBOARDING_ID_IMPORT => {
+            let owner = launcher.onboarding_window.hwnd
+            launcher.import_raycast(owner)
+        }
+        ONBOARDING_ID_TRY => {
+            launcher.show(Screen.Search)
+        }
+        ONBOARDING_ID_LOGIN => {
+            let state = std.hot.box_take<OnboardingState>(box)
+            let on = !state.view.login_on
+            state.view.login_on = on
+            let at = button_index(state.buttons, state.login)
+            if at >= 0 { state.buttons[at.to_u64()].checked = on }
+            let login = state.login
+            std.hot.box_put(box, move state)
+            let _ = Win.invalidate(login, 0, 0)
+            set_start_at_login(on)
+        }
+        _ => {}
+    }
+}
+
+pub fn Launcher.drain_onboarding(mut launcher: Launcher) needs { App } {
+    if launcher.onboarding_window.box == 0 { return }
+    if Win.is_window(launcher.onboarding_window.hwnd) == 0 {
+        launcher.onboarding_window = OnboardingUi {}
+        return
+    }
+    let events = window_events_take(launcher.onboarding_window.inbox)
+    for event in events {
+        if launcher.onboarding_window.box == 0 { return }
+        launcher.onboarding_event(event)
+    }
+}

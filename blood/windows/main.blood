@@ -1,0 +1,1009 @@
+// NanoCast for Windows: starts, waits for keys, the pointer, hotkeys and answers from the worker, and stops.
+// Port of wWinMain, wndProc and editProc in main.cpp.
+namespace nanocast.windows
+
+const VK_BACK: u64 = 0x08
+const VK_TAB: u64 = 0x09
+const VK_RETURN: u64 = 0x0D
+const VK_ESCAPE: u64 = 0x1B
+const VK_PRIOR: u64 = 0x21
+const VK_NEXT: u64 = 0x22
+const VK_LEFT: u64 = 0x25
+const VK_UP: u64 = 0x26
+const VK_RIGHT: u64 = 0x27
+const VK_DOWN: u64 = 0x28
+const VK_CONTROL: i32 = 0x11
+const VK_MENU: i32 = 0x12
+const VK_SHIFT: i32 = 0x10
+const VK_LWIN: i32 = 0x5B
+const VK_RWIN: i32 = 0x5C
+
+const WINDOW_CLASS: str = "NanoCastPalette"
+pub const TOOL_WINDOW: u32 = 0x80
+const TOPMOST_WINDOW: u32 = 0x8
+const POPUP: u32 = 0x8000_0000
+const CLIP_CHILDREN: u32 = 0x0200_0000
+const CHILD_EDIT: u32 = 0x5000_0080
+const EDIT_LIMIT: u64 = 255
+const ARROW: u64 = 32512
+const ALREADY_EXISTS: u32 = 183
+const ANY_PROCESS: u32 = 0xFFFFFFFF
+const PER_MONITOR_AWARE_V2: i64 = -4
+const TRACK_LEAVE: u32 = 2
+const ABORT_IF_HUNG: u32 = 2
+const SCROLL_ROWS: i32 = 3
+
+const DARK_MODE: u32 = 20
+const CORNERS: u32 = 33
+const EDGE_COLOR: u32 = 34
+const NO_TRANSITIONS: u32 = 3
+const ROUND_CORNERS: u32 = 2
+
+/// GetActiveProcessorCount's name for every group.
+const ALL_PROCESSORS: u16 = 0xFFFF
+const ENOUGH_PROCESSORS: u32 = 8
+const MENU_QUIT: i32 = 2
+const MENU_START_LOGIN: i32 = 3
+const MENU_OPEN_SETTINGS: i32 = 4
+const MENU_RELOAD: i32 = 5
+const MENU_CLEAR_CLIPS: i32 = 6
+const MENU_CHECK_UPDATES: i32 = 7
+const MENU_SETTINGS: i32 = 8
+const MENU_WELCOME: i32 = 9
+const MENU_STRING: u32 = 0
+const MENU_SEPARATOR: u32 = 0x800
+const MF_GRAYED: u32 = 0x1
+const MENU_CHECKED: u32 = 0x8
+/// The chosen item is returned rather than sent, and the right button picks too.
+const MENU_FLAGS: u32 = 0x0102
+
+/// The command line: a link to open, and a folder to use in place of %APPDATA%\NanoCast. A copy with its own folder
+/// runs beside the installed one and never touches its files.
+priv struct Options {
+    link: str = ""
+    profile: str = ""
+    quit: bool = false
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "--dictation-helper" {
+        return provide { std.Unsafe } {
+            provide { Win, Com, std.tasks.Tasks = std.tasks.PoolTasks } { run_dictation_helper() }
+        }
+    }
+    provide { std.Unsafe } {
+        provide {
+            Win, Com, std.tasks.Tasks = std.tasks.PoolTasks,
+            nanocast.dates.ZoneRules = WindowsZones, nanocast.clipboard.Protector = WindowsProtector,
+            nanocast.raycastimport.AesBlock = BcryptAes,
+        } {
+            provide { ClipSaver = ClipSaver.Live } { start(read_options()) }
+        }
+    }
+}
+
+priv fn read_options() -> Options needs { std.sys.Env } {
+    let options = Options {}
+    let args = std.os.args()
+    for i in 0..args.len() {
+        if args[i] == "--profile" && i + 1 < args.len() { options.profile = args[i + 1].clone() }
+        if std.text.eq_fold(args[i], "--quit") { options.quit = true }
+        if options.link.is_empty() && std.text.ascii_lower_str(args[i]).starts_with("nanocast:") { options.link = args[i].clone() }
+    }
+    options
+}
+
+priv fn start(options: Options) -> u8 needs { App, std.tasks.Tasks } {
+    let own = if options.profile.is_empty() { "" } else { ".${options.profile.hash()}" }
+    let class = "$WINDOW_CLASS$own"
+    if options.quit {
+        quit_running(class)
+        return 0
+    }
+    if start_again_wider() { return 0 }
+    let lock = Win.create_mutex(0, 1, wide("NanoCastWin.SingleInstance$own"))
+    if Win.last_error() == ALREADY_EXISTS {
+        // Started again by hand: the user wants to see it, not a program that ends without a word.
+        forward_link(class, if options.link.is_empty() { "nanocast://open" } else { options.link })
+        let _ = Win.close_handle(lock)
+        return 0
+    }
+    if Win.com_start(0, APARTMENT_THREADED) < 0 {
+        let _ = Win.close_handle(lock)
+        return 1
+    }
+    let _ = Win.set_dpi_awareness(PER_MONITOR_AWARE_V2)
+    let _ = nanocast.updates.remove_old_exe(current_exe_path())
+    // Asked before the first settings.ini is written.
+    let folder = data_folder(options)
+    let fresh = nanocast.onboarding.needs_onboarding("$folder\\settings.ini", folder)
+    let launcher = open_launcher(paths_in(folder), class)
+    if fresh { let _ = nanocast.onboarding.begin_onboarding(folder) }
+    launcher.quiet = fresh
+    launcher.tray(TRAY_ADD)
+    launcher.load_pending_msi()
+    launcher.read_settings()
+    // A copy with a folder of its own leaves what Windows knows of the installed one alone.
+    if options.profile.is_empty() {
+        adopt_go_login_entry()
+        // Follow the program if it moved.
+        if starts_at_login() { set_start_at_login(true) }
+        register_protocol()
+    }
+    // A run that ended badly may have left windows hidden or parked.
+    launcher.return_room_windows()
+    let jobs = std.sync.Channel.unbounded<Job>()
+    let slow = std.sync.Channel.unbounded<Job>()
+    // The microphone and the camera hold a worker for as long as they are on, so they have two of their own.
+    let media = std.sync.Channel.unbounded<Job>()
+    let answers = std.sync.Channel.unbounded<Done>()
+    let window = launcher.palette.window
+    scope {
+        let first = fork { work(jobs, answers, window) }
+        let second = fork { work(jobs, answers, window) }
+        let third = fork { work(jobs, answers, window) }
+        let fourth = fork { work_slowly(slow, answers, window) }
+        let fifth = fork { work_slowly(slow, answers, window) }
+        let sixth = fork { work_slowly(slow, answers, window) }
+        let seventh = fork { work_slowly(media, answers, window) }
+        let eighth = fork { work_slowly(media, answers, window) }
+        launcher.index()
+        if fresh {
+            launcher.deferred_link = options.link.clone()
+            launcher.open_onboarding()
+        } else if !options.link.is_empty() {
+            launcher.open_link(options.link)
+        }
+        launcher.serve(jobs, slow, media, answers)
+        launcher.await_sync(answers)
+        launcher.leave(lock)
+        // Not reached: `leave` ends the process without waiting for a download or a script.
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(slow)
+        std.sync.Channel.close(media)
+        std.tasks.Task.join_ok(move first)
+        std.tasks.Task.join_ok(move second)
+        std.tasks.Task.join_ok(move third)
+        std.tasks.Task.join_ok(move fourth)
+        std.tasks.Task.join_ok(move fifth)
+        std.tasks.Task.join_ok(move sixth)
+        std.tasks.Task.join_ok(move seventh)
+        std.tasks.Task.join_ok(move eighth)
+    }
+    launcher.close_hook()
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move slow)
+    std.sync.Channel.release(move media)
+    std.sync.Channel.release(move answers)
+    0
+}
+
+/// Every worker needs a thread, and Blood's pool has as many as the PC has processors. On a small PC, NanoCast starts
+/// itself once more with the variable that sets the count, which is read before `main`.
+priv fn start_again_wider() -> bool needs { Win, std.sys.Env } {
+    let variable = wide("BLOOD_THREADS")
+    if std.sys.Env.var_non_empty("BLOOD_THREADS").is_some() {
+        // Not for the programs that NanoCast opens.
+        let _ = Win.set_variable(variable, .None)
+        return false
+    }
+    if Win.processors(ALL_PROCESSORS) >= ENOUGH_PROCESSORS { return false }
+    let _ = Win.set_variable(variable, .Some(wide("12")))
+    let line: Vec<u16> = []
+    let at = Win.command_line()
+    loop {
+        let unit = half_at(at)
+        line.push(unit)
+        if unit == 0 { break }
+        at += 2
+    }
+    let started = ProcessInfo {}
+    if Win.start_process(0, mut line, 0, 0, 0, 0, 0, .None, StartupInfo {}, mut started) == 0 { return false }
+    let _ = Win.close_handle(started.thread)
+    let _ = Win.close_handle(started.process)
+    true
+}
+
+/// Puts everything back and saved, starts a waiting update and ends the process.
+priv fn Launcher.leave(mut launcher: Launcher, lock: u64) needs { App } {
+    launcher.return_room_windows()
+    launcher.settle_clips()
+    launcher.clipboard.forget()
+    Win.com_stop()
+    let _ = Win.close_handle(lock)
+    if launcher.updates.restart_after_exit {
+        let exe = current_exe_path()
+        if !exe.is_empty() { let _ = Win.shell_execute(0, .Some(wide("open")), wide(exe), 0, 0, 1) }
+    } else if !launcher.updates.pending_msi_path.is_empty() {
+        let args = wide("/i \"${launcher.updates.pending_msi_path}\" /passive")
+        let _ = Win.shell_execute_with(0, wide("open"), wide("msiexec.exe"), args, 0, 1)
+    }
+    Win.exit_process(0)
+}
+
+priv fn data_folder(options: Options) -> str needs { std.sys.Env } {
+    if options.profile.is_empty() { "${std.sys.Env.var_non_empty("APPDATA") ?? "."}\\NanoCast" } else { options.profile.clone() }
+}
+
+priv fn paths_in(folder: str) -> Paths needs { std.sys.Fs } {
+    let paths = Paths {
+        settings: "$folder\\settings.ini"
+        ranking: "$folder\\launcher-ranking.tsv"
+        scripts: "$folder\\scripts"
+        snippets: "$folder\\snippets.ini"
+        clipboard: "$folder\\clipboard.bin"
+        clips: "$folder\\clips"
+        layouts: "$folder\\layouts.ini"
+        rooms: "$folder\\rooms.ini"
+        ledger: "$folder\\room-parking.ini"
+        minimums: "$folder\\room-minimums.ini"
+        currency: "$folder\\currency-rates.txt"
+        update_check: "$folder\\update-check.txt"
+        extensions: "$folder\\extensions"
+        extension_data: "$folder\\extension-data"
+        folder: folder.clone()
+    }
+    // Without them NanoCast still opens apps; it only forgets.
+    let _written = try {
+        std.sys.Fs.make_dir_all(paths.scripts)?
+        std.sys.Fs.make_dir_all(paths.clips)?
+        std.sys.Fs.make_dir_all(paths.extensions)?
+        write_first(paths.settings, SETTINGS_TEMPLATE)?
+        write_first(paths.snippets, SNIPPETS_TEMPLATE)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    ensure_text_file(paths.layouts, nanocast.layouts.write([]))
+    ensure_text_file(paths.rooms, nanocast.rooms.write_rooms([]))
+    paths
+}
+
+priv fn ensure_text_file(path: str, text: str) needs { std.sys.Fs } {
+    let there = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => true }
+    if there { return }
+    let _ = nanocast.layouts.write_text_file(path, text)
+}
+
+/// Writes a file the user has not got yet, a line each. Never overwrites one.
+priv fn write_first(path: str, lines: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let there = try { let _ = std.sys.Fs.stat(path)?; true } catch { std.sys.IoError { .. } => false }
+    if there { return }
+    let text = ""
+    for line in lines { text.push("$line\n") }
+    std.sys.write_text(path, text)?
+}
+
+priv fn open_launcher(move paths: Paths, class_name: str) -> Launcher needs { App } {
+    let class_text = wide(class_name)
+    let instance = Win.module(.None)
+    let _ = Win.register_class(WindowClass {
+        proc: Win.window_proc()
+        instance
+        cursor: Win.load_cursor(0, ARROW)
+        class_name: Win.address(class_text, 0, 0)
+    })
+    let palette = Palette { faces: find_faces() }
+    palette.window = Win.create_window(TOOL_WINDOW | TOPMOST_WINDOW, class_text, wide("NanoCast"), POPUP | CLIP_CHILDREN,
+        0, 0, WIDTH, WIDTH, 0, 0, instance, 0)
+    palette.inbox = attach_inbox(palette.window, Inbox {
+        background: Win.solid_brush(COLOR_BACK)
+        background_color: COLOR_BACK
+        text_color: COLOR_TEXT
+        taskbar_created: Win.register_message(wide("TaskbarCreated"))
+    })
+    palette.edit = Win.create_window(0, wide("EDIT"), wide(""), CHILD_EDIT, 0, 0, 0, 0, palette.window, 1, instance, 0)
+    let _ = Win.send(palette.edit, EM_LIMITTEXT, EDIT_LIMIT, 0)
+    let _ = set_attribute(palette.window, DARK_MODE, 1)
+    let _ = set_attribute(palette.window, CORNERS, ROUND_CORNERS)
+    palette.edge = !set_attribute(palette.window, EDGE_COLOR, COLOR_BORDER)
+    // The palette appears at once, without a fade.
+    let _ = set_attribute(palette.window, NO_TRANSITIONS, 1)
+    palette.set_dpi(Win.window_dpi(palette.window).to_i32())
+    let visits = nanocast.ranking.load(paths.ranking, now())
+    let (history, clips_lost) = load_clips(paths)
+    if clips_lost { forget_saved_clips(paths.folder) }
+    let launcher = Launcher {
+        palette
+        paths
+        library: nanocast.launch.Library { visits }
+        clipboard: ClipboardScreen { window: palette.window, history }
+        room_ledger: nanocast.rooms.Ledger.load(paths.ledger)
+        room_minimums: nanocast.rooms.MinimumStore.load(paths.minimums)
+    }
+    launcher.answers.currency.path = launcher.paths.currency.clone()
+    launcher.updates.check_path = launcher.paths.update_check.clone()
+    let local = std.sys.Env.var_non_empty("LOCALAPPDATA") ?? ""
+    if !local.is_empty() { launcher.updates.update_dir = "$local\\NanoCast\\update" }
+    launcher.updates.local_app_data = local
+    launcher.notes.ui.configure("${launcher.paths.folder}\\notes", "${launcher.paths.folder}\\notes-last.txt", launcher.palette.faces.text)
+    launcher
+}
+
+priv fn set_attribute(window: u64, attribute: u32, setting: u32) -> bool needs { Win } {
+    let value = setting
+    Win.window_attribute(window, attribute, mut value, 4) >= 0
+}
+
+/// Hands `link` to the copy that already runs, which may still be creating its window.
+priv fn forward_link(class_name: str, link: str) needs { Win } {
+    let units_count = std.utf16.utf8_to_utf16(link).len() + 1
+    for _ in 0..40u64 {
+        let target = Win.find_window(wide(class_name), 0)
+        if target != 0 {
+            // Only this process, which the user just started, may let the other one take the keyboard.
+            let _ = Win.allow_foreground(ANY_PROCESS)
+            send_copy_data(target, wide(link), units_count.to_u32() * 2)
+            return
+        }
+        Win.sleep(50)
+    }
+}
+
+/// Sends one COPYDATASTRUCT while the caller's wide buffer is still borrowed.
+priv fn send_copy_data(target: u64, units: [u16], bytes: u32) needs { Win } {
+    let answer: u64 = 0
+    let _ = Win.send_data(target, WM_COPYDATA, 0, CopyData {
+        tag: LINK_DATA
+        bytes
+        address: Win.address(units, 0, 0)
+    }, ABORT_IF_HUNG, 3000, mut answer)
+}
+
+priv fn Launcher.index(mut launcher: Launcher) {
+    launcher.indexing = true
+    launcher.jobs.push(.IndexApps)
+}
+
+/// Hands waiting work to the workers.
+priv fn Launcher.send_jobs(mut launcher: Launcher, jobs: std.sync.Channel<Job>, slow: std.sync.Channel<Job>, media: std.sync.Channel<Job>) {
+    let side = launcher.palette.scale(ICON)
+    for name in launcher.icons.wanted {
+        launcher.icons.coming.push(name.clone())
+        launcher.jobs.push(.Icon(name.clone(), side))
+    }
+    launcher.icons.wanted = []
+    for name in launcher.files.icons.wanted {
+        launcher.files.icons.coming.push(name.clone())
+        launcher.jobs.push(.Icon(name.clone(), side))
+    }
+    launcher.files.icons.wanted = []
+    let waiting = move launcher.jobs
+    launcher.jobs = []
+    for job in move waiting {
+        let _ = match job {
+            Job.Dictation(_, _) | Job.Camera(_) => media.try_send(move job)
+            _ => if is_slow(job) { slow.try_send(move job) } else { jobs.try_send(move job) }
+        }
+    }
+}
+
+/// The message loop. It takes posted messages before Windows hands them to a window procedure, so it can use files,
+/// the clock and the worker; what only a window procedure hears arrives through the inbox.
+priv fn Launcher.serve(mut launcher: Launcher, jobs: std.sync.Channel<Job>, slow: std.sync.Channel<Job>, media: std.sync.Channel<Job>, answers: std.sync.Channel<Done>) needs { App } {
+    let message = Message {}
+    loop {
+        if launcher.actions.active && !launcher.is_shown() { launcher.close_actions() }
+        if launcher.actions.active && launcher.actions.dirty { launcher.actions.paint() }
+        if launcher.palette.dirty && launcher.is_shown() { launcher.paint() }
+        launcher.drop_orphans()
+        launcher.sync_win_capture()
+        launcher.sync_window_focus()
+        launcher.send_jobs(jobs, slow, media)
+        if Win.next_message(mut message, 0, 0, 0) <= 0 {
+            launcher.shutdown()
+            launcher.close_hook()
+            return
+        }
+        if !launcher.take(message, answers) {
+            let _ = Win.translate(message)
+            let _ = Win.dispatch(message)
+            launcher.paint_note_decorations(message)
+        }
+        for event in take_events(launcher.palette.inbox) { launcher.hear(event, answers) }
+        launcher.pump_snippet_hooks()
+        launcher.pump_quick_panel()
+        launcher.drain_notes()
+        launcher.drain_settings()
+        launcher.drain_listeditors()
+        launcher.drain_onboarding()
+        launcher.pump_dictation_panel()
+        launcher.pump_camera()
+    }
+}
+
+/// Acts on a posted message, or leaves it to Windows by returning false.
+priv fn Launcher.take(mut launcher: Launcher, message: Message, answers: std.sync.Channel<Done>) -> bool needs { App } {
+    if launcher.take_ai_windows(message) { return true }
+    if launcher.quick.panel.window != 0 && message.hwnd == launcher.quick.panel.window {
+        return message.id == WM_INBOX
+    }
+    if launcher.actions.active {
+        if launcher.menu_key(message) { return true }
+        if is_menu_press(message.id) && message.hwnd != launcher.actions.window {
+            launcher.close_actions()
+            return true
+        }
+        if launcher.menu_mouse(message) { return true }
+    }
+    if launcher.take_note_message(message) { return true }
+    if launcher.onboarding_key(message) || launcher.settings_key(message) || launcher.listeditors_key(message) { return true }
+    if launcher.dictation.panel.window != 0 && message.hwnd == launcher.dictation.panel.window {
+        return message.id == WM_INBOX
+    }
+    if launcher.camera.window != 0 && message.hwnd == launcher.camera.window {
+        return message.id == WM_INBOX
+    }
+    if message.hwnd == launcher.palette.edit {
+        return match message.id {
+            WM_KEYDOWN => {
+                if launcher.try_uninstall(message.wparam) { true } else { launcher.press(message.wparam) }
+            }
+            WM_SYSKEYDOWN => launcher.try_uninstall(message.wparam)
+            WM_MOUSEWHEEL => {
+                launcher.turn_wheel(message.wparam)
+                true
+            }
+            _ => false
+        }
+    }
+    if message.hwnd != launcher.palette.window { return false }
+    match message.id {
+        WM_MOUSEMOVE => launcher.point_at(low(message.lparam), high(message.lparam))
+        WM_MOUSELEAVE => launcher.hover(-1)
+        WM_LBUTTONDOWN => {
+            let x = low(message.lparam)
+            let y = high(message.lparam)
+            if launcher.palette.actions_hit(x, y) {
+                launcher.open_actions()
+            } else {
+                launcher.activate(launcher.palette.row_at(x, y), false)
+            }
+        }
+        WM_MOUSEWHEEL => launcher.turn_wheel(message.wparam)
+        WM_TIMER => return launcher.timer(message.wparam)
+        WM_HOTKEY | WM_TRAY | WM_DONE | WM_CLIPBOARDUPDATE | WM_SYNC_WAKE | WM_CHAT_DELTA | WM_CHAT_DONE | WM_CHAT_TOOLS_READY
+            | WM_CHAT_TOOL_DONE | WM_EXT_EVENT | WM_FORM_KEY => launcher.hear(Event { id: message.id, wparam: message.wparam, lparam: message.lparam }, answers)
+        // Its events are read after every message.
+        WM_INBOX => ()
+        _ => return false
+    }
+    true
+}
+
+/// Runs a timer the palette set: the clipboard restore, keyword expansion or quick-action poll.
+priv fn Launcher.timer(mut launcher: Launcher, id: u64) -> bool needs { App } {
+    match id {
+        CLIP_RESTORE_TIMER => {
+            launcher.finish_clipboard_restore()
+            true
+        }
+        CLIP_SAVE_TIMER => {
+            launcher.save_clips()
+            true
+        }
+        CLIP_RETRY_TIMER => {
+            let _ = Win.kill_timer(launcher.palette.window, CLIP_RETRY_TIMER)
+            launcher.capture_clipboard()
+            true
+        }
+        SNIPPET_TIMER => {
+            launcher.snippet_timeout()
+            true
+        }
+        LAYOUT_TIMER => {
+            launcher.tick_layout_pending()
+            true
+        }
+        QUICK_TIMER => {
+            launcher.tick_quick_action()
+            true
+        }
+        FILES_TIMER => {
+            launcher.start_file_query()
+            true
+        }
+        CHAT_TIMER => {
+            launcher.chat_refresh()
+            true
+        }
+        SPEECH_TIMER => {
+            launcher.check_speech_pack()
+            true
+        }
+        CHAT_IDLE_TIMER => {
+            launcher.chat_idle()
+            true
+        }
+        UPDATE_TIMER => {
+            launcher.start_update_check(true)
+            true
+        }
+        SYNC_TIMER | SYNC_WATCH_TIMER | SYNC_PUSH_TIMER => launcher.sync_timer(id)
+        _ => false
+    }
+}
+
+/// Acts on what a window procedure left in the inbox, and on what it would have.
+priv fn Launcher.hear(mut launcher: Launcher, event: Event, answers: std.sync.Channel<Done>) needs { App } {
+    match event.id {
+        WM_HOTKEY => {
+            launcher.answer_hotkey(event.wparam.to_i32())
+            if launcher.is_shown() && launcher.screen() == Screen.Search && launcher.should_index() { launcher.index() }
+        }
+        WM_TRAY => match event.lparam.to_u32() {
+            WM_LBUTTONUP => launcher.show(Screen.Search)
+            WM_RBUTTONUP => launcher.tray_menu()
+            _ => ()
+        }
+        WM_DONE => loop {
+            match move answers.try_recv() {
+                .Ok(Done.Apps(apps)) => {
+                    launcher.set_apps(move apps)
+                    let link = launcher.waiting_link.clone()
+                    launcher.waiting_link = ""
+                    if !link.is_empty() { launcher.open_link(link) }
+                }
+                .Ok(Done.Icon(name, image)) => {
+                    let mine = if launcher.files.icons.coming.contains(name) {
+                        launcher.files.icons.take(name, image)
+                    } else {
+                        launcher.icons.take(name, image)
+                    }
+                    if mine { launcher.palette.dirty = true }
+                }
+                .Ok(Done.Files(generation, hits)) => launcher.files_done(generation, hits)
+                .Ok(Done.MenuWalk(generation, items, has_bar)) => launcher.menu_done(generation, items, has_bar)
+                .Ok(Done.Script(done)) => {
+                    if done.generation == launcher.script_output.generation {
+                        launcher.script_output.lines = done.lines
+                        launcher.script_output.title = done.title
+                        launcher.script_output.notice = ""
+                        launcher.show(Screen.ScriptOutput)
+                    }
+                }
+                .Ok(Done.Weather(done)) => {
+                    launcher.answers.weather.finish(done.key, move done.current)
+                    launcher.answers.weather.busy = false
+                    if launcher.is_shown() && launcher.screen() == Screen.Search && nanocast.weather.matches(launcher.query) {
+                        launcher.find()
+                    }
+                }
+                .Ok(Done.Currency(done)) => {
+                    launcher.answers.currency.busy = false
+                    if launcher.answers.currency.on {
+                        if done.ok {
+                            launcher.answers.currency.rates = done.rates
+                            launcher.answers.currency.rates.checked = done.now
+                            launcher.answers.currency.offline = false
+                        } else {
+                            launcher.answers.currency.rates.checked = done.now
+                            launcher.answers.currency.offline = true
+                        }
+                        write_currency_cache(launcher.answers.currency.path, launcher.answers.currency.rates)
+                        if launcher.is_shown() && launcher.screen() == Screen.Search { launcher.find() }
+                    }
+                }
+                .Ok(Done.Calendar(done)) => {
+                    if done.generation == launcher.calendar.generation && launcher.screen() == Screen.Calendar {
+                        launcher.calendar.loading = false
+                        launcher.calendar.loaded = true
+                        launcher.calendar.available = done.result.has_calendar
+                        launcher.calendar.events = done.result.events
+                        launcher.calendar.notice = done.result.notice
+                        if launcher.is_shown() { launcher.find() }
+                    }
+                }
+                .Ok(Done.UpdateChecked(done)) => {
+                    launcher.updates.busy = false
+                    if !done.automatic {
+                        if !done.answered {
+                            let _ = Win.message_box(0, wide("NanoCast could not reach GitHub to check for updates."),
+                                wide("NanoCast"), MB_ICONWARNING)
+                        } else if !done.newer {
+                            let _ = Win.message_box(0, wide("NanoCast ${APP_VERSION} is up to date."),
+                                wide("NanoCast"), MB_ICONINFORMATION)
+                        } else {
+                            let msi = nanocast.updates.is_msi_install(current_exe_path(), launcher.updates.local_app_data)
+                            if !launcher.updates.staged_version.is_empty()
+                                && nanocast.updates.release_already_staged(launcher.updates.staged_version, msi, done.release) {
+                                launcher.prompt_staged_update()
+                            } else {
+                                let text = "NanoCast ${done.release.version_text} is available (you have ${APP_VERSION}).\n\nInstall it now?"
+                                if Win.message_box(0, wide(text), wide("NanoCast"), MB_YESNO | MB_ICONINFORMATION) == IDYES {
+                                    launcher.begin_install(done.release, false)
+                                }
+                            }
+                        }
+                    } else if launcher.updates.check_updates && done.answered && done.newer
+                        && launcher.updates.staged_version.is_empty() {
+                        launcher.begin_install(done.release, true)
+                    }
+                }
+                .Ok(Done.UpdateInstalled(done)) => {
+                    launcher.updates.busy = false
+                    launcher.updates.installing = false
+                    if done.automatic {
+                        if done.ok {
+                            launcher.updates.staged_version = done.version.clone()
+                            if done.msi {
+                                launcher.updates.pending_msi_path = done.msi_path.clone()
+                                let _ = nanocast.updates.write_marker(
+                                    nanocast.updates.pending_msi_marker_path(launcher.updates.update_dir),
+                                    launcher.updates.staged_version)
+                                if launcher.updates.notified != done.version {
+                                    launcher.updates.notified = done.version.clone()
+                                    launcher.tray_balloon(nanocast.updates.UPDATE_READY_TITLE,
+                                        nanocast.updates.auto_msi_balloon_text(done.version))
+                                }
+                            } else if launcher.updates.notified != done.version {
+                                launcher.updates.notified = done.version.clone()
+                                launcher.tray_balloon(nanocast.updates.UPDATE_READY_TITLE,
+                                    nanocast.updates.auto_portable_balloon_text(done.version))
+                            }
+                        }
+                    } else {
+                        if done.ok { launcher.updates.staged_version = done.version.clone() }
+                        if done.ok && done.msi {
+                            launcher.updates.pending_msi_path = done.msi_path.clone()
+                            let _ = nanocast.updates.write_marker(
+                                nanocast.updates.pending_msi_marker_path(launcher.updates.update_dir),
+                                launcher.updates.staged_version)
+                            let _ = Win.destroy_window(launcher.palette.window)
+                        } else if done.ok {
+                            let text = "NanoCast ${done.version} is installed. The new version starts the next time you open NanoCast.\n\nRestart now?"
+                            if Win.message_box(0, wide(text), wide("NanoCast"), MB_YESNO | MB_ICONINFORMATION) == IDYES {
+                                launcher.updates.restart_after_exit = true
+                                let _ = Win.destroy_window(launcher.palette.window)
+                            }
+                        } else if done.needs_page {
+                            let text = "NanoCast could not install the update.\n\n${done.error}\n\nOpening the release page instead."
+                            let _ = Win.message_box(0, wide(text), wide("NanoCast"), MB_ICONWARNING)
+                            open_target(done.release_page)
+                        } else {
+                            let text = "The update failed.\n\n${done.error}"
+                            let _ = Win.message_box(0, wide(text), wide("NanoCast"), MB_ICONERROR)
+                        }
+                    }
+                }
+                .Ok(Done.RaycastImport(generation, decoded)) => launcher.finish_raycast_import(decoded, generation)
+                .Ok(Done.Sync(done)) => launcher.finish_sync(move done)
+                .Ok(Done.Woken) => ()
+                .Ok(Done.DictationFrame(gen, code, payload)) => launcher.hear_dictation_frame(gen, code, payload)
+                .Ok(Done.DictationEnd(gen)) => launcher.take_dictation_end(gen)
+                .Ok(Done.CameraStatus(gen, status, devices, live)) => launcher.hear_camera_status(gen, status, devices, live)
+                .Ok(Done.CameraFrame(gen, frame)) => launcher.hear_camera_frame(gen, move frame)
+                .Ok(Done.CameraPhoto(gen, photo)) => launcher.hear_camera_photo(gen, move photo)
+                .Ok(Done.McpConnect(done)) => launcher.mcp_connect_done(done)
+                .Ok(Done.QuickAi(generation, reply)) => launcher.quick_ai_done(generation, reply)
+                .Err(_) => break
+            }
+        }
+        WM_CLIPBOARDUPDATE => launcher.capture_clipboard()
+        WM_SYNC_WAKE => launcher.sync_wake(event.wparam)
+        WM_QUERYENDSESSION => {
+            launcher.return_room_windows()
+            launcher.finish_clipboard_restore()
+            launcher.settle_clips()
+            launcher.chat_settle()
+            launcher.flush_notes()
+        }
+        // The low half is zero when another window takes over, unless the palette has it back by now. One that
+        // is hidden already stays as it is: hiding again would stop the no-view extension it just started.
+        WM_ACTIVATE => if event.wparam & 0xFFFF == 0 && Win.foreground() != launcher.palette.window && launcher.is_shown() {
+            launcher.hide()
+        }
+        WM_COMMAND => {
+            if event.wparam >> 16 == EN_CHANGE.to_u64() {
+                if launcher.extension.form_field >= 0 {
+                    launcher.form_changed(event.lparam.to_u64())
+                } else {
+                    launcher.find()
+                }
+            } else if event.wparam & 0xFFFF == MENU_QUIT.to_u64() {
+                launcher.quit()
+            }
+        }
+        WM_EXT_EVENT => launcher.hear_extension(event.lparam.to_u64())
+        WM_FORM_KEY => launcher.form_edit_key(event.wparam)
+        WM_DPICHANGED => {
+            launcher.palette.set_dpi((event.wparam >> 16).to_i32())
+            launcher.clipboard.forget()
+            launcher.extension.clear_icons()
+        }
+        WM_COPYDATA => launcher.open_link(event.text)
+        WM_TIMER => {
+            let _ = launcher.timer(event.wparam)
+        }
+        WM_CHAT_DELTA | WM_CHAT_DONE | WM_CHAT_TOOLS_READY | WM_CHAT_TOOL_DONE => launcher.hear_chat(event.id, event.lparam)
+        // Explorer restarted, and dropped the tray icon.
+        _ => launcher.tray(TRAY_ADD)
+    }
+}
+
+/// The high half of a message's position: its height, which is negative above the window.
+priv fn high(lparam: i64) -> i32 { ((lparam << 32) >> 48).to_i32() }
+
+/// The low half of a message's position: its width.
+priv fn low(lparam: i64) -> i32 { ((lparam << 48) >> 48).to_i32() }
+
+/// The uninstallKey on an app row: asks, then runs the app's uninstaller. True when the key was its own.
+priv fn Launcher.try_uninstall(mut launcher: Launcher, key: u64) -> bool needs { Win } {
+    if launcher.uninstall.vk == 0 || key != launcher.uninstall.vk.to_u64() { return false }
+    let mods: u32 = 0
+    if Win.key_state(VK_CONTROL) < 0 { mods |= nanocast.hotkey.MOD_CONTROL }
+    if Win.key_state(VK_MENU) < 0 { mods |= nanocast.hotkey.MOD_ALT }
+    if Win.key_state(VK_SHIFT) < 0 { mods |= nanocast.hotkey.MOD_SHIFT }
+    if Win.key_state(VK_LWIN) < 0 || Win.key_state(VK_RWIN) < 0 { mods |= nanocast.hotkey.MOD_WIN }
+    if mods != launcher.uninstall.mods { return false }
+    let selected = launcher.palette.selected
+    if selected < 0 || selected >= launcher.palette.rows.len().to_i32() { return false }
+    let act = launcher.palette.rows[selected.to_u64()].act.clone()
+    match act {
+        Act.Item(index, _) => {
+            let is_app = match launcher.opens[index] { Open.App => true, _ => false }
+            if !is_app { return false }
+            if mods == 0 {
+                // A bare key such as Delete still edits the query unless the caret is at its end.
+                let edit = launcher.palette.edit
+                let selection = Win.send(edit, EM_GETSEL, 0, 0).to_u64()
+                let start = selection & 0xFFFF
+                let end = (selection >> 16) & 0xFFFF
+                let length = std.utf16.utf8_to_utf16(launcher.palette.typed()).len()
+                if start != end || end != length { return false }
+            }
+            let item = launcher.library.items[index].clone()
+            uninstall_app(launcher.palette.window, item.name, item.id)
+            launcher.hide()
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Ctrl+Shift+Enter on an app row: runs it as administrator. False on any other row.
+priv fn Launcher.run_selected_as_admin(mut launcher: Launcher) -> bool needs { App } {
+    let row = launcher.palette.selected
+    let target = launcher.action_target(row) ?? return false
+    if target.kind != nanocast.actions.Kind.App { return false }
+    launcher.run_action(row, .RunAsAdmin, target)
+    true
+}
+
+/// Acts on a key pressed in the search box, or leaves it to the box by returning false.
+priv fn Launcher.press(mut launcher: Launcher, key: u64) -> bool needs { App } {
+    if launcher.extension.form_field >= 0 {
+        if key == VK_RETURN {
+            launcher.stop_form_edit()
+            launcher.form_submit()
+            return true
+        }
+        if key == VK_ESCAPE {
+            launcher.stop_form_edit()
+            return true
+        }
+        return false
+    }
+    if launcher.grid_active() {
+        match key {
+            VK_LEFT => {
+                launcher.move_grid(-1, 0)
+                return true
+            }
+            VK_RIGHT => {
+                launcher.move_grid(1, 0)
+                return true
+            }
+            VK_UP => {
+                launcher.move_grid(0, -1)
+                return true
+            }
+            VK_DOWN => {
+                launcher.move_grid(0, 1)
+                return true
+            }
+            VK_NEXT => {
+                launcher.move_grid(0, GRID_PAGE)
+                return true
+            }
+            VK_PRIOR => {
+                launcher.move_grid(0, -GRID_PAGE)
+                return true
+            }
+            _ => ()
+        }
+    }
+    if launcher.screen() == Screen.Clipboard && Win.key_state(VK_CONTROL) < 0
+        && ((key >= '1' && key <= '9') || key == '0') {
+        let slot = if key == '0' { 9 } else { key - '1' }
+        let index = nanocast.clipboard.nth_pinned(launcher.clipboard.history, slot)
+        if index >= 0 {
+            let next = launcher.clipboard.open(index.to_u64())
+            launcher.follow(next, false)
+            return true
+        }
+    }
+    if launcher.on_chat() && launcher.chat_press(key) { return true }
+    if key == VK_RETURN && Win.key_state(VK_CONTROL) < 0 && Win.key_state(VK_SHIFT) < 0
+        && launcher.run_selected_as_admin() {
+        return true
+    }
+    let count = launcher.palette.rows.len().to_i32()
+    match key {
+        VK_DOWN => launcher.pick(nanocast.listview.wrap(launcher.palette.selected, 1, count))
+        VK_UP => launcher.pick(nanocast.listview.wrap(launcher.palette.selected, -1, count))
+        VK_NEXT => launcher.pick(nanocast.listview.page_move(launcher.palette.selected, PAGE, count))
+        VK_PRIOR => launcher.pick(nanocast.listview.page_move(launcher.palette.selected, -PAGE, count))
+        VK_RETURN => launcher.activate(launcher.palette.selected, Win.key_state(VK_CONTROL) < 0)
+        VK_ESCAPE => launcher.back()
+        VK_TAB => launcher.tab()
+        ACTION_VK_K => {
+            if Win.key_state(VK_CONTROL) >= 0 { return false }
+            launcher.open_actions()
+        }
+        // The plain edit control types a box for Ctrl+Backspace.
+        VK_BACK => {
+            if Win.key_state(VK_CONTROL) >= 0 { return false }
+            launcher.erase_word()
+        }
+        _ => return false
+    }
+    true
+}
+
+/// Tab steps a room to its next layout; elsewhere it does nothing.
+priv fn Launcher.tab(mut launcher: Launcher) needs { App } {
+    if launcher.quick_ai_hint() {
+        // The same question the "Ask Quick AI" row would ask, wherever the user has put that row.
+        let asked: Option<str> = for row in launcher.palette.rows {
+            if row.act is .QuickAi(question) { break .Some(question.clone()) }
+        } else {
+            .None
+        }
+        match asked {
+            .Some(question) => launcher.start_quick_ai(question)
+            .None => launcher.go(Screen.QuickAI)
+        }
+        return
+    }
+    let selected = launcher.palette.selected
+    if launcher.screen() != .Rooms || selected < 0 || selected >= launcher.palette.rows.len().to_i32() { return }
+    if launcher.palette.rows[selected.to_u64()].act is .Place(place) {
+        launcher.cycle_room_layout(place.to_i64(), Win.key_state(VK_SHIFT) < 0)
+    }
+}
+
+priv fn Launcher.pick(mut launcher: Launcher, row: i32) {
+    if launcher.grid_active() {
+        if row < 0 || row >= launcher.palette.rows.len().to_i32() { return }
+        launcher.palette.selected = row
+        if row.to_u64() < launcher.palette.grid_layout.row_of.len() {
+            let visual = launcher.palette.grid_layout.row_of[row.to_u64()]
+            if visual >= 0 {
+                launcher.palette.scroll = nanocast.listview.reveal(launcher.palette.scroll, visual,
+                    launcher.palette.grid_layout.rows.len().to_i32(), GRID_PAGE)
+            }
+        }
+        launcher.palette.dirty = true
+        return
+    }
+    launcher.palette.select(row)
+    launcher.palette.dirty = true
+}
+
+/// Erases the word before the caret and the spaces after it.
+priv fn Launcher.erase_word(mut launcher: Launcher) needs { Win } {
+    let edit = launcher.palette.edit
+    // Both ends of the selection, in UTF-16 units: the high half is its end, where the caret is.
+    let caret = (Win.send(edit, EM_GETSEL, 0, 0).to_u64() >> 16) & 0xFFFF
+    let units = std.utf16.utf8_to_utf16(launcher.palette.typed())
+    let from = std.num.min(caret, units.len())
+    while from > 0 && units[from - 1] == ' ' { from -= 1 }
+    while from > 0 && units[from - 1] != ' ' { from -= 1 }
+    let _ = Win.send(edit, EM_SETSEL, from, caret.to_i64())
+    let _ = Win.send_text(edit, EM_REPLACESEL, 1, wide(""))
+}
+
+priv fn Launcher.turn_wheel(mut launcher: Launcher, wparam: u64) {
+    let turn = high(wparam.to_i64())
+    if turn == 0 { return }
+    let lines = launcher.palette.scale(ROW) * SCROLL_ROWS
+    if launcher.palette.scroll_talk(if turn > 0 { -lines } else { lines }) { return }
+    let by = if turn > 0 { -SCROLL_ROWS } else { SCROLL_ROWS }
+    let count = if launcher.grid_active() {
+        launcher.palette.grid_layout.rows.len().to_i32()
+    } else {
+        launcher.palette.rows.len().to_i32()
+    }
+    let page = if launcher.grid_active() { GRID_PAGE } else { PAGE }
+    launcher.palette.scroll = nanocast.listview.clamp_scroll(launcher.palette.scroll + by, count, page)
+    // Another row slides under the pointer; its next move finds it.
+    launcher.palette.hovered = -1
+    launcher.palette.dirty = true
+}
+
+priv fn Launcher.point_at(mut launcher: Launcher, x: i32, y: i32) needs { Win } {
+    // Windows forgets the request once it has told of a leave, and repeating it does no harm.
+    let _ = Win.track_mouse(mut TrackMouse { flags: TRACK_LEAVE, hwnd: launcher.palette.window })
+    launcher.hover(launcher.palette.row_at(x, y))
+}
+
+priv fn Launcher.hover(mut launcher: Launcher, row: i32) {
+    if row == launcher.palette.hovered { return }
+    launcher.palette.hovered = row
+    launcher.palette.dirty = true
+}
+
+priv fn Launcher.answer_hotkey(mut launcher: Launcher, id: i32) needs { App } {
+    if id < FIRST_BOUND {
+        let screen = if id == CLIPBOARD_HOTKEY { Screen.Clipboard } else { Screen.Search }
+        if launcher.is_shown() && launcher.screen() == screen { launcher.hide() } else { launcher.show(screen) }
+        return
+    }
+    launcher.fire_binding((id - FIRST_BOUND).to_u64())
+}
+
+/// Opens a nanocast: link: the palette, an app or a command.
+pub fn Launcher.open_link(mut launcher: Launcher, url: str) needs { App } {
+    let link = nanocast.deeplink.parse(url) ?? return
+    if link.kind == .Open {
+        launcher.show(Screen.Search)
+        if !link.query.is_empty() { launcher.type_and_find(link.query) }
+        return
+    }
+    if link.kind == .App {
+        if launcher.resolve_app(link.target) is .Some(found) {
+            launcher.fire(.Item(found))
+        } else if launcher.indexing {
+            // The app index arrives on its own.
+            launcher.waiting_link = url.clone()
+        }
+        return
+    }
+    // Any web page can open a link, so links never reach the user's scripts, which run arbitrary command lines.
+    if launcher.resolve_command(link.target) is .Some(found) {
+        let is_script = match found {
+            Target.Item(i) => launcher.opens[i] is .Script(_)
+            Target.Layout(_) => false
+        }
+        if !is_script { launcher.fire(found) }
+    }
+}
+
+/// Quits the way the tray menu does.
+priv fn Launcher.quit(mut launcher: Launcher) needs { Win } {
+    launcher.tray(TRAY_REMOVE)
+    launcher.finish_clipboard_restore()
+    let _ = Win.destroy_window(launcher.palette.window)
+}
+
+priv fn Launcher.tray_menu(mut launcher: Launcher) needs { App } {
+    let menu = Win.create_menu()
+    let login_flags = MENU_STRING | if starts_at_login() { MENU_CHECKED } else { 0 }
+    let _ = Win.append_menu(menu, login_flags, MENU_START_LOGIN.to_u64(), .Some(wide("Start at login")))
+    let clear_flags = if launcher.clipboard.history.has_unpinned() { MENU_STRING } else { MENU_STRING | MF_GRAYED }
+    let _ = Win.append_menu(menu, clear_flags, MENU_CLEAR_CLIPS.to_u64(), .Some(wide("Clear clipboard history")))
+    let _ = Win.append_menu(menu, MENU_STRING, MENU_SETTINGS.to_u64(), .Some(wide("Settings...")))
+    let _ = Win.append_menu(menu, MENU_STRING, MENU_WELCOME.to_u64(), .Some(wide("Welcome to NanoCast")))
+    let _ = Win.append_menu(menu, MENU_STRING, MENU_OPEN_SETTINGS.to_u64(), .Some(wide("Open settings.ini")))
+    let _ = Win.append_menu(menu, MENU_STRING, MENU_RELOAD.to_u64(), .Some(wide("Reload settings")))
+    let _ = Win.append_menu(menu, MENU_STRING, MENU_CHECK_UPDATES.to_u64(), .Some(wide("Check for Updates")))
+    let _ = Win.append_menu(menu, MENU_SEPARATOR, 0, .None)
+    let _ = Win.append_menu(menu, MENU_STRING, MENU_QUIT.to_u64(), .Some(wide("Quit NanoCast")))
+    let at = Point {}
+    let _ = Win.cursor_position(mut at)
+    // Without the foreground, the menu would stay up when the user clicks elsewhere.
+    let _ = Win.set_foreground(launcher.palette.window)
+    let chosen = Win.track_menu(menu, MENU_FLAGS, at.x, at.y, 0, launcher.palette.window, 0)
+    let _ = Win.destroy_menu(menu)
+    match chosen {
+        MENU_START_LOGIN => set_start_at_login(!starts_at_login())
+        MENU_OPEN_SETTINGS => open_target(launcher.paths.settings)
+        MENU_RELOAD => launcher.read_settings()
+        MENU_CLEAR_CLIPS => launcher.clear_clips()
+        MENU_CHECK_UPDATES => launcher.check_for_updates()
+        MENU_SETTINGS => launcher.open_settings()
+        MENU_WELCOME => launcher.open_onboarding()
+        MENU_QUIT => launcher.quit()
+        _ => ()
+    }
+}

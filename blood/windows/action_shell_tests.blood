@@ -1,0 +1,22 @@
+// Pure decisions of the shell side of actions: which uninstall command would run, and the question asked.
+namespace nanocast.windows
+
+test "the uninstall command is chosen without running it" {
+    let entries: Vec<nanocast.actions.UninstallEntry> = [
+        nanocast.actions.UninstallEntry {
+            display_name: "Visual Studio Code"
+            install_location: "C:\\Program Files\\Microsoft VS Code"
+            uninstall_string: "\"C:\\Program Files\\Microsoft VS Code\\unins000.exe\" /s"
+        },
+        nanocast.actions.UninstallEntry {
+            display_name: "Notepad++"
+            install_location: "C:\\Program Files\\Notepad++\\"
+            uninstall_string: "C:\\Program Files\\Notepad++\\uninstall.exe"
+        },
+    ]
+    assert uninstall_command(entries, "visual studio code", "Chrome") == .Some("\"C:\\Program Files\\Microsoft VS Code\\unins000.exe\" /s")
+    assert uninstall_command(entries, "x", "C:\\Program Files\\Notepad++\\bin") == .Some("C:\\Program Files\\Notepad++\\uninstall.exe")
+    assert uninstall_command(entries, "Visual Studio Code", "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App").is_none()
+    assert uninstall_command(entries, "unknown", "Chrome").is_none()
+    assert uninstall_question("Notepad") == "Uninstall \"Notepad\"?\n\nThe app's own uninstaller will open and may ask for confirmation."
+}

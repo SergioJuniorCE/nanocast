@@ -1,0 +1,365 @@
+// Port of src/units.h: CalcUnitCatalog, UnitCategory, CalcUnits' conversion rules and UnitDef from Tinycast.
+// AGPL-3.0, as Tinycast. Pure. The tables are in units_data.blood.
+// shortcut: no compound-unit arithmetic ("1 kg/m3 to g/cm3"), timespans, mixed pairs or currency;
+// port CalcUnitExpression and CalcQuantity when those are wanted.
+namespace nanocast.units
+
+@derive(Copy, Eq)
+pub enum Category {
+    Length, Weight, Temperature, Time, Area, Volume, DigitalStorage, Angle, Speed, Pressure, DataRate
+    Acceleration, Force, Energy, Power, Frequency, ElectricCurrent, Voltage, Resistance, ElectricCharge
+    VolumeFlow, Capacitance, Inductance, Conductance, MagneticFlux, MagneticFluxDensity, Torque, Substance
+    FuelEconomy, FuelConsumption, Pixels, PixelArea, PixelDensity
+}
+
+pub struct Record {
+    symbol: str
+    category: Category
+    factor: f64
+    offset: f64
+    aliases: str
+}
+
+pub struct AutoTarget {
+    from: str
+    to: str
+    /// Answers in feet and inches.
+    compound: bool
+}
+
+pub struct Unit {
+    symbol: str
+    category: Category
+    factor: f64
+    offset: f64 = 0.0
+}
+
+priv struct Metric {
+    key: str
+    label: str
+    factor: f64
+}
+
+priv const METRIC_PREFIXES: [Metric; 11] = [
+    Metric { key: "p", label: "pico", factor: 1e-12 },
+    Metric { key: "n", label: "nano", factor: 1e-9 },
+    Metric { key: "µ", label: "micro", factor: 1e-6 },
+    Metric { key: "m", label: "milli", factor: 1e-3 },
+    Metric { key: "c", label: "centi", factor: 1e-2 },
+    Metric { key: "d", label: "deci", factor: 1e-1 },
+    Metric { key: "k", label: "kilo", factor: 1e3 },
+    Metric { key: "M", label: "mega", factor: 1e6 },
+    Metric { key: "G", label: "giga", factor: 1e9 },
+    Metric { key: "T", label: "tera", factor: 1e12 },
+    Metric { key: "P", label: "peta", factor: 1e15 },
+]
+
+priv struct MetricBase {
+    symbol: str
+    noun: str
+    category: Category
+    factor: f64
+}
+
+/// Matches the TABLE entries for m, g, s, hz, n, j, w and pa without scanning TABLE per keystroke.
+priv const METRIC_BASES: [MetricBase; 8] = [
+    MetricBase { symbol: "m", noun: "meter", category: .Length, factor: 1.0 },
+    MetricBase { symbol: "g", noun: "gram", category: .Weight, factor: 0.001 },
+    MetricBase { symbol: "s", noun: "second", category: .Time, factor: 1.0 },
+    MetricBase { symbol: "Hz", noun: "hertz", category: .Frequency, factor: 1.0 },
+    MetricBase { symbol: "N", noun: "newton", category: .Force, factor: 1.0 },
+    MetricBase { symbol: "J", noun: "joule", category: .Energy, factor: 1.0 },
+    MetricBase { symbol: "W", noun: "watt", category: .Power, factor: 1.0 },
+    MetricBase { symbol: "Pa", noun: "pascal", category: .Pressure, factor: 1.0 },
+]
+
+priv fn data_factor(prefix: str) -> Option<f64> {
+    .Some(match prefix {
+        "" => 1.0
+        "k" => 1e3
+        "M" => 1e6
+        "G" => 1e9
+        "T" => 1e12
+        "Ki" => 1024.0
+        "Mi" => 1048576.0
+        "Gi" => 1073741824.0
+        "Ti" => 1099511627776.0
+        _ => return .None
+    })
+}
+
+/// `name` as one whole entry of a comma-separated list.
+priv fn alias_match(aliases: str, name: str) -> bool {
+    let start: u64 = 0
+    while start < aliases.len() {
+        let end = aliases.find_from(",", start) ?? aliases.len()
+        if end - start == name.len() && std.text.matches_at(aliases, start, name) { return true }
+        start = end + 1
+    }
+    false
+}
+
+priv fn explicit_unit(name: str) -> Option<Unit> {
+    for i in 0..TABLE.len() {
+        if alias_match(TABLE[i].aliases, name) {
+            return .Some(Unit {
+                symbol: TABLE[i].symbol.clone()
+                category: TABLE[i].category
+                factor: TABLE[i].factor
+                offset: TABLE[i].offset
+            })
+        }
+    }
+    .None
+}
+
+/// The metric prefixes upstream generates from m, g, s, hz, n, j, w and pa.
+priv fn metric_unit(name: str) -> Option<Unit> {
+    for prefix in METRIC_PREFIXES {
+        let rest = name.strip_prefix(prefix.key) ?? ""
+        // u and the Greek μ also spell micro.
+        if rest.is_empty() && prefix.key == "µ" { rest = name.strip_prefix("u") ?? name.strip_prefix("μ") ?? "" }
+        let noun = name.strip_prefix(prefix.label) ?? ""
+        for base in METRIC_BASES {
+            if rest == base.symbol || (!noun.is_empty() && (noun == base.noun || noun == "${base.noun}s")) {
+                return .Some(Unit {
+                    symbol: "${prefix.key}${base.symbol}"
+                    category: base.category
+                    factor: base.factor * prefix.factor
+                })
+            }
+        }
+    }
+    .None
+}
+
+/// Byte and bit rates upstream's catalog adds for each data prefix.
+priv fn data_unit(name: str) -> Option<Unit> {
+    if name.ends_with("B/s") {
+        let factor = data_factor(name[..name.len() - 3])?
+        return .Some(Unit { symbol: name.clone(), category: .DataRate, factor })
+    }
+    let rate = name.ends_with("bit/s")
+    if !rate && !name.ends_with("bit") { return .None }
+    let head = name[..name.len() - if rate { 5 } else { 3 }]
+    if head.is_empty() { return .None }
+    let factor = data_factor(head)? / 8.0
+    .Some(Unit { symbol: name.clone(), category: if rate { .DataRate } else { .DigitalStorage }, factor })
+}
+
+priv fn lookup(name: str) -> Option<Unit> {
+    // upstream adds the data units last, overwriting earlier keys
+    let data = data_unit(name)
+    if data.is_some() { return data }
+    let listed = explicit_unit(name)
+    if listed.is_some() { return listed }
+    metric_unit(name)
+}
+
+/// Trim and collapse blanks, and fold ² ³ to 2 3 as upstream's tokenizer does for unit lookup.
+priv fn normalize(text: [u32]) -> str {
+    let out: str = ""
+    let pending_space = false
+    for c in text {
+        if nanocast.calc.is_blank(c) {
+            pending_space = !out.is_empty()
+            continue
+        }
+        if pending_space { out.push(" ") }
+        pending_space = false
+        out.push_scalar(if c == 0xB2 { '2' } else if c == 0xB3 { '3' } else { c })
+    }
+    out
+}
+
+priv fn find_unit(text: [u32]) -> Option<Unit> {
+    let name = normalize(text)
+    if name.is_empty() { return .None }
+    let exact = lookup(name)
+    if exact.is_some() { return exact }
+    let lowered = std.text.lower(name)
+    if lowered == name { .None } else { lookup(lowered) }
+}
+
+/// Powers of length, mass, time, data, current, pixels and substance. `None` has no dimension to compare.
+priv fn dimension(c: Category) -> Option<[i8; 7]> {
+    .Some(match c {
+        .Length => [1, 0, 0, 0, 0, 0, 0]
+        .Weight => [0, 1, 0, 0, 0, 0, 0]
+        .Time => [0, 0, 1, 0, 0, 0, 0]
+        .Area | .FuelConsumption => [2, 0, 0, 0, 0, 0, 0]
+        .Volume => [3, 0, 0, 0, 0, 0, 0]
+        .DigitalStorage => [0, 0, 0, 1, 0, 0, 0]
+        .Speed => [1, 0, -1, 0, 0, 0, 0]
+        .Pressure => [-1, 1, -2, 0, 0, 0, 0]
+        .DataRate => [0, 0, -1, 1, 0, 0, 0]
+        .Acceleration => [1, 0, -2, 0, 0, 0, 0]
+        .Force => [1, 1, -2, 0, 0, 0, 0]
+        .Energy | .Torque => [2, 1, -2, 0, 0, 0, 0]
+        .Power => [2, 1, -3, 0, 0, 0, 0]
+        .Frequency => [0, 0, -1, 0, 0, 0, 0]
+        .ElectricCurrent => [0, 0, 0, 0, 1, 0, 0]
+        .Voltage => [2, 1, -3, 0, -1, 0, 0]
+        .Resistance => [2, 1, -3, 0, -2, 0, 0]
+        .ElectricCharge => [0, 0, 1, 0, 1, 0, 0]
+        .VolumeFlow => [3, 0, -1, 0, 0, 0, 0]
+        .Capacitance => [-2, -1, 4, 0, 2, 0, 0]
+        .Inductance => [2, 1, -2, 0, -2, 0, 0]
+        .Conductance => [-2, -1, 3, 0, 2, 0, 0]
+        .MagneticFlux => [2, 1, -2, 0, -1, 0, 0]
+        .MagneticFluxDensity => [0, 1, -2, 0, -1, 0, 0]
+        .Substance => [0, 0, 0, 0, 0, 0, 1]
+        .FuelEconomy => [-2, 0, 0, 0, 0, 0, 0]
+        .Pixels => [0, 0, 0, 0, 0, 1, 0]
+        .PixelArea => [0, 0, 0, 0, 0, 2, 0]
+        .PixelDensity => [-1, 0, 0, 0, 0, 1, 0]
+        .Temperature | .Angle => return .None
+    })
+}
+
+priv fn compatible(from: Category, to: Category) -> bool {
+    if from == to { return true }
+    let .Some(a) = dimension(from) else { return false }
+    let .Some(b) = dimension(to) else { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+
+priv fn is_fuel(c: Category) -> bool { c == .FuelEconomy || c == .FuelConsumption }
+
+priv fn measurement(amount: f64, unit: Unit) -> Option<nanocast.calc.Answer> {
+    if !std.f64.is_finite(amount) { return .None }
+    let copy = nanocast.calc.copy_text(amount)
+    let display = "${nanocast.calc.grouped(copy)} ${unit.symbol}"
+    // CSS lengths copy unspaced, as upstream does, so the answer pastes into a stylesheet.
+    copy.push(if unit.category == .Pixels { "" } else { " " })
+    copy.push(unit.symbol)
+    .Some(nanocast.calc.Answer { display, copy })
+}
+
+priv fn convert(from: Unit, to: Unit, input: f64) -> Option<nanocast.calc.Answer> {
+    if from.category != to.category && is_fuel(from.category) && is_fuel(to.category) {
+        let base = input * from.factor
+        return if base == 0.0 { .None } else { measurement(1.0 / base / to.factor, to) }
+    }
+    if !compatible(from.category, to.category) { return .None }
+    measurement((input * from.factor + from.offset - to.offset) / to.factor, to)
+}
+
+priv fn trim(s: [u32]) -> [u32] {
+    let from: u64 = 0
+    let to = s.len()
+    while from < to && nanocast.calc.is_blank(s[from]) { from += 1 }
+    while to > from && nanocast.calc.is_blank(s[to - 1]) { to -= 1 }
+    s[from..to]
+}
+
+priv fn unit_start(c: u32) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c >= 0x80 }
+
+priv struct SplitUnit {
+    /// Where the unit's text starts, after the value.
+    at: u64
+    unit: Unit
+    /// `None` when there is no value in front of the unit.
+    value: Option<nanocast.calc.Scalar>
+}
+
+priv fn split_trailing_unit(s: [u32], allow_bare: bool) -> Option<SplitUnit> {
+    for at in (if allow_bare { 0u64 } else { 1u64 })..s.len() {
+        if nanocast.calc.is_blank(s[at]) { continue }
+        let boundary = at == 0 || nanocast.calc.is_blank(s[at - 1])
+            || (unit_start(s[at]) && (nanocast.calc.is_digit(s[at - 1]) || s[at - 1] == ')'))
+        if !boundary { continue }
+        let .Some(unit) = find_unit(s[at..]) else { continue }
+        let before = trim(s[..at])
+        if before.len() == 0 {
+            if !allow_bare { continue }
+            return .Some(SplitUnit { at, unit, value: .None })
+        }
+        let value = nanocast.calc.scalar(before)
+        if value.is_some() { return .Some(SplitUnit { at, unit, value }) }
+    }
+    .None
+}
+
+/// Length of the connector (to, in, as, -> or →) that starts at `at`, or 0.
+priv fn connector(s: [u32], at: u64) -> u64 {
+    if s[at] == 0x2192 { return 1 }
+    if at + 1 >= s.len() { return 0 }
+    if s[at] == '-' && s[at + 1] == '>' { return 2 }
+    if at > 0 && unit_start(s[at - 1]) { return 0 }
+    if at + 2 < s.len() && unit_start(s[at + 2]) { return 0 }
+    match std.text.lower(nanocast.fold.show(s[at..at + 2])) {
+        "to" | "in" | "as" => 2
+        _ => 0
+    }
+}
+
+/// `expr unit (to|in|as|->|→) unit`, scanning connectors from the right so `10 in in cm` works.
+priv fn explicit_conversion(s: [u32]) -> Option<nanocast.calc.Answer> {
+    for back in 0..s.len() {
+        let at = s.len() - 1 - back
+        let length = connector(s, at)
+        if length == 0 { continue }
+        let .Some(to) = find_unit(s[at + length..]) else { continue }
+        let .Some(from) = split_trailing_unit(trim(s[..at]), true) else { continue }
+        let input = if from.value is .Some(v) { v.value } else { 1.0 }
+        let result = convert(from.unit, to, input)
+        if result.is_some() { return result }
+    }
+    .None
+}
+
+priv fn bare_conversion(s: [u32]) -> Option<nanocast.calc.Answer> {
+    let split = split_trailing_unit(s, false)?
+    // A spaced `k` stays an app search, as upstream keeps Kelvin for a conversion target instead.
+    if std.text.lower(normalize(s[split.at..])) == "k" { return .None }
+    let value = split.value?
+    // typed units are kept
+    if value.operations > 0 { return measurement(value.value, split.unit) }
+    for target in AUTO_TARGETS {
+        if split.unit.symbol != target.from { continue }
+        let to = find_unit(nanocast.calc.chars(target.to))?
+        if target.compound { return feet_and_inches((value.value * split.unit.factor + split.unit.offset - to.offset) / to.factor) }
+        return convert(split.unit, to, value.value)
+    }
+    .None
+}
+
+priv fn feet_and_inches(feet: f64) -> Option<nanocast.calc.Answer> {
+    if !std.f64.is_finite(feet) { return .None }
+    let text: str = if feet < 0.0 { "-" } else { "" }
+    let whole = std.f64.trunc(feet.abs())
+    if whole != 0.0 {
+        text.push(nanocast.calc.grouped(nanocast.calc.copy_text(whole)))
+        text.push(if whole == 1.0 { " foot " } else { " feet " })
+    }
+    let inches = nanocast.calc.grouped(nanocast.calc.copy_text((feet.abs() - whole) * 12.0))
+    text.push(inches)
+    text.push(if inches == "1" { " inch" } else { " inches" })
+    .Some(nanocast.calc.Answer { display: text.clone(), copy: text })
+}
+
+/// `day s` -> `1 day` in `s`, same category only, so two-word app searches don't answer.
+priv fn pair_conversion(s: [u32]) -> Option<nanocast.calc.Answer> {
+    for i in 1..s.len() {
+        if !nanocast.calc.is_blank(s[i]) { continue }
+        let .Some(from) = find_unit(s[..i]) else { continue }
+        let .Some(to) = find_unit(s[i..]) else { continue }
+        if from.category != to.category { continue }
+        let result = convert(from, to, 1.0)
+        if result.is_some() { return result }
+    }
+    .None
+}
+
+/// The answer to a unit query; `None` for anything that is not one, including mismatched units and plain arithmetic.
+pub fn evaluate(query: [u32]) -> Option<nanocast.calc.Answer> {
+    let s = trim(query)
+    if s.len() == 0 { return .None }
+    let converted = explicit_conversion(s)
+    if converted.is_some() { return converted }
+    let companion = bare_conversion(s)
+    if companion.is_some() { return companion }
+    pair_conversion(s)
+}

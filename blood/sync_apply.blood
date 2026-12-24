@@ -1,0 +1,139 @@
+// Applying a merge plan to the data folder: clipboard pins, notes, snippets, hotkeys and the
+// backup-style settings patch. AGPL-3.0, as Tinycast.
+namespace nanocast.sync
+
+/// What one peer's file changes in the clipboard history. The pass writes it to clipboard.bin, and the launcher then
+/// makes the same changes to the history it holds, which may have moved on meanwhile.
+pub struct ClipChange {
+    pub delete_keys: Vec<str> = []
+    pub upserts: Vec<nanocast.backup.ClipImport> = []
+}
+
+pub fn ClipChange.is_empty(change: ClipChange) -> bool { change.delete_keys.is_empty() && change.upserts.is_empty() }
+
+/// Makes `change` in `history`, whose folder must be set. Making it twice is the same as once.
+pub fn merge_clips(mut history: nanocast.clipboard.History, change: ClipChange) -> Result<(), str>
+    needs { std.sys.Fs, nanocast.clipboard.Protector } {
+    let dir = history.dir.clone()
+    let keys: Vec<str> = []
+    for entry in history.entries { keys.push(clip_key_history(history, entry)) }
+    let i = keys.len()
+    while i > 0 {
+        i -= 1
+        if !change.delete_keys.contains(keys[i]) { continue }
+        history.erase_at(i)
+        let _ = keys.try_remove(i)
+    }
+    for imp in change.upserts {
+        if imp.entry.kind == .Image && !imp.png.is_empty() && !nanocast.clipboard.write_image(dir, imp.entry.hash, imp.png) {
+            return .Err("Couldn't write synced clipboard images.")
+        }
+        let key = clip_key_entry(imp.entry)
+        let at: Option<u64> = .None
+        for k in 0..keys.len() {
+            if keys[k] == key { at = .Some(k); break }
+        }
+        if at is .Some(place) {
+            history.entries[place].pinned_at = imp.entry.pinned_at
+            if history.entries[place].kind == .Image {
+                history.entries[place].width = imp.entry.width
+                history.entries[place].height = imp.entry.height
+                history.entries[place].bytes = imp.entry.bytes
+            }
+        } else {
+            let entry = imp.entry.clone()
+            if !nanocast.clipboard.externalize_entry(dir, mut entry) {
+                return .Err("Couldn't write synced clipboard text.")
+            }
+            history.entries.insert(0, entry) ?? ()
+            keys.insert(0, key) ?? ()
+        }
+    }
+    .Ok(())
+}
+
+pub fn apply_clip_changes(data_dir: str, change: ClipChange) -> Result<(), str>
+    needs { std.sys.Fs, nanocast.clipboard.Protector } {
+    if change.is_empty() { return .Ok(()) }
+    let clips_path = std.path.join(data_dir, "clipboard.bin")
+    let clips_dir = std.path.join(data_dir, "clips")
+    let (history, loaded) = nanocast.clipboard.load_checked(clips_path, clips_dir)
+    // Saving now would drop the whole history.
+    if loaded is .Busy || loaded is .Damaged { return .Err("Couldn't read clipboard.bin.") }
+    history.dir = clips_dir.clone()
+    match merge_clips(mut history, change) {
+        .Ok(_) => ()
+        .Err(message) => return .Err(message)
+    }
+    if !nanocast.clipboard.save(history, clips_path) { return .Err("Couldn't save synced clipboard pins.") }
+    .Ok(())
+}
+
+priv fn sync_timestamp_from_unix(seconds: i64) -> Option<std.time.Timestamp> {
+    let text = nanocast.backuparchive.iso_time(seconds.to_f64())
+    (try std.time.parse_rfc3339(text)).ok()
+}
+
+priv fn sync_write_note_update(data_dir: str, note: nanocast.backup.NoteFile) -> Result<(), str>
+    needs { std.sys.Fs } {
+    if !nanocast.backup.safe_windows_file_name(note.name) { return .Ok(()) }
+    let notes_dir = std.path.join(data_dir, "notes")
+    let _ = nanocast.backup.ensure_directory(notes_dir)
+    let path = std.path.join(notes_dir, note.name)
+    if !nanocast.backup.write_file_bytes_atomic(path, note.data) {
+        return .Err("Couldn't write synced notes.")
+    }
+    if note.mtime > 0 {
+        if sync_timestamp_from_unix(note.mtime) is .Some(modified) {
+            let _ = try {
+                std.sys.Fs.set_times(path, .Omit, .At { value: modified })?
+                true
+            } catch { std.sys.IoError { .. } => false }
+        }
+    }
+    .Ok(())
+}
+
+/// `stamp` names the folder the current files are copied to first: the local time as `yyyymmdd-hhmmss`.
+pub fn apply_plan(data_dir: str, plan: MergePlan, now: f64, stamp: str) -> Result<nanocast.backup.RestoreOutcome, str>
+    needs { std.sys.Fs, nanocast.clipboard.Protector } {
+    let prepared = nanocast.backup.PreparedRestore { patch: plan.patch.clone() }
+    let outcome = match nanocast.backup.apply_restore_disk(data_dir, prepared, now, stamp) {
+        .Ok(value) => value
+        .Err(message) => return .Err(message)
+    }
+    for note in plan.update_notes {
+        match sync_write_note_update(data_dir, note) {
+            .Ok(_) => ()
+            .Err(message) => return .Err(message)
+        }
+    }
+    let notes_dir = std.path.join(data_dir, "notes")
+    for name in plan.delete_notes {
+        if !nanocast.backup.safe_windows_file_name(name) { continue }
+        let path = std.path.join(notes_dir, name)
+        let there = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+        if there {
+            let removed = try {
+                std.sys.Fs.remove(path)?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            if !removed { return .Err("Couldn't delete synced notes.") }
+        }
+    }
+    let snippets_path = std.path.join(data_dir, "snippets.ini")
+    for name in plan.delete_snippets {
+        if !remove_snippet_section(snippets_path, name) { return .Err("Couldn't write synced snippets.") }
+    }
+    for snippet in plan.replace_snippets {
+        if !replace_snippet_section(snippets_path, snippet) { return .Err("Couldn't write synced snippets.") }
+    }
+    if !remove_hotkey_targets(std.path.join(data_dir, "settings.ini"), plan.remove_hotkey_targets) {
+        return .Err("Couldn't write synced hotkeys.")
+    }
+    match apply_clip_changes(data_dir, plan.clips) {
+        .Ok(_) => ()
+        .Err(message) => return .Err(message)
+    }
+    .Ok(outcome)
+}

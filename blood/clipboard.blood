@@ -1,0 +1,722 @@
+// Port of src/clipboard.h: the store and search behind Tinycast's Features/Clipboard, with text, files,
+// images and pins. AGPL-3.0, as Tinycast. No UI; capture and paste live in main.cpp.
+// shortcut: a substring search over the in-memory list rather than upstream's SQLite FTS, and image capture
+// has no OCR; port ClipboardStore.swift when history outgrows a list.
+namespace nanocast.clipboard
+
+// Bounds memory: at most 200 unpinned entries, 100 paths per file entry and 50 image files. Long text and
+// image bytes live encrypted in clips/<hash>.bin; text keeps only its first kPreviewChars characters resident.
+pub const MAX_ENTRIES: u64 = 200
+pub const MAX_CHARS: u64 = 32768
+pub const MAX_FILES: u64 = 100
+pub const PREVIEW_CHARS: u64 = 256
+pub const MAX_IMAGE_BYTES: u64 = 20 << 20
+pub const MAX_IMAGES: u64 = 50
+pub const MAX_STORED_ENTRIES: u64 = MAX_ENTRIES * 4
+
+/// The on-disk protection layer: Windows DPAPI in C++, replaced by a provided service while that layer is
+/// ported. History and blobs are never written without passing through it.
+@derive(Copy)
+pub struct CipherError {}
+
+pub shareable service Protector {
+    fn protect(plain: [u8]) -> Vec<u8> fails { CipherError };
+    fn unprotect(sealed: [u8]) -> Vec<u8> fails { CipherError };
+}
+
+// Windows clipboard formats that mark copied content as private in main.cpp's captureClipboard.
+pub const FORMAT_INTERNAL: str = "NanoCastInternal"
+pub const FORMAT_EXCLUDE_FROM_MONITORING: str = "ExcludeClipboardContentFromMonitorProcessing"
+pub const FORMAT_VIEWER_IGNORE: str = "Clipboard Viewer Ignore"
+pub const FORMAT_CAN_INCLUDE: str = "CanIncludeInClipboardHistory"
+
+@derive(Copy)
+pub struct CaptureFlags {
+    pub internal: bool = false
+    pub exclude: bool = false
+    pub ignore: bool = false
+    /// DWORD payload of CanIncludeInClipboardHistory when at least 4 bytes are present; missing or
+    /// short payloads are `.None` and allow capture.
+    pub can_include: Option<u32> = .None
+}
+
+/// Whether clipboard capture may record content with these privacy flags, as main.cpp's
+/// captureClipboard does.
+pub fn capture_allowed(flags: CaptureFlags) -> bool {
+    if flags.internal || flags.exclude || flags.ignore { return false }
+    if flags.can_include is .Some(value) && value == 0 { return false }
+    true
+}
+
+@derive(Copy, Eq)
+pub enum Kind { Text, Image, Files }
+
+pub struct Entry {
+    pub kind: Kind = .Text
+    /// Text: full text when short; first PREVIEW_CHARS characters when on_disk.
+    pub text: str = ""
+    /// Files: CF_HDROP paths.
+    pub paths: Vec<str> = []
+    /// Image / on_disk text: key of the encrypted blob in clips/.
+    pub hash: str = ""
+    /// Image dimensions.
+    pub width: i32 = 0
+    pub height: i32 = 0
+    /// Image: PNG size on disk.
+    pub bytes: u32 = 0
+    /// Text: full length in UTF-16 code units (0 for hand-built entries).
+    pub length: u32 = 0
+    /// Text: full text is in clips/<hash>.bin.
+    pub on_disk: bool = false
+    /// Seconds since the Unix epoch.
+    pub copied_at: f64 = 0.0
+    /// 0 when not pinned; pins sort first and outlive pruning and Clear.
+    pub pinned_at: f64 = 0.0
+}
+
+pub fn Entry.is_pinned(e: Entry) -> bool { e.pinned_at != 0.0 }
+
+priv fn utf16_len(s: str) -> u64 { std.utf16.utf8_to_utf16(s).len() }
+
+pub fn entry_length(e: Entry) -> u64 {
+    if e.length != 0 { e.length.to_u64() } else { utf16_len(e.text) }
+}
+
+pub fn safe_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '-') {
+            return false
+        }
+    }
+    true
+}
+
+/// Blob file name shared by image PNGs and long text.
+pub fn image_path(dir: str, hash: str) -> str { std.path.join(dir, "${hash}.bin") }
+
+pub fn same_paths(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !std.text.eq_fold(a[i], b[i]) { return false }
+    }
+    true
+}
+
+pub fn History.unpinned_count(h: History) -> u64 {
+    let n: u64 = 0
+    for e in h.entries { if !e.is_pinned() { n += 1 } }
+    n
+}
+
+pub fn History.has_unpinned(h: History) -> bool { h.unpinned_count() != 0 }
+
+pub struct History {
+    /// Storage order: newest first for unpinned; pinned entries keep their place.
+    pub entries: Vec<Entry> = []
+    /// clips/ directory; empty keeps blob operations in memory only.
+    pub dir: str = ""
+}
+
+pub fn History.erase_at(mut h: History, i: u64) needs { std.sys.Fs } {
+    let blob = h.entries[i].kind == .Image || (h.entries[i].kind == .Text && h.entries[i].on_disk)
+    if blob {
+        let hash = h.entries[i].hash.clone()
+        remove_blob(h.dir, hash)
+    }
+    let _ = h.entries.try_remove(i)
+}
+
+pub fn History.find_text(h: History, text: str) -> Option<u64> {
+    let hash = text_hash(text)
+    let length = utf16_len(text)
+    for i in 0..h.entries.len() {
+        if h.entries[i].kind != .Text { continue }
+        let eh = if h.entries[i].hash.is_empty() && !h.entries[i].on_disk {
+            text_hash(h.entries[i].text)
+        } else {
+            h.entries[i].hash.clone()
+        }
+        if eh == hash && entry_length(h.entries[i]) == length { return .Some(i) }
+    }
+    .None
+}
+
+pub fn History.load_text(h: History, e: Entry) -> Option<str> needs { std.sys.Fs, Protector } {
+    if e.kind != .Text { return .None }
+    if !e.on_disk { return .Some(e.text.clone()) }
+    read_text_blob(h.dir, e.hash, e.length)
+}
+
+// Moves a long inline text to its encrypted blob (when dir is set) and shrinks text to the preview.
+pub fn externalize_entry(dir: str, mut e: Entry) -> bool needs { std.sys.Fs, Protector } {
+    if e.kind != .Text || e.on_disk { return true }
+    if e.length == 0 { e.length = utf16_len(e.text).to_u32() }
+    if e.hash.is_empty() { e.hash = text_hash(e.text) }
+    if utf16_len(e.text) <= PREVIEW_CHARS || dir.is_empty() { return true }
+    if !write_text_blob(dir, e.hash, e.text) { return false }
+    let full = std.utf16.utf8_to_utf16(e.text)
+    let preview = std.utf16.utf16_to_utf8_lossy(full[0..PREVIEW_CHARS])
+    e.text = preview
+    e.on_disk = true
+    true
+}
+
+// Pinned entries are never evicted by the 200-entry cap.
+pub fn History.trim(mut h: History) needs { std.sys.Fs } {
+    while h.unpinned_count() > MAX_ENTRIES {
+        let i = h.entries.len()
+        while i > 0 {
+            i -= 1
+            if !h.entries[i].is_pinned() {
+                h.erase_at(i)
+                break
+            }
+        }
+    }
+}
+
+// False when the text is not worth keeping: blank, or too long to hold.
+pub fn History.add(mut h: History, text: str, now: f64) -> bool needs { std.sys.Fs, Protector } {
+    if utf16_len(text) > MAX_CHARS || clip_blank(text) { return false }
+    if h.find_text(text) is .Some(existing) {
+        h.promote(existing, now)
+        return true
+    }
+    let e = Entry {
+        kind: .Text
+        text: text.clone()
+        hash: text_hash(text)
+        length: utf16_len(text).to_u32()
+        copied_at: now
+    }
+    if !externalize_entry(h.dir, mut e) { return false }
+    h.entries.insert(0, move e) ?? ()
+    h.trim()
+    true
+}
+
+pub fn History.add_files(mut h: History, paths: Vec<str>, now: f64) -> bool needs { std.sys.Fs } {
+    if paths.is_empty() || paths.len() > MAX_FILES { return false }
+    let total: u64 = 0
+    for p in paths {
+        if p.is_empty() { return false }
+        total += utf16_len(p)
+        if total > MAX_CHARS { return false }
+    }
+    for i in 0..h.entries.len() {
+        if h.entries[i].kind == .Files && same_paths(h.entries[i].paths, paths) {
+            h.promote(i, now)
+            return true
+        }
+    }
+    let e = Entry { kind: .Files, paths: paths.clone(), copied_at: now }
+    h.entries.insert(0, move e) ?? ()
+    h.trim()
+    true
+}
+
+pub fn History.add_image(mut h: History, hash: str, width: i32, height: i32, bytes: u32, now: f64) -> bool needs { std.sys.Fs } {
+    if !safe_name(hash) || width <= 0 || height <= 0 || bytes == 0 || bytes.to_u64() > MAX_IMAGE_BYTES { return false }
+    for i in 0..h.entries.len() {
+        if h.entries[i].kind == .Image && h.entries[i].hash == hash {
+            h.promote(i, now)
+            return true
+        }
+    }
+    let images: u64 = 0
+    for e in h.entries { if e.kind == .Image { images += 1 } }
+    if images >= MAX_IMAGES {
+        let victim: Option<u64> = .None
+        for back in 0..h.entries.len() {
+            let i = h.entries.len() - 1 - back
+            if h.entries[i].kind == .Image && !h.entries[i].is_pinned() {
+                victim = .Some(i)
+                break
+            }
+        }
+        if victim is .None { return false }
+        if victim is .Some(index) { h.erase_at(index) }
+    }
+    let e = Entry { kind: .Image, hash: hash.clone(), width, height, bytes, copied_at: now }
+    h.entries.insert(0, move e) ?? ()
+    h.trim()
+    true
+}
+
+pub fn History.promote(mut h: History, i: u64, now: f64) {
+    if i >= h.entries.len() || h.entries[i].is_pinned() { return }
+    let .Some(e) = h.entries.try_remove(i) else { return }
+    e.copied_at = now
+    h.entries.insert(0, move e) ?? ()
+}
+
+pub fn History.toggle_pin(mut h: History, i: u64, now: f64) {
+    if i >= h.entries.len() { return }
+    h.entries[i].pinned_at = if h.entries[i].is_pinned() { 0.0 } else { now }
+}
+
+pub fn History.remove(mut h: History, i: u64) needs { std.sys.Fs } {
+    if i >= h.entries.len() { return }
+    h.erase_at(i)
+}
+
+// Clear history: pinned entries survive, as upstream's clearAll keeps them.
+pub fn History.clear(mut h: History) needs { std.sys.Fs } {
+    let i: u64 = 0
+    while i < h.entries.len() {
+        if h.entries[i].is_pinned() {
+            i += 1
+        } else {
+            h.erase_at(i)
+        }
+    }
+}
+
+/// SHA-256 as lowercase hex, used as the content key for identical-image dedupe and blob file names.
+pub fn hash_bytes(data: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(data)) }
+
+priv fn utf16_le_bytes(s: str) -> Vec<u8> {
+    let units = std.utf16.utf8_to_utf16(s)
+    let out: Vec<u8> = Vec.with_capacity(units.len() * 2)
+    for u in units {
+        out.push((u & 255).to_u8())
+        out.push((u >> 8).to_u8())
+    }
+    out
+}
+
+pub fn text_hash(text: str) -> str {
+    let bytes = utf16_le_bytes(text)
+    hash_bytes(bytes)
+}
+
+pub fn write_bytes_atomic(path: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    if data.len() > 0xFFFF_FFFF { return false }
+    try {
+        std.sys.Fs.write_atomic(path, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn read_file_bytes(path: str, max_size: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let st: std.sys.Stat = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return .None }
+    if st.len > max_size { return .None }
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None }
+    if bytes.len() > max_size { return .None }
+    .Some(bytes)
+}
+
+priv fn clip_blank(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c != ' ' && c != '\t' && c != '\r' && c != '\n' { return false }
+    }
+    true
+}
+
+// Each entry as its time, pin, kind and payload. "TCB3" adds long-text blob metadata; "TCB2" and the legacy
+// text-only layout still load.
+priv fn push_utf16_units(mut b: std.bytes.Bytes, units: [u16]) {
+    for u in units {
+        b.push_byte((u & 255).to_u8())
+        b.push_byte((u >> 8).to_u8())
+    }
+}
+
+pub fn serialize(h: History) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"TCB3")
+    for e in h.entries {
+        let kind: u8 = match e.kind {
+            .Text => 0
+            .Image => 1
+            .Files => 2
+        }
+        out.push_u64_le(std.f64.to_bits(e.copied_at))
+        out.push_u64_le(std.f64.to_bits(e.pinned_at))
+        out.push_byte(kind)
+        if e.kind == .Text {
+            let units = std.utf16.utf8_to_utf16(e.text)
+            let n = units.len()
+            let len = if e.length != 0 { e.length } else { n.to_u32() }
+            let on_disk: u8 = if e.on_disk { 1 } else { 0 }
+            let hash = if e.hash.is_empty() && !e.on_disk { text_hash(e.text) } else { e.hash.clone() }
+            let hash_units = std.utf16.utf8_to_utf16(hash)
+            out.push_u32_le(n.to_u32())
+            push_utf16_units(mut out, units)
+            out.push_u32_le(len)
+            out.push_byte(on_disk)
+            out.push_u32_le(hash_units.len().to_u32())
+            push_utf16_units(mut out, hash_units)
+        } else if e.kind == .Files {
+            out.push_u32_le(e.paths.len().to_u32())
+            for p in e.paths {
+                let units = std.utf16.utf8_to_utf16(p)
+                out.push_u32_le(units.len().to_u32())
+                push_utf16_units(mut out, units)
+            }
+        } else {
+            let units = std.utf16.utf8_to_utf16(e.hash)
+            out.push_u32_le(units.len().to_u32())
+            push_utf16_units(mut out, units)
+            out.push_u32_le(e.width.to_u32())
+            out.push_u32_le(e.height.to_u32())
+            out.push_u32_le(e.bytes)
+        }
+    }
+    out.into_vec()
+}
+
+priv fn can_read(p: [u8], at: u64, n: u64) -> bool {
+    at <= p.len() && n <= p.len() - at
+}
+
+priv fn read_utf16_text(p: [u8], at: u64, count: u64) -> str {
+    let units: Vec<u16> = Vec.with_capacity(count)
+    for i in 0..count {
+        let off = at + i * 2
+        let u: u16 = p[off].to_u16() | (p[off + 1].to_u16() << 8)
+        units.push(u)
+    }
+    std.utf16.utf16_to_utf8_lossy(units)
+}
+
+// Parses "TCB3" and "TCB2"; falls back to the legacy text-only layout so old clipboard.bin files still load.
+pub fn deserialize(p: [u8]) -> History {
+    let h = History {}
+    let current = p.len() >= 4 && p[0] == 'T' && p[1] == 'C' && p[2] == 'B' && p[3] == '3'
+    let v2 = p.len() >= 4 && p[0] == 'T' && p[1] == 'C' && p[2] == 'B' && p[3] == '2'
+    if current || v2 {
+        let at: u64 = 4
+        while at < p.len() && h.entries.len() < MAX_STORED_ENTRIES {
+            if !can_read(p, at, 17) { break }
+            let copied_at = std.f64.from_bits(std.bytes.load_u64_le(p, at))
+            let pinned_at = std.f64.from_bits(std.bytes.load_u64_le(p, at + 8))
+            let kind = p[at + 16]
+            at += 17
+            if kind > 2 { break }
+            let e = Entry { copied_at, pinned_at }
+            if kind == 0 {
+                e.kind = .Text
+                if !can_read(p, at, 4) { break }
+                let n = std.bytes.load_u32_le(p, at)
+                at += 4
+                if n > MAX_CHARS.to_u32() || !can_read(p, at, n.to_u64() * 2) { break }
+                e.text = read_utf16_text(p, at, n.to_u64())
+                at += n.to_u64() * 2
+                if current {
+                    if !can_read(p, at, 4) { break }
+                    let len = std.bytes.load_u32_le(p, at)
+                    at += 4
+                    if !can_read(p, at, 1) { break }
+                    let flag = p[at]
+                    at += 1
+                    if flag > 1 { break }
+                    if !can_read(p, at, 4) { break }
+                    let hl = std.bytes.load_u32_le(p, at)
+                    at += 4
+                    if hl > 128 || !can_read(p, at, hl.to_u64() * 2) { break }
+                    e.hash = if hl > 0 { read_utf16_text(p, at, hl.to_u64()) } else { "" }
+                    at += hl.to_u64() * 2
+                    e.length = len
+                    e.on_disk = flag != 0
+                    if e.on_disk {
+                        if n > PREVIEW_CHARS.to_u32() || len <= PREVIEW_CHARS.to_u32() || len > MAX_CHARS.to_u32()
+                            || !safe_name(e.hash) {
+                            break
+                        }
+                    } else {
+                        if len != n { break }
+                        if e.hash.is_empty() { e.hash = text_hash(e.text) }
+                    }
+                } else {
+                    e.length = n
+                    e.hash = text_hash(e.text)
+                }
+            } else if kind == 2 {
+                e.kind = .Files
+                if !can_read(p, at, 4) { break }
+                let count = std.bytes.load_u32_le(p, at)
+                at += 4
+                if count > MAX_FILES.to_u32() { break }
+                let chars: u64 = 0
+                let ok = true
+                let i: u32 = 0
+                while i < count {
+                    if !can_read(p, at, 4) {
+                        ok = false
+                        break
+                    }
+                    let n = std.bytes.load_u32_le(p, at)
+                    at += 4
+                    if n > MAX_CHARS.to_u32() || chars + n.to_u64() > MAX_CHARS
+                        || !can_read(p, at, n.to_u64() * 2) {
+                        ok = false
+                        break
+                    }
+                    chars += n.to_u64()
+                    e.paths.push(read_utf16_text(p, at, n.to_u64()))
+                    at += n.to_u64() * 2
+                    i += 1
+                }
+                if !ok { break }
+            } else {
+                e.kind = .Image
+                if !can_read(p, at, 4) { break }
+                let n = std.bytes.load_u32_le(p, at)
+                at += 4
+                if n == 0 || n > 128 || !can_read(p, at, n.to_u64() * 2) { break }
+                e.hash = read_utf16_text(p, at, n.to_u64())
+                at += n.to_u64() * 2
+                if !can_read(p, at, 12) { break }
+                e.width = std.bytes.load_i32_le(p, at)
+                e.height = std.bytes.load_i32_le(p, at + 4)
+                e.bytes = std.bytes.load_u32_le(p, at + 8)
+                at += 12
+            }
+            h.entries.push(move e)
+        }
+        return h
+    }
+    let at: u64 = 0
+    while can_read(p, at, 12) && h.entries.len() < MAX_ENTRIES {
+        let copied_at = std.f64.from_bits(std.bytes.load_u64_le(p, at))
+        let n = std.bytes.load_u32_le(p, at + 8)
+        at += 12
+        if n > MAX_CHARS.to_u32() || !can_read(p, at, n.to_u64() * 2) { break }
+        let e = Entry { kind: .Text, copied_at }
+        e.text = read_utf16_text(p, at, n.to_u64())
+        at += n.to_u64() * 2
+        e.length = n
+        e.hash = text_hash(e.text)
+        h.entries.push(move e)
+    }
+    h
+}
+
+// Encrypted with the Protector service, since copied text often holds secrets.
+pub fn save(h: History, path: str) -> bool needs { std.sys.Fs, Protector } {
+    let plain = serialize(h)
+    let enc: Option<Vec<u8>> = try { .Some(Protector.protect(plain)?) } catch { CipherError { .. } => .None }
+    std.Vec.zeroize(mut plain)
+    if enc is .Some(data) { write_bytes_atomic(path, data) } else { false }
+}
+
+pub fn load(path: str, dir: str = "") -> History needs { std.sys.Fs, Protector } { load_checked(path, dir).0 }
+
+/// Why a history came back empty: `Busy` could not be read now, `Damaged` does not decrypt (a lost key or a broken file).
+@derive(Copy)
+pub enum Loaded { Ok, Missing, Busy, Damaged }
+
+pub fn load_checked(path: str, dir: str) -> (History, Loaded) needs { std.sys.Fs, Protector } {
+    let .Some(data) = read_file_bytes(path, (64 * 1024 * 1024) - 1) else {
+        let there = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => true }
+        return (History {}, if there { .Busy } else { .Missing })
+    }
+    if data.is_empty() { return (History {}, .Damaged) }
+    let plain = try { Protector.unprotect(data)? } catch { CipherError { .. } => return (History {}, .Damaged) }
+    let h = deserialize(plain)
+    std.Vec.zeroize(mut plain)
+    h.dir = dir.clone()
+    let clip_dir = h.dir.clone()
+    for i in 0..h.entries.len() {
+        if h.entries[i].kind == .Text {
+            // old inline long text moves to a blob on load
+            let _ = externalize_entry(clip_dir, mut h.entries[i])
+        }
+    }
+    (h, .Ok)
+}
+
+// Image blobs live encrypted in clips/<hash>.bin; only this metadata stays in the history.
+pub fn write_image(dir: str, hash: str, bytes: [u8]) -> bool needs { std.sys.Fs, Protector } {
+    if dir.is_empty() || !safe_name(hash) || bytes.len() == 0 || bytes.len() > MAX_IMAGE_BYTES { return false }
+    std.sys.Fs.create_dir(dir) ?? ()
+    let enc = try { Protector.protect(bytes)? } catch { CipherError { .. } => return false }
+    write_bytes_atomic(image_path(dir, hash), enc)
+}
+
+pub fn read_image(dir: str, hash: str) -> Option<Vec<u8>> needs { std.sys.Fs, Protector } {
+    if dir.is_empty() || !safe_name(hash) { return .None }
+    let maybe = read_file_bytes(image_path(dir, hash), 64 * 1024 * 1024)
+    if maybe is .None { return .None }
+    let .Some(enc) = maybe else { return .None }
+    if enc.is_empty() { return .None }
+    let out = try { Protector.unprotect(enc)? } catch { CipherError { .. } => return .None }
+    if out.len() > MAX_IMAGE_BYTES {
+        std.Vec.zeroize(mut out)
+        return .None
+    }
+    .Some(out)
+}
+
+pub fn delete_image(dir: str, hash: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() || !safe_name(hash) { return false }
+    try {
+        std.sys.Fs.remove(image_path(dir, hash))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+// Long clipboard text uses the same encrypted clips/<hash>.bin blobs as images, keyed by textHash.
+pub fn write_text_blob(dir: str, hash: str, text: str) -> bool needs { std.sys.Fs, Protector } {
+    if text.is_empty() || utf16_len(text) > MAX_CHARS { return false }
+    let bytes = utf16_le_bytes(text)
+    let ok = write_image(dir, hash, bytes)
+    std.Vec.zeroize(mut bytes)
+    ok
+}
+
+pub fn read_text_blob(dir: str, hash: str, length: u32) -> Option<str> needs { std.sys.Fs, Protector } {
+    if length == 0 || length > MAX_CHARS.to_u32() { return .None }
+    let maybe = read_image(dir, hash)
+    if maybe is .None { return .None }
+    let .Some(bytes) = maybe else { return .None }
+    if bytes.len() != length.to_u64() * 2 {
+        std.Vec.zeroize(mut bytes)
+        return .None
+    }
+    let units: Vec<u16> = Vec.with_capacity(length.to_u64())
+    for i in 0..length.to_u64() {
+        let at = i * 2
+        let u: u16 = bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8)
+        units.push(u)
+    }
+    let out = std.utf16.utf16_to_utf8_lossy(units)
+    std.Vec.zeroize(mut bytes)
+    .Some(out)
+}
+
+priv fn remove_blob(dir: str, hash: str) needs { std.sys.Fs } {
+    if !dir.is_empty() { std.sys.Fs.remove(image_path(dir, hash)) ?? () }
+}
+
+pub fn contains(hay: str, query: str) -> bool {
+    if query.is_empty() { return true }
+    // shortcut: fold-based substring, not Windows NLS collation; case, accents and width fold as elsewhere.
+    let h = nanocast.fold.text(hay)
+    let q = nanocast.fold.text(query)
+    if q.is_empty() { return true }
+    if q.len() > h.len() { return false }
+    for i in 0..h.len() - q.len() + 1 {
+        let same = for k in 0..q.len() {
+            if h[i + k] != q[k] { break false }
+        } else {
+            true
+        }
+        if same { return true }
+    }
+    false
+}
+
+pub fn matches(e: Entry, query: str) -> bool {
+    if query.is_empty() { return true }
+    // shortcut: search sees the first 256 chars of long clips, index full blobs if users need to search deeper.
+    if e.kind == .Text { return contains(e.text, query) }
+    if e.kind == .Files {
+        for p in e.paths { if contains(p, query) { return true } }
+        return false
+    }
+    let label = "Image ${e.width}x${e.height}"
+    contains(label, query)
+}
+
+// Pinned matches first in pin order, then unpinned newest first, as upstream's search does.
+pub fn search(h: History, query: str, limit: u64) -> Vec<u64> {
+    let pinned: Vec<u64> = []
+    let rest: Vec<u64> = []
+    for i in 0..h.entries.len() {
+        if matches(h.entries[i], query) {
+            if h.entries[i].is_pinned() { pinned.push(i) } else { rest.push(i) }
+        }
+    }
+    pinned.sort_by { a, b =>
+        let pa = h.entries[a].pinned_at
+        let pb = h.entries[b].pinned_at
+        if pa != pb { pa.cmp(pb) } else { a.cmp(b) }
+    }
+    let found: Vec<u64> = []
+    for i in pinned {
+        if found.len() < limit { found.push(i) }
+    }
+    for i in rest {
+        if found.len() < limit { found.push(i) }
+    }
+    found
+}
+
+// Zero-based nth pinned entry in pin order (oldest pin first), matching search's pin order; -1 when there is none.
+pub fn nth_pinned(h: History, n: u64) -> i64 {
+    let pins: Vec<u64> = []
+    for i in 0..h.entries.len() {
+        if h.entries[i].is_pinned() { pins.push(i) }
+    }
+    if n >= pins.len() { return -1 }
+    pins.sort_by { a, b =>
+        let pa = h.entries[a].pinned_at
+        let pb = h.entries[b].pinned_at
+        if pa != pb { pa.cmp(pb) } else { a.cmp(b) }
+    }
+    pins[n].to_i64()
+}
+
+// One line for a row: the text from its first non-blank character, whitespace runs folded to one space.
+pub fn preview(text: str, max: u64 = 200) -> str {
+    let out: str = ""
+    let count: u64 = 0
+    let space = false
+    for c in text.chars() {
+        if count >= max { break }
+        let u: u32 = c
+        if u == ' ' || (u >= 9 && u <= 13) {
+            space = !out.is_empty()
+            continue
+        }
+        if space { out.push(" ") }
+        space = false
+        out.push_scalar(u)
+        count += if u > 0xFFFF { 2 } else { 1 }
+    }
+    out
+}
+
+pub fn file_name(path: str) -> str {
+    let at: Option<u64> = .None
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '\\' || c == '/' { at = .Some(i) }
+    }
+    if at is .Some(i) { path[i + 1..].clone() } else { path.clone() }
+}
+
+pub fn title(e: Entry) -> str {
+    if e.kind == .Text { return preview(e.text) }
+    if e.kind == .Image { return "Image ${e.width}×${e.height}" }
+    if e.paths.is_empty() { return "File" }
+    let first = file_name(e.paths[0])
+    if first.is_empty() { first = e.paths[0].clone() }
+    if e.paths.len() == 1 { first } else { "$first +${e.paths.len() - 1}" }
+}
+
+pub fn age(copied_at: f64, now: f64) -> str {
+    let s = now - copied_at
+    if s < 60.0 { return "Just now" }
+    if s < 3600.0 { return "${(s / 60.0).to_i64()} min ago" }
+    if s < 86400.0 { return "${(s / 3600.0).to_i64()} hr ago" }
+    "${(s / 86400.0).to_i64()} d ago"
+}
+
+pub fn subtitle(e: Entry, now: f64) -> str {
+    let base = if e.kind == .Files && e.paths.len() > 1 {
+        "${e.paths.len()} files"
+    } else {
+        age(e.copied_at, now)
+    }
+    if e.is_pinned() { "Pinned · $base" } else { base }
+}

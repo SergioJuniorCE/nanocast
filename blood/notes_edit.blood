@@ -1,0 +1,472 @@
+// Port of src/notes.h (Tinycast), AGPL-3.0 as Tinycast.
+// Edit plans: shared helpers and inline/link edits. Ranges and replacement sizes are UTF-16 units.
+namespace nanocast.notes
+
+@derive(Copy, Eq)
+pub enum InlineStyle { Bold, Italic, Strikethrough, Code }
+
+@derive(Copy, Eq)
+pub enum ListStyle { Bullet, Ordered, Task }
+
+pub struct EditPlan {
+    pub valid: bool = false
+    pub range: Range = Range {}
+    pub replacement: str = ""
+    pub selection: Range = Range {}
+}
+
+pub fn EditPlan.is_valid(p: EditPlan) -> bool { p.valid }
+
+priv struct Edit {
+    range: Range = Range {}
+    replacement: Vec<u16> = []
+}
+
+priv struct PlanUnits {
+    range: Range = Range {}
+    replacement: Vec<u16> = []
+    selection: Range = Range {}
+}
+
+priv fn make_plan_units(range: Range, move replacement: Vec<u16>, selection: Range) -> PlanUnits {
+    PlanUnits { range, replacement, selection }
+}
+
+priv fn to_edit_plan(p: PlanUnits) -> EditPlan {
+    EditPlan {
+        valid: true
+        range: p.range
+        replacement: units_text(p.replacement)
+        selection: p.selection
+    }
+}
+
+priv fn edit_indent_end(md: Markdown, line: Line) -> i64 {
+    let i = line.range.location
+    while i < line.content_range.end() {
+        let c = unit_at(md.units, i)
+        if is_space_or_tab(c) || (i == 0 && c == 0xFEFF) {
+            i += 1
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn edit_digits_end(units: [u16], start: i64) -> i64 {
+    let i = start
+    while i < units.len().to_i64() && is_digit(unit_at(units, i)) { i += 1 }
+    i
+}
+
+priv fn trimming_whitespace(units: [u16], range: Range) -> Range {
+    let a = range.location
+    let b = range.end()
+    while a < b && is_whitespace(unit_at(units, a)) { a += 1 }
+    while b > a && is_whitespace(unit_at(units, b - 1)) { b -= 1 }
+    range_of(a, b)
+}
+
+priv fn styled_line(md: Markdown, selection: Range) -> Option<(i64, Range)> {
+    let (first, last) = md.line_indexes(selection)
+    if last - first != 1 { return .None }
+    let line = md.lines[first.to_u64()]
+    if line.kind.is_fenced() || line.kind.is_rule() || line.kind.is_table() { return .None }
+    let end = std.num.min(selection.end(), line.content_range.end())
+    if selection.location > end { return .None }
+    .Some((first, range_of(selection.location, end)))
+}
+
+priv fn word_at(units: [u16], caret: i64, line: Line) -> Range {
+    let content = line.content_range
+    let start = caret
+    let end = caret
+    while start > content.location && is_alphanumeric(unit_at(units, start - 1)) { start -= 1 }
+    while end < content.end() && is_alphanumeric(unit_at(units, end)) { end += 1 }
+    range_of(start, end)
+}
+
+priv fn matches_style(kind: InlineType, style: InlineStyle) -> bool {
+    match kind {
+        .Strong | .StrongEmphasis => style == .Bold
+        .Emphasis => style == .Italic
+        .Strikethrough => style == .Strikethrough
+        .Code => style == .Code
+        _ => false,
+    }
+}
+
+priv fn removable_span(md: Markdown, style: InlineStyle, range: Range, line_index: i64) -> Option<Inline> {
+    let inlines = md.inlines_of(md.lines[line_index.to_u64()])
+    if range.length <= 0 {
+        let i = inlines.len().to_i64() - 1
+        while i >= 0 {
+            let span = inlines[i.to_u64()]
+            if matches_style(span.kind, style) && span.content_range.location <= range.location
+                && range.location <= span.content_range.end() {
+                return .Some(span.clone())
+            }
+            i -= 1
+        }
+        return .None
+    }
+    let trimmed = trimming_whitespace(md.units, range)
+    if trimmed.length <= 0 { return .None }
+    let i = inlines.len().to_i64() - 1
+    while i >= 0 {
+        let span = inlines[i.to_u64()]
+        if matches_style(span.kind, style)
+            && (span.content_range == trimmed || span.range == trimmed) {
+            return .Some(span.clone())
+        }
+        i -= 1
+    }
+    .None
+}
+
+priv fn removable_link(md: Markdown, range: Range, line_index: i64) -> Option<Inline> {
+    let inlines = md.inlines_of(md.lines[line_index.to_u64()])
+    let i = inlines.len().to_i64() - 1
+    while i >= 0 {
+        let span = inlines[i.to_u64()]
+        if span.kind == .Link && span.range.location <= range.location && range.end() <= span.range.end() {
+            return .Some(span.clone())
+        }
+        i -= 1
+    }
+    .None
+}
+
+priv fn map_position(position: i64, edits: [Edit]) -> i64 {
+    let offset: i64 = 0
+    for edit in edits {
+        let written = edit.replacement.len().to_i64()
+        if position >= edit.range.end() {
+            offset += written - edit.range.length
+        } else {
+            if position <= edit.range.location { break }
+            return edit.range.location + offset
+                + std.num.min(position - edit.range.location, written)
+        }
+    }
+    position + offset
+}
+
+priv fn plan_edits(md: Markdown, edits_in: Vec<Edit>, selection: Range) -> Option<PlanUnits> {
+    let edits: Vec<Edit> = []
+    for edit in edits_in {
+        if !(edit.range.length <= 0 && edit.replacement.is_empty()) { edits.push(edit.clone()) }
+    }
+    if edits.is_empty() { return .None }
+    let first_location = edits[0].range.location
+    let last_end = edits[edits.len() - 1].range.end()
+    let replacement: Vec<u16> = []
+    let cursor = first_location
+    for edit in edits {
+        if edit.range.location > cursor {
+            push_units_range(mut replacement, md.units, cursor, edit.range.location)
+        }
+        for c in edit.replacement { replacement.push(c) }
+        cursor = edit.range.end()
+    }
+    let start = map_position(selection.location, edits)
+    let end = map_position(selection.end(), edits)
+    .Some(make_plan_units(range_of(first_location, last_end), move replacement,
+                          range_of(start, std.num.max(start, end))))
+}
+
+priv fn renumbering(md: Markdown, around: Range) -> Vec<Edit> {
+    let lines = md.lines.len()
+    if lines == 0 { return [] }
+    let (touched_first, touched_last_ex) = md.line_indexes(around)
+    if touched_first >= touched_last_ex || touched_first >= lines.to_i64() { return [] }
+    let first = touched_first
+    let last = std.num.min(touched_last_ex - 1, lines.to_i64() - 1)
+    while first > 0 && (md.lines[(first - 1).to_u64()].kind.is_list()
+        || md.lines[(first - 1).to_u64()].kind.is_blank()) {
+        first -= 1
+    }
+    while last + 1 < lines.to_i64() && (md.lines[(last + 1).to_u64()].kind.is_list()
+        || md.lines[(last + 1).to_u64()].kind.is_blank()) {
+        last += 1
+    }
+    let next_number: Vec<(i64, i64)> = []
+    let edits: Vec<Edit> = []
+    let i = first
+    while i <= last {
+        let iu = i.to_u64()
+        match md.lines[iu].kind {
+            .Blank => i += 1
+            .Bullet | .Task(_) => {
+                let level = md.lines[iu].level
+                next_number.retain { kv => kv.0 <= level - 1 }
+                i += 1
+            }
+            .Ordered(ordered_number) => {
+                let level = md.lines[iu].level
+                next_number.retain { kv => kv.0 <= level }
+                let expected0 = ordered_number
+                let expected = expected0
+                let found_at: i64 = -1
+                let k: u64 = 0
+                while k < next_number.len() {
+                    let kv = next_number[k]
+                    if kv.0 == level {
+                        expected = kv.1
+                        if found_at < 0 { found_at = k.to_i64() }
+                    }
+                    k += 1
+                }
+                if found_at >= 0 {
+                    next_number[found_at.to_u64()].1 = expected + 1
+                } else {
+                    next_number.push((level, expected + 1))
+                }
+                if expected != ordered_number {
+                    let start = edit_indent_end(md, md.lines[iu])
+                    let digits = range_of(start, edit_digits_end(md.units, start))
+                    edits.push(Edit { range: digits, replacement: str_units("${expected}") })
+                }
+                i += 1
+            }
+            _ => {
+                next_number.clear()
+                i += 1
+            }
+        }
+    }
+    edits
+}
+
+priv fn renumbered(md: Markdown, move plan: Option<PlanUnits>) -> Option<PlanUnits> {
+    let .Some(initial) = plan else { return .None }
+    let edited = replace_units_range(md.units, initial.range, initial.replacement)
+    let written = range_of(initial.range.location, initial.range.location + initial.replacement.len().to_i64())
+    let after_md = parse_units(move edited)
+    let around_fixes = renumbering(after_md, written)
+    let fixes = plan_edits(after_md, around_fixes, initial.selection)
+    let .Some(fixes) = fixes else { return .Some(initial) }
+    let final_text = replace_units_range(after_md.units, fixes.range, fixes.replacement)
+    let delta = initial.replacement.len().to_i64() - initial.range.length
+    let start = std.num.min(initial.range.location, fixes.range.location)
+    let end = if fixes.range.end() > initial.range.end() {
+        fixes.range.end() - delta
+    } else {
+        initial.range.end()
+    }
+    let fixes_delta = fixes.replacement.len().to_i64() - fixes.range.length
+    let length = end - start + delta + fixes_delta
+    let clamped = if length < 0 { 0 } else { length }
+    let replacement = units_slice(final_text, start, start + clamped)
+    .Some(make_plan_units(range_of(start, end), move replacement, fixes.selection))
+}
+
+priv fn inserting_units(move insert: Vec<u16>, caret: i64) -> PlanUnits {
+    let len = insert.len().to_i64()
+    make_plan_units(Range { location: caret, length: 0 }, move insert, Range { location: caret + len, length: 0 })
+}
+
+priv fn renumbered_inserting(md: Markdown, move insert: Vec<u16>, caret: i64) -> Option<PlanUnits> {
+    renumbered(md, .Some(inserting_units(move insert, caret)))
+}
+
+priv fn renumbered_removing(md: Markdown, range: Range, caret: i64) -> Option<PlanUnits> {
+    renumbered(md, .Some(make_plan_units(range, Vec.new<u16>(), Range { location: caret, length: 0 })))
+}
+
+priv fn heading_marker_units(level: i64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    if level <= 0 { return out }
+    let i: i64 = 0
+    while i < level {
+        out.push('#')
+        i += 1
+    }
+    out.push(' ')
+    out
+}
+
+priv fn delimiter_units(style: InlineStyle) -> Vec<u16> {
+    match style {
+        .Bold => str_units("**")
+        .Italic => str_units("_")
+        .Strikethrough => str_units("~~")
+        .Code => str_units("`")
+    }
+}
+
+priv fn starts_with_ascii_ci(units: [u16], prefix: str) -> bool {
+    let p: [u8] = prefix
+    if units.len() < p.len() { return false }
+    let i: u64 = 0
+    while i < p.len() {
+        let c = units[i]
+        let lower = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if lower != p[i].to_u16() { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn is_web_url(s: str) -> bool {
+    let units = str_units(s)
+    let scheme: i64 = if starts_with_ascii_ci(units, "https://") {
+        8
+    } else if starts_with_ascii_ci(units, "http://") {
+        7
+    } else {
+        return false
+    }
+    if units.len().to_i64() <= scheme { return false }
+    for c in units { if is_whitespace(c) { return false } }
+    true
+}
+
+priv fn wrap_span(md: Markdown, range: Range, style: InlineStyle, caret: Option<i64>) -> Option<PlanUnits> {
+    let inner = units_slice(md.units, range.location, range.end())
+    let open = delimiter_units(style)
+    let close = open.clone()
+    if style == .Code {
+        let has_backtick = for c in inner {
+            if c == '`' { break true }
+        } else {
+            false
+        }
+        if has_backtick {
+            open = str_units("`` ")
+            close = str_units(" ``")
+        }
+    }
+    let shift = open.len().to_i64()
+    let sel = match caret {
+        .Some(c) => Range { location: c + shift, length: 0 }
+        .None => Range { location: range.location + shift, length: range.length },
+    }
+    let replacement: Vec<u16> = []
+    for c in open { replacement.push(c) }
+    for c in inner { replacement.push(c) }
+    for c in close { replacement.push(c) }
+    .Some(make_plan_units(range, move replacement, sel))
+}
+
+priv fn unwrap_span(md: Markdown, span: Inline, style: InlineStyle, selection: Range) -> Option<PlanUnits> {
+    let edits: Vec<Edit> = []
+    for marker in span.marker_ranges {
+        let length = if span.kind == .StrongEmphasis {
+            if style == .Bold { 2 } else { 1 }
+        } else {
+            marker.length
+        }
+        edits.push(Edit { range: range_of(marker.location, marker.location + length), replacement: [] })
+    }
+    plan_edits(md, edits, selection)
+}
+
+priv fn toggle_inline(md: Markdown, style: InlineStyle, selection: Range) -> Option<PlanUnits> {
+    let .Some(styled) = styled_line(md, selection) else { return .None }
+    let (line_index, range) = styled
+    if range.length <= 0 {
+        match removable_span(md, style, range, line_index) {
+            .Some(span) => return unwrap_span(md, span, style, range),
+            .None => {}
+        }
+        let word = word_at(md.units, range.location, md.lines[line_index.to_u64()])
+        return wrap_span(md, word, style, .Some(range.location))
+    }
+    let trimmed = trimming_whitespace(md.units, range)
+    if trimmed.length <= 0 { return .None }
+    match removable_span(md, style, range, line_index) {
+        .Some(span) => return unwrap_span(md, span, style, trimmed),
+        .None => {}
+    }
+    wrap_span(md, trimmed, style, .None)
+}
+
+priv fn toggle_link(md: Markdown, selection: Range) -> Option<PlanUnits> {
+    let .Some(styled) = styled_line(md, selection) else { return .None }
+    let (line_index, range) = styled
+    match removable_link(md, range, line_index) {
+        .Some(enclosing) => {
+            let edits: Vec<Edit> = []
+            for marker in enclosing.marker_ranges {
+                edits.push(Edit { range: marker, replacement: [] })
+            }
+            return plan_edits(md, edits, range)
+        }
+        .None => {}
+    }
+    let selected = units_slice(md.units, range.location, range.end())
+    if range.length > 0 && !is_web_url(units_text(selected)) {
+        let replacement: Vec<u16> = []
+        replacement.push('[')
+        for c in selected { replacement.push(c) }
+        replacement.push(']')
+        replacement.push('(')
+        for c in str_units("url") { replacement.push(c) }
+        replacement.push(')')
+        let url_start = range.location + 1 + range.length + 2
+        return .Some(make_plan_units(range, move replacement, Range { location: url_start, length: 3 }))
+    }
+    let replacement: Vec<u16> = []
+    replacement.push('[')
+    replacement.push(']')
+    replacement.push('(')
+    if selected.is_empty() {
+        for c in str_units("url") { replacement.push(c) }
+    } else {
+        for c in selected { replacement.push(c) }
+    }
+    replacement.push(')')
+    .Some(make_plan_units(range, move replacement, Range { location: range.location + 1, length: 0 }))
+}
+
+priv fn paste_url(md: Markdown, string: str, selection: Range) -> Option<PlanUnits> {
+    let url = trim(string)
+    if !is_web_url(url) || selection.length <= 0 { return .None }
+    let .Some(styled) = styled_line(md, selection) else { return .None }
+    let (line_index, styled_range) = styled
+    if styled_range != selection { return .None }
+    let inlines = md.inlines_of(md.lines[line_index.to_u64()])
+    for span in inlines {
+        if span.kind != .Link && span.kind != .Code { continue }
+        let a = std.num.max(span.range.location, selection.location)
+        let b = std.num.min(span.range.end(), selection.end())
+        if b > a { return .None }
+    }
+    let selected = units_slice(md.units, selection.location, selection.end())
+    let url_units = str_units(url)
+    let replacement: Vec<u16> = []
+    replacement.push('[')
+    for c in selected { replacement.push(c) }
+    replacement.push(']')
+    replacement.push('(')
+    for c in url_units { replacement.push(c) }
+    replacement.push(')')
+    let caret = selection.location + replacement.len().to_i64()
+    .Some(make_plan_units(selection, move replacement, Range { location: caret, length: 0 }))
+}
+
+pub fn plan_toggle_inline(source: str, selection: Range, style: InlineStyle) -> EditPlan {
+    let md = parse(source)
+    match toggle_inline(md, style, selection) {
+        .Some(p) => to_edit_plan(p),
+        .None => EditPlan {},
+    }
+}
+
+pub fn plan_toggle_link(source: str, selection: Range) -> EditPlan {
+    let md = parse(source)
+    match toggle_link(md, selection) {
+        .Some(p) => to_edit_plan(p),
+        .None => EditPlan {},
+    }
+}
+
+pub fn plan_paste_url(source: str, selection: Range, url: str) -> EditPlan {
+    let md = parse(source)
+    match paste_url(md, url, selection) {
+        .Some(p) => to_edit_plan(p),
+        .None => EditPlan {},
+    }
+}

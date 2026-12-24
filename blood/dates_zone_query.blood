@@ -1,0 +1,813 @@
+// Port of src/dates.h time zone query evaluation (CalcTimeZone) from Tinycast.
+// AGPL-3.0, as Tinycast. Pure except the injected ZoneRules service and the Context's now/locale.
+namespace nanocast.dates
+
+priv fn d_tz_parse_clock(word: str) -> Option<(i32, i32)> {
+    let mut_text = word.clone()
+    let meridiem: str = ""
+    for suffix in ["am", "pm"] {
+        if mut_text.ends_with(suffix) {
+            meridiem = suffix.clone()
+            mut_text = mut_text[..mut_text.len() - 2].clone()
+        }
+    }
+    if mut_text.is_empty() { return .None }
+    let colon = d_find(mut_text, ":")
+    let first = if colon is .Some(at) { mut_text[..at].clone() } else { mut_text.clone() }
+    let second = if colon is .Some(at) { mut_text[at + 1..].clone() } else { "" }
+    let hour = d_parse_int_full(first)?
+    let mut_minute: i32 = 0
+    if colon is .Some(_) {
+        mut_minute = d_parse_int_full(second)?
+        if mut_minute < 0 || mut_minute > 59 { return .None }
+    }
+    if meridiem.is_empty() {
+        if colon is .None || hour < 0 || hour > 23 { return .None }
+        return .Some((hour, mut_minute))
+    }
+    if hour < 1 || hour > 12 { return .None }
+    .Some((if meridiem == "pm" { (hour % 12) + 12 } else { hour % 12 }, mut_minute))
+}
+
+@derive(Copy)
+priv struct TzDuration {
+    pub count: i32 = 0
+    pub unit_seconds: f64 = 3600.0
+}
+
+priv fn d_tz_parse_duration(text: str, implies_hours: bool = false) -> Option<TzDuration> {
+    let compact: str = ""
+    for c in text.chars() {
+        let u: u32 = c
+        if !d_is_blank(u) { compact.push_scalar(u) }
+    }
+    let digits: u64 = 0
+    while digits < compact.len() && compact.byte(digits) >= '0' && compact.byte(digits) <= '9' { digits += 1 }
+    if digits == 0 { return .None }
+    let count = d_parse_int_full(compact[..digits].clone())?
+    if count >= 100000 { return .None }
+    let suffix = compact[digits..].clone()
+    if suffix == "h" || suffix == "hr" || suffix == "hrs" || suffix == "hour" || suffix == "hours" {
+        return .Some(TzDuration { count, unit_seconds: 3600.0 })
+    }
+    if suffix == "m" || suffix == "min" || suffix == "mins" || suffix == "minute" || suffix == "minutes" {
+        return .Some(TzDuration { count, unit_seconds: 60.0 })
+    }
+    if suffix == "s" || suffix == "sec" || suffix == "secs" || suffix == "second" || suffix == "seconds" {
+        return .Some(TzDuration { count, unit_seconds: 1.0 })
+    }
+    if suffix.is_empty() && implies_hours { return .Some(TzDuration { count, unit_seconds: 3600.0 }) }
+    .None
+}
+
+priv fn d_is_duration_unit_word(word: str) -> bool {
+    match word {
+        "h" | "hr" | "hrs" | "hour" | "hours" | "m" | "min" | "mins" | "minute" | "minutes" | "s"
+            | "sec" | "secs" | "second" | "seconds" => true
+        _ => false
+    }
+}
+
+priv fn d_ends_in_zone_or_duration(tail: str) -> bool {
+    let folded = d_fold_lower(tail)
+    if d_resolve_zone(folded) is .Some(_) { return true }
+    if d_is_duration_unit_word(folded) || d_tz_parse_duration(folded, true) is .Some(_) { return true }
+    d_zone_alias_ends_with(folded)
+}
+
+priv fn d_ends_in_zone_phrase(words: [str]) -> bool {
+    let max_length = std.num.min(6u64, words.len())
+    let length = 2
+    while length <= max_length {
+        if d_resolve_zone(d_join_words(words, words.len() - length, words.len(), " ")) is .Some(_) {
+            return true
+        }
+        length += 1
+    }
+    false
+}
+
+priv fn d_without_fillers(words_in: [str]) -> Vec<str> {
+    let words: Vec<str> = []
+    for w in words_in { words.push(w.clone()) }
+    if words.len() <= 2 { return words }
+    let mut_words = words
+    if mut_words[0] == "local" && mut_words[1] == "time" {
+        let next: Vec<str> = []
+        for i in 1..mut_words.len() { next.push(mut_words[i].clone()) }
+        mut_words = next
+    } else if mut_words.len() >= 2 && mut_words[mut_words.len() - 2] == "local"
+        && mut_words[mut_words.len() - 1] == "time" {
+        let next: Vec<str> = []
+        for i in 0..mut_words.len() - 2 { next.push(mut_words[i].clone()) }
+        mut_words = next
+    }
+    if !mut_words.is_empty() && mut_words[0] == "time" && mut_words.len() > 2 {
+        if mut_words[1] == "now" {
+            let next: Vec<str> = []
+            for i in 1..mut_words.len() { next.push(mut_words[i].clone()) }
+            mut_words = next
+        } else if mut_words[mut_words.len() - 1] == "now" {
+            let next: Vec<str> = []
+            for i in 0..mut_words.len() - 1 { next.push(mut_words[i].clone()) }
+            mut_words = next
+        }
+    }
+    mut_words
+}
+
+priv fn d_strips_zone_connector(lead: str, next: str) -> bool {
+    if lead == "timezone" { return next == "in" }
+    if lead == "hora" { return next == "in" || next == "en" || next == "de" }
+    false
+}
+
+priv fn d_current_time_query(words: [str]) -> Option<str> {
+    if !words.is_empty() && (words[0] == "time" || words[0] == "timezone" || words[0] == "hora") {
+        let place: Vec<str> = []
+        for i in 1..words.len() { place.push(words[i].clone()) }
+        let mut_place = place
+        if !mut_place.is_empty() && d_strips_zone_connector(words[0], mut_place[0]) {
+            let next: Vec<str> = []
+            for i in 1..mut_place.len() { next.push(mut_place[i].clone()) }
+            mut_place = next
+        }
+        if d_resolve_zone(d_join_all(mut_place, " ")) is .Some(_) {
+            return .Some("time in ${d_join_all(mut_place, " ")}")
+        }
+    }
+    let mut_destination = words.len()
+    for i in 0..words.len() {
+        if words[i] == "to" {
+            mut_destination = i
+            break
+        }
+    }
+    let destination = mut_destination
+    let place: Vec<str> = []
+    for i in 0..destination { place.push(words[i].clone()) }
+    let mut_place = place
+    if mut_place.len() >= 2 && mut_place[mut_place.len() - 2] == "time"
+        && mut_place[mut_place.len() - 1] == "zone" {
+        let next: Vec<str> = []
+        for i in 0..mut_place.len() - 2 { next.push(mut_place[i].clone()) }
+        mut_place = next
+    } else if !mut_place.is_empty() && (mut_place[mut_place.len() - 1] == "time"
+        || mut_place[mut_place.len() - 1] == "timezone") {
+        let next: Vec<str> = []
+        for i in 0..mut_place.len() - 1 { next.push(mut_place[i].clone()) }
+        mut_place = next
+    } else {
+        return .None
+    }
+    if d_resolve_zone(d_join_all(mut_place, " ")) is .None { return .None }
+    if destination >= words.len() { return .Some("time in ${d_join_all(mut_place, " ")}") }
+    let target: Vec<str> = []
+    for i in destination + 1..words.len() { target.push(words[i].clone()) }
+    if d_resolve_zone(d_join_all(target, " ")) is .None { return .None }
+    .Some("time ${d_join_all(mut_place, " ")} to ${d_join_all(target, " ")}")
+}
+
+priv fn d_when_query(words: [str]) -> Option<str> {
+    let when_at: Option<u64> = .None
+    let mut_when_at = when_at
+    for i in 0..words.len() {
+        if words[i] == "when" {
+            mut_when_at = .Some(i)
+            break
+        }
+    }
+    let when_at = mut_when_at?
+    let asked: Vec<str> = []
+    for i in 0..when_at {
+        let w = words[i]
+        if !(w == "what" || w == "whats" || w == "is" || w == "it" || w == "its" || w == "it's"
+            || w == "it\u{2019}s") {
+            asked.push(w.clone())
+        }
+    }
+    if asked.is_empty() || asked[0] != "time" { return .None }
+    let mut_asked: Vec<str> = []
+    for i in 1..asked.len() { mut_asked.push(asked[i].clone()) }
+    if !mut_asked.is_empty() && (mut_asked[0] == "in" || mut_asked[0] == "at") {
+        let next: Vec<str> = []
+        for i in 1..mut_asked.len() { next.push(mut_asked[i].clone()) }
+        mut_asked = next
+    }
+    let given: Vec<str> = []
+    for i in when_at + 1..words.len() {
+        let w = words[i]
+        if !(w == "what" || w == "whats" || w == "is" || w == "it" || w == "its" || w == "it's"
+            || w == "it\u{2019}s" || w == "in" || w == "at") {
+            given.push(w.clone())
+        }
+    }
+    if mut_asked.is_empty() || given.len() < 2 || d_resolve_zone(d_join_all(mut_asked, " ")) is .None {
+        return .None
+    }
+    .Some("${d_join_all(given, " ")} in ${d_join_all(mut_asked, " ")}")
+}
+
+priv fn d_current_date_query(words: [str], ctx: Context) -> Option<nanocast.calc.Answer> needs { ZoneRules } {
+    let place: Vec<str> = []
+    for w in words { place.push(w.clone()) }
+    let mut_place = place
+    if !mut_place.is_empty() && mut_place[0] == "date" {
+        let next: Vec<str> = []
+        for i in 1..mut_place.len() { next.push(mut_place[i].clone()) }
+        mut_place = next
+        if !mut_place.is_empty() && (mut_place[0] == "in" || mut_place[0] == "at") {
+            let next2: Vec<str> = []
+            for i in 1..mut_place.len() { next2.push(mut_place[i].clone()) }
+            mut_place = next2
+        }
+    } else if !mut_place.is_empty() && mut_place[mut_place.len() - 1] == "date" {
+        let next: Vec<str> = []
+        for i in 0..mut_place.len() - 1 { next.push(mut_place[i].clone()) }
+        mut_place = next
+    } else {
+        return .None
+    }
+    if mut_place.is_empty() { return .None }
+    let zone = d_resolve_zone(d_join_all(mut_place, " "))?
+    let local = d_to_local(ctx.now, zone)?
+    let display = d_long_date(local, ctx)
+    let copy = d_iso_date(date_of(local))
+    .Some(d_make_result(display, copy))
+}
+
+priv fn d_zone_pair(words: [str]) -> Option<(ZoneRef, ZoneRef)> {
+    let joiner: Option<u64> = .None
+    let mut_joiner = joiner
+    for i in 0..words.len() {
+        if words[i] == "and" || words[i] == "&" {
+            mut_joiner = .Some(i)
+            break
+        }
+    }
+    if mut_joiner is .Some(at) {
+        let first = d_resolve_zone(d_join_words(words, 0, at, " "))
+        let second = d_resolve_zone(d_join_words(words, at + 1, words.len(), " "))
+        if first is .Some(a) && second is .Some(b) { return .Some((a, b)) }
+        return .None
+    }
+    if words.len() < 2 { return .None }
+    for split in 1..words.len() {
+        let first = d_resolve_zone(d_join_words(words, 0, split, " "))
+        let second = d_resolve_zone(d_join_words(words, split, words.len(), " "))
+        if first is .Some(a) && second is .Some(b) { return .Some((a, b)) }
+    }
+    .None
+}
+
+priv fn d_offset_between_query(query: str, ctx: Context, home: ZoneRef)
+    -> Option<nanocast.calc.Answer> needs { ZoneRules } {
+    let raw = d_words_of(query)
+    let words: Vec<str> = []
+    for i in 0..raw.len() {
+        if i == 0 && raw[0] == "time" { continue }
+        words.push(raw[i].clone())
+    }
+    if words.len() < 2 || (words[0] != "diff" && words[0] != "difference") { return .None }
+    let rest: Vec<str> = []
+    for i in 1..words.len() { rest.push(words[i].clone()) }
+    let mut_words = rest
+    if !mut_words.is_empty() && mut_words[0] == "between" {
+        let next: Vec<str> = []
+        for i in 1..mut_words.len() { next.push(mut_words[i].clone()) }
+        mut_words = next
+    }
+    let from = home.clone()
+    let mut_from = from
+    let to: ZoneRef = ZoneRef { key: "", label: "" }
+    let mut_to = to
+    let pair = d_zone_pair(mut_words)
+    if pair is .Some(p) {
+        mut_from = p.0.clone()
+        mut_to = p.1.clone()
+    } else {
+        let single = d_resolve_zone(d_join_all(mut_words, " "))
+        if single is .Some(z) {
+            mut_to = z
+        } else {
+            return .None
+        }
+    }
+    let minutes = (d_offset_seconds(ctx.now, mut_to) - d_offset_seconds(ctx.now, mut_from)) / 60
+    let sign = if minutes < 0 { "-" } else { "+" }
+    let whole = std.i32.abs(minutes) / 60
+    let part = std.i32.abs(minutes) % 60
+    let mut_text = "$sign${whole}h"
+    if part != 0 { mut_text = "$mut_text ${part}m" }
+    let target_local = d_to_local(ctx.now, mut_to)?
+    let display = "${d_clock_locale(target_local, false, ctx)} ($mut_text)"
+    .Some(d_make_result(display, mut_text))
+}
+
+priv struct SourceMoment {
+    pub utc: f64 = 0.0
+    pub zone: ZoneRef = ZoneRef { key: "", label: "" }
+}
+
+priv fn d_source_moment_of(input: [str], allow_zone_connector: bool, ctx: Context, home: ZoneRef)
+    -> Option<SourceMoment> needs { ZoneRules } {
+    let words: Vec<str> = []
+    for w in input {
+        if w == "what" || w == "whats" || w == "the" || w == "is" || w == "it" || w == "current" { continue }
+        words.push(w.clone())
+    }
+    let mut_words = words
+    let mut_ahead: Option<TzDuration> = .None
+    let mut_i = mut_words.len()
+    while mut_i > 0 {
+        if mut_words[mut_i - 1] == "in" || mut_words[mut_i - 1] == "at" {
+            if mut_i < mut_words.len() {
+                let duration = d_tz_parse_duration(d_join_words(mut_words, mut_i, mut_words.len(), " "))
+                if duration is .Some(d) {
+                    mut_ahead = duration
+                    let next: Vec<str> = []
+                    for j in 0..mut_i - 1 { next.push(mut_words[j].clone()) }
+                    mut_words = next
+                }
+            }
+            break
+        }
+        mut_i -= 1
+    }
+    if mut_words.is_empty() { return .None }
+    let mut_head = mut_words[0].clone()
+    let mut_rest: Vec<str> = []
+    for j in 1..mut_words.len() { mut_rest.push(mut_words[j].clone()) }
+    if !mut_rest.is_empty() && (mut_rest[0] == "am" || mut_rest[0] == "pm") {
+        if mut_head.ends_with("am") || mut_head.ends_with("pm") { return .None }
+        mut_head.push(mut_rest[0])
+        let next: Vec<str> = []
+        for j in 1..mut_rest.len() { next.push(mut_rest[j].clone()) }
+        mut_rest = next
+    }
+    let head_clock = d_tz_parse_clock(mut_head)
+    if !(mut_head == "time" || mut_head == "now" || mut_head == "clock" || head_clock is .Some(_)) {
+        return .None
+    }
+    if allow_zone_connector && !mut_rest.is_empty() && (mut_rest[0] == "in" || mut_rest[0] == "at") {
+        let next: Vec<str> = []
+        for j in 1..mut_rest.len() { next.push(mut_rest[j].clone()) }
+        mut_rest = next
+        if mut_rest.is_empty() { return .None }
+    }
+    let zone = if mut_rest.is_empty() {
+        home.clone()
+    } else {
+        d_resolve_zone(d_join_all(mut_rest, " "))?
+    }
+    if mut_head == "time" || mut_head == "now" || mut_head == "clock" {
+        let mut_utc = ctx.now
+        if mut_ahead is .Some(a) { mut_utc += a.count.to_f64() * a.unit_seconds }
+        return .Some(SourceMoment { utc: mut_utc, zone })
+    }
+    let clock = head_clock?
+    let now_local = d_to_local(ctx.now, zone)?
+    let today = date_of(now_local)
+    let mut_utc = d_from_local(civil_at(today, clock.0, clock.1, 0), zone)?
+    let back = d_to_local(mut_utc, zone)?
+    if back.year != today.y || back.month != today.m || back.day != today.d || back.hour != clock.0
+        || back.minute != clock.1 {
+        return .None
+    }
+    if mut_ahead is .Some(a) { mut_utc += a.count.to_f64() * a.unit_seconds }
+    .Some(SourceMoment { utc: mut_utc, zone })
+}
+
+priv fn d_split_offset_query(query: str) -> (str, f64) {
+    for separator in [" + ", " - "] {
+        let at = d_rfind(query, separator)
+        if at is .Some(pos) {
+            let tail = query[pos + separator.len()..].clone()
+            let duration = d_tz_parse_duration(tail, true)
+            if duration is .Some(dur) {
+                let sign = if separator == " - " { -1.0 } else { 1.0 }
+                return (query[..pos].clone(), sign * dur.count.to_f64() * dur.unit_seconds)
+            }
+        }
+    }
+    (query.clone(), 0.0)
+}
+
+priv fn d_day_offset_note(source_local: Civil, target_local: Civil) -> str {
+    let days = d_days_from_civil(date_of(target_local)) - d_days_from_civil(date_of(source_local))
+    if days == 0 { return "" }
+    if days == 1 { return " (tomorrow)" }
+    if days == -1 { return " (yesterday)" }
+    if days > 1 { return " (in $days days)" }
+    " (${-days} days ago)"
+}
+
+priv fn d_hints_at_clock(text: str) -> bool {
+    let lower = d_lower_text(text)
+    let previous: u32 = 0
+    let before_previous: u32 = 0
+    for c in lower.chars() {
+        let cur: u32 = c
+        if cur == ':' { return true }
+        if cur == 'm' && (previous == 'a' || previous == 'p')
+            && ((before_previous >= '0' && before_previous <= '9') || before_previous == ' ') {
+            return true
+        }
+        before_previous = previous
+        previous = cur
+    }
+    false
+}
+
+priv fn d_split_target(words: [str], home: ZoneRef) -> (Vec<str>, ZoneRef) {
+    let mut_idx = words.len()
+    let mut_target = ZoneRef { key: "", label: "" }
+    while mut_idx > 0 {
+        let w = words[mut_idx - 1]
+        if w == "in" || w == "to" {
+            if mut_idx > 1 {
+                let tail: Vec<str> = []
+                for j in mut_idx..words.len() { tail.push(words[j].clone()) }
+                let zone = d_resolve_zone(d_join_all(tail, " "))
+                if zone is .Some(z) {
+                    let head: Vec<str> = []
+                    for j in 0..mut_idx - 1 { head.push(words[j].clone()) }
+                    mut_target = z
+                    return (head, mut_target)
+                }
+            }
+            break
+        }
+        mut_idx -= 1
+    }
+    let copy: Vec<str> = []
+    for w in words { copy.push(w.clone()) }
+    (copy, home.clone())
+}
+
+priv fn d_clock_tokens(words: [str]) -> Vec<str> {
+    let tokens: Vec<str> = []
+    for word in words {
+        if word == "at" || word == "on" { continue }
+        if (word == "am" || word == "pm") && !tokens.is_empty() {
+            let last = tokens[tokens.len() - 1].clone()
+            if d_tz_parse_clock(last) is .Some(_) && d_tz_parse_clock("$last$word") is .Some(_) {
+                tokens[tokens.len() - 1] = "$last$word"
+            } else {
+                tokens.push(word.clone())
+            }
+        } else {
+            tokens.push(word.clone())
+        }
+    }
+    tokens
+}
+
+priv fn d_split_hyphen(word: str) -> Vec<str> {
+    let dash_ascii = d_find(word, "-")
+    let dash_unicode = d_find(word, "\u{2013}")
+    let at: Option<u64> = if dash_ascii is .Some(a) && dash_unicode is .Some(b) {
+        if a < b { dash_ascii } else { dash_unicode }
+    } else if dash_ascii is .Some(_) {
+        dash_ascii
+    } else {
+        dash_unicode
+    }
+    if at is .None { return [word.clone()] }
+    let pos = at ?? 0
+    let sep_len: u64 = if word.byte(pos) == '-' { 1 } else { 3 }
+    let sep = word[pos..pos + sep_len].clone()
+    if d_find_from(word, sep, pos + sep_len) is .Some(_) { return [word.clone()] }
+    let left = word[..pos].clone()
+    let right = word[pos + sep_len..].clone()
+    if d_tz_parse_clock(left) is .None || d_tz_parse_clock(right) is .None { return [word.clone()] }
+    let out: Vec<str> = [left, "-", right]
+    out
+}
+
+priv fn d_day_and_clock(words: [str]) -> Option<str> {
+    if words.is_empty() { return .None }
+    let mut_clock: str = ""
+    let day: Vec<str> = []
+    if d_tz_parse_clock(words[words.len() - 1]) is .Some(_) {
+        mut_clock = words[words.len() - 1].clone()
+        for i in 0..words.len() - 1 { day.push(words[i].clone()) }
+    } else if d_tz_parse_clock(words[0]) is .Some(_) {
+        mut_clock = words[0].clone()
+        for i in 1..words.len() { day.push(words[i].clone()) }
+    } else {
+        return .None
+    }
+    if day.is_empty() { return .None }
+    .Some("${d_join_all(day, " ")} at $mut_clock")
+}
+
+fn d_dated_accept(source_zone: ZoneRef, rest: [str], offset_seconds: f64, target: ZoneRef, ctx: Context)
+    -> Option<nanocast.calc.Answer> needs { ZoneRules } {
+    let phrase = d_day_and_clock(rest)?
+    let moment = d_parse_moment(phrase, ctx.now, source_zone, .Nearest)?
+    if !moment.has_time { return .None }
+    let instant = moment.utc + offset_seconds
+    let source_local = d_to_local(instant, source_zone)?
+    let target_local = d_to_local(instant, target)?
+    let _ = source_local
+    let display = "${d_long_date(target_local, ctx)} ${d_clock_locale(target_local, false, ctx)}"
+    let copy = d_plain_moment(target_local, true, false)
+    .Some(d_make_result(display, copy))
+}
+
+priv fn d_dated_moment_query(query: str, ctx: Context, home: ZoneRef)
+    -> Option<nanocast.calc.Answer> needs { ZoneRules } {
+    let split = d_split_offset_query(query)
+    let zone_query = split.0
+    let offset_seconds = split.1
+    let words = d_words_of(zone_query)
+    if words.len() < 3 { return .None }
+    let target_split = d_split_target(words, home)
+    let head = target_split.0
+    let target = target_split.1
+    let tokens = d_clock_tokens(head)
+    if tokens.len() < 3 { return .None }
+    let mut_has_clock = false
+    for token in tokens {
+        if d_tz_parse_clock(token) is .Some(_) { mut_has_clock = true }
+    }
+    if !mut_has_clock { return .None }
+    let minimum_rest: u64 = 2
+    if tokens.len() <= minimum_rest { return .None }
+    let max_length = std.num.min(3u64, tokens.len() - minimum_rest)
+    let length = max_length
+    while length >= 1 {
+        let start = tokens.len() - length + 1
+        let mut_start = start
+        while mut_start > 0 {
+            let at = mut_start - 1
+            let zone = d_resolve_zone(d_join_words(tokens, at, at + length, " "))
+            if zone is .Some(source_zone) {
+                let rest: Vec<str> = []
+                for j in 0..tokens.len() {
+                    if j < at || j >= at + length { rest.push(tokens[j].clone()) }
+                }
+                let answer = d_dated_accept(source_zone, rest, offset_seconds, target, ctx)
+                if answer is .Some(a) { return answer }
+            }
+            mut_start -= 1
+        }
+        if length == 1 { break }
+        length -= 1
+    }
+    .None
+}
+
+fn d_clock_range_span(source_zone: ZoneRef, day: [str], first_clock: str, last_clock: str, target: ZoneRef, ctx: Context)
+    -> Option<nanocast.calc.Answer> needs { ZoneRules } {
+    if source_zone.key == target.key { return .None }
+    let phrase = if day.is_empty() { "today" } else { d_join_all(day, " ") }
+    let begin_moment = d_parse_moment("$phrase at $first_clock", ctx.now, source_zone, .Nearest)
+    let end_moment = d_parse_moment("$phrase at $last_clock", ctx.now, source_zone, .Nearest)
+    if begin_moment is .None || end_moment is .None { return .None }
+    let begin0 = begin_moment ?? Moment {}
+    let end0 = end_moment ?? Moment {}
+    if !begin0.has_time || !end0.has_time { return .None }
+    let mut_begin_utc = begin0.utc
+    let mut_end_utc = end0.utc
+    if mut_end_utc <= mut_begin_utc {
+        let end_local = d_to_local(mut_end_utc, source_zone)?
+        let next_date = d_add_days(date_of(end_local), 1)?
+        let next_utc = d_from_local(civil_at(next_date, end_local.hour, end_local.minute, 0), source_zone)?
+        let wanted_opt = d_tz_parse_clock(last_clock)
+        let wanted = wanted_opt?
+        let check = d_to_local(next_utc, source_zone)?
+        if check.hour != wanted.0 || check.minute != wanted.1 { return .None }
+        mut_end_utc = next_utc
+    }
+    let begin_source = d_to_local(mut_begin_utc, source_zone)?
+    let begin_target = d_to_local(mut_begin_utc, target)?
+    let end_target = d_to_local(mut_end_utc, target)?
+    let note = d_day_offset_note(begin_source, begin_target)
+    let lead = if day.is_empty() { "" } else { "${d_long_date(begin_target, ctx)}, " }
+    let answer = "${lead}${d_clock_locale(begin_target, false, ctx)} \u{2013} ${d_clock_locale(end_target, false, ctx)}"
+    let mut_copy = if day.is_empty() { "" } else { "${d_iso_date(date_of(begin_target))} " }
+    mut_copy.push("${d_iso_time(begin_target, false)} - ${d_iso_time(end_target, false)}")
+    let _ = mut_begin_utc
+    .Some(d_make_result(if day.is_empty() { "$answer$note" } else { answer }, mut_copy))
+}
+
+priv fn d_clock_range_query(query: str, ctx: Context, home: ZoneRef)
+    -> Option<nanocast.calc.Answer> needs { ZoneRules } {
+    let words: Vec<str> = []
+    for w in d_words_of(query) {
+        let parts = d_split_hyphen(w)
+        for p in parts { words.push(p.clone()) }
+    }
+    if words.len() < 3 { return .None }
+    let target_split = d_split_target(words, home)
+    let head = target_split.0
+    let target = target_split.1
+    let tokens = d_clock_tokens(head)
+    let start: Option<u64> = .None
+    let mut_start_found = start
+    for i in 0..tokens.len() {
+        if i + 2 >= tokens.len() { break }
+        if d_tz_parse_clock(tokens[i]) is .Some(_)
+            && (tokens[i + 1] == "-" || tokens[i + 1] == "to" || tokens[i + 1] == "until")
+            && d_tz_parse_clock(tokens[i + 2]) is .Some(_) {
+            mut_start_found = .Some(i)
+            break
+        }
+    }
+    let start_at = mut_start_found?
+    let first_clock = tokens[start_at].clone()
+    let last_clock = tokens[start_at + 2].clone()
+    let rest: Vec<str> = []
+    for i in 0..tokens.len() {
+        if i < start_at || i >= start_at + 3 { rest.push(tokens[i].clone()) }
+    }
+    let minimum_rest: u64 = 0
+    if rest.len() > minimum_rest {
+        let max_length = std.num.min(3u64, rest.len() - minimum_rest)
+        let length = max_length
+        while length >= 1 {
+            let begin = rest.len() - length + 1
+            let mut_start = begin
+            while mut_start > 0 {
+                let at = mut_start - 1
+                let zone = d_resolve_zone(d_join_words(rest, at, at + length, " "))
+                if zone is .Some(source_zone) {
+                    let day: Vec<str> = []
+                    for j in 0..rest.len() {
+                        if j < at || j >= at + length { day.push(rest[j].clone()) }
+                    }
+                    let answer = d_clock_range_span(source_zone, day, first_clock, last_clock, target, ctx)
+                    if answer is .Some(a) { return answer }
+                }
+                mut_start -= 1
+            }
+            if length == 1 { break }
+            length -= 1
+        }
+    }
+    d_clock_range_span(home, rest, first_clock, last_clock, target, ctx)
+}
+
+priv fn d_world_clock_query(query: str, ctx: Context, home: ZoneRef)
+    -> Option<nanocast.calc.Answer> needs { ZoneRules } {
+    if query.len() > 128 || d_find(query, ",") is .None { return .None }
+    let in_at = d_rfind(query, " in ")
+    let to_at = d_rfind(query, " to ")
+    let mut_connector: Option<u64> = .None
+    if in_at is .Some(a) && to_at is .Some(b) {
+        mut_connector = if a > b { .Some(a) } else { .Some(b) }
+    } else if in_at is .Some(_) {
+        mut_connector = in_at
+    } else if to_at is .Some(_) {
+        mut_connector = to_at
+    }
+    if mut_connector is .None { return .None }
+    let connector = mut_connector ?? 0
+    let head = query[..connector].clone()
+    let body = query[connector + 4..].clone()
+    let replaced = body.replace(" and ", ",")
+    let places: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..=replaced.len() {
+        if i == replaced.len() || replaced.byte(i) == ',' {
+            places.push(d_trim(replaced[start..i].clone()))
+            start = i + 1
+        }
+    }
+    if places.len() < 2 || places.len() > 6 { return .None }
+    let mut_shown: str = ""
+    let mut_copied: str = ""
+    for place in places {
+        if place.is_empty() { return .None }
+        let answer = d_evaluate_time_zone("$head in $place", ctx, home)?
+        let zone = d_resolve_zone(place)
+        let label = if zone is .Some(z) { z.label.clone() } else { place.clone() }
+        if !mut_shown.is_empty() {
+            mut_shown.push(" \u{00B7} ")
+            mut_copied.push(", ")
+        }
+        mut_shown.push(answer.display)
+        mut_copied.push("$label ${answer.copy}")
+    }
+    .Some(d_make_result(mut_shown, mut_copied))
+}
+
+priv fn d_evaluate_time_zone(raw_in: str, ctx: Context, home: ZoneRef)
+    -> Option<nanocast.calc.Answer> needs { ZoneRules } {
+    let raw = d_trim(raw_in)
+    if raw.len() > 128 || !d_has_blank_char(raw) { return .None }
+    let input_words = d_words_of(raw)
+    let typed_words: Vec<str> = []
+    for w in input_words { typed_words.push(d_lower_text(w)) }
+    let lower_words = d_without_fillers(typed_words)
+    let mut_changed = lower_words.len() != typed_words.len()
+    if !mut_changed {
+        for i in 0..lower_words.len() {
+            if lower_words[i] != typed_words[i] {
+                mut_changed = true
+                break
+            }
+        }
+    }
+    if mut_changed { return d_evaluate_time_zone(d_join_all(lower_words, " "), ctx, home) }
+    let when = d_when_query(lower_words)
+    if when is .Some(q) { return d_evaluate_time_zone(q, ctx, home) }
+    let current_time = d_current_time_query(lower_words)
+    if current_time is .Some(q) { return d_evaluate_time_zone(q, ctx, home) }
+    let date_answer = d_current_date_query(lower_words, ctx)
+    if date_answer is .Some(a) { return date_answer }
+    if d_find(raw, ",") is .Some(_) {
+        let list = d_world_clock_query(d_lower_text(raw), ctx, home)
+        if list is .Some(a) { return list }
+    }
+    if d_hints_at_clock(raw) {
+        let range = d_clock_range_query(d_lower_text(raw), ctx, home)
+        if range is .Some(a) { return range }
+        let dated = d_dated_moment_query(d_lower_text(raw), ctx, home)
+        if dated is .Some(a) { return dated }
+    }
+    if input_words.len() < 2 { return .None }
+    let mut_has_connector = false
+    for w in lower_words {
+        if w == "in" || w == "to" || w == "at" || w == "diff" || w == "difference" { mut_has_connector = true }
+    }
+    let starts_clock = d_tz_parse_clock(lower_words[0]) is .Some(_)
+        || (lower_words.len() >= 2 && d_tz_parse_clock("${lower_words[0]}${lower_words[1]}") is .Some(_))
+    if !mut_has_connector && !starts_clock { return .None }
+    if !d_ends_in_zone_or_duration(lower_words[lower_words.len() - 1])
+        && !d_ends_in_zone_phrase(lower_words) { return .None }
+    let query = d_lower_text(raw)
+    if query.is_empty() { return .None }
+    let diff = d_offset_between_query(query, ctx, home)
+    if diff is .Some(a) { return diff }
+    let split = d_split_offset_query(query)
+    let zone_query = split.0
+    let offset_seconds = split.1
+    let words = d_words_of(zone_query)
+    if words.len() < 2 { return .None }
+    let target: ZoneRef = ZoneRef { key: "", label: "" }
+    let mut_target = target
+    let leading: Vec<str> = []
+    let mut_leading = leading
+    let mut_ahead: Option<TzDuration> = .None
+    let mut_connector = words.len()
+    let mut_i = words.len()
+    while mut_i > 0 {
+        if words[mut_i - 1] == "in" || words[mut_i - 1] == "to" || words[mut_i - 1] == "at" {
+            mut_connector = mut_i - 1
+            break
+        }
+        mut_i -= 1
+    }
+    if mut_connector < words.len() {
+        let target_words: Vec<str> = []
+        for j in mut_connector + 1..words.len() { target_words.push(words[j].clone()) }
+        if target_words.is_empty() { return .None }
+        let zone = d_resolve_zone(d_join_all(target_words, " "))
+        if zone is .Some(z) {
+            mut_target = z
+        } else {
+            let duration = d_tz_parse_duration(d_join_all(target_words, " "))
+            if duration is .Some(d) {
+                mut_target = home.clone()
+                mut_ahead = duration
+            } else {
+                return .None
+            }
+        }
+        for j in 0..mut_connector { mut_leading.push(words[j].clone()) }
+    } else {
+        let source_words: Vec<str> = []
+        for w in words { source_words.push(w.clone()) }
+        let mut_source = source_words
+        if mut_source.len() >= 2 && (mut_source[1] == "am" || mut_source[1] == "pm") {
+            let meridiem = mut_source[1].clone()
+            let next: Vec<str> = []
+            for j in 0..mut_source.len() {
+                if j == 1 { continue }
+                next.push(mut_source[j].clone())
+            }
+            mut_source = next
+            mut_source[0] = "${mut_source[0]}$meridiem"
+        }
+        if d_tz_parse_clock(mut_source[0]) is .None { return .None }
+        let zone_words: Vec<str> = []
+        for j in 1..mut_source.len() { zone_words.push(mut_source[j].clone()) }
+        if d_resolve_zone(d_join_all(zone_words, " ")) is .None { return .None }
+        mut_leading = mut_source
+        mut_target = home.clone()
+    }
+    let allow_zone_connector = mut_ahead is .None
+    let source = d_source_moment_of(mut_leading, allow_zone_connector, ctx, home)?
+    let mut_utc = source.utc
+    if mut_ahead is .Some(a) { mut_utc += a.count.to_f64() * a.unit_seconds }
+    mut_utc += offset_seconds
+    let source_local = d_to_local(mut_utc, source.zone)?
+    let target_local = d_to_local(mut_utc, mut_target)?
+    let note = d_day_offset_note(source_local, target_local)
+    let display = "${d_clock_locale(target_local, false, ctx)}$note"
+    let copy = d_iso_time(target_local, false)
+    .Some(d_make_result(display, copy))
+}

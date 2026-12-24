@@ -1,0 +1,173 @@
+// Port of src/iconpipe.h: framing for the icon helper pipe, one type byte, 4-byte little-endian payload length,
+// payload bytes. Requests carry a UTF-8 shell parsing name and pixel size; replies carry raw premultiplied BGRA
+// pixels or a failure code. AGPL-3.0, as Tinycast.
+namespace nanocast.iconpipe
+
+@derive(Copy, Eq)
+pub enum Type { Request, Icon, Failed }
+
+pub const HEADER_SIZE: u64 = 5
+pub const MAX_DIM: u32 = 512
+pub const MAX_NAME_BYTES: u64 = 16 * 1024
+pub const MAX_PAYLOAD: u64 = MAX_DIM.to_u64() * MAX_DIM.to_u64() * 4 + 8
+
+pub struct Frame {
+    pub kind: Type = .Request
+    pub payload: Vec<u8> = []
+}
+
+pub struct Request {
+    pub name: str = ""
+    pub size: u32 = 0
+}
+
+pub struct Icon {
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub pixels: Vec<u8> = []
+}
+
+pub fn type_code(kind: Type) -> u8 {
+    match kind {
+        Type.Request => 1
+        Type.Icon => 2
+        Type.Failed => 3
+    }
+}
+
+pub fn type_from_code(value: u8) -> Option<Type> {
+    match value {
+        1 => .Some(.Request)
+        2 => .Some(.Icon)
+        3 => .Some(.Failed)
+        _ => .None
+    }
+}
+
+pub fn valid_type(value: u8) -> bool { type_from_code(value).is_some() }
+
+pub fn read32(data: [u8]) -> u32 {
+    data[0].to_u32() | (data[1].to_u32() << 8) | (data[2].to_u32() << 16) | (data[3].to_u32() << 24)
+}
+
+pub fn write32(mut data: [u8], value: u32) {
+    data[0] = (value & 0xFF).to_u8()
+    data[1] = ((value >> 8) & 0xFF).to_u8()
+    data[2] = ((value >> 16) & 0xFF).to_u8()
+    data[3] = ((value >> 24) & 0xFF).to_u8()
+}
+
+pub fn encode(kind: Type, payload: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(HEADER_SIZE + payload.len())
+    out.push_byte(type_code(kind))
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Blood text is UTF-8, so the request name needs no wide conversion.
+pub fn encode_request(name: str, size: u32) -> Option<Vec<u8>> {
+    if name.is_empty() || size == 0 || size > MAX_DIM { return .None }
+    let text = name
+    if text.is_empty() || text.len() > MAX_NAME_BYTES { return .None }
+    let payload: Vec<u8> = []
+    payload.push_u32_le(size)
+    payload.push_str(text)
+    return .Some(encode(Type.Request, payload))
+}
+
+pub fn decode_request(frame: Frame) -> Option<Request> {
+    if frame.kind != .Request || frame.payload.len() < 5 || frame.payload.len() > 4 + MAX_NAME_BYTES { return .None }
+    let size = read32(frame.payload)
+    if size == 0 || size > MAX_DIM { return .None }
+    let name = std.text.from_utf8_slice(frame.payload[4..frame.payload.len()]) ?? ""
+    if name.is_empty() { return .None }
+    return .Some(Request { name, size })
+}
+
+pub fn encode_icon(width: u32, height: u32, pixels: [u8]) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 || width > MAX_DIM || height > MAX_DIM { return .None }
+    let expected = width.to_u64() * height.to_u64() * 4
+    if pixels.len() != expected { return .None }
+    let payload: Vec<u8> = []
+    payload.push_u32_le(width)
+    payload.push_u32_le(height)
+    payload.push_bytes(pixels)
+    return .Some(encode(Type.Icon, payload))
+}
+
+pub fn decode_icon(frame: Frame) -> Option<Icon> {
+    if frame.kind != .Icon || frame.payload.len() < 8 { return .None }
+    let width = read32(frame.payload)
+    let height = read32(frame.payload[4..frame.payload.len()])
+    if width == 0 || height == 0 || width > MAX_DIM || height > MAX_DIM { return .None }
+    let bytes = width.to_u64() * height.to_u64() * 4
+    if frame.payload.len() != 8 + bytes { return .None }
+    let pixels = frame.payload[8..frame.payload.len()].to_vec()
+    return .Some(Icon { width, height, pixels })
+}
+
+pub fn encode_failed(code: u32) -> Vec<u8> {
+    let payload: Vec<u8> = []
+    payload.push_u32_le(code)
+    encode(Type.Failed, payload)
+}
+
+pub fn decode_failed(frame: Frame) -> Option<u32> {
+    if frame.kind != .Failed || frame.payload.len() != 4 { return .None }
+    return .Some(read32(frame.payload))
+}
+
+pub enum Pull {
+    Ready(Frame)
+    NeedMore
+    Failed
+}
+
+/// Incremental decoder: callers append bytes from ReadFile and pull complete frames.
+pub struct Parser {
+    buffer: Vec<u8> = []
+    offset: u64 = 0
+    broken: bool = false
+}
+
+pub fn Parser.next(mut p: Parser) -> Pull {
+    if p.broken { return .Failed }
+    if p.buffer.len() - p.offset < HEADER_SIZE { return .NeedMore }
+    let code = p.buffer[p.offset]
+    let kind = match type_from_code(code) {
+        .Some(value) => value
+        .None => {
+            p.broken = true
+            return .Failed
+        }
+    }
+    let size = p.buffer[p.offset + 1].to_u64() | p.buffer[p.offset + 2].to_u64() << 8
+        | p.buffer[p.offset + 3].to_u64() << 16 | p.buffer[p.offset + 4].to_u64() << 24
+    if size > MAX_PAYLOAD {
+        p.broken = true
+        return .Failed
+    }
+    let total = HEADER_SIZE + size
+    if p.buffer.len() - p.offset < total { return .NeedMore }
+    let from = p.offset + HEADER_SIZE
+    let payload = p.buffer[from..from + size].to_vec()
+    p.offset += total
+    if p.offset == p.buffer.len() {
+        p.buffer = []
+        p.offset = 0
+    } else if p.offset > 65536 {
+        p.buffer = p.buffer[p.offset..p.buffer.len()].to_vec()
+        p.offset = 0
+    }
+    return .Ready(Frame { kind, payload })
+}
+
+pub fn Parser.append(mut p: Parser, data: [u8]) {
+    if p.broken || data.is_empty() { return }
+    p.buffer.push_bytes(data)
+}
+
+pub fn Parser.failed(p: Parser) -> bool { p.broken }
+
+pub fn Parser.pending(p: Parser) -> bool { p.buffer.len() > p.offset }

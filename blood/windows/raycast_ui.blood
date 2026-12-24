@@ -1,0 +1,647 @@
+// Importing from Raycast: file picker, passphrase window, background decryption, file encoding,
+// backups beside changed files, merging and the summary. Port of raycastui.h and importRaycastFrom in
+// main.cpp. AGPL-3.0, as NanoCast.
+namespace nanocast.windows
+
+const RAYCAST_CLASS: str = "NanoCastRaycastWindow"
+const RAYCAST_USER_DATA: i32 = -21
+const RAYCAST_ARROW: u64 = 32512
+const RAYCAST_ALREADY_EXISTS: u32 = 1410
+const RAYCAST_ID_EDIT: u32 = 100
+const RAYCAST_ID_OK: u32 = 1
+const RAYCAST_ID_CANCEL: u32 = 2
+const RAYCAST_LIMIT: u64 = 1024
+const RAYCAST_ACCENT: u32 = 0xFF8262
+const RAYCAST_READ_LIMIT: u64 = 600 << 20
+
+const RAYCAST_WS_POPUP: u32 = 0x8000_0000
+const RAYCAST_WS_CAPTION: u32 = 0x00C0_0000
+const RAYCAST_WS_SYSMENU: u32 = 0x0008_0000
+const RAYCAST_WS_CLIPCHILDREN: u32 = 0x0200_0000
+const RAYCAST_WS_CHILD: u32 = 0x4000_0000
+const RAYCAST_WS_VISIBLE: u32 = 0x1000_0000
+const RAYCAST_WS_TABSTOP: u32 = 0x0001_0000
+const RAYCAST_WS_EX_DLGMODALFRAME: u32 = 0x1
+const RAYCAST_WS_EX_TOPMOST: u32 = 0x8
+const RAYCAST_WS_EX_CONTROLPARENT: u32 = 0x0001_0000
+const RAYCAST_WS_EX_TOOLWINDOW: u32 = 0x80
+const RAYCAST_ES_PASSWORD: u32 = 0x20
+const RAYCAST_ES_AUTOHSCROLL: u32 = 0x80
+const RAYCAST_SS_CENTER: u32 = 0x1
+const RAYCAST_SS_CENTERIMAGE: u32 = 0x200
+const RAYCAST_SWP_NOSIZE: u32 = 0x1
+const RAYCAST_SWP_NOZORDER: u32 = 0x4
+const RAYCAST_SWP_NOACTIVATE: u32 = 0x10
+const RAYCAST_SWP_SHOWWINDOW: u32 = 0x40
+const RAYCAST_WM_CLOSE: u32 = 0x0010
+const RAYCAST_WM_KEYDOWN: u32 = 0x0100
+const RAYCAST_WM_KEYUP: u32 = 0x0101
+const RAYCAST_WM_COMMAND: u32 = 0x0111
+const RAYCAST_WM_CTLCOLOREDIT: u32 = 0x0133
+const RAYCAST_WM_CTLCOLORBTN: u32 = 0x0135
+const RAYCAST_WM_CTLCOLORSTATIC: u32 = 0x0138
+const RAYCAST_WM_SETFONT: u32 = 0x0030
+const RAYCAST_WM_PAINT: u32 = 0x000F
+const RAYCAST_WM_ERASEBKGND: u32 = 0x0014
+const RAYCAST_BM_CLICK: u32 = 0x00F5
+const RAYCAST_EM_LIMITTEXT: u32 = 0x00C5
+const RAYCAST_VK_RETURN: u64 = 0x0D
+const RAYCAST_VK_ESCAPE: u64 = 0x1B
+const RAYCAST_SPI_GETWORKAREA: u32 = 0x30
+const RAYCAST_MONITOR_NEAREST: u32 = 2
+const RAYCAST_DARK_MODE: u32 = 20
+const RAYCAST_CORNERS: u32 = 33
+const RAYCAST_EDGE_COLOR: u32 = 34
+const RAYCAST_CAPTION_COLOR: u32 = 35
+const RAYCAST_ROUND_CORNERS: u32 = 2
+const RAYCAST_WEIGHT_NORMAL: i32 = 400
+const RAYCAST_DEFAULT_CHARSET: u32 = 1
+const RAYCAST_CLEARTYPE: u32 = 5
+
+@derive(Copy, Eq)
+pub enum TextEncoding { Utf8, Utf16Le, Ansi }
+
+pub struct RaycastDecoded {
+    pub error: str = ""
+    pub parsed: nanocast.raycastimport.Parsed = nanocast.raycastimport.Parsed {}
+    pub now: f64 = 0.0
+}
+
+/// The import under way.
+@derive(Copy)
+pub struct RaycastImport {
+    /// The number of the latest request; the answer to an older one is dropped.
+    pub request: u64 = 0
+    /// The window that says it is decrypting.
+    pub busy: u64 = 0
+    pub owner: u64 = 0
+}
+
+pub struct RaycastOutcome {
+    pub error: str = ""
+    pub summary: nanocast.raycastimport.Summary = nanocast.raycastimport.Summary {}
+}
+
+pub struct RaycastWindowState {
+    pub busy: bool = false
+    pub dpi: i32 = 96
+    pub edit: u64 = 0
+    pub font: u64 = 0
+    pub accepted: bool = false
+    pub password: Vec<u16> = []
+}
+
+priv struct RaycastTextFile {
+    pub text: str = ""
+    pub encoding: TextEncoding = TextEncoding.Utf8
+}
+
+// ---- Pure decisions ----
+
+/// The copy beside `path` that `backupFile` makes before changing a file.
+pub fn raycast_backup_name(path: str, stamp: str, attempt: u64) -> str {
+    if attempt == 1 { "${path}.bak-${stamp}" } else { "${path}.bak-${stamp}-${attempt}" }
+}
+
+/// Whether a clip from the export is worth adding: non-blank and no longer than clipboard history holds.
+pub fn raycast_clip_importable(text: str) -> bool {
+    if text.is_empty() { return false }
+    if std.utf16.utf8_to_utf16(text).len() > nanocast.clipboard.MAX_CHARS { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c != ' ' && c != '\t' && c != '\r' && c != '\n' { return true }
+    }
+    false
+}
+
+pub fn raycast_clip_will_change(history: nanocast.clipboard.History, parsed: nanocast.raycastimport.Parsed) -> bool {
+    for c in parsed.clips {
+        if !raycast_clip_importable(c.text) { continue }
+        if history.find_text(c.text) is .None { return true }
+    }
+    false
+}
+
+priv fn raycast_append_line(mut text: str, label: str, imported: u64, skipped: u64) {
+    text.push(label)
+    text.push(": ")
+    std.text.push_u64(mut text, imported)
+    text.push(" imported, ")
+    std.text.push_u64(mut text, skipped)
+    text.push(" skipped\n")
+}
+
+pub fn raycast_summary_text(summary: nanocast.raycastimport.Summary) -> str {
+    let text = "Raycast import finished.\n\n"
+    raycast_append_line(mut text, "Quicklinks", summary.quicklinks.imported, summary.quicklinks.skipped)
+    raycast_append_line(mut text, "Snippets", summary.snippets.imported, summary.snippets.skipped)
+    raycast_append_line(mut text, "Aliases", summary.aliases.imported, summary.aliases.skipped)
+    raycast_append_line(mut text, "Favorites", summary.favorites.imported, summary.favorites.skipped)
+    raycast_append_line(mut text, "Hotkeys", summary.hotkeys.imported, summary.hotkeys.skipped)
+    raycast_append_line(mut text, "Clipboard", summary.clipboard.imported, summary.clipboard.skipped)
+    if summary.settings_changed || summary.snippets_changed || summary.clipboard_changed {
+        text.push("\nBackups of changed files were saved beside them.")
+    }
+    text
+}
+
+// ---- Decoding in the worker ----
+
+pub fn raycast_decode(move raw: Vec<u8>, move passphrase: str) -> RaycastDecoded
+    needs { std.sys.Clock, nanocast.raycastimport.AesBlock } {
+    let (error, payload) = nanocast.raycastimport.decrypt(raw, passphrase)
+    std.text.zeroize(mut passphrase)
+    if error != .None {
+        return RaycastDecoded { error: nanocast.raycastimport.error_text(error) }
+    }
+    let payload_text: Option<str> = try {
+        .Some(std.text.from_utf8_slice(payload)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    std.Vec.zeroize(mut payload)
+    let text = payload_text ?? return RaycastDecoded {
+        error: nanocast.raycastimport.error_text(nanocast.raycastimport.Error.Corrupt)
+    }
+    let root = nanocast.json.parse(text)
+    std.text.zeroize(mut text)
+    let json = root ?? return RaycastDecoded {
+        error: nanocast.raycastimport.error_text(nanocast.raycastimport.Error.Corrupt)
+    }
+    if !json.is_object() {
+        return RaycastDecoded { error: nanocast.raycastimport.error_text(nanocast.raycastimport.Error.Corrupt) }
+    }
+    let timestamp = now()
+    let parsed = nanocast.raycastimport.map_payload(json, timestamp)
+    RaycastDecoded { parsed, now: timestamp }
+}
+
+// ---- Reading and writing text files with their encoding ----
+
+priv fn raycast_read_text_file(path: str) -> Option<RaycastTextFile> needs { Win, std.sys.Fs } {
+    let there: bool = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    if !there { return .Some(RaycastTextFile {}) }
+    let bytes = nanocast.clipboard.read_file_bytes(path, 16 << 20) ?? return .None
+    let file = RaycastTextFile {}
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        if (bytes.len() - 2) % 2 != 0 { return .None }
+        let units: Vec<u16> = Vec.with_capacity((bytes.len() - 2) / 2)
+        let at: u64 = 2
+        while at + 1 < bytes.len() {
+            units.push(bytes[at].to_u16() | (bytes[at + 1].to_u16() << 8))
+            at += 2
+        }
+        file.text = std.utf16.utf16_to_utf8_lossy(units)
+        file.encoding = TextEncoding.Utf16Le
+        return .Some(file)
+    }
+    if bytes.len() == 0 { return .Some(file) }
+    let start: u64 = if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF { 3 } else { 0 }
+    if start == bytes.len() { return .Some(file) }
+    let data = bytes[start..bytes.len()]
+    let decoded: Option<str> = try {
+        .Some(std.text.from_utf8_slice(data)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if decoded is .Some(text) {
+        file.text = text
+        return .Some(file)
+    }
+    let units: Vec<u16> = Vec.filled(bytes.len() + 2, 0)
+    let room = units.len().to_i32()
+    let written = Win.multi_byte_to_wide(0, 0, data, data.len().to_i32(), mut units, room)
+    if written <= 0 { return .None }
+    file.text = std.utf16.utf16_to_utf8_lossy(units[0..written.to_u64()])
+    file.encoding = TextEncoding.Ansi
+    .Some(file)
+}
+
+priv fn raycast_write_text_file(path: str, text: str, encoding: TextEncoding) -> bool needs { Win, std.sys.Fs } {
+    if encoding is .Ansi {
+        if text.is_empty() {
+            return nanocast.backup.write_file_text_atomic(path, text, nanocast.backup.TextForm.Utf8)
+        }
+        let units = std.utf16.utf8_to_utf16(text)
+        let room = units.len() * 4 + 4
+        let out = Vec.zeroed_u8(room)
+        let used: i32 = 0
+        let written = Win.wide_to_multi_byte(0, 0x400, units, units.len().to_i32(), mut out, room.to_i32(), 0,
+            mut used)
+        if written > 0 && used == 0 {
+            return nanocast.backup.write_file_bytes_atomic(path, out[0..written.to_u64()])
+        }
+        return nanocast.backup.write_file_text_atomic(path, text, nanocast.backup.TextForm.Utf16Le)
+    }
+    if encoding is .Utf16Le {
+        return nanocast.backup.write_file_text_atomic(path, text, nanocast.backup.TextForm.Utf16Le)
+    }
+    nanocast.backup.write_file_text_atomic(path, text, nanocast.backup.TextForm.Utf8)
+}
+
+priv fn raycast_backup_file(path: str) -> bool needs { Win, std.sys.Fs } {
+    let there: bool = try {
+        let _ = std.sys.Fs.stat(path)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound { return true } else { return false }
+    }
+    if !there { return true }
+    let stamp = current_stamp()
+    for attempt in 1..1000 {
+        let candidate = raycast_backup_name(path, stamp, attempt)
+        let copied: bool = try {
+            let _ = std.sys.Fs.copy_file_with(path, candidate, std.sys.CopyOptions {
+                overwrite: std.sys.CopyOverwrite.FailIfExists
+                mode: std.sys.CopyMode.Preserve
+            })?
+            true
+        } catch {
+            std.sys.IoError { kind, .. } => if kind is .Exists { false } else { return false }
+        }
+        if copied { return true }
+    }
+    false
+}
+
+// ---- Merging the decoded export into the data folder ----
+
+/// Merges `decoded` into the user's files, and into `history` for the caller to save.
+pub fn apply_raycast_import(paths: Paths, mut history: nanocast.clipboard.History, decoded: RaycastDecoded)
+    -> RaycastOutcome needs { Win, std.sys.Fs, nanocast.clipboard.Protector } {
+    let settings_path = paths.settings
+    let snippets_path = paths.snippets
+    let parsed = decoded.parsed
+    let settings_file = match raycast_read_text_file(settings_path) {
+        .Some(value) => value
+        .None => return RaycastOutcome { error: "NanoCast's settings or snippets file could not be read." }
+    }
+    let snippets_file = match raycast_read_text_file(snippets_path) {
+        .Some(value) => value
+        .None => return RaycastOutcome { error: "NanoCast's settings or snippets file could not be read." }
+    }
+    let summary = nanocast.raycastimport.Summary {}
+    let merged_settings = nanocast.raycastimport.merge_settings(settings_file.text, parsed, mut summary)
+    let merged_snippets = nanocast.raycastimport.merge_snippets(snippets_file.text, parsed, mut summary)
+    let clip_will_change = raycast_clip_will_change(history, parsed)
+    if summary.settings_changed && !raycast_backup_file(settings_path) {
+        return RaycastOutcome { error: "Could not back up settings.ini; nothing was changed.", summary }
+    }
+    if summary.snippets_changed && !raycast_backup_file(snippets_path) {
+        return RaycastOutcome { error: "Could not back up snippets.ini; nothing was changed.", summary }
+    }
+    if clip_will_change && !raycast_backup_file(paths.clipboard) {
+        return RaycastOutcome { error: "Could not back up clipboard history; nothing was changed.", summary }
+    }
+    if summary.settings_changed {
+        if !raycast_write_text_file(settings_path, merged_settings, settings_file.encoding) {
+            summary.settings_changed = false
+            return RaycastOutcome { error: "Could not save settings.ini.", summary }
+        }
+    }
+    if summary.snippets_changed {
+        if !raycast_write_text_file(snippets_path, merged_snippets, TextEncoding.Utf8) {
+            summary.snippets_changed = false
+            return RaycastOutcome { error: "Could not save snippets.ini.", summary }
+        }
+    }
+    nanocast.raycastimport.merge_clipboard(mut history, parsed, decoded.now, mut summary)
+    RaycastOutcome { summary }
+}
+
+// ---- The file picker and the Raycast dialogs ----
+
+pub fn pick_raycast_file(owner: u64) -> Option<str> needs { Win, Com } {
+    let dialog = FileDialog.open(.Open) ?? return .None
+    dialog.set_types([DialogFilter { name: "Raycast export", pattern: "*.rayconfig" },
+        DialogFilter { name: "All files", pattern: "*.*" }])
+    dialog.set_default_extension("rayconfig")
+    dialog.set_title("Import from Raycast")
+    if dialog.options() is .Some(options) { dialog.set_options(options | PICK_OPTIONS) }
+    let result: Option<str> = if dialog.show(owner) { dialog.result() } else { .None }
+    dialog.close()
+    result
+}
+
+priv fn raycast_cursor_dpi() -> i32 needs { Win } {
+    let cursor = Point {}
+    let _ = Win.cursor_position(mut cursor)
+    let monitor = Win.monitor_at(cursor, RAYCAST_MONITOR_NEAREST)
+    let dpi: u32 = 96
+    let dpi_y: u32 = 96
+    if Win.monitor_dpi(monitor, 0, mut dpi, mut dpi_y) < 0 { return 96 }
+    dpi.to_i32()
+}
+
+priv fn raycast_frame_window(hwnd: u64) needs { Win } {
+    let dark: u32 = 1
+    let _ = Win.window_attribute(hwnd, RAYCAST_DARK_MODE, mut dark, 4)
+    let corners: u32 = RAYCAST_ROUND_CORNERS
+    let _ = Win.window_attribute(hwnd, RAYCAST_CORNERS, mut corners, 4)
+    let caption: u32 = COLOR_BACK
+    let _ = Win.window_attribute(hwnd, RAYCAST_CAPTION_COLOR, mut caption, 4)
+    let edge: u32 = COLOR_BORDER
+    let _ = Win.window_attribute(hwnd, RAYCAST_EDGE_COLOR, mut edge, 4)
+}
+
+priv fn raycast_make_font(dpi: i32) -> u64 needs { Win } {
+    let faces = find_faces()
+    Win.create_font(-scaled(14, dpi), 0, 0, 0, RAYCAST_WEIGHT_NORMAL, 0, 0, 0, RAYCAST_DEFAULT_CHARSET, 0, 0,
+        RAYCAST_CLEARTYPE, 0, wide(faces.text))
+}
+
+priv fn raycast_line_height(font: u64) -> i32 needs { Win } {
+    if font == 0 { return 16 }
+    let dc = Win.window_dc(0)
+    let old = Win.select(dc, font)
+    let metrics = TextMetrics {}
+    let _ = Win.text_metrics(dc, mut metrics)
+    let _ = Win.select(dc, old)
+    let _ = Win.release_dc(0, dc)
+    metrics.height
+}
+
+priv fn register_raycast_class_with(class_text: Vec<u16>) -> bool needs { Win } {
+    let instance = Win.module(.None)
+    let registered = Win.register_class(WindowClass {
+        proc: Win.raycast_window_proc()
+        instance
+        cursor: Win.load_cursor(0, RAYCAST_ARROW)
+        class_name: Win.address(class_text, 0, 0)
+    })
+    registered != 0 || Win.last_error() == RAYCAST_ALREADY_EXISTS
+}
+
+priv fn register_raycast_class() -> bool needs { Win } {
+    let class_text = wide(RAYCAST_CLASS)
+    register_raycast_class_with(class_text)
+}
+
+@c_fn("nanocast_raycast_window_proc")
+pub fn raycast_window_proc(hwnd: u64, id: u32, wparam: u64, lparam: i64) -> i64 needs { Win } {
+    let handle = Win.window_long(hwnd, RAYCAST_USER_DATA)
+    if handle == 0 { return Win.default_proc(hwnd, id, wparam, lparam) }
+    match id {
+        RAYCAST_WM_ERASEBKGND => 1
+        RAYCAST_WM_PAINT => {
+            let state = std.hot.box_take<RaycastWindowState>(handle)
+            let busy = state.busy
+            let dpi = state.dpi
+            let edit = state.edit
+            std.hot.box_put(handle, move state)
+            let info = PaintInfo {}
+            let dc = Win.begin_paint(hwnd, mut info)
+            let client = Rect {}
+            let _ = Win.client_rect(hwnd, mut client)
+            let canvas = Canvas { dc, dpi, fonts: Fonts {} }
+            canvas.fill(client, COLOR_BACK)
+            if !busy {
+                let field = Rect { left: scaled(20, dpi), top: scaled(46, dpi), right: scaled(400, dpi),
+                    bottom: scaled(78, dpi) }
+                let edge = if Win.get_focus() == edit { RAYCAST_ACCENT } else { COLOR_KEY_EDGE }
+                canvas.round(field, scaled(6, dpi), COLOR_KEY, edge)
+            }
+            let _ = Win.end_paint(hwnd, info)
+            0
+        }
+        RAYCAST_WM_CTLCOLORSTATIC => {
+            let state = std.hot.box_take<RaycastWindowState>(handle)
+            let busy = state.busy
+            std.hot.box_put(handle, move state)
+            let dc = wparam
+            let _ = Win.text_color(dc, if busy { COLOR_TEXT } else { COLOR_DIM })
+            let _ = Win.back_color(dc, COLOR_BACK)
+            let _ = Win.brush_color(dc, COLOR_BACK)
+            Win.stock(STOCK_DC_BRUSH).to_i64()
+        }
+        RAYCAST_WM_CTLCOLOREDIT => {
+            let _ = Win.text_color(wparam, COLOR_TEXT)
+            let _ = Win.back_color(wparam, COLOR_KEY)
+            let _ = Win.brush_color(wparam, COLOR_KEY)
+            Win.stock(STOCK_DC_BRUSH).to_i64()
+        }
+        RAYCAST_WM_CTLCOLORBTN => {
+            let _ = Win.brush_color(wparam, COLOR_BACK)
+            Win.stock(STOCK_DC_BRUSH).to_i64()
+        }
+        RAYCAST_WM_COMMAND => {
+            let command = (wparam & 0xFFFF).to_u32()
+            let state = std.hot.box_take<RaycastWindowState>(handle)
+            let busy = state.busy
+            let edit = state.edit
+            if !busy && command == RAYCAST_ID_OK {
+                let buffer: Vec<u16> = Vec.filled(RAYCAST_LIMIT + 1, 0)
+                let length = Win.window_text(edit, mut buffer, (RAYCAST_LIMIT + 1).to_i32())
+                let count: u64 = if length > 0 { length.to_u64() } else { 0 }
+                let units: Vec<u16> = std.slice.to_vec(buffer[0..count])
+                std.mem.volatile_zero_slice(mut buffer)
+                state.password = move units
+                state.accepted = true
+                std.hot.box_put(handle, move state)
+                let _ = Win.destroy_window(hwnd)
+                return 0
+            }
+            std.hot.box_put(handle, move state)
+            if command == RAYCAST_ID_CANCEL { let _ = Win.destroy_window(hwnd) }
+            0
+        }
+        RAYCAST_WM_CLOSE => {
+            let state = std.hot.box_take<RaycastWindowState>(handle)
+            let busy = state.busy
+            std.hot.box_put(handle, move state)
+            if !busy { let _ = Win.destroy_window(hwnd) }
+            0
+        }
+        _ => Win.default_proc(hwnd, id, wparam, lparam)
+    }
+}
+
+pub fn prompt_password(owner: u64) -> Option<str> needs { Win } {
+    if !register_raycast_class() { return .None }
+    let dpi = raycast_cursor_dpi()
+    let handle = std.hot.box_new<RaycastWindowState>(RaycastWindowState { dpi })
+    let style = RAYCAST_WS_POPUP | RAYCAST_WS_CAPTION | RAYCAST_WS_SYSMENU | RAYCAST_WS_CLIPCHILDREN
+    let ex_style = RAYCAST_WS_EX_DLGMODALFRAME | RAYCAST_WS_EX_TOPMOST | RAYCAST_WS_EX_CONTROLPARENT
+    let area = Rect { left: 0, top: 0, right: scaled(420, dpi), bottom: scaled(156, dpi) }
+    let _ = Win.adjust_window_rect(mut area, style, 0, ex_style, dpi.to_u32())
+    let instance = Win.module(.None)
+    let hwnd = Win.create_window(ex_style, wide(RAYCAST_CLASS), wide("Import from Raycast"), style, 0, 0,
+        area.right - area.left, area.bottom - area.top, owner, 0, instance, 0)
+    if hwnd == 0 {
+        std.hot.box_drop<RaycastWindowState>(handle)
+        return .None
+    }
+    let _ = Win.set_window_long(hwnd, RAYCAST_USER_DATA, handle)
+    raycast_frame_window(hwnd)
+    let font = raycast_make_font(dpi)
+    let label = Win.create_window(0, wide("STATIC"), wide("&Passphrase for this Raycast export:"),
+        RAYCAST_WS_CHILD | RAYCAST_WS_VISIBLE, scaled(20, dpi), scaled(18, dpi), scaled(380, dpi), scaled(20, dpi),
+        hwnd, 0, instance, 0)
+    let edit = Win.create_window(0, wide("EDIT"), wide(""),
+        RAYCAST_WS_CHILD | RAYCAST_WS_VISIBLE | RAYCAST_WS_TABSTOP | RAYCAST_ES_PASSWORD | RAYCAST_ES_AUTOHSCROLL,
+        0, 0, 10, 10, hwnd, RAYCAST_ID_EDIT.to_u64(), instance, 0)
+    let cancel = Win.create_window(0, wide("BUTTON"), wide("Cancel"),
+        RAYCAST_WS_CHILD | RAYCAST_WS_VISIBLE | RAYCAST_WS_TABSTOP, scaled(208, dpi), scaled(104, dpi), scaled(92, dpi),
+        scaled(32, dpi), hwnd, RAYCAST_ID_CANCEL.to_u64(), instance, 0)
+    let ok = Win.create_window(0, wide("BUTTON"), wide("OK"),
+        RAYCAST_WS_CHILD | RAYCAST_WS_VISIBLE | RAYCAST_WS_TABSTOP | 1, scaled(308, dpi), scaled(104, dpi),
+        scaled(92, dpi), scaled(32, dpi), hwnd, RAYCAST_ID_OK.to_u64(), instance, 0)
+    for child in [label, edit, ok, cancel] { let _ = Win.send(child, RAYCAST_WM_SETFONT, font, 1) }
+    let _ = Win.send(edit, RAYCAST_EM_LIMITTEXT, RAYCAST_LIMIT, 0)
+    let field_top = scaled(46, dpi)
+    let field_bottom = scaled(78, dpi)
+    let pad_y = std.num.max(0, (field_bottom - field_top - raycast_line_height(font)) / 2)
+    let pad_x = scaled(10, dpi)
+    let _ = Win.position(edit, 0, scaled(20, dpi) + pad_x, field_top + pad_y,
+        std.num.max(0, scaled(400, dpi) - scaled(20, dpi) - pad_x * 2),
+        std.num.max(0, field_bottom - field_top - pad_y * 2), RAYCAST_SWP_NOZORDER | RAYCAST_SWP_NOACTIVATE)
+    let state = std.hot.box_take<RaycastWindowState>(handle)
+    state.edit = edit
+    state.font = font
+    std.hot.box_put(handle, move state)
+    let work = Rect {}
+    let _ = Win.work_area(RAYCAST_SPI_GETWORKAREA, 0, mut work, 0)
+    let rect = Rect {}
+    let _ = Win.window_rect(hwnd, mut rect)
+    let width = rect.right - rect.left
+    let height = rect.bottom - rect.top
+    let x = work.left + ((work.right - work.left) - width) / 2
+    let y = work.top + ((work.bottom - work.top) - height) / 2
+    let _ = Win.position(hwnd, -1, x, y, 0, 0, RAYCAST_SWP_NOSIZE | RAYCAST_SWP_SHOWWINDOW)
+    let _ = Win.set_foreground(hwnd)
+    let _ = Win.set_focus(edit)
+    let message = Message {}
+    while Win.is_window(hwnd) != 0 && Win.next_message(mut message, 0, 0, 0) > 0 {
+        if message.id == RAYCAST_WM_KEYDOWN && message.wparam == RAYCAST_VK_RETURN {
+            let focus = Win.get_focus()
+            if focus == ok || focus == cancel {
+                let _ = Win.send(focus, RAYCAST_BM_CLICK, 0, 0)
+                continue
+            }
+            let _ = Win.send(hwnd, RAYCAST_WM_COMMAND, RAYCAST_ID_OK.to_u64(), 0)
+            continue
+        }
+        if message.id == RAYCAST_WM_KEYDOWN && message.wparam == RAYCAST_VK_ESCAPE {
+            let _ = Win.send(hwnd, RAYCAST_WM_COMMAND, RAYCAST_ID_CANCEL.to_u64(), 0)
+            continue
+        }
+        if Win.is_dialog_message(hwnd, mut message) == 0 {
+            let _ = Win.translate(message)
+            let _ = Win.dispatch(message)
+        }
+    }
+    if Win.is_window(hwnd) != 0 { let _ = Win.destroy_window(hwnd) }
+    let state = std.hot.box_into_inner<RaycastWindowState>(handle)
+    if state.font != 0 { let _ = Win.delete_object(state.font) }
+    let units = state.password
+    let accepted = state.accepted
+    if accepted {
+        let password = std.utf16.utf16_to_utf8_lossy(units)
+        std.mem.volatile_zero_slice(mut units)
+        .Some(password)
+    } else {
+        std.mem.volatile_zero_slice(mut units)
+        .None
+    }
+}
+
+pub fn open_busy_window() -> u64 needs { Win } {
+    if !register_raycast_class() { return 0 }
+    let dpi = raycast_cursor_dpi()
+    let handle = std.hot.box_new<RaycastWindowState>(RaycastWindowState { busy: true, dpi })
+    let width = scaled(340, dpi)
+    let height = scaled(72, dpi)
+    let hwnd = Win.create_window(RAYCAST_WS_EX_TOPMOST | RAYCAST_WS_EX_TOOLWINDOW, wide(RAYCAST_CLASS),
+        wide("Import from Raycast"), RAYCAST_WS_POPUP, 0, 0, width, height, 0, 0, Win.module(.None), 0)
+    if hwnd == 0 {
+        std.hot.box_drop<RaycastWindowState>(handle)
+        return 0
+    }
+    let _ = Win.set_window_long(hwnd, RAYCAST_USER_DATA, handle)
+    raycast_frame_window(hwnd)
+    let font = raycast_make_font(dpi)
+    let label = Win.create_window(0, wide("STATIC"), wide("Importing from Raycast…"),
+        RAYCAST_WS_CHILD | RAYCAST_WS_VISIBLE | RAYCAST_SS_CENTER | RAYCAST_SS_CENTERIMAGE, 0, 0, width, height, hwnd,
+        0, Win.module(.None), 0)
+    let _ = Win.send(label, RAYCAST_WM_SETFONT, font, 1)
+    let state = std.hot.box_take<RaycastWindowState>(handle)
+    state.font = font
+    std.hot.box_put(handle, move state)
+    let work = Rect {}
+    let _ = Win.work_area(RAYCAST_SPI_GETWORKAREA, 0, mut work, 0)
+    let x = work.left + ((work.right - work.left) - width) / 2
+    let y = work.top + ((work.bottom - work.top) - height) / 2
+    let _ = Win.position(hwnd, -1, x, y, 0, 0, RAYCAST_SWP_NOSIZE | RAYCAST_SWP_SHOWWINDOW)
+    hwnd
+}
+
+pub fn close_busy_window(hwnd: u64) needs { Win } {
+    if hwnd == 0 { return }
+    let handle = Win.window_long(hwnd, RAYCAST_USER_DATA)
+    if Win.is_window(hwnd) != 0 { let _ = Win.destroy_window(hwnd) }
+    if handle == 0 { return }
+    match std.hot.try_box_into_inner<RaycastWindowState>(handle) {
+        .Some(state) => if state.font != 0 { let _ = Win.delete_object(state.font) }
+        .None => ()
+    }
+}
+
+// ---- Running the import ----
+
+pub fn report_raycast_outcome(owner: u64, outcome: RaycastOutcome) needs { Win } {
+    if !outcome.error.is_empty() {
+        let _ = Win.message_box(owner, wide(outcome.error), wide("NanoCast"), MB_ICONERROR)
+        return
+    }
+    let text = raycast_summary_text(outcome.summary)
+    let _ = Win.message_box(owner, wide(text), wide("NanoCast"), MB_ICONINFORMATION)
+}
+
+/// Import from Raycast: the file, its passphrase, and then the decryption on a worker, with a window that says so.
+/// `owner` is the window it was asked from, or 0.
+pub fn Launcher.import_raycast(mut launcher: Launcher, owner: u64) needs { App } {
+    if launcher.raycast.busy != 0 { return }
+    let chosen = pick_raycast_file(owner) ?? return
+    let raw = nanocast.clipboard.read_file_bytes(chosen, RAYCAST_READ_LIMIT) ?? {
+        report_raycast_outcome(owner, RaycastOutcome { error: "The Raycast export could not be read." })
+        return
+    }
+    if !nanocast.raycastimport.is_export(raw) {
+        let error = nanocast.raycastimport.error_text(nanocast.raycastimport.Error.NotRaycastFile)
+        report_raycast_outcome(owner, RaycastOutcome { error })
+        return
+    }
+    let passphrase = prompt_password(owner) ?? return
+    launcher.raycast.request += 1
+    launcher.raycast.owner = owner
+    launcher.raycast.busy = open_busy_window()
+    launcher.jobs.push(Job.RaycastImport(raw, passphrase, launcher.raycast.request))
+}
+
+/// Merges what a worker decoded and shows the summary or what went wrong.
+pub fn Launcher.finish_raycast_import(mut launcher: Launcher, decoded: RaycastDecoded, request: u64) needs { App } {
+    if request != launcher.raycast.request { return }
+    close_busy_window(launcher.raycast.busy)
+    launcher.raycast.busy = 0
+    let outcome = if decoded.error.is_empty() {
+        // The copy set aside is a copy of the file.
+        launcher.settle_clips()
+        apply_raycast_import(launcher.paths, mut launcher.clipboard.history, decoded)
+    } else {
+        RaycastOutcome { error: decoded.error.clone() }
+    }
+    if outcome.error.is_empty() || outcome.summary.settings_changed || outcome.summary.snippets_changed {
+        launcher.read_settings()
+        launcher.snippets_screen.dirty = true
+    }
+    if outcome.summary.clipboard_changed {
+        launcher.clipboard.dirty = true
+        launcher.save_clips_now()
+    }
+    let owner = if Win.is_window(launcher.raycast.owner) != 0 { launcher.raycast.owner } else { 0 }
+    report_raycast_outcome(owner, outcome)
+}

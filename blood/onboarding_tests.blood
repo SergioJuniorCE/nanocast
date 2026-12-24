@@ -1,0 +1,82 @@
+// tests/onboarding_test.cpp, case for case.
+namespace nanocast.onboarding
+
+priv fn write_empty(path: str, create: bool) -> bool needs { std.sys.Fs } {
+    if !create { return std.sys.Fs.exists(path) ?? false }
+    try {
+        std.sys.write_text(path, "")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn delete_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+test "steps advance and clamp at the ends" {
+    assert next(.Welcome) == .Import
+    assert next(.Import) == .Shortcut
+    assert next(.Shortcut) == .Shortcut
+    assert previous(.Welcome) == .Welcome
+    assert previous(.Shortcut) == .Import
+    assert previous(.Import) == .Welcome
+    assert is_last(.Shortcut) && !is_last(.Import) && !is_last(.Welcome)
+    assert shows_skip(.Import) && !shows_skip(.Welcome) && !shows_skip(.Shortcut)
+}
+
+test "missing paths stay safe" {
+    provide { std.sys.MemFs } {
+        assert !has_onboarded("")
+        assert !mark_onboarded("")
+        assert !is_fresh_profile("", "")
+    }
+}
+
+test "first-run profile, markers and wizard state" {
+    provide { std.sys.MemFs } {
+        let dir = "/nanocast_onboarding_test"
+        let settings = "$dir/settings.ini"
+        let marker = marker_path(dir)
+        std.sys.Fs.make_dir_all(dir)?
+
+        // Brand-new profile: no settings.ini and no marker.
+        assert !has_onboarded(dir)
+        assert is_fresh_profile(settings, dir)
+        assert needs_onboarding(settings, dir)
+        // The first launch records a pending marker before writing the settings.ini template.
+        assert begin_onboarding(dir) && is_onboarding_pending(dir)
+        assert write_empty(settings, true)
+        assert !is_fresh_profile(settings, dir)
+        // Quitting with the wizard still open leaves settings.ini and the pending marker: the next launch
+        // asks for onboarding again from the start.
+        assert !has_onboarded(dir)
+        assert needs_onboarding(settings, dir)
+        // Closing the wizard writes the onboarded marker and clears the pending one.
+        assert finish_onboarding(dir)
+        assert has_onboarded(dir) && !is_onboarding_pending(dir)
+        assert !needs_onboarding(settings, dir)
+        // Deleting settings.ini alone does not count as fresh once the marker exists.
+        assert delete_file(settings)
+        assert !is_fresh_profile(settings, dir)
+        assert !needs_onboarding(settings, dir)
+        // Fresh again only when both markers are gone (a wiped profile).
+        assert delete_file(marker)
+        assert !has_onboarded(dir)
+        assert is_fresh_profile(settings, dir)
+        assert needs_onboarding(settings, dir)
+        // An existing profile without a marker (every v0.2.1 install) is not fresh and does not auto-open,
+        // but finishing a wizard opened from the tray or Settings still writes the marker.
+        assert write_empty(settings, true)
+        assert !is_fresh_profile(settings, dir)
+        assert !needs_onboarding(settings, dir)
+        assert finish_onboarding(dir) && has_onboarded(dir)
+        assert !needs_onboarding(settings, dir)
+    }
+}

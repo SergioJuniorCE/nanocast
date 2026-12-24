@@ -1,0 +1,203 @@
+// The message cases from tests/icon_test.cpp. The premultiply and scale cases test iconworker detail, not the
+// icon pipe messages.
+namespace nanocast.iconpipe
+
+priv fn icon_pulled(step: Pull) -> Frame {
+    match step {
+        .Ready(frame) => frame.clone()
+        _ => {
+            assert false
+            Frame {}
+        }
+    }
+}
+
+priv fn icon_encoded_frame(frame: Option<Vec<u8>>) -> Vec<u8> {
+    match frame {
+        .Some(bytes) => bytes.clone()
+        .None => {
+            assert false
+            []
+        }
+    }
+}
+
+priv fn icon_zeros(len: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.resize_u8(len, 0)
+    out
+}
+
+test "requests" {
+    let frame = icon_encoded_frame(encode_request("C:\\Windows\\notepad.exe", 48))
+    let p = Parser {}
+    p.append(frame)
+    let f = icon_pulled(p.next())
+    assert f.kind == Type.Request
+    assert decode_request(f) is .Some(r) && r.name == "C:\\Windows\\notepad.exe" && r.size == 48
+    assert p.next() is .NeedMore && !p.pending()
+
+    let frame2 = icon_encoded_frame(encode_request("shell:AppsFolder\\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App", 20))
+    let p2 = Parser {}
+    p2.append(frame2)
+    let f2 = icon_pulled(p2.next())
+    assert f2.kind == Type.Request && decode_request(f2) is .Some(r) && r.name == "shell:AppsFolder\\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App" && r.size == 20
+
+    let frame3 = icon_encoded_frame(encode_request("C:\\Users\\Jos\u{00E9}\\files\\\u{6587}\u{4EF6}.txt", MAX_DIM))
+    let p3 = Parser {}
+    p3.append(frame3)
+    let f3 = icon_pulled(p3.next())
+    assert f3.kind == Type.Request && decode_request(f3) is .Some(r)
+        && r.name == "C:\\Users\\Jos\u{00E9}\\files\\\u{6587}\u{4EF6}.txt" && r.size == MAX_DIM
+
+    // Boundary validation on encode.
+    assert encode_request("", 48) is .None
+    assert encode_request("C:\\x", 0) is .None
+    assert encode_request("C:\\x", MAX_DIM + 1) is .None
+    let too_long = std.text.repeat("a", MAX_NAME_BYTES + 1)
+    assert encode_request(too_long, 48) is .None
+
+    // Boundary validation on decode.
+    let bad = Frame { kind: .Request, payload: [0, 0, 0, 0] }
+    assert decode_request(bad) is .None
+    bad.payload = [48, 0, 0, 0]
+    assert decode_request(bad) is .None
+    let size_bytes: [u8; 4] = [0, 0, 0, 0]
+    write32(mut size_bytes, MAX_DIM + 1)
+    let over_payload: Vec<u8> = []
+    over_payload.push_bytes(size_bytes)
+    over_payload.push_byte('x')
+    bad.payload = over_payload
+    assert decode_request(bad) is .None
+    bad.payload = icon_zeros(4 + MAX_NAME_BYTES + 1)
+    bad.payload[0] = 48
+    assert decode_request(bad) is .None
+    bad.kind = .Failed
+    bad.payload.clear()
+    assert decode_request(bad) is .None
+}
+
+test "icons and failures" {
+    let w: u32 = 3
+    let h: u32 = 2
+    let pixels: Vec<u8> = []
+    for i in 0..w.to_u64() * h.to_u64() * 4 { pixels.push((i * 37 + 11).to_u8()) }
+    pixels[0] = 0
+    pixels[1] = 255
+    pixels[2] = '\n'
+    let frame = icon_encoded_frame(encode_icon(w, h, pixels))
+    assert !frame.is_empty()
+
+    let p = Parser {}
+    p.append(frame)
+    let f = icon_pulled(p.next())
+    assert f.kind == Type.Icon
+    assert decode_icon(f) is .Some(icon) && icon.width == w && icon.height == h && icon.pixels.len() == pixels.len()
+    assert decode_icon(f) is .Some(icon) && icon.pixels == pixels
+    assert p.next() is .NeedMore && !p.pending()
+
+    // Max payload fits exactly.
+    let big: Vec<u8> = []
+    big.resize_u8(MAX_DIM.to_u64() * MAX_DIM.to_u64() * 4, 0x5A)
+    let big_frame = icon_encoded_frame(encode_icon(MAX_DIM, MAX_DIM, big))
+    assert big_frame.len() == HEADER_SIZE + MAX_PAYLOAD
+    let pb = Parser {}
+    pb.append(big_frame)
+    let big_pulled = icon_pulled(pb.next())
+    assert big_pulled.kind == Type.Icon
+    assert decode_icon(big_pulled) is .Some(icon) && icon.width == MAX_DIM && icon.height == MAX_DIM && icon.pixels.len() == big.len()
+
+    // Reject impossible dimensions and mismatched pixel byte counts.
+    assert encode_icon(0, 1, pixels) is .None
+    assert encode_icon(1, 0, pixels) is .None
+    assert encode_icon(MAX_DIM + 1, 1, pixels) is .None
+    let short: Vec<u8> = []
+    short.push_bytes(pixels[0..pixels.len() - 1])
+    assert encode_icon(w, h, short) is .None
+    assert encode_icon(w, h, []) is .None
+
+    let bad = Frame { kind: .Icon, payload: icon_zeros(8) }
+    assert decode_icon(bad) is .None
+    bad.payload = icon_zeros(7)
+    assert decode_icon(bad) is .None
+    bad.payload = icon_zeros(8 + 4 * 3 * 2 - 1)
+    bad.payload[0] = 3
+    bad.payload[4] = 2
+    assert decode_icon(bad) is .None
+    bad.payload = icon_zeros(8 + 4 * 3 * 2)
+    bad.payload[0] = 3
+    bad.payload[4] = 2
+    bad.payload[5] = 1
+    assert decode_icon(bad) is .None
+
+    let failed = encode_failed(0x80004005)
+    let pf = Parser {}
+    pf.append(failed)
+    let failed_frame = icon_pulled(pf.next())
+    assert failed_frame.kind == Type.Failed
+    assert decode_failed(failed_frame) == .Some(0x80004005)
+    let bad_failed = Frame { kind: .Failed, payload: std.bytes.of_str("abc") }
+    assert decode_failed(bad_failed) is .None
+    bad_failed.kind = .Icon
+    assert decode_failed(bad_failed) is .None
+}
+
+test "framing" {
+    let req = icon_encoded_frame(encode_request("shell:AppsFolder\\App!Id", 32))
+    let pixels: Vec<u8> = []
+    pixels.resize_u8(16, 'x')
+    let icon = icon_encoded_frame(encode_icon(2, 2, pixels))
+    let fail = encode_failed(0x80070002)
+    let stream: Vec<u8> = []
+    stream.push_bytes(req)
+    stream.push_bytes(icon)
+    stream.push_bytes(fail)
+
+    // Concatenated frames fed one byte at a time decode in order, including binary pixel data.
+    let p = Parser {}
+    let decoded: u64 = 0
+    for i in 0..stream.len() {
+        p.append(stream[i..i + 1])
+        while p.next() is .Ready(f) {
+            if decoded == 0 {
+                assert f.kind == Type.Request && decode_request(f) is .Some(r) && r.size == 32
+            }
+            if decoded == 1 { assert f.kind == Type.Icon }
+            if decoded == 2 { assert f.kind == Type.Failed }
+            decoded += 1
+        }
+    }
+    assert decoded == 3
+    assert !p.pending()
+
+    // Unknown frame type and oversized length are protocol errors and stay failed.
+    let unknown = encode(Type.Request, [])
+    unknown[0] = 0
+    let pu = Parser {}
+    pu.append(unknown)
+    assert pu.next() is .Failed && pu.failed() && pu.next() is .Failed
+    let oversized = encode(Type.Request, [])
+    let length_bytes: [u8; 4] = [0, 0, 0, 0]
+    write32(mut length_bytes, (MAX_PAYLOAD + 1).to_u32())
+    oversized[1] = length_bytes[0]
+    oversized[2] = length_bytes[1]
+    oversized[3] = length_bytes[2]
+    oversized[4] = length_bytes[3]
+    let po = Parser {}
+    po.append(oversized)
+    assert po.next() is .Failed && po.failed()
+
+    // Partial frames left at EOF are distinguishable from an empty stream.
+    let pp = Parser {}
+    assert !pp.pending()
+    pp.append(stream[0..3])
+    assert pp.pending() && pp.next() is .NeedMore
+    let partial = encode(Type.Icon, std.bytes.of_str("abcdef"))
+    let pp_payload = Parser {}
+    pp_payload.append(partial[0..7])
+    assert pp_payload.pending() && pp_payload.next() is .NeedMore
+    pp_payload.append(partial[7..partial.len()])
+    let partial_frame = icon_pulled(pp_payload.next())
+    assert partial_frame.kind == Type.Icon && partial_frame.payload == std.bytes.of_str("abcdef")
+    assert !pp_payload.pending()
+}

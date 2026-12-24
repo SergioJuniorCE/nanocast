@@ -1,0 +1,266 @@
+// Emoji catalog and search: port of Tinycast's Features/Emoji catalog and EmojiIndex search.
+// AGPL-3.0, as Tinycast. Pure logic over the generated read-only table; UI lives in main.cpp.
+// shortcut: English CLDR names/keywords only and no skin tones yet, add keyword packs and tone picks when needed.
+namespace nanocast.emoji
+
+const BLOB: str = nanocast.emoji_data.BLOB
+
+pub struct Entry {
+    pub glyph: str
+    pub name: str
+    pub keywords: str
+}
+
+pub fn count() -> u32 { nanocast.emoji_data.COUNT }
+
+priv fn field_end(start: u64) -> u64 {
+    std.text.find_byte_in(BLOB, start, BLOB.len(), 0u8)
+}
+
+pub fn at(i: u32) -> Entry {
+    let start = nanocast.emoji_data.OFFSETS[i].to_u64()
+    let glyph_end = field_end(start)
+    let name_start = glyph_end + 1
+    let name_end = field_end(name_start)
+    let keywords_start = name_end + 1
+    let keywords_end = field_end(keywords_start)
+    Entry {
+        glyph: BLOB[start..glyph_end].clone()
+        name: BLOB[name_start..name_end].clone()
+        keywords: BLOB[keywords_start..keywords_end].clone()
+    }
+}
+
+pub fn display_name(i: u32) -> str {
+    let glyph_end = field_end(nanocast.emoji_data.OFFSETS[i].to_u64())
+    let start = glyph_end + 1
+    let end = field_end(start)
+    let s = BLOB[start..end].clone()
+    if s.is_empty() { return s }
+    let cut = std.text.scalar_len(s.byte(0))
+    let out = std.text.upper(s[..cut].clone())
+    out.push(s[cut..])
+    out
+}
+
+// Stable id for ranking/visits: `emoji:<lowercase hex codepoints joined by ->`.
+pub fn id(i: u32) -> str {
+    let out: str = "emoji:"
+    let start = nanocast.emoji_data.OFFSETS[i].to_u64()
+    let glyph_end = field_end(start)
+    let first = true
+    for c in BLOB[start..glyph_end].chars() {
+        let cp: u32 = c
+        if !first { out.push("-") }
+        out.push_hex_u64(cp.to_u64(), 0)
+        first = false
+    }
+    out
+}
+
+pub fn glyph_from_id(text: str) -> str {
+    let prefix = "emoji:"
+    if !text.starts_with(prefix) { return "" }
+    let out: str = ""
+    let pos: u64 = prefix.len()
+    while pos < text.len() {
+        let cp: u32 = 0
+        let start = pos
+        while pos < text.len() && text.byte(pos) != '-' {
+            let c = text.byte(pos)
+            pos += 1
+            let d: u32 = if c >= '0' && c <= '9' { (c - '0').to_u32() }
+                else if c >= 'a' && c <= 'f' { (c - 'a').to_u32() + 10 }
+                else if c >= 'A' && c <= 'F' { (c - 'A').to_u32() + 10 }
+                else { return "" }
+            cp = (cp << 4) | d
+        }
+        if pos == start { return "" }
+        if cp > 0x10FFFF { return "" }
+        out.push_scalar(cp)
+        if pos < text.len() { pos += 1 }
+    }
+    out
+}
+
+// Recently used entries, most frecent first.
+pub fn recent(visits: Map<str, nanocast.ranking.Visit>, now: f64) -> Vec<u32> {
+    let found: Vec<(f64, u32)> = []
+    let n = count()
+    visits.for_each { key, visit =>
+        if key.starts_with("emoji:") {
+            let f = nanocast.ranking.frecency(visit.anchor, now)
+            if f > 1.0 {
+                let glyph = glyph_from_id(key)
+                if !glyph.is_empty() {
+                    for i in 0..n {
+                        let start = nanocast.emoji_data.OFFSETS[i].to_u64()
+                        let end = field_end(start)
+                        if end - start == glyph.len() && BLOB[start..end] == glyph {
+                            found.push((f, i))
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found.sort_by { a, b =>
+        if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) }
+    }
+    let out: Vec<u32> = Vec.with_capacity(found.len())
+    for item in found { out.push(item.1) }
+    out
+}
+
+@derive(Copy, Eq)
+pub struct Hit {
+    pub index: u32
+    pub score: i64
+}
+
+@derive(Copy)
+priv struct Scored {
+    hit: Hit
+    frecency: f64
+}
+
+// True when match::text(s) produces `s` verbatim with no camel/digit humps.
+priv fn is_plain_lower_ascii(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 0x80 || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { return false }
+    }
+    true
+}
+
+priv fn starts_with_units(text: [u32], prefix: [u32]) -> bool {
+    if text.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if text[i] != prefix[i] { return false }
+    }
+    true
+}
+
+priv fn is_word_char(c: u32) -> bool {
+    if c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF) { return false }
+    std.text.is_alphanumeric(std.text.Char(c))
+}
+
+priv fn fill_units(mut out: Vec<u32>, s: str) {
+    out.clear()
+    for c in s.chars() {
+        let unit: u32 = c
+        out.push(unit)
+    }
+}
+
+const LEADING_WORD: i64 = 2000000000000000
+const EXACT_KEYWORD: i64 = 1000000000000000
+
+priv fn name_score(o: nanocast.matching.Outcome, units: [u32], q: [u32]) -> i64 {
+    if o.exact { return std.i64.MAX }
+    if starts_with_units(units, q) && (units.len() == q.len() || !is_word_char(units[q.len()])) {
+        LEADING_WORD + o.value()
+    } else {
+        o.value()
+    }
+}
+
+// Fuzzy matches the name and each keyword separately, as upstream's EmojiIndex does.
+// Tiers: exact name > complete leading name word > exact keyword > other match; usage breaks ties.
+// Folding happens on the fly to keep the catalog out of the heap.
+pub fn search(trimmed: str, query: nanocast.matching.SearchText) -> Vec<Hit> {
+    let visits: Map<str, nanocast.ranking.Visit> = Map.new()
+    search_with_visits(trimmed, query, visits, 0.0)
+}
+
+pub fn search_with_visits(trimmed: str, query: nanocast.matching.SearchText,
+                           visits: Map<str, nanocast.ranking.Visit>, now: f64) -> Vec<Hit> {
+    if !(trimmed.len() > 2 && trimmed.byte(0) == ':' && trimmed.byte(trimmed.len() - 1) == ':') {
+        return search_core(query.units, visits, now)
+    }
+    let q = trimmed[1..trimmed.len() - 1].clone()
+    let qt = nanocast.matching.text(q)
+    search_core(qt.units, visits, now)
+}
+
+priv fn search_core(qv: [u32], visits: Map<str, nanocast.ranking.Visit>, now: f64) -> Vec<Hit> {
+    if qv.len() == 0 { return [] }
+    let q_letters = nanocast.matching.count_letters(qv)
+
+    // Index only the few emoji visits once up front so matched rows do not format hex ids per hit.
+    let visit_frecency: Map<str, f64> = Map.new()
+    visits.for_each { key, visit =>
+        if key.starts_with("emoji:") {
+            let glyph = glyph_from_id(key)
+            if !glyph.is_empty() {
+                visit_frecency.insert(glyph, nanocast.ranking.frecency(visit.anchor, now) - 1.0)
+            }
+        }
+    }
+
+    let scored: Vec<Scored> = []
+    let units: Vec<u32> = Vec.with_capacity(64)
+    let n = count()
+    for i in 0..n {
+        let glyph_start = nanocast.emoji_data.OFFSETS[i].to_u64()
+        let glyph_end = field_end(glyph_start)
+        let name_start = glyph_end + 1
+        let name_end = field_end(name_start)
+        let keywords_start = name_end + 1
+        let keywords_end = field_end(keywords_start)
+        let glyph = BLOB[glyph_start..glyph_end]
+        let name = BLOB[name_start..name_end]
+        let keywords = BLOB[keywords_start..keywords_end]
+
+        let best: i64 = std.i64.MIN
+        if is_plain_lower_ascii(name) {
+            fill_units(mut units, name)
+            if nanocast.matching.find_units(qv, q_letters, units, []) is .Some(o) {
+                best = name_score(o, units, qv)
+            }
+        } else {
+            let nt = nanocast.matching.text(name)
+            if nanocast.matching.find_units(qv, q_letters, nt.units, nt.humps) is .Some(o) {
+                best = name_score(o, nt.units, qv)
+            }
+        }
+
+        if best != std.i64.MAX { // exact name already hits the top possible score
+            let start: u64 = 0
+            while start < keywords.len() {
+                let end = keywords.find_from(",", start) ?? keywords.len()
+                if end > start {
+                    let part = keywords[start..end]
+                    let m = if is_plain_lower_ascii(part) {
+                        fill_units(mut units, part)
+                        nanocast.matching.find_units(qv, q_letters, units, [])
+                    } else {
+                        let kt = nanocast.matching.text(part)
+                        nanocast.matching.find_units(qv, q_letters, kt.units, kt.humps)
+                    }
+                    if m is .Some(o) {
+                        let v = if o.exact { EXACT_KEYWORD } else { o.value() - 1 }
+                        if v > best { best = v }
+                    }
+                }
+                start = if end < keywords.len() { end + 1 } else { keywords.len() }
+            }
+        }
+        if best == std.i64.MIN { continue }
+        let f: f64 = 0.0
+        if !visit_frecency.is_empty() {
+            if visit_frecency.lookup_str(glyph) is .Some(v) { f = v }
+        }
+        scored.push(Scored { hit: Hit { index: i, score: best }, frecency: f })
+    }
+    scored.sort_by { a, b =>
+        if a.hit.score != b.hit.score { b.hit.score.cmp(a.hit.score) }
+        else if a.frecency != b.frecency { b.frecency.cmp(a.frecency) }
+        else { a.hit.index.cmp(b.hit.index) }
+    }
+    let out: Vec<Hit> = Vec.with_capacity(scored.len())
+    for item in scored { out.push(item.hit) }
+    out
+}

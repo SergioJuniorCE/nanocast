@@ -1,0 +1,196 @@
+// tests/snippets_test.cpp, case for case.
+namespace nanocast.snippets
+
+priv fn snippet_test_context() -> Context {
+    Context {
+        clipboard_history: ["  newest  ", "older", "oldest"]
+        now: Moment { year: 2026, month: 7, day: 24, hour: 13, minute: 5, second: 0 }
+        locale: "en-US"
+    }
+}
+
+test "parse snippets.ini comments, BOM, CRLF and malformed sections" {
+    let file = "; leading comment\n[ Meeting Notes ]\nkeyword = !notes\n---\nHello\r\nworld {date}\n===\n\n[Signature]\n---\nBest,\n===\n[Broken\nkeyword=x\n"
+    let parsed = parse(file)
+    assert parsed.len() == 2
+    assert parsed[0].name == "Meeting Notes"
+    assert parsed[0].keyword == "!notes"
+    assert parsed[0].text == "Hello\r\nworld {date}"
+    assert parsed[1].name == "Signature"
+    assert parsed[1].keyword.is_empty()
+    assert parsed[1].text == "Best,"
+
+    // BOM, LF endings, body comment lines stay literal, unicode body.
+    let bom = parse("\u{FEFF}[One]\n---\n; not a comment\nCafé\n===")
+    assert bom.len() == 1 && bom[0].name == "One"
+    assert bom[0].text == "; not a comment\nCafé"
+
+    // Missing --- is malformed and skipped; body without trailing === ends at EOF.
+    let few = parse("[A]\nkeyword=x\n[B]\n---\nline\n")
+    assert few.len() == 1 && few[0].name == "B" && few[0].text == "line"
+
+    // Empty snippets and comments outside bodies.
+    assert parse("").is_empty()
+    assert parse("# comment\nnonsense\n").is_empty()
+}
+
+test "load reads the C++ file bytes and misses" {
+    provide { std.sys.MemFs } {
+        let path = "nanocast_snippets_test.ini"
+        let bytes: Vec<u8> = std.bytes.of_str("\u{FEFF}[Hi]\nkeyword=!hi\n---\nCafé\n===\n")
+        std.sys.Fs.write(path, bytes) ?? ()
+        let loaded = load(path)
+        assert loaded.len() == 1 && loaded[0].name == "Hi" && loaded[0].keyword == "!hi"
+        assert loaded[0].text == "Café"
+        assert load("does-not-exist.ini").is_empty()
+    }
+}
+
+test "search ranks snippets and preview folds whitespace" {
+    let all: Vec<Snippet> = [
+        Snippet { name: "Meeting Notes", keyword: "!notes", text: "Line one\nLine two" },
+        Snippet { name: "Signature", keyword: "", text: "Best,\nAlex" },
+        Snippet { name: "Café", keyword: "!coffee", text: "Espresso" },
+    ]
+    let empty = search(all, "   ")
+    let want: Vec<u64> = [0, 1, 2]
+    assert empty == want
+    let meet = search(all, "meet")
+    assert meet.len() == 1 && meet[0] == 0
+    let keyword = search(all, "!coffee")
+    assert keyword.len() == 1 && keyword[0] == 2
+    let exact = search(all, "Café")
+    assert !exact.is_empty() && exact[0] == 2
+    assert search(all, "cafe").len() == 1
+    assert search(all, "zzzz").is_empty()
+    assert preview("\n  hello \t\r\n  world  ") == "hello world"
+}
+
+test "expand clipboard, encoding, uuid, dates, cursor and invalid tokens" {
+    let ctx = snippet_test_context()
+
+    assert expand_text("{clipboard}", ctx).text == "  newest  "
+    assert expand_text("{clipboard offset=1}|{clipboard offset=2}", ctx).text == "older|oldest"
+    assert expand_text("{clipboard offset=9}", ctx).text == ""
+    assert expand_text("{clipboard | trim | uppercase}", ctx).text == "NEWEST"
+    assert expand_text("{clipboard | raw}", ctx).text == "  newest  "
+
+    let enc = snippet_test_context()
+    let names: Vec<str> = ["a b/c?d&e=f~g-h"]
+    enc.clipboard_history = names
+    assert expand_text("{clipboard | percent-encode}", enc).text == "a%20b%2Fc%3Fd%26e%3Df~g-h"
+    let json: Vec<str> = ["a\"b\\c\nd"]
+    enc.clipboard_history = json
+    assert expand_text("{clipboard | json-stringify}", enc).text == "a\\\"b\\\\c\\nd"
+
+    let ids = snippet_test_context()
+    let uuids: Vec<str> = ["u1", "u2"]
+    ids.uuids = uuids
+    assert expand_text("{uuid}|{uuid}", ids).text == "u1|u2"
+
+    // Dates, offsets, formats and literal braces around valid tokens.
+    assert expand_text("{date}", ctx).text == "Jul 24, 2026"
+    assert expand_text("{time}", ctx).text == "1:05 PM"
+    assert expand_text("{datetime}", ctx).text == "Jul 24, 2026 1:05 PM"
+    assert expand_text("{day}", ctx).text == "Friday"
+    assert expand_text("{date format=\"yyyy-MM-dd\"}", ctx).text == "2026-07-24"
+    assert expand_text("{date format=MMMM d, yyyy}", ctx).text == "July 24, 2026"
+    assert expand_text("{date format=MMM d offset=+1d}", ctx).text == "Jul 25"
+    assert expand_text("{date offset=\"+2y +5M\"}", ctx).text == "Dec 24, 2028"
+    assert expand_text("{time offset=\"+3h +30m\"}", ctx).text == "4:35 PM"
+    assert expand_text("{date format=\"yyyy|MM\"}", ctx).text == "2026|07"
+    assert expand_text("{date format=“yyyy|MM”}", ctx).text == "2026|07"
+    assert expand_text("{\"generated\":\"{date}\"}|struct { value: {time} }", ctx).text
+        == "{\"generated\":\"Jul 24, 2026\"}|struct { value: 1:05 PM }"
+
+    // Invalid placeholders stay verbatim.
+    let invalid: Vec<str> = [
+        "{date offset=\"+1w\"}", "{date offset=\"d\"}", "{date format=\"yyyy\" locale=\"fr-FR\"}",
+        "{date format=}", "{clipboard offset=-1}", "{clipboard | shout}", "{cursor | uppercase}",
+        "{weather}", "{date style=\"long\"}", "{date offset=\"+1d\" offset=\"+2d\"}",
+        "{date format=\"yyyy}", "{uuid offset=1}",
+    ]
+    for token in invalid { assert expand_text(token, ctx).text == token }
+
+    // {cursor} is removed; the first one wins and its offset counts code points from the end.
+    let cursor = expand_text("A{cursor}B{cursor}", ctx)
+    assert cursor.text == "AB" && cursor.cursor_offset_from_end is .Some(off) && off == 1
+    let end = expand_text("ab{cursor}", ctx)
+    assert end.text == "ab" && end.cursor_offset_from_end is .Some(off) && off == 0
+    assert expand_text("ab", ctx).cursor_offset_from_end.is_none()
+    let emoji = expand_text("\u{1F642}{cursor}x", ctx)
+    assert emoji.cursor_offset_from_end is .Some(off) && off == 1
+    let crlf = expand_text("{cursor}a\r\nb", ctx)  // CRLF is one line break for caret movement
+    assert crlf.text == "a\r\nb" && crlf.cursor_offset_from_end is .Some(off) && off == 3
+
+    let s = Snippet { name: "Name", keyword: "!kw", text: "{clipboard | trim}!" }
+    assert expand(s, ctx).text == "newest!"
+}
+
+test "keyword matcher matches suffixes, ignores, times out, deletes and resets" {
+    let list: Vec<Keyword> = [
+        Keyword { snippet: 0, value: "bc" },
+        Keyword { snippet: 1, value: "abc" },
+        Keyword { snippet: 2, value: "!DUP" },
+        Keyword { snippet: 3, value: "!dup" },
+        Keyword { snippet: 4, value: "  !trim  " },
+        Keyword { snippet: 5, value: std.text.repeat("x", KEYWORD_MAX_BUFFER + 1) },
+    ]
+    let m = KeywordMatcher.with_keywords(list)
+
+    // Longest suffix wins; equal keywords break ties by snippet index.
+    let hit = m.process(text_input("abc"), 1000.0)
+    assert hit is .Some(h) && h.snippet == 1 && h.keyword == "abc" && h.deletion_count == 3
+    hit = m.process(text_input("!DuP"), 1001.0)
+    assert hit is .Some(h) && h.snippet == 2 && h.deletion_count == 4
+    hit = m.process(text_input("!trim"), 1001.5)
+    assert hit is .Some(h) && h.snippet == 4 && h.keyword == "!trim" && h.deletion_count == 5
+    assert m.keywords.len() == 5  // oversized keyword excluded
+
+    // Ignored input leaves the buffer untouched.
+    m.reset()
+    assert m.process(text_input("!du"), 1002.0).is_none()
+    assert m.process(ignored_input(), 1002.5).is_none()
+    hit = m.process(text_input("p"), 1003.0)
+    assert hit is .Some(h) && h.snippet == 2
+
+    // Deferred timeout, backspace and explicit reset.
+    m.reset()
+    assert m.process(text_input("!dux"), 1060.0).is_none()
+    assert m.process(delete_input(), 1061.0).is_none()
+    hit = m.process(text_input("p"), 1062.0)
+    assert hit is .Some(h) && h.snippet == 2
+
+    m.reset()
+    assert m.process(text_input("a"), 1040.0).is_none()
+    hit = m.process(text_input("bc"), 1056.0)
+    assert hit is .Some(h) && h.snippet == 0
+
+    m.reset()
+    assert m.process(text_input("!du"), 1070.0).is_none()
+    assert m.process(reset_input(), 1071.0).is_none()
+    assert m.buffer.is_empty()
+    hit = m.process(text_input("!dup"), 1072.0)
+    assert hit is .Some(h) && h.snippet == 2
+
+    // Buffer is capped, and clearing on focus change drops the prefix.
+    m.reset()
+    assert m.process(text_input(std.text.repeat("x", 300)), 1080.0).is_none()
+    assert m.buffer.len() == KEYWORD_MAX_BUFFER
+    m.reset()
+    assert m.buffer.is_empty()
+    assert m.process(text_input("!du"), 1081.0).is_none()
+    m.reset()  // focus change
+    hit = m.process(text_input("p"), 1082.0)
+    assert hit.is_none()
+    hit = m.process(text_input("!DUP"), 1083.0)
+    assert hit is .Some(h) && h.snippet == 2
+
+    assert is_keyword_reset_key(KEY_RETURN) && is_keyword_reset_key(KEY_TAB) && is_keyword_reset_key(KEY_ESCAPE)
+    assert is_keyword_reset_key(KEY_LEFT) && is_keyword_reset_key(KEY_DOWN) && is_keyword_reset_key(KEY_DELETE)
+    assert !is_keyword_reset_key('A') && !is_keyword_reset_key(KEY_BACK)
+    assert is_modifier_key(KEY_SHIFT) && is_modifier_key(KEY_CONTROL) && !is_modifier_key('A')
+    // [General] snippetKeywords follows the C++ setting check: 1, on and true, not yes.
+    assert keywords_enabled("1") && keywords_enabled(" on ") && keywords_enabled("TRUE")
+    assert !keywords_enabled("") && !keywords_enabled("0") && !keywords_enabled("off") && !keywords_enabled("yes")
+}

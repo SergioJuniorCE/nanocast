@@ -1,15 +1,13 @@
 # Headless testing
 
 Keep NanoCast off the user's desktop during development and verification.
-Only launch a visible app when the user explicitly asks for it. Avoid
-`go run ./cmd/nanocast`, `go tool mygo dev`, and running built executables
-for routine checks.
+Only launch a visible app when the user explicitly asks for it, and never
+capture the user's desktop.
 
-- Run `go test -count=1 ./...` for a fresh headless suite.
-- For UI changes, render and inspect the affected screens offscreen.
-  Run `go test -count=1 -run '^(TestRenderSnap|TestOnboardingScenesRender)$' ./cmd/nanocast`
-  and inspect the PNGs in `build/screenshots/`. See README.md for overrides.
-- Keep UI tests on MyGo's fake desktop. Use `ui.Render` or
-  `ui.NewTester` and `saveScreenshot` for additional screens. Never capture
-  the user's desktop. If a check requires a real window, explain the gap
-  and wait for explicit permission before opening it.
+- In `blood/`, run `blood check`, `blood lint` and `blood test` for `.`,
+  `windows`, `extension` and `linux`. The tests open no windows, and all of
+  them run on Linux.
+- `nanocast.exe --profile <folder>` runs a copy with its own settings beside
+  the installed one. It still opens windows, so run it on a hidden Windows
+  desktop, or explain the gap and wait for permission.
+- `installer/test-upgrade.ps1` replaces the installed NanoCast. CI only.

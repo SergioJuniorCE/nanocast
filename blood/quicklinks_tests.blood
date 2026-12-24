@@ -1,0 +1,111 @@
+// tests/quicklinks_test.cpp, case for case.
+namespace nanocast.quicklinks
+
+priv fn quicklinks_test_section(lines: [str]) -> str {
+    let s: str = ""
+    for line in lines {
+        s.push(line)
+        s.push_scalar(0)
+    }
+    s
+}
+
+test "parse skips comments, blanks and malformed lines" {
+    let links = parse(quicklinks_test_section([
+        "Search Google=https://www.google.com/search?q={query}",
+        "; comment",
+        "Notes = C:\\Users\\me\\Notes",
+        "broken",
+        "Empty=   ",
+    ]))
+    assert links.len() == 2
+    assert links[0].first == "Search Google"
+    assert links[0].second == "https://www.google.com/search?q={query}"
+    assert links[1].first == "Notes"
+    assert links[1].second == "C:\\Users\\me\\Notes"
+    assert parse("").is_empty()
+}
+
+test "which placeholders need a typed argument" {
+    assert has_query("https://www.google.com/search?q={query}")
+    assert has_query("https://example.com/{argument}")
+    assert has_query("https://example.com/?q={argument name=\"Repository\"}")
+    assert has_query("https://example.com/?q={query | raw}")
+    assert !has_query("https://www.google.com/")
+    assert !has_query("https://example.com/{clipboard}")
+    assert !has_query("https://example.com/{date}")
+    assert !has_query("https://example.com/{unknown}")
+    assert has_query("C:\\Docs\\{query}")
+    assert !has_query("C:\\Docs\\file.txt")
+    assert has_clipboard("https://example.com/?q={clipboard}")
+    assert has_clipboard("https://example.com/?q={CLIPBOARD | raw}")
+    assert !has_clipboard("https://example.com/?q={query}")
+}
+
+test "splitting name argument from the query" {
+    assert argument_for("Search Google cats", "Search Google") == .Some("cats")
+    assert argument_for("search google   hot dogs  ", "Search Google") == .Some("hot dogs")
+    assert argument_for("Search Google", "Search Google") == .Some("")
+    assert argument_for("Search Google   ", "Search Google") == .Some("")
+    assert argument_for("SearchGoogle cats", "Search Google") == .None
+    assert argument_for("Search Googlex", "Search Google") == .None
+    assert argument_for("Search", "Search Google") == .None
+    assert argument_for("anything", "") == .None
+}
+
+test "only http(s) targets get URL encoding" {
+    assert is_web_target("https://example.com/?q={query}")
+    assert is_web_target("HTTP://example.com/")
+    assert !is_web_target("file:///C:/Docs/{query}")
+    assert !is_web_target("C:\\Docs\\{query}")
+    assert !is_web_target("mailto:{query}")
+    assert !is_web_target("ftp://host/{query}")
+}
+
+test "UTF-8 percent-encoding" {
+    assert percent_encode("cats & dogs") == "cats%20%26%20dogs"
+    assert percent_encode("a/b?c=d") == "a%2Fb%3Fc%3Dd"
+    assert percent_encode("AZaz09-_.~") == "AZaz09-_.~"
+    assert percent_encode("café") == "caf%C3%A9"
+    assert percent_encode("100%") == "100%25"
+    assert percent_encode("").is_empty()
+}
+
+test "substitution with encoding selected by the target scheme" {
+    let ctx = Context {
+        argument: "cats & dogs",
+        clipboard: "copied text",
+        now: DateTime { year: 2026, month: 7, weekday: 6, day: 24, hour: 13, minute: 5, second: 9, millisecond: 0 },
+    }
+    assert expand("https://www.google.com/search?q={query}", ctx) == "https://www.google.com/search?q=cats%20%26%20dogs"
+    assert expand("https://example.com/?q={argument}", ctx) == "https://example.com/?q=cats%20%26%20dogs"
+    assert expand("https://example.com/?q={argument name=\"Repository\"}", ctx) ==
+           "https://example.com/?q=cats%20%26%20dogs"
+    assert expand("https://example.com/?q={query | raw}", ctx) == "https://example.com/?q=cats & dogs"
+    assert expand("https://example.com/?q={query | uppercase}", ctx) == "https://example.com/?q=CATS%20%26%20DOGS"
+    assert expand("https://example.com/?q={query | lowercase}", ctx) == "https://example.com/?q=cats%20%26%20dogs"
+    assert expand("https://example.com/?q={query | trim}", ctx) == "https://example.com/?q=cats%20%26%20dogs"
+    assert expand("https://example.com/?q={query | percent-encode}", ctx) ==
+           "https://example.com/?q=cats%20%26%20dogs"
+    assert expand("C:\\Docs\\{query}.txt", ctx) == "C:\\Docs\\cats & dogs.txt"
+    assert expand("mailto:{query}", ctx) == "mailto:cats & dogs"
+    assert expand("https://example.com/?q={clipboard}", ctx) == "https://example.com/?q=copied%20text"
+    assert expand("C:\\Docs\\{clipboard}.txt", ctx) == "C:\\Docs\\copied text.txt"
+    assert expand("https://example.com/{unknown}", ctx) == "https://example.com/{unknown}"
+    assert expand("https://example.com/{broken", ctx) == "https://example.com/{broken"
+    assert expand("plain literal", ctx) == "plain literal"
+
+    let empty_arg = Context { argument: "", clipboard: ctx.clipboard.clone(), now: ctx.now }
+    assert expand("https://example.com/?q={argument default=\"fallback\"}", ctx) ==
+           "https://example.com/?q=cats%20%26%20dogs"
+    assert expand("https://example.com/?q={argument default=\"a b\"}", empty_arg) ==
+           "https://example.com/?q=a%20b"
+
+    assert expand("C:\\Notes\\{date}.md", ctx) == "C:\\Notes\\2026-07-24.md"
+    assert expand("C:\\Notes\\{date format=\"dd/MM/yyyy\"}.md", ctx) == "C:\\Notes\\24/07/2026.md"
+    assert expand("C:\\Notes\\{date format=\"yy-M-d\"}.md", ctx) == "C:\\Notes\\26-7-24.md"
+    assert expand("C:\\Notes\\{time}.md", ctx) == "C:\\Notes\\13:05.md"
+    assert expand("C:\\Notes\\{time format=\"hh:mm:ss\"}.md", ctx) == "C:\\Notes\\01:05:09.md"
+    assert expand("C:\\Notes\\{datetime}.md", ctx) == "C:\\Notes\\2026-07-24 13:05.md"
+    assert !expand("C:\\Notes\\{day}.md", ctx).is_empty()
+}

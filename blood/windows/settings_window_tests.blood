@@ -1,0 +1,19 @@
+// Pure decisions of the Settings window.
+namespace nanocast.windows
+
+test "language search reads label, English name and tag, case-blind" {
+    let language = nanocast.dictation.Language { tag: "de-DE", label: "Deutsch (Deutschland)", english: "German (Germany)" }
+    assert settings_language_matches(language, "")
+    assert settings_language_matches(language, "deutsch")
+    assert settings_language_matches(language, "GERMAN")
+    assert settings_language_matches(language, "de-de")
+    assert !settings_language_matches(language, "french")
+    let windows_default = nanocast.dictation.Language { tag: "", label: "Windows default", english: "" }
+    assert settings_language_matches(windows_default, "windows")
+    assert settings_language_matches(windows_default, "")
+}
+
+test "provider default base urls match the C++ app" {
+    assert settings_default_base_url(.OpenAICompatible) == "https://api.openai.com/v1"
+    assert settings_default_base_url(.Anthropic) == "https://api.anthropic.com"
+}

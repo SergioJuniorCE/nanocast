@@ -1,0 +1,818 @@
+// Helper-process side of dictation: raw WinRT speech recognition with event handlers whose vtables are
+// @c_fn tables, and the framed stdout/stdin protocol with the palette. Port of src/dictationworker.h.
+namespace nanocast.windows
+
+const RO_INIT_MULTITHREADED: i32 = 1
+const STD_INPUT_HANDLE: i32 = -10
+const STD_OUTPUT_HANDLE: i32 = -11
+const WAIT_OBJECT_0: u32 = 0
+const WAIT_FOREVER: u32 = 0xFFFF_FFFF
+const WAIT_TIMEOUT: u32 = 258
+const ERROR_BROKEN_PIPE: u32 = 109
+const ERROR_HANDLE_EOF: u32 = 38
+const ERROR_PIPE_NOT_CONNECTED: u32 = 233
+const ASYNC_STARTED: i32 = 0
+const ASYNC_COMPLETED: i32 = 1
+const ASYNC_ERROR: i32 = 3
+const COMPILE_STATUS_UNKNOWN: i32 = 6
+const SCENARIO_DICTATION: i32 = 1
+const POLL_MS: u32 = 10
+const START_TIMEOUT_MS: u32 = 15000
+const STOP_TIMEOUT_MS: u32 = 10000
+const CANCEL_TIMEOUT_MS: u32 = 5000
+const COMPLETED_WAIT_MS: u32 = 1500
+
+// A handler: its method table, whether it is closed, its turn (an event that one call at a time takes), ready, ack, the
+// arguments and its kind. The method table follows it.
+const HANDLER_CLOSED_AT: u64 = 8
+const HANDLER_MUTEX_AT: u64 = 16
+const HANDLER_READY_AT: u64 = 24
+const HANDLER_ACK_AT: u64 = 32
+const HANDLER_ARGS_AT: u64 = 40
+const HANDLER_KIND_AT: u64 = 48
+const HANDLER_BYTES: u64 = 64
+/// GMEM_ZEROINIT
+const HANDLER_ZEROED: u32 = 0x40
+const HANDLER_KIND_RESULT: u32 = 0
+const HANDLER_KIND_COMPLETED: u32 = 1
+const HANDLER_KIND_HYPOTHESIS: u32 = 2
+
+struct HelperState {
+    pub session: nanocast.dictation.Session = nanocast.dictation.Session {}
+    pub language: str = ""
+    pub finish_requested: bool = false
+    pub cancel_requested: bool = false
+    pub completed: bool = false
+    pub done: bool = false
+}
+
+@derive(Copy)
+struct PreparedRecognition {
+    pub ok: bool = false
+    pub recognizer2: u64 = 0
+    pub session: u64 = 0
+}
+
+@derive(Copy)
+struct Handler {
+    pub addr: u64 = 0
+    pub mutex: u64 = 0
+    pub ready: u64 = 0
+    pub ack: u64 = 0
+}
+
+@derive(Copy)
+struct MailRef {
+    pub addr: u64 = 0
+    pub ready: u64 = 0
+    pub ack: u64 = 0
+}
+
+struct MailSet {
+    pub active: bool = false
+    pub result: MailRef = MailRef {}
+    pub completed: MailRef = MailRef {}
+    pub hypothesis: MailRef = MailRef {}
+    pub out: u64 = 0
+    pub wake: u64 = 0
+    pub completed_event: u64 = 0
+}
+
+@derive(Copy, Eq)
+enum WaitCancel { Stoppable, Ignore }
+
+priv fn handler_mail(handler: Handler) -> MailRef {
+    MailRef { addr: handler.addr, ready: handler.ready, ack: handler.ack }
+}
+
+priv fn handler_iid(kind: u32) -> Guid {
+    if kind == HANDLER_KIND_RESULT { IID_SPEECH_RESULT_HANDLER } else if kind == HANDLER_KIND_COMPLETED {
+        IID_SPEECH_COMPLETED_HANDLER
+    } else {
+        IID_SPEECH_HYPOTHESIS_HANDLER
+    }
+}
+
+@c_fn("nanocast_dictation_handler_qi")
+pub fn handler_qi(this: u64, riid: u64, out: u64) -> i32 needs { Win } {
+    if out == 0 { return E_POINTER_HR }
+    if riid != 0 {
+        let kind = word_at(this + HANDLER_KIND_AT).to_u32()
+        if guid_at_eq(riid, IID_IUNKNOWN) || guid_at_eq(riid, handler_iid(kind)) {
+            write_u64(out, this)
+            return 0
+        }
+    }
+    write_u64(out, 0)
+    E_NOINTERFACE_HR
+}
+
+/// Not counted: a handler is never freed, since Windows may hold it until this short-lived process ends.
+@c_fn("nanocast_dictation_handler_addref")
+pub fn handler_addref(this: u64) -> u32 {
+    let _ = this
+    2
+}
+
+@c_fn("nanocast_dictation_handler_release")
+pub fn handler_release(this: u64) -> u32 {
+    let _ = this
+    1
+}
+
+/// Runs on a thread of Windows: hands `args` to the thread that listens, and waits until it has read them.
+priv fn handler_invoke(this: u64, args: u64) needs { Win } {
+    if args == 0 { return }
+    let mutex = word_at(this + HANDLER_MUTEX_AT)
+    let ready = word_at(this + HANDLER_READY_AT)
+    let ack = word_at(this + HANDLER_ACK_AT)
+    let _ = Win.wait_for_single(mutex, WAIT_FOREVER)
+    if word_at(this + HANDLER_CLOSED_AT) == 0 {
+        write_u64(this + HANDLER_ARGS_AT, args)
+        let _ = Win.set_event(ready)
+        let _ = Win.wait_for_single(ack, WAIT_FOREVER)
+    }
+    let _ = Win.set_event(mutex)
+}
+
+/// Lets go of a call that waits, and refuses later ones: nobody reads them any more.
+priv fn close_handler(handler: Handler) needs { Win } {
+    write_u64(handler.addr + HANDLER_CLOSED_AT, 1)
+    let _ = Win.set_event(handler.ack)
+}
+
+@c_fn("nanocast_dictation_handler_result")
+pub fn handler_result_invoke(this: u64, sender: u64, args: u64) -> i32 needs { Win } {
+    let _ = sender
+    handler_invoke(this, args)
+    0
+}
+
+@c_fn("nanocast_dictation_handler_completed")
+pub fn handler_completed_invoke(this: u64, sender: u64, args: u64) -> i32 needs { Win } {
+    let _ = sender
+    handler_invoke(this, args)
+    0
+}
+
+@c_fn("nanocast_dictation_handler_hypothesis")
+pub fn handler_hypothesis_invoke(this: u64, sender: u64, args: u64) -> i32 needs { Win } {
+    let _ = sender
+    handler_invoke(this, args)
+    0
+}
+
+priv fn make_handler(kind: u32, invoke: std.ffi.CFn<fn(u64, u64, u64) -> i32>) -> Handler needs { Win } {
+    let addr = Win.global_alloc(HANDLER_ZEROED, HANDLER_BYTES + 32)
+    if addr == 0 { return Handler {} }
+    let table = addr + HANDLER_BYTES
+    write_u64(table, std.ffi.CFn.raw(Win.dictation_handler_qi()))
+    write_u64(table + 8, std.ffi.CFn.raw(Win.dictation_handler_addref()))
+    write_u64(table + 16, std.ffi.CFn.raw(Win.dictation_handler_release()))
+    write_u64(table + 24, std.ffi.CFn.raw(invoke))
+    let mutex = Win.create_event(0, 0, 1, .None)
+    let ready = Win.create_event(0, 0, 0, .None)
+    let ack = Win.create_event(0, 0, 0, .None)
+    write_u64(addr, table)
+    write_u64(addr + HANDLER_MUTEX_AT, mutex)
+    write_u64(addr + HANDLER_READY_AT, ready)
+    write_u64(addr + HANDLER_ACK_AT, ack)
+    write_u64(addr + HANDLER_KIND_AT, kind.to_u64())
+    Handler { addr, mutex, ready, ack }
+}
+
+priv fn helper_finish(state: view std.sync.Shared<std.sync.Mutex<HelperState>>, wake: u64) needs { Win } {
+    let changed = state.with_mutex<HelperState, bool>(|mut h: HelperState| -> bool {
+        let phase = h.session.phase
+        if phase == .Starting || phase == .Listening || phase == .Stopping {
+            let _ = h.session.finish()
+            h.finish_requested = true
+            true
+        } else {
+            false
+        }
+    })
+    if changed && wake != 0 { let _ = Win.set_event(wake) }
+}
+
+priv fn helper_cancel(state: view std.sync.Shared<std.sync.Mutex<HelperState>>, wake: u64) needs { Win } {
+    let changed = state.with_mutex<HelperState, bool>(|mut h: HelperState| -> bool {
+        if h.session.cancel() {
+            h.cancel_requested = true
+            true
+        } else {
+            false
+        }
+    })
+    if changed && wake != 0 { let _ = Win.set_event(wake) }
+}
+
+priv fn helper_finish_requested(state: view std.sync.Shared<std.sync.Mutex<HelperState>>) -> bool {
+    state.with_mutex<HelperState, bool>(|mut h: HelperState| -> bool { h.finish_requested })
+}
+
+priv fn helper_cancelled(state: view std.sync.Shared<std.sync.Mutex<HelperState>>) -> bool {
+    state.with_mutex<HelperState, bool>(|mut h: HelperState| -> bool { h.cancel_requested })
+}
+
+priv fn helper_completed(state: view std.sync.Shared<std.sync.Mutex<HelperState>>) -> bool {
+    state.with_mutex<HelperState, bool>(|mut h: HelperState| -> bool { h.completed })
+}
+
+priv fn helper_done(state: view std.sync.Shared<std.sync.Mutex<HelperState>>) -> bool {
+    state.with_mutex<HelperState, bool>(|mut h: HelperState| -> bool { h.done })
+}
+
+priv fn helper_mark_done(state: view std.sync.Shared<std.sync.Mutex<HelperState>>) {
+    state.with_mutex<HelperState, ()>(|mut h: HelperState| -> () { h.done = true })
+}
+
+priv fn helper_language(state: view std.sync.Shared<std.sync.Mutex<HelperState>>) -> str {
+    state.with_mutex<HelperState, str>(|mut h: HelperState| -> str { h.language.clone() })
+}
+
+priv fn helper_emit(out: u64, kind: nanocast.dictation.Type, payload: [u8]) needs { Win } {
+    if out == 0 { return }
+    dictation_write_all(out, nanocast.dictation.encode(kind, payload))
+}
+
+priv fn helper_emit_int(out: u64, kind: nanocast.dictation.Type, value: u32) needs { Win } {
+    if out == 0 { return }
+    dictation_write_all(out, nanocast.dictation.encode_int(kind, value))
+}
+
+priv fn helper_emit_text(out: u64, kind: nanocast.dictation.Type, text: str) needs { Win } {
+    if out == 0 { return }
+    dictation_write_all(out, nanocast.dictation.encode_text(kind, text))
+}
+
+priv fn helper_on_started(state: view std.sync.Shared<std.sync.Mutex<HelperState>>, out: u64) needs { Win } {
+    state.with_mutex<HelperState, ()>(|mut h: HelperState| -> () { h.session.started() })
+    helper_emit(out, .Started, [])
+}
+
+priv fn helper_on_hypothesis(state: view std.sync.Shared<std.sync.Mutex<HelperState>>, out: u64, text: str) needs { Win } {
+    state.with_mutex<HelperState, ()>(|mut h: HelperState| -> () { h.session.hypothesis(text.clone()) })
+    helper_emit_text(out, .Hypothesis, text)
+}
+
+priv fn helper_on_result(state: view std.sync.Shared<std.sync.Mutex<HelperState>>, out: u64, text: str) needs { Win } {
+    state.with_mutex<HelperState, ()>(|mut h: HelperState| -> () {
+        let _ = h.session.result(text.clone())
+    })
+    helper_emit_text(out, .Result, text)
+}
+
+priv fn helper_on_completed(state: view std.sync.Shared<std.sync.Mutex<HelperState>>, out: u64, wake: u64,
+    completed_event: u64, status: i32) needs { Win } {
+    state.with_mutex<HelperState, ()>(|mut h: HelperState| -> () {
+        let _ = h.session.complete_status(status)
+        h.completed = true
+    })
+    if completed_event != 0 { let _ = Win.set_event(completed_event) }
+    if wake != 0 { let _ = Win.set_event(wake) }
+    helper_emit_int(out, .Completed, status.to_u32())
+}
+
+priv fn helper_fail(state: view std.sync.Shared<std.sync.Mutex<HelperState>>, out: u64, hresult: u32) needs { Win } {
+    let changed = state.with_mutex<HelperState, bool>(|mut h: HelperState| -> bool { h.session.fail_hresult(hresult) })
+    if changed { helper_emit_int(out, .FailedHResult, hresult) }
+}
+
+priv fn helper_fail_error(state: view std.sync.Shared<std.sync.Mutex<HelperState>>, out: u64,
+    error: nanocast.dictation.Error) needs { Win } {
+    let changed = state.with_mutex<HelperState, bool>(|mut h: HelperState| -> bool { h.session.complete(error) })
+    if changed { helper_emit_int(out, .FailedError, error_code(error)) }
+}
+
+priv fn helper_fail_status(state: view std.sync.Shared<std.sync.Mutex<HelperState>>, out: u64, status: i32) needs { Win } {
+    let changed = state.with_mutex<HelperState, bool>(|mut h: HelperState| -> bool {
+        h.session.complete_status(status)
+    })
+    if changed { helper_emit_int(out, .FailedStatus, status.to_u32()) }
+}
+
+priv fn create_recognizer(tag: str, mut recognizer: u64) -> i32 needs { Win, Com } {
+    if tag.is_empty() {
+        let instance: u64 = 0
+        let hr = activate_instance(CLASS_SPEECH_RECOGNIZER, mut instance)
+        if hr < 0 { return hr }
+        if instance == 0 { return E_FAIL_HR }
+        let result = Com.call_query(method(instance, 0), instance, IID_SPEECH_RECOGNIZER, mut recognizer)
+        release(instance)
+        return result
+    }
+    let language_factory: u64 = 0
+    let hr = activate_factory(CLASS_LANGUAGE, IID_ILANGUAGE_FACTORY, mut language_factory)
+    if hr < 0 || language_factory == 0 {
+        if language_factory != 0 { release(language_factory) }
+        return if hr < 0 { hr } else { E_FAIL_HR }
+    }
+    let tag_string = make_hstring(tag)
+    if tag_string == 0 {
+        release(language_factory)
+        return E_OUTOFMEMORY_HR
+    }
+    let language: u64 = 0
+    let created = Com.call_arg_out(method(language_factory, 6), language_factory, tag_string, mut language)
+    let _ = Win.delete_string(tag_string)
+    release(language_factory)
+    if created < 0 || language == 0 {
+        if language != 0 { release(language) }
+        return if created < 0 { created } else { E_FAIL_HR }
+    }
+    let factory: u64 = 0
+    let activated = activate_factory(CLASS_SPEECH_RECOGNIZER, IID_SPEECH_RECOGNIZER_FACTORY, mut factory)
+    if activated < 0 || factory == 0 {
+        if factory != 0 { release(factory) }
+        release(language)
+        return if activated < 0 { activated } else { E_FAIL_HR }
+    }
+    let result = Com.call_arg_out(method(factory, 6), factory, language, mut recognizer)
+    release(factory)
+    release(language)
+    result
+}
+
+priv fn wait_async(state: view std.sync.Shared<std.sync.Mutex<HelperState>>, op: u64, timeout_ms: u32,
+    cancel: WaitCancel, mail: MailSet) -> i32 needs { Win, Com } {
+    if op == 0 { return E_POINTER_HR }
+    let info: u64 = 0
+    let hr = Com.call_query(method(op, 0), op, IID_IASYNC_INFO, mut info)
+    if hr < 0 || info == 0 {
+        if info != 0 { release(info) }
+        return if hr < 0 { hr } else { E_NOINTERFACE_HR }
+    }
+    let status = ASYNC_STARTED
+    let deadline = Win.ticks() + timeout_ms.to_u64()
+    loop {
+        if cancel == WaitCancel.Stoppable && helper_cancelled(state) {
+            let _ = Com.call(method(info, 9), info)
+            release(info)
+            return E_ABORT_HR
+        }
+        drain_ready(mail, state)
+        let got = Com.call_out_i32(method(info, 7), info, mut status)
+        if got < 0 {
+            release(info)
+            return got
+        }
+        if status != ASYNC_STARTED { break }
+        if Win.ticks() >= deadline {
+            let _ = Com.call(method(info, 9), info)
+            release(info)
+            return E_TIMEOUT_HR
+        }
+        Win.sleep(POLL_MS)
+    }
+    if status == ASYNC_COMPLETED {
+        release(info)
+        return 0
+    }
+    if status == ASYNC_ERROR {
+        let error = E_FAIL_HR
+        let _ = Com.call_out_i32(method(info, 8), info, mut error)
+        release(info)
+        return if error < 0 { error } else { E_FAIL_HR }
+    }
+    release(info)
+    E_ABORT_HR
+}
+
+priv fn helper_await_operation(state: view std.sync.Shared<std.sync.Mutex<HelperState>>, op: u64, timeout_ms: u32,
+    mut result: u64) -> i32 needs { Win, Com } {
+    let hr = wait_async(state, op, timeout_ms, .Stoppable, MailSet {})
+    if hr < 0 { return hr }
+    Com.call_out(method(op, 8), op, mut result)
+}
+
+priv fn helper_await_action(state: view std.sync.Shared<std.sync.Mutex<HelperState>>, op: u64, timeout_ms: u32,
+    cancel: WaitCancel, mail: MailSet) -> i32 needs { Win, Com } {
+    wait_async(state, op, timeout_ms, cancel, mail)
+}
+
+priv fn close_recognizer(recognizer: u64) needs { Win, Com } {
+    if recognizer == 0 { return }
+    let closable: u64 = 0
+    if Com.call_query(method(recognizer, 0), recognizer, IID_ICLOSABLE, mut closable) >= 0 && closable != 0 {
+        let _ = Com.call(method(closable, 6), closable)
+        release(closable)
+    }
+}
+
+priv fn topic_constraint_factory() -> u64 needs { Win } {
+    let factory: u64 = 0
+    if activate_factory(CLASS_TOPIC_CONSTRAINT, IID_TOPIC_CONSTRAINT_FACTORY, mut factory) < 0 { return 0 }
+    factory
+}
+
+/// Recognizer constraints, compilation and the continuous session. Returns the session objects only on success.
+priv fn prepare_recognition(state: view std.sync.Shared<std.sync.Mutex<HelperState>>, out: u64, recognizer: u64)
+    -> PreparedRecognition needs { Win, Com } {
+    let constraints: u64 = 0
+    let got = Com.call_out(method(recognizer, 7), recognizer, mut constraints)
+    if got < 0 || constraints == 0 {
+        helper_fail(state, out, if got < 0 { got.to_u32() } else { E_FAIL_HR.to_u32() })
+        return PreparedRecognition {}
+    }
+    defer release(constraints)
+    let factory = topic_constraint_factory()
+    if factory == 0 {
+        helper_fail(state, out, E_FAIL_HR.to_u32())
+        return PreparedRecognition {}
+    }
+    defer release(factory)
+    let hint = make_hstring("dictation")
+    if hint == 0 {
+        helper_fail(state, out, E_OUTOFMEMORY_HR.to_u32())
+        return PreparedRecognition {}
+    }
+    let topic: u64 = 0
+    let created = Com.call_scenario(method(factory, 6), factory, SCENARIO_DICTATION, hint, mut topic)
+    let _ = Win.delete_string(hint)
+    if created < 0 || topic == 0 {
+        if topic != 0 { release(topic) }
+        helper_fail(state, out, if created < 0 { created.to_u32() } else { E_FAIL_HR.to_u32() })
+        return PreparedRecognition {}
+    }
+    let constraint: u64 = 0
+    let queried = Com.call_query(method(topic, 0), topic, IID_SPEECH_CONSTRAINT, mut constraint)
+    release(topic)
+    if queried < 0 || constraint == 0 {
+        if constraint != 0 { release(constraint) }
+        helper_fail(state, out, if queried < 0 { queried.to_u32() } else { E_FAIL_HR.to_u32() })
+        return PreparedRecognition {}
+    }
+    let appended = Com.call_arg(method(constraints, 13), constraints, constraint)
+    release(constraint)
+    if appended < 0 {
+        helper_fail(state, out, appended.to_u32())
+        return PreparedRecognition {}
+    }
+    let compile_op: u64 = 0
+    let compiling = Com.call_out(method(recognizer, 10), recognizer, mut compile_op)
+    if compiling < 0 || compile_op == 0 {
+        if compile_op != 0 { release(compile_op) }
+        helper_fail(state, out, if compiling < 0 { compiling.to_u32() } else { E_FAIL_HR.to_u32() })
+        return PreparedRecognition {}
+    }
+    defer release(compile_op)
+    let compiled: u64 = 0
+    let awaited = helper_await_operation(state, compile_op, START_TIMEOUT_MS, mut compiled)
+    if helper_cancelled(state) {
+        if compiled != 0 { release(compiled) }
+        return PreparedRecognition {}
+    }
+    if awaited < 0 || compiled == 0 {
+        if compiled != 0 { release(compiled) }
+        helper_fail(state, out, if awaited < 0 { awaited.to_u32() } else { E_FAIL_HR.to_u32() })
+        return PreparedRecognition {}
+    }
+    let compile_status = COMPILE_STATUS_UNKNOWN
+    let status_hr = Com.call_out_i32(method(compiled, 6), compiled, mut compile_status)
+    release(compiled)
+    if status_hr < 0 {
+        helper_fail(state, out, E_FAIL_HR.to_u32())
+        return PreparedRecognition {}
+    }
+    if compile_status != 0 {
+        helper_fail_status(state, out, compile_status)
+        return PreparedRecognition {}
+    }
+    let recognizer2: u64 = 0
+    let q2 = Com.call_query(method(recognizer, 0), recognizer, IID_SPEECH_RECOGNIZER2, mut recognizer2)
+    if q2 < 0 || recognizer2 == 0 {
+        if recognizer2 != 0 { release(recognizer2) }
+        helper_fail(state, out, if q2 < 0 { q2.to_u32() } else { E_FAIL_HR.to_u32() })
+        return PreparedRecognition {}
+    }
+    let session: u64 = 0
+    let got_session = Com.call_out(method(recognizer2, 6), recognizer2, mut session)
+    if got_session < 0 || session == 0 {
+        if session != 0 { release(session) }
+        release(recognizer2)
+        helper_fail(state, out, if got_session < 0 { got_session.to_u32() } else { E_FAIL_HR.to_u32() })
+        return PreparedRecognition {}
+    }
+    if helper_cancelled(state) {
+        release(session)
+        release(recognizer2)
+        return PreparedRecognition {}
+    }
+    PreparedRecognition { ok: true, recognizer2, session }
+}
+
+priv fn process_result(mail: MailRef, state: view std.sync.Shared<std.sync.Mutex<HelperState>>, out: u64)
+    needs { Win, Com } {
+    let args = word_at(mail.addr + HANDLER_ARGS_AT)
+    if args != 0 {
+        let result: u64 = 0
+        if Com.call_out(method(args, 6), args, mut result) >= 0 && result != 0 {
+            let text: u64 = 0
+            if Com.call_out(method(result, 7), result, mut text) >= 0 {
+                let value = take_hstring(text)
+                helper_on_result(state, out, value)
+            }
+            release(result)
+        }
+    }
+    let _ = Win.set_event(mail.ack)
+}
+
+priv fn process_hypothesis(mail: MailRef, state: view std.sync.Shared<std.sync.Mutex<HelperState>>, out: u64)
+    needs { Win, Com } {
+    let args = word_at(mail.addr + HANDLER_ARGS_AT)
+    if args != 0 {
+        let hypothesis: u64 = 0
+        if Com.call_out(method(args, 6), args, mut hypothesis) >= 0 && hypothesis != 0 {
+            let text: u64 = 0
+            if Com.call_out(method(hypothesis, 6), hypothesis, mut text) >= 0 {
+                let value = take_hstring(text)
+                helper_on_hypothesis(state, out, value)
+            }
+            release(hypothesis)
+        }
+    }
+    let _ = Win.set_event(mail.ack)
+}
+
+priv fn process_completed(mail: MailRef, state: view std.sync.Shared<std.sync.Mutex<HelperState>>, out: u64,
+    wake: u64, completed_event: u64) needs { Win, Com } {
+    let args = word_at(mail.addr + HANDLER_ARGS_AT)
+    if args != 0 {
+        let status = 0
+        if Com.call_out_i32(method(args, 6), args, mut status) >= 0 {
+            helper_on_completed(state, out, wake, completed_event, status)
+        }
+    }
+    let _ = Win.set_event(mail.ack)
+}
+
+priv fn drain_ready(mail: MailSet, state: view std.sync.Shared<std.sync.Mutex<HelperState>>) needs { Win, Com } {
+    if !mail.active { return }
+    for _ in 0..4 {
+        let any = false
+        if mail.result.ready != 0 && Win.wait_for_single(mail.result.ready, 0) == WAIT_OBJECT_0 {
+            process_result(mail.result, state, mail.out)
+            any = true
+        }
+        if mail.completed.ready != 0 && Win.wait_for_single(mail.completed.ready, 0) == WAIT_OBJECT_0 {
+            process_completed(mail.completed, state, mail.out, mail.wake, mail.completed_event)
+            any = true
+        }
+        if mail.hypothesis.ready != 0 && Win.wait_for_single(mail.hypothesis.ready, 0) == WAIT_OBJECT_0 {
+            process_hypothesis(mail.hypothesis, state, mail.out)
+            any = true
+        }
+        if !any { break }
+    }
+}
+
+priv fn speech_loop(state: view std.sync.Shared<std.sync.Mutex<HelperState>>, out: u64, wake: u64,
+    completed_event: u64) needs { Win, Com } {
+    if helper_cancelled(state) { return }
+    let tag = helper_language(state)
+    let recognizer: u64 = 0
+    let created = create_recognizer(tag, mut recognizer)
+    if helper_cancelled(state) {
+        release(recognizer)
+        return
+    }
+    if created < 0 || recognizer == 0 {
+        if recognizer != 0 { release(recognizer) }
+        if !tag.is_empty() && created == E_INVALIDARG_HR {
+            helper_fail_error(state, out, .LanguageNotInstalled)
+        } else {
+            helper_fail(state, out, if created < 0 { created.to_u32() } else { E_FAIL_HR.to_u32() })
+        }
+        return
+    }
+    defer release(recognizer)
+    let prepared = prepare_recognition(state, out, recognizer)
+    if !prepared.ok { return }
+    let recognizer2 = prepared.recognizer2
+    let session = prepared.session
+    defer release(recognizer2)
+    defer release(session)
+    if helper_cancelled(state) { return }
+    let result_handler = make_handler(HANDLER_KIND_RESULT, Win.dictation_handler_result())
+    let completed_handler = make_handler(HANDLER_KIND_COMPLETED, Win.dictation_handler_completed())
+    let hypothesis_handler = make_handler(HANDLER_KIND_HYPOTHESIS, Win.dictation_handler_hypothesis())
+    if result_handler.addr == 0 || completed_handler.addr == 0 || hypothesis_handler.addr == 0 {
+        helper_fail(state, out, E_OUTOFMEMORY_HR.to_u32())
+        return
+    }
+    let mail = MailSet {
+        active: true
+        result: handler_mail(result_handler)
+        completed: handler_mail(completed_handler)
+        hypothesis: handler_mail(hypothesis_handler)
+        out
+        wake
+        completed_event
+    }
+    let result_token: u64 = 0
+    let completed_token: u64 = 0
+    let hypothesis_token: u64 = 0
+    let added_result = false
+    let added_completed = false
+    let added_hypothesis = false
+    let failure = 0
+
+    let hr_result = Com.call_arg_out(method(session, 16), session, result_handler.addr, mut result_token)
+    if hr_result < 0 {
+        failure = hr_result
+    } else {
+        added_result = true
+        let hr_completed = Com.call_arg_out(method(session, 14), session, completed_handler.addr,
+            mut completed_token)
+        if hr_completed < 0 {
+            failure = hr_completed
+        } else {
+            added_completed = true
+            let hr_hypothesis = Com.call_arg_out(method(recognizer2, 9), recognizer2, hypothesis_handler.addr,
+                mut hypothesis_token)
+            if hr_hypothesis < 0 {
+                failure = hr_hypothesis
+            } else {
+                added_hypothesis = true
+            }
+        }
+    }
+    if failure == 0 {
+        let start_action: u64 = 0
+        let started = Com.call_out(method(session, 8), session, mut start_action)
+        if started < 0 || start_action == 0 {
+            failure = if started < 0 { started } else { E_FAIL_HR }
+        } else {
+            let awaited = helper_await_action(state, start_action, START_TIMEOUT_MS, .Stoppable, mail)
+            release(start_action)
+            if helper_cancelled(state) {
+                failure = E_ABORT_HR
+            } else if awaited < 0 {
+                failure = awaited
+            }
+        }
+    }
+    if failure == 0 {
+        helper_on_started(state, out)
+        let ready_handles: [u64; 4] = [result_handler.ready, completed_handler.ready, hypothesis_handler.ready, wake]
+        while !helper_finish_requested(state) && !helper_cancelled(state) && !helper_completed(state) {
+            let wait = Win.wait_for_multiple_objects(4, ready_handles, 0, 50)
+            if wait == 0 {
+                process_result(mail.result, state, out)
+            } else if wait == 1 {
+                process_completed(mail.completed, state, out, wake, completed_event)
+            } else if wait == 2 {
+                process_hypothesis(mail.hypothesis, state, out)
+            }
+        }
+        if helper_cancelled(state) {
+            let cancel_action: u64 = 0
+            if Com.call_out(method(session, 11), session, mut cancel_action) >= 0 && cancel_action != 0 {
+                let _ = helper_await_action(state, cancel_action, CANCEL_TIMEOUT_MS, .Ignore, mail)
+                release(cancel_action)
+            } else if cancel_action != 0 {
+                release(cancel_action)
+            }
+        } else if helper_finish_requested(state) && !helper_completed(state) {
+            let stop_action: u64 = 0
+            let stopped = Com.call_out(method(session, 10), session, mut stop_action)
+            let stop_hr = if stopped >= 0 && stop_action != 0 {
+                let value = helper_await_action(state, stop_action, STOP_TIMEOUT_MS, .Stoppable, mail)
+                release(stop_action)
+                value
+            } else {
+                if stop_action != 0 { release(stop_action) }
+                if stopped < 0 { stopped } else { E_FAIL_HR }
+            }
+            if stop_hr < 0 && !helper_cancelled(state) { helper_fail(state, out, stop_hr.to_u32()) }
+            if !helper_completed(state) && !helper_cancelled(state) {
+                // Only this thread takes what the handlers hear, so it keeps doing that while it waits.
+                let deadline = Win.ticks() + COMPLETED_WAIT_MS.to_u64()
+                while !helper_completed(state) && !helper_cancelled(state) && Win.ticks() < deadline {
+                    drain_ready(mail, state)
+                    Win.sleep(POLL_MS)
+                }
+                if !helper_completed(state) && !helper_cancelled(state) { helper_fail_status(state, out, 0) }
+            }
+        }
+    }
+    drain_ready(mail, state)
+    for handler in [result_handler, completed_handler, hypothesis_handler] { close_handler(handler) }
+    if added_result { let _ = Com.call_arg(method(session, 17), session, result_token) }
+    if added_completed { let _ = Com.call_arg(method(session, 15), session, completed_token) }
+    if added_hypothesis { let _ = Com.call_arg(method(recognizer2, 10), recognizer2, hypothesis_token) }
+    close_recognizer(recognizer)
+    if failure < 0 && !helper_cancelled(state) { helper_fail(state, out, failure.to_u32()) }
+}
+
+priv fn speech_task(state: view std.sync.Shared<std.sync.Mutex<HelperState>>, out: u64, wake: u64,
+    completed_event: u64) needs { Win, Com } {
+    let ro = Win.ro_initialize(RO_INIT_MULTITHREADED)
+    if ro >= 0 {
+        speech_loop(state, out, wake, completed_event)
+        Win.com_free_unused(0, 0)
+        Win.ro_uninitialize()
+    } else {
+        helper_fail(state, out, ro.to_u32())
+    }
+    helper_mark_done(state)
+}
+
+/// Reads control frames while the recognizer runs. Returns once the speech session is done, a Cancel
+/// arrives, or the pipe closes. A pipe's read end is polled so a finished session exits even while the
+/// palette keeps its write end open, as the C++ helper's detached control thread allows.
+priv fn control_loop(state: view std.sync.Shared<std.sync.Mutex<HelperState>>, stdin: u64,
+    mut parser: nanocast.dictation.Parser, wake: u64) needs { Win } {
+    let buffer: [u8; 1024] = [0; 1024]
+    let pipe = Win.file_type(stdin) == 3
+    loop {
+        let stop = false
+        loop {
+            match parser.next() {
+                .Ready(frame) => {
+                    if frame.kind == .Finish {
+                        helper_finish(state, wake)
+                    } else if frame.kind == .Cancel {
+                        helper_cancel(state, wake)
+                        stop = true
+                        break
+                    }
+                }
+                .Failed => {
+                    helper_cancel(state, wake)
+                    stop = true
+                    break
+                }
+                .NeedMore => break
+            }
+        }
+        if stop || helper_done(state) { return }
+        if pipe {
+            let available: u32 = 0
+            if Win.peek_pipe(stdin, 0, 0, 0, mut available, 0) == 0 {
+                helper_cancel(state, wake)
+                return
+            }
+            if available == 0 {
+                Win.sleep(POLL_MS)
+                continue
+            }
+        }
+        let n: u32 = 0
+        if Win.read_file(stdin, mut buffer, 1024, mut n, 0) == 0 || n == 0 {
+            helper_cancel(state, wake)
+            return
+        }
+        parser.append(buffer[0..n.to_u64()])
+    }
+}
+
+pub fn run_dictation_helper() -> u8 needs { Win, Com, std.tasks.Tasks } {
+    let stdin = Win.std_handle(STD_INPUT_HANDLE)
+    let stdout = Win.std_handle(STD_OUTPUT_HANDLE)
+    if stdin == 0 || stdin == INVALID_HANDLE || stdout == 0 || stdout == INVALID_HANDLE { return 1 }
+    let parser = nanocast.dictation.Parser {}
+    let language = ""
+    let buffer: [u8; 4096] = [0; 4096]
+    loop {
+        match parser.next() {
+            .Ready(frame) => {
+                if frame.kind != .Start { return 1 }
+                language = std.text.from_utf8_lossy(frame.payload)
+                break
+            }
+            .Failed => return 1
+            .NeedMore => {
+                let n: u32 = 0
+                if Win.read_file(stdin, mut buffer, 4096, mut n, 0) == 0 {
+                    let error = Win.last_error()
+                    if error == ERROR_BROKEN_PIPE || error == ERROR_HANDLE_EOF || error == ERROR_PIPE_NOT_CONNECTED {
+                        return if parser.pending() { 1 } else { 0 }
+                    }
+                    return 1
+                }
+                if n == 0 { return if parser.pending() { 1 } else { 0 } }
+                parser.append(buffer[0..n.to_u64()])
+            }
+        }
+    }
+    let wake = Win.create_event(0, 1, 0, .None)
+    let completed_event = Win.create_event(0, 1, 0, .None)
+    let state = std.sync.Shared.new_mutex<HelperState>(HelperState { language: language.clone() })
+    state.with_mutex<HelperState, ()>(|mut h: HelperState| -> () { let _ = h.session.start() })
+    scope {
+        let speech = fork {
+            let shared = state.share()
+            speech_task(shared, stdout, wake, completed_event)
+            std.sync.Shared.release_mutex<HelperState>(move shared)
+        }
+        control_loop(state, stdin, mut parser, wake)
+        let _ = std.tasks.Task.join_ok(move speech)
+    }
+    std.sync.Shared.release_mutex<HelperState>(move state)
+    if wake != 0 { let _ = Win.close_handle(wake) }
+    if completed_event != 0 { let _ = Win.close_handle(completed_event) }
+    0
+}

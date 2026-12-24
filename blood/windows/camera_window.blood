@@ -1,0 +1,802 @@
+// The camera window: live Media Foundation preview drawn with GDI, Mirror / Switch / Take Photo / Close,
+// saving a PNG to Pictures\NanoCast and copying DIB and PNG to the clipboard. Port of src/cameraui.h.
+namespace nanocast.windows
+
+const CAMERA_CLASS: str = "NanoCastCamera"
+const CAMERA_TITLE: str = "NanoCast Camera"
+const CAMERA_USER_DATA: i32 = -21
+const CAMERA_ARROW: u64 = 32512
+const CAMERA_SHOW: i32 = 1
+const CAMERA_SHOW_WINDOW: i32 = 5
+const CAMERA_NEAREST: u32 = 2
+const CAMERA_EFFECTIVE_DPI: i32 = 0
+const CAMERA_VK_ESCAPE: u32 = 0x1B
+const CAMERA_VK_RETURN: u32 = 0x0D
+const CAMERA_VK_SPACE: u32 = 0x20
+const CAMERA_WEIGHT: i32 = 400
+const CAMERA_CHARSET: u32 = 1
+const CAMERA_QUALITY: u32 = 5
+const CAMERA_FAMILY: u32 = 32
+const CAMERA_DARK_MODE: u32 = 20
+const CAMERA_CORNERS: u32 = 33
+const CAMERA_EDGE_COLOR: u32 = 34
+const CAMERA_CAPTION_COLOR: u32 = 35
+const CAMERA_ROUND: u32 = 2
+const CAMERA_OVERLAPPED: u32 = 0x00CF_0000
+const CAMERA_TOPMOST: u32 = 0x8
+const CAMERA_NO_ZORDER: u32 = 0x4
+const CAMERA_NO_ACTIVATE: u32 = 0x10
+const CAMERA_IMAGE_ICON: u32 = 1
+const CAMERA_LR_DEFAULTSIZE: u32 = 0x40
+const CAMERA_LR_SHARED: u32 = 0x8000
+const CAMERA_FOOTER_H: i32 = 56
+const CAMERA_BUTTON_H: i32 = 32
+const CAMERA_PAD: i32 = 16
+const CAMERA_GAP: i32 = 8
+const CAMERA_MIN_W: i32 = 420
+const CAMERA_MIN_H: i32 = 320
+const CAMERA_INITIAL_W: i32 = 560
+const CAMERA_INITIAL_H: i32 = 371
+const CAMERA_DIB_COLORS: u32 = 0
+const CAMERA_SOURCE_COPY: u32 = 0x00CC_0020
+const CAMERA_DT_CENTER: u32 = 0x1
+const CAMERA_DT_VCENTER: u32 = 0x4
+const CAMERA_DT_WORDBREAK: u32 = 0x10
+const CAMERA_DT_SINGLELINE: u32 = 0x20
+const CAMERA_DT_NOPREFIX: u32 = 0x800
+const CAMERA_MB_ERROR: u32 = 0x10
+const CAMERA_MB_WARNING: u32 = 0x30
+const CAMERA_CF_DIB: u32 = 8
+const CAMERA_GMEM_MOVEABLE: u32 = 2
+const CAMERA_GENERIC_WRITE: u32 = 0x4000_0000
+const CAMERA_CREATE_NEW: u32 = 1
+const CAMERA_ATTRIBUTE_NORMAL: u32 = 0x80
+const CAMERA_ERROR_FILE_EXISTS: u32 = 80
+const CAMERA_ERROR_ALREADY_EXISTS: u32 = 183
+const CAMERA_MAX_PATH: u32 = 260
+const CAMERA_CLOSE_MS: u32 = 2000
+const CAMERA_FOLDERID_PICTURES: Guid = Guid {
+    a: 0x33e28130, b: 0x4e1e, c: 0x4676,
+    d: [0x83, 0x5a, 0x98, 0x39, 0x5c, 0x3b, 0xc3, 0xbb],
+}
+
+const CAMERA_BUTTON_NORMAL: u32 = 0
+const CAMERA_BUTTON_PRIMARY: u32 = 1
+const CAMERA_BUTTON_ON: u32 = 2
+
+@derive(Copy, Eq)
+pub enum CameraEvent { Close, Key(u32), Click(i32, i32), Resize, Dpi(u32) }
+
+pub struct CameraInbox {
+    pub events: Vec<CameraEvent> = []
+    pub picture: u64 = 0
+    pub width: i32 = 0
+    pub height: i32 = 0
+    pub dpi: i32 = 96
+}
+
+pub struct CameraWindow {
+    pub enabled: bool = false
+    pub window: u64 = 0
+    pub inbox: u64 = 0
+    pub dpi: i32 = 96
+    pub bg: u64 = 0
+    pub font: u64 = 0
+    pub picture: Picture = Picture {}
+    pub size: Size = Size {}
+    pub display: nanocast.camera.Frame = nanocast.camera.Frame {}
+    pub status: nanocast.camera.Status = .Ok
+    pub mirrored: bool = true
+    pub devices: u32 = 0
+    pub live: bool = false
+    pub generation: u64 = 0
+    pub class_registered: bool = false
+    pub stop_event: u64 = 0
+    pub switch_event: u64 = 0
+    pub photo_event: u64 = 0
+    pub taken_event: u64 = 0
+    pub stopped_event: u64 = 0
+    pub photo_pending: bool = false
+    pub photo_mirrored: bool = true
+}
+
+struct CameraLayout {
+    pub stage: Rect = Rect {}
+    pub mirror: Rect = Rect {}
+    pub switch_cam: Rect = Rect {}
+    pub close: Rect = Rect {}
+    pub take: Rect = Rect {}
+    pub show_mirror: bool = false
+    pub show_switch: bool = false
+    pub show_take: bool = false
+}
+
+/// Bottom-up 32bpp CF_DIB bytes for a frame, or none when it is too large or malformed.
+pub fn frame_dib(frame: nanocast.camera.Frame) -> Option<Vec<u8>> {
+    if frame.width <= 0 || frame.height <= 0 || frame.width > 100000 || frame.height > 100000 { return .None }
+    let width = frame.width.to_u64()
+    let height = frame.height.to_u64()
+    let expected = width * height * 4
+    if expected > (128 << 20) || expected > 0xFFFF_FFFF || frame.bgra.len() != expected { return .None }
+    let dib: Vec<u8> = Vec.with_capacity(40 + expected)
+    dib.push_u32_le(40)
+    dib.push_u32_le(frame.width.to_u32())
+    dib.push_u32_le(frame.height.to_u32())
+    dib.push_u16_le(1)
+    dib.push_u16_le(32)
+    dib.push_u32_le(0)
+    dib.push_u32_le(expected.to_u32())
+    dib.push_u32_le(0)
+    dib.push_u32_le(0)
+    dib.push_u32_le(0)
+    dib.push_u32_le(0)
+    let row_bytes = width * 4
+    for y in 0..height {
+        let at = (height - 1 - y) * row_bytes
+        dib.push_bytes(frame.bgra[at..at + row_bytes])
+    }
+    .Some(dib)
+}
+
+priv fn camera_text_width(dc: u64, font: u64, text: str) -> i32 needs { Win } {
+    if dc == 0 { return 60 }
+    let old = if font != 0 { Win.select(dc, font) } else { 0 }
+    let units = wide(text)
+    let size = Size {}
+    let _ = Win.text_size(dc, units, units.len().to_i32() - 1, mut size)
+    if old != 0 { let _ = Win.select(dc, old) }
+    size.cx
+}
+
+priv fn camera_button_width(dc: u64, font: u64, pad: i32, label: str) -> i32 needs { Win } {
+    let measured = if dc == 0 { 60 } else { camera_text_width(dc, font, label) }
+    measured + pad * 2
+}
+
+priv fn camera_layout(camera: CameraWindow, dc: u64, width: i32, height: i32) -> CameraLayout needs { Win } {
+    let out = CameraLayout {}
+    let footer = scaled(CAMERA_FOOTER_H, camera.dpi)
+    let button = scaled(CAMERA_BUTTON_H, camera.dpi)
+    let pad = scaled(CAMERA_PAD, camera.dpi)
+    let gap = scaled(CAMERA_GAP, camera.dpi)
+    let stage_h = std.num.max(0, height - footer)
+    out.stage = Rect { left: 0, top: 0, right: width, bottom: stage_h }
+    let top = height - footer + (footer - button) / 2
+    let live = camera.status == .Ok && camera.live
+    if live {
+        out.show_mirror = true
+        out.show_take = true
+        let x = pad
+        let mirror_w = camera_button_width(dc, camera.font, pad, "Mirror")
+        out.mirror = Rect { left: x, top, right: x + mirror_w, bottom: top + button }
+        x += mirror_w + gap
+        if camera.devices > 1 {
+            out.show_switch = true
+            let switch_w = camera_button_width(dc, camera.font, pad, "Switch Camera")
+            out.switch_cam = Rect { left: x, top, right: x + switch_w, bottom: top + button }
+            x += switch_w + gap
+        }
+        let right = width - pad
+        let take_w = camera_button_width(dc, camera.font, pad, "Take Photo")
+        out.take = Rect { left: right - take_w, top, right, bottom: top + button }
+        right -= take_w + gap
+        let close_w = camera_button_width(dc, camera.font, pad, "Close")
+        out.close = Rect { left: right - close_w, top, right, bottom: top + button }
+    } else {
+        let right = width - pad
+        let close_w = camera_button_width(dc, camera.font, pad, "Close")
+        out.close = Rect { left: right - close_w, top, right, bottom: top + button }
+    }
+    out
+}
+
+priv fn camera_hit(area: Rect, x: i32, y: i32) -> bool {
+    x >= area.left && x < area.right && y >= area.top && y < area.bottom
+}
+
+priv fn camera_draw_button(canvas: Canvas, area: Rect, label: str, font: u64, kind: u32) needs { Win } {
+    let accent = rgb(98, 130, 255)
+    let field = rgb(40, 40, 45)
+    let field_edge = rgb(60, 60, 67)
+    let toggled = rgb(62, 62, 70)
+    let fill = if kind == CAMERA_BUTTON_PRIMARY { accent } else if kind == CAMERA_BUTTON_ON { toggled } else { field }
+    let edge = if kind == CAMERA_BUTTON_PRIMARY { accent } else { field_edge }
+    let color = if kind == CAMERA_BUTTON_PRIMARY { rgb(255, 255, 255) } else { COLOR_TEXT }
+    let radius = canvas.scale(6)
+    canvas.round(area, radius, fill, edge)
+    canvas.line(label, area, Ink { font, color, align: .Center })
+}
+
+priv fn camera_paint(camera: CameraWindow, dc: u64, width: i32, height: i32) needs { Win } {
+    let canvas = Canvas { dc, dpi: camera.dpi, fonts: Fonts {} }
+    let _ = Win.back_mode(dc, 1)
+    canvas.fill(Rect { left: 0, top: 0, right: width, bottom: height }, COLOR_BACK)
+    let layout = camera_layout(camera, dc, width, height)
+    canvas.fill(layout.stage, 0)
+    let live = camera.status == .Ok && camera.live
+    if live && camera.display.width > 0 && camera.display.height > 0 {
+        let stage_w = layout.stage.right - layout.stage.left
+        let stage_h = layout.stage.bottom - layout.stage.top
+        let fitted = nanocast.camera.aspect_fit_rect(camera.display.width, camera.display.height, stage_w, stage_h)
+        let dest_x = layout.stage.left + fitted.left
+        let dest_y = layout.stage.top + fitted.top
+        let info = BitmapInfo { width: camera.display.width, height: -camera.display.height }
+        let _ = Win.stretch_dibits(dc, dest_x, dest_y, fitted.right - fitted.left, fitted.bottom - fitted.top, 0, 0,
+            camera.display.width, camera.display.height, camera.display.bgra.view_of(), info, CAMERA_DIB_COLORS,
+            CAMERA_SOURCE_COPY)
+    } else {
+        let label = if camera.status == .Ok { "Starting camera..." } else {
+            nanocast.camera.message(camera.status)
+        }
+        let inset_x = scaled(32, camera.dpi)
+        let inset_y = scaled(24, camera.dpi)
+        let area = Rect {
+            left: layout.stage.left + inset_x
+            top: layout.stage.top + inset_y
+            right: layout.stage.right - inset_x
+            bottom: layout.stage.bottom - inset_y
+        }
+        let old = if camera.font != 0 { Win.select(dc, camera.font) } else { 0 }
+        let _ = Win.back_mode(dc, 1)
+        let _ = Win.text_color(dc, COLOR_DIM)
+        let units = wide(label)
+        let place = area
+        let _ = Win.draw_text(dc, units, units.len().to_i32() - 1, mut place,
+            CAMERA_DT_CENTER | CAMERA_DT_VCENTER | CAMERA_DT_WORDBREAK | CAMERA_DT_NOPREFIX)
+        if old != 0 { let _ = Win.select(dc, old) }
+    }
+    if layout.show_mirror {
+        let kind = if camera.mirrored { CAMERA_BUTTON_ON } else { CAMERA_BUTTON_NORMAL }
+        camera_draw_button(canvas, layout.mirror, "Mirror", camera.font, kind)
+    }
+    if layout.show_switch {
+        camera_draw_button(canvas, layout.switch_cam, "Switch Camera", camera.font, CAMERA_BUTTON_NORMAL)
+    }
+    camera_draw_button(canvas, layout.close, "Close", camera.font, CAMERA_BUTTON_NORMAL)
+    if layout.show_take {
+        camera_draw_button(canvas, layout.take, "Take Photo", camera.font, CAMERA_BUTTON_PRIMARY)
+    }
+}
+
+priv fn create_camera_font(dpi: i32) -> u64 needs { Win } {
+    let face = find_faces().text
+    Win.create_font(-scaled(15, dpi), 0, 0, 0, CAMERA_WEIGHT, 0, 0, 0, CAMERA_CHARSET, 0, 0, CAMERA_QUALITY,
+        CAMERA_FAMILY, wide(face))
+}
+
+pub fn CameraWindow.set_dpi(mut camera: CameraWindow, dpi: i32) needs { Win } {
+    if camera.font != 0 { let _ = Win.delete_object(camera.font) }
+    camera.dpi = dpi
+    camera.font = create_camera_font(dpi)
+    if camera.inbox != 0 { camera_set_dpi(camera.inbox, dpi) }
+}
+
+pub fn CameraWindow.free_picture(mut camera: CameraWindow) needs { Win } {
+    let picture = camera.picture
+    camera.picture = Picture {}
+    if camera.inbox != 0 { camera_set_picture(camera.inbox, 0, 0, 0) }
+    if picture.dc == 0 { return }
+    let _ = Win.select(picture.dc, picture.old)
+    let _ = Win.delete_object(picture.bitmap)
+    let _ = Win.delete_dc(picture.dc)
+}
+
+priv fn CameraWindow.need_picture(mut camera: CameraWindow, size: Size) needs { Win } {
+    if camera.picture.dc != 0 && camera.picture.size == size { return }
+    camera.free_picture()
+    let screen = Win.window_dc(camera.window)
+    let dc = Win.memory_dc(screen)
+    let bitmap = Win.create_bitmap(screen, size.cx, size.cy)
+    let _ = Win.release_dc(camera.window, screen)
+    if dc == 0 || bitmap == 0 {
+        if dc != 0 { let _ = Win.delete_dc(dc) }
+        if bitmap != 0 { let _ = Win.delete_object(bitmap) }
+        return
+    }
+    camera.picture = Picture { dc, bitmap, old: Win.select(dc, bitmap), size }
+}
+
+pub fn CameraWindow.render(mut camera: CameraWindow) needs { Win } {
+    if camera.window == 0 { return }
+    let rc = Rect {}
+    let _ = Win.client_rect(camera.window, mut rc)
+    let width = rc.right - rc.left
+    let height = rc.bottom - rc.top
+    if width <= 0 || height <= 0 { return }
+    camera.need_picture(Size { cx: width, cy: height })
+    let dc = camera.picture.dc
+    if dc == 0 { return }
+    camera_paint(camera, dc, width, height)
+    camera_set_picture(camera.inbox, dc, width, height)
+    let _ = Win.invalidate(camera.window, 0, 0)
+}
+
+pub fn Launcher.open_camera(mut launcher: Launcher) needs { Win } {
+    if launcher.camera.window != 0 {
+        let _ = Win.show_window(launcher.camera.window, CAMERA_SHOW_WINDOW)
+        let _ = Win.set_foreground(launcher.camera.window)
+        let _ = Win.set_focus(launcher.camera.window)
+        return
+    }
+    launcher.camera.generation += 1
+    launcher.camera.display = nanocast.camera.Frame {}
+    launcher.camera.status = .Ok
+    launcher.camera.mirrored = true
+    launcher.camera.devices = 0
+    launcher.camera.live = false
+    launcher.camera.photo_pending = false
+    launcher.camera.photo_mirrored = true
+    launcher.camera.size = Size {}
+    let stop_event = Win.create_event(0, 1, 0, .None)
+    let switch_event = Win.create_event(0, 0, 0, .None)
+    let photo_event = Win.create_event(0, 0, 0, .None)
+    let taken_event = Win.create_event(0, 0, 1, .None)
+    let stopped_event = Win.create_event(0, 1, 0, .None)
+    launcher.camera.stop_event = stop_event
+    launcher.camera.switch_event = switch_event
+    launcher.camera.photo_event = photo_event
+    launcher.camera.taken_event = taken_event
+    launcher.camera.stopped_event = stopped_event
+    launcher.camera.bg = Win.solid_brush(COLOR_BACK)
+    let instance = Win.module(.None)
+    let class_text = wide(CAMERA_CLASS)
+    let icon = Win.load_image(instance, 1, CAMERA_IMAGE_ICON, 0, 0,
+        CAMERA_LR_DEFAULTSIZE | CAMERA_LR_SHARED)
+    let registered = if launcher.camera.class_registered { 1 } else {
+        Win.register_class_ex(WindowClassEx {
+            proc: Win.camera_proc()
+            instance
+            icon
+            cursor: Win.load_cursor(0, CAMERA_ARROW)
+            background: launcher.camera.bg
+            class_name: Win.address(class_text, 0, 0)
+            small_icon: icon
+        })
+    }
+    if registered == 0 {
+        if launcher.camera.bg != 0 { let _ = Win.delete_object(launcher.camera.bg); launcher.camera.bg = 0 }
+        camera_close_events(mut launcher, true)
+        return
+    }
+    launcher.camera.class_registered = true
+    let cursor = Point {}
+    let _ = Win.cursor_position(mut cursor)
+    let monitor = Win.monitor_at(cursor, CAMERA_NEAREST)
+    let dpi_x: u32 = 96
+    let dpi_y: u32 = 96
+    let _ = Win.monitor_dpi(monitor, CAMERA_EFFECTIVE_DPI, mut dpi_x, mut dpi_y)
+    launcher.camera.dpi = dpi_x.to_i32()
+    launcher.camera.font = create_camera_font(launcher.camera.dpi)
+    let info = MonitorInfo {}
+    let _ = Win.monitor_info(monitor, mut info)
+    let dpi = launcher.camera.dpi
+    let wr = Rect { left: 0, top: 0, right: scaled(CAMERA_INITIAL_W, dpi), bottom: scaled(CAMERA_INITIAL_H, dpi) }
+    let _ = Win.adjust_window_rect(mut wr, CAMERA_OVERLAPPED, 0, CAMERA_TOPMOST, dpi.to_u32())
+    let width = wr.right - wr.left
+    let height = wr.bottom - wr.top
+    let x = info.work.left + (info.work.right - info.work.left - width) / 2
+    let y = info.work.top + (info.work.bottom - info.work.top - height) / 2
+    let window = Win.create_window(CAMERA_TOPMOST, class_text, wide(CAMERA_TITLE), CAMERA_OVERLAPPED, x, y,
+        width, height, 0, 0, instance, 0)
+    if window == 0 {
+        if launcher.camera.class_registered {
+            let _ = Win.unregister_class(wide(CAMERA_CLASS), instance)
+            launcher.camera.class_registered = false
+        }
+        if launcher.camera.font != 0 { let _ = Win.delete_object(launcher.camera.font); launcher.camera.font = 0 }
+        if launcher.camera.bg != 0 { let _ = Win.delete_object(launcher.camera.bg); launcher.camera.bg = 0 }
+        camera_close_events(mut launcher, true)
+        return
+    }
+    launcher.camera.window = window
+    launcher.camera.inbox = std.hot.box_new<CameraInbox>(CameraInbox { dpi })
+    let _ = Win.set_window_long(window, CAMERA_USER_DATA, launcher.camera.inbox)
+    let dark: u32 = 1
+    let _ = Win.window_attribute(window, CAMERA_DARK_MODE, mut dark, 4)
+    let corners: u32 = CAMERA_ROUND
+    let _ = Win.window_attribute(window, CAMERA_CORNERS, mut corners, 4)
+    let caption: u32 = COLOR_BACK
+    let _ = Win.window_attribute(window, CAMERA_CAPTION_COLOR, mut caption, 4)
+    let border: u32 = COLOR_BORDER
+    let _ = Win.window_attribute(window, CAMERA_EDGE_COLOR, mut border, 4)
+    launcher.camera.render()
+    let _ = Win.show_window(window, CAMERA_SHOW)
+    let _ = Win.set_foreground(window)
+    let _ = Win.set_focus(window)
+    launcher.jobs.push(.Camera(CameraSignals {
+        generation: launcher.camera.generation
+        stop: launcher.camera.stop_event
+        switch_cam: launcher.camera.switch_event
+        photo: launcher.camera.photo_event
+        taken: launcher.camera.taken_event
+        stopped: launcher.camera.stopped_event
+    }))
+}
+
+priv fn camera_close_events(mut launcher: Launcher, close: bool) needs { Win } {
+    let handles: [u64; 5] = [launcher.camera.stop_event, launcher.camera.switch_event,
+        launcher.camera.photo_event, launcher.camera.taken_event, launcher.camera.stopped_event]
+    for handle in handles { if close && handle != 0 { let _ = Win.close_handle(handle) } }
+    launcher.camera.stop_event = 0
+    launcher.camera.switch_event = 0
+    launcher.camera.photo_event = 0
+    launcher.camera.taken_event = 0
+    launcher.camera.stopped_event = 0
+}
+
+priv fn CameraWindow.destroy_resources(mut camera: CameraWindow) needs { Win } {
+    camera.free_picture()
+    if camera.font != 0 { let _ = Win.delete_object(camera.font); camera.font = 0 }
+    if camera.bg != 0 { let _ = Win.delete_object(camera.bg); camera.bg = 0 }
+    if camera.inbox != 0 {
+        std.hot.box_drop<CameraInbox>(camera.inbox)
+        camera.inbox = 0
+    }
+}
+
+pub fn Launcher.close_camera(mut launcher: Launcher) needs { Win } {
+    let window = launcher.camera.window
+    let stop = launcher.camera.stop_event
+    let stopped = launcher.camera.stopped_event
+    if window == 0 && stop == 0 && stopped == 0 { return }
+    launcher.camera.generation += 1
+    if stop != 0 { let _ = Win.set_event(stop) }
+    // A camera that hangs keeps its signals, so that its worker can still read them.
+    let ended = stopped == 0 || Win.wait_for_single(stopped, CAMERA_CLOSE_MS) == 0
+    launcher.camera.window = 0
+    if window != 0 { let _ = Win.destroy_window(window) }
+    launcher.camera.destroy_resources()
+    camera_close_events(mut launcher, ended)
+    if launcher.camera.class_registered {
+        let _ = Win.unregister_class(wide(CAMERA_CLASS), Win.module(.None))
+        launcher.camera.class_registered = false
+    }
+    launcher.camera.display = nanocast.camera.Frame {}
+    launcher.camera.status = .Ok
+    launcher.camera.live = false
+    launcher.camera.devices = 0
+    launcher.camera.mirrored = true
+    launcher.camera.photo_pending = false
+    launcher.camera.photo_mirrored = true
+    launcher.camera.size = Size {}
+    release_memory()
+}
+
+pub fn Launcher.camera_toggle_mirror(mut launcher: Launcher) needs { Win } {
+    if launcher.camera.window == 0 { return }
+    launcher.camera.mirrored = !launcher.camera.mirrored
+    nanocast.camera.mirror_frame(mut launcher.camera.display)
+    launcher.camera.render()
+}
+
+pub fn Launcher.camera_switch(mut launcher: Launcher) needs { Win } {
+    if launcher.camera.window == 0 || !launcher.camera.live || launcher.camera.devices < 2 { return }
+    launcher.camera.display = nanocast.camera.Frame {}
+    launcher.camera.live = false
+    launcher.camera.render()
+    if launcher.camera.switch_event != 0 { let _ = Win.set_event(launcher.camera.switch_event) }
+}
+
+pub fn Launcher.camera_take_photo(mut launcher: Launcher) needs { Win } {
+    if launcher.camera.window == 0 || launcher.camera.status != .Ok || launcher.camera.display.width <= 0
+        || launcher.camera.display.height <= 0 || launcher.camera.photo_pending {
+        return
+    }
+    launcher.camera.photo_pending = true
+    launcher.camera.photo_mirrored = launcher.camera.mirrored
+    if launcher.camera.photo_event != 0 { let _ = Win.set_event(launcher.camera.photo_event) }
+}
+
+priv fn Launcher.camera_click(mut launcher: Launcher, x: i32, y: i32) needs { Win } {
+    if launcher.camera.window == 0 { return }
+    let rc = Rect {}
+    let _ = Win.client_rect(launcher.camera.window, mut rc)
+    let width = rc.right - rc.left
+    let height = rc.bottom - rc.top
+    let dc = Win.window_dc(launcher.camera.window)
+    let layout = camera_layout(launcher.camera, dc, width, height)
+    if dc != 0 { let _ = Win.release_dc(launcher.camera.window, dc) }
+    if camera_hit(layout.mirror, x, y) {
+        launcher.camera_toggle_mirror()
+    } else if camera_hit(layout.switch_cam, x, y) {
+        launcher.camera_switch()
+    } else if camera_hit(layout.close, x, y) {
+        launcher.close_camera()
+    } else if camera_hit(layout.take, x, y) {
+        launcher.camera_take_photo()
+    }
+}
+
+pub fn camera_take_events(handle: u64) -> Vec<CameraEvent> {
+    if handle == 0 { return [] }
+    let inbox = std.hot.box_take<CameraInbox>(handle)
+    let events = inbox.events
+    inbox.events = []
+    std.hot.box_put<CameraInbox>(handle, move inbox)
+    events
+}
+
+pub fn Launcher.pump_camera(mut launcher: Launcher) needs { Win } {
+    let handle = launcher.camera.inbox
+    if handle == 0 { return }
+    for event in camera_take_events(handle) {
+        if launcher.camera.inbox != handle { return }
+        match event {
+            .Close => {
+                launcher.close_camera()
+                return
+            }
+            .Key(vk) => {
+                if vk == CAMERA_VK_ESCAPE {
+                    launcher.close_camera()
+                } else if vk == CAMERA_VK_RETURN || vk == CAMERA_VK_SPACE {
+                    launcher.camera_take_photo()
+                }
+            }
+            .Click(x, y) => launcher.camera_click(x, y)
+            .Resize => launcher.camera.render()
+            .Dpi(dpi) => {
+                launcher.camera.set_dpi(dpi.to_i32())
+                launcher.camera.render()
+            }
+        }
+    }
+}
+
+pub fn Launcher.hear_camera_status(mut launcher: Launcher, gen: u64, status: nanocast.camera.Status,
+    devices: u32, live: bool) needs { Win } {
+    if gen != launcher.camera.generation || launcher.camera.window == 0 { return }
+    launcher.camera.status = status
+    launcher.camera.devices = devices
+    launcher.camera.live = live
+    if status != .Ok {
+        launcher.camera.display = nanocast.camera.Frame {}
+        launcher.camera.photo_pending = false
+    }
+    launcher.camera.render()
+}
+
+pub fn Launcher.hear_camera_frame(mut launcher: Launcher, gen: u64, move frame: nanocast.camera.Frame) needs { Win } {
+    if gen != launcher.camera.generation || launcher.camera.window == 0 { return }
+    if launcher.camera.taken_event != 0 { let _ = Win.set_event(launcher.camera.taken_event) }
+    if !launcher.camera.live { return }
+    if frame.width > 0 {
+        if launcher.camera.mirrored { nanocast.camera.mirror_frame(mut frame) }
+        launcher.camera.display = frame
+        launcher.camera.render()
+    }
+}
+
+pub fn Launcher.hear_camera_photo(mut launcher: Launcher, gen: u64, move photo: Option<nanocast.camera.Frame>)
+    needs { Win } {
+    if gen != launcher.camera.generation || launcher.camera.window == 0 { return }
+    launcher.camera.photo_pending = false
+    match photo {
+        .None => {
+            let _ = Win.message_box(launcher.camera.window, wide("Couldn't take the photo."),
+                wide("NanoCast Camera"), CAMERA_MB_ERROR)
+        }
+        .Some(frame) => {
+            if frame.width <= 0 || frame.height <= 0 {
+                let _ = Win.message_box(launcher.camera.window, wide("Couldn't take the photo."),
+                    wide("NanoCast Camera"), CAMERA_MB_ERROR)
+                return
+            }
+            launcher.save_camera_photo(move frame)
+        }
+    }
+}
+
+priv fn camera_pictures_dir() -> str needs { Win } {
+    let known: u64 = 0
+    let dir = ""
+    if Win.known_folder(CAMERA_FOLDERID_PICTURES, 0, 0, mut known) >= 0 && known != 0 {
+        dir = text_at(known)
+        Win.com_free(known)
+    }
+    if dir.is_empty() {
+        let profile: Vec<u16> = Vec.filled(CAMERA_MAX_PATH.to_u64(), 0)
+        let length = Win.environment_variable(wide("USERPROFILE"), mut profile, CAMERA_MAX_PATH)
+        if length > 0 && length < CAMERA_MAX_PATH {
+            let base = std.utf16.utf16_to_utf8_lossy(profile[0..length.to_u64()])
+            dir = "${base}\\Pictures"
+        }
+    }
+    if dir.is_empty() { "" } else { "${dir}\\NanoCast" }
+}
+
+priv fn camera_save_png(dir: str, when: nanocast.camera.PhotoTime, png: [u8]) -> Option<str> needs { Win } {
+    if dir.is_empty() || png.is_empty() { return .None }
+    let _ = Win.create_directory(wide(dir), 0)
+    let suffix: i32 = 0
+    loop {
+        if suffix >= 1000 { break }
+        let name = nanocast.camera.photo_file_name(when, suffix)
+        let path = "${dir}\\${name}"
+        let units = wide(path)
+        let file = Win.create_file(units, CAMERA_GENERIC_WRITE, 0, 0,
+            CAMERA_CREATE_NEW, CAMERA_ATTRIBUTE_NORMAL, 0)
+        if file == INVALID_HANDLE {
+            let error = Win.last_error()
+            if error == CAMERA_ERROR_FILE_EXISTS || error == CAMERA_ERROR_ALREADY_EXISTS {
+                suffix += if suffix == 0 { 2 } else { 1 }
+                continue
+            }
+            return .None
+        }
+        let written: u32 = 0
+        let ok = Win.write_file(file, png, png.len().to_u32(), mut written, 0) != 0
+            && written.to_u64() == png.len()
+        let _ = Win.close_handle(file)
+        if !ok {
+            let _ = Win.delete_file(units)
+            return .None
+        }
+        return .Some(path)
+    }
+    .None
+}
+
+priv fn camera_put_clipboard(format: u32, data: [u8]) -> bool needs { Win } {
+    if format == 0 || data.is_empty() || data.len() > 0xFFFF_FFFF { return false }
+    let memory = Win.global_alloc(CAMERA_GMEM_MOVEABLE, data.len())
+    if memory == 0 { return false }
+    let at = Win.global_lock(memory)
+    if at != 0 {
+        let _ = Win.write_pixels(at, data, data.len())
+        let _ = Win.global_unlock(memory)
+        if Win.set_clipboard(format, memory) != 0 { return true }
+    }
+    let _ = Win.global_free(memory)
+    false
+}
+
+priv fn camera_copy_to_clipboard(owner: u64, png: [u8], frame: nanocast.camera.Frame) -> bool needs { Win } {
+    let dib = frame_dib(frame)
+    if Win.open_clipboard(owner) == 0 { return false }
+    let _ = Win.empty_clipboard()
+    let png_format = Win.register_format(wide("PNG"))
+    let dib_ok = if dib is .Some(bytes) { camera_put_clipboard(CAMERA_CF_DIB, bytes) } else { false }
+    let png_ok = if png_format != 0 { camera_put_clipboard(png_format, png) } else { false }
+    let _ = Win.close_clipboard()
+    dib_ok || png_ok
+}
+
+priv fn Launcher.save_camera_photo(mut launcher: Launcher, move frame: nanocast.camera.Frame) needs { Win } {
+    let photo = frame
+    if launcher.camera.photo_mirrored { nanocast.camera.mirror_frame(mut photo) }
+    let png = match nanocast.shot.encode_png(photo.width.to_u32(), photo.height.to_u32(), photo.bgra) {
+        .Ok(bytes) => bytes
+        .Err(_) => {
+            let _ = Win.message_box(launcher.camera.window, wide("Couldn't take the photo."),
+                wide("NanoCast Camera"), CAMERA_MB_ERROR)
+            return
+        }
+    }
+    let when = SystemTime {}
+    let _ = Win.local_time(mut when)
+    let time = nanocast.camera.PhotoTime {
+        year: when.year.to_u32()
+        month: when.month.to_u32()
+        day: when.day.to_u32()
+        hour: when.hour.to_u32()
+        minute: when.minute.to_u32()
+        second: when.second.to_u32()
+    }
+    let dir = camera_pictures_dir()
+    let saved_path = camera_save_png(dir, time, png)
+    let saved = saved_path is .Some(_)
+    let copied = camera_copy_to_clipboard(launcher.camera.window, png, photo)
+    let warning = ""
+    if !saved {
+        let where = if dir.is_empty() { "Pictures\\NanoCast" } else { dir.clone() }
+        warning.push("The photo could not be saved to ${where}.")
+    }
+    if !copied {
+        if !warning.is_empty() { warning.push("\n") }
+        warning.push("The photo could not be copied to the clipboard.")
+    }
+    if !warning.is_empty() {
+        let _ = Win.message_box(launcher.camera.window, wide(warning), wide("NanoCast Camera"),
+            CAMERA_MB_WARNING)
+    }
+    if saved || copied { launcher.close_camera() }
+}
+
+priv fn camera_push(hwnd: u64, handle: u64, event: CameraEvent) needs { Win } {
+    let inbox = std.hot.box_take<CameraInbox>(handle)
+    inbox.events.push(event)
+    std.hot.box_put<CameraInbox>(handle, move inbox)
+    let _ = Win.post(hwnd, WM_INBOX, 0, 0)
+}
+
+priv fn camera_set_picture(handle: u64, picture: u64, width: i32, height: i32) {
+    let inbox = std.hot.box_take<CameraInbox>(handle)
+    inbox.picture = picture
+    inbox.width = width
+    inbox.height = height
+    std.hot.box_put<CameraInbox>(handle, move inbox)
+}
+
+priv fn camera_set_dpi(handle: u64, dpi: i32) {
+    let inbox = std.hot.box_take<CameraInbox>(handle)
+    inbox.dpi = dpi
+    std.hot.box_put<CameraInbox>(handle, move inbox)
+}
+
+priv fn camera_inbox_dpi(handle: u64) -> i32 {
+    let inbox = std.hot.box_take<CameraInbox>(handle)
+    let dpi = inbox.dpi
+    std.hot.box_put<CameraInbox>(handle, move inbox)
+    dpi
+}
+
+@c_fn("nanocast_camera_proc")
+pub fn camera_proc(hwnd: u64, message: u32, wparam: u64, lparam: i64) -> i64 needs { Win } {
+    let handle = Win.window_long(hwnd, CAMERA_USER_DATA)
+    if handle == 0 { return Win.default_proc(hwnd, message, wparam, lparam) }
+    match message {
+        WM_ERASEBKGND => 1
+        WM_PAINT => {
+            camera_paint_window(hwnd, handle)
+            0
+        }
+        WM_SIZE => {
+            camera_push(hwnd, handle, .Resize)
+            0
+        }
+        WM_GETMINMAXINFO => {
+            let dpi = camera_inbox_dpi(handle)
+            write_u32(lparam.to_u64() + 24, scaled(CAMERA_MIN_W, dpi).to_u32())
+            write_u32(lparam.to_u64() + 28, scaled(CAMERA_MIN_H, dpi).to_u32())
+            0
+        }
+        WM_DPICHANGED => {
+            let dpi = (wparam >> 16).to_u32()
+            if lparam != 0 {
+                let at = lparam.to_u64()
+                let left = u32_at(at).to_i32()
+                let top = u32_at(at + 4).to_i32()
+                let right = u32_at(at + 8).to_i32()
+                let bottom = u32_at(at + 12).to_i32()
+                let _ = Win.position(hwnd, 0, left, top, right - left, bottom - top,
+                    CAMERA_NO_ZORDER | CAMERA_NO_ACTIVATE)
+            }
+            camera_set_dpi(handle, dpi.to_i32())
+            camera_push(hwnd, handle, .Dpi(dpi))
+            0
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.to_u32()
+            if vk == CAMERA_VK_ESCAPE || vk == CAMERA_VK_RETURN || vk == CAMERA_VK_SPACE {
+                camera_push(hwnd, handle, .Key(vk))
+                0
+            } else {
+                Win.default_proc(hwnd, message, wparam, lparam)
+            }
+        }
+        WM_LBUTTONDOWN => {
+            let raw_x = (lparam & 0xFFFF).to_u16()
+            let raw_y = ((lparam >> 16) & 0xFFFF).to_u16()
+            camera_push(hwnd, handle, .Click(raw_x.to_i16().to_i32(), raw_y.to_i16().to_i32()))
+            0
+        }
+        WM_CLOSE => {
+            camera_push(hwnd, handle, .Close)
+            0
+        }
+        _ => Win.default_proc(hwnd, message, wparam, lparam)
+    }
+}
+
+priv fn camera_paint_window(hwnd: u64, handle: u64) needs { Win } {
+    let inbox = std.hot.box_take<CameraInbox>(handle)
+    let picture = inbox.picture
+    let width = inbox.width
+    let height = inbox.height
+    std.hot.box_put<CameraInbox>(handle, move inbox)
+    let info = PaintInfo {}
+    let dc = Win.begin_paint(hwnd, mut info)
+    if picture != 0 { let _ = Win.blit(dc, 0, 0, width, height, picture, 0, 0, CAMERA_SOURCE_COPY) }
+    let _ = Win.end_paint(hwnd, info)
+}

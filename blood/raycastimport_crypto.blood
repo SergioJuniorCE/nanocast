@@ -1,0 +1,392 @@
+// Raycast import primitives: scrypt (RFC 7914), AES-256-GCM and gzip framing.
+// Port of Tinycast's Features/Backup (RaycastDecoder, Scrypt). AGPL-3.0, as Tinycast.
+namespace nanocast.raycastimport
+
+@derive(Copy, Eq)
+pub enum GunzipStatus { Ok, NotGzip, Corrupt, TooLarge }
+
+/// RFC 1952 gzip and RFC 1951 inflate, bounded to `max_output` bytes.
+pub fn gunzip(data: [u8], max_output: u64) -> (GunzipStatus, Vec<u8>) {
+    if data.len() < 18 || data[0] != 0x1f || data[1] != 0x8b || data[2] != 0x08 { return (.NotGzip, []) }
+    let out: Vec<u8> = try {
+        std.compress.gzip.decompress(data, max_output)?
+    } catch {
+        e => match e {
+            .OutputTooLarge => return (.TooLarge, [])
+            _ => return (.Corrupt, [])
+        }
+    }
+    (.Ok, out)
+}
+
+/// AES-256 block encryption (ECB over whole 16-byte blocks). Windows BCrypt provided this in C++;
+/// it sits behind a service because std.crypto only exposes AES-GCM with a 96-bit nonce.
+pub service AesBlock {
+    fn encrypt(key: [u8], blocks: [u8]) -> Vec<u8> fails { AesBlockError };
+}
+
+@derive(Copy, Eq)
+pub struct AesBlockError {}
+
+@derive(Copy)
+priv struct RiGcmSetup {
+    h: [u8; 16]
+    j0: [u8; 16]
+    mask: [u8; 16]
+}
+
+pub fn aes_gcm_seal(key: [u8], iv: [u8], plain: [u8]) -> Option<(Vec<u8>, [u8; 16])> needs { AesBlock } {
+    if key.len() != 32 { return .None }
+    if iv.len() == 12 {
+        let out = std.bytes.Bytes.new()
+        let ok: bool = try {
+            std.crypto.aes_gcm_seal(key, iv, [], plain, mut out)?
+            true
+        } catch {
+            std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength
+                | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => false
+        }
+        if !ok { return .None }
+        let all = out.into_vec()
+        let n = all.len()
+        if n != plain.len() + 16 { return .None }
+        let tag: [u8; 16] = [0u8; 16]
+        let _ = std.slice.copy_bytes(mut tag, all[n - 16..n])
+        all.truncate(n - 16)
+        return .Some((all, tag))
+    }
+    let RiGcmSetup { h, j0, mask } = ri_gcm_setup(key, iv)?
+    let cipher = ri_gcm_ctr(key, j0, plain)?
+    let tag = ri_gcm_tag(h, mask, cipher)
+    .Some((cipher, tag))
+}
+
+pub fn aes_gcm_open(key: [u8], iv: [u8], cipher: [u8], tag: [u8]) -> Option<Vec<u8>> needs { AesBlock } {
+    if key.len() != 32 || tag.len() != 16 { return .None }
+    if iv.len() == 12 {
+        let sealed = Vec.with_capacity_u8(cipher.len() + 16)
+        sealed.push_bytes(cipher)
+        sealed.push_bytes(tag)
+        let out = std.bytes.Bytes.new()
+        let ok: bool = try {
+            std.crypto.aes_gcm_open(key, iv, [], sealed, mut out)?
+            true
+        } catch {
+            std.crypto.AeadError.BadTag | std.crypto.AeadError.InvalidKeyLength
+                | std.crypto.AeadError.InvalidNonceLength | std.crypto.AeadError.InputTooLong => false
+        }
+        if !ok { return .None }
+        return .Some(out.into_vec())
+    }
+    let RiGcmSetup { h, j0, mask } = ri_gcm_setup(key, iv)?
+    let expected = ri_gcm_tag(h, mask, cipher)
+    if !std.crypto.ct_eq_fixed(expected, tag) { return .None }
+    ri_gcm_ctr(key, j0, cipher)
+}
+
+priv fn ri_aes_blocks(key: [u8], input: [u8]) -> Option<Vec<u8>> needs { AesBlock } {
+    if input.len() % 16 != 0 || input.len() > 0x7fffffff { return .None }
+    let result: Result<Vec<u8>, AesBlockError> = try {
+        .Ok(AesBlock.encrypt(key, input)?)
+    } catch {
+        e => .Err(e)
+    }
+    match result {
+        .Ok(bytes) => if bytes.len() == input.len() { .Some(bytes) } else { .None }
+        .Err(_) => .None
+    }
+}
+
+priv fn ri_aes_block(key: [u8], block: [u8; 16]) -> Option<[u8; 16]> needs { AesBlock } {
+    let encrypted = ri_aes_blocks(key, block)?
+    let out: [u8; 16] = [0u8; 16]
+    let _ = std.slice.copy_bytes(mut out, encrypted[0..16])
+    .Some(out)
+}
+
+priv fn ri_gcm_setup(key: [u8], iv: [u8]) -> Option<RiGcmSetup> needs { AesBlock } {
+    let zero: [u8; 16] = [0u8; 16]
+    let h = ri_aes_block(key, zero)?
+    let j0: [u8; 16] = [0u8; 16]
+    if iv.len() == 12 {
+        for i in 0..12 { j0[i] = iv[i] }
+        j0[15] = 1
+    } else {
+        ri_ghash_padded(mut j0, h, iv)
+        let len = ri_length_block(0, iv.len() * 8)
+        ri_ghash_block(mut j0, h, len)
+    }
+    let mask = ri_aes_block(key, j0)?
+    .Some(RiGcmSetup { h: h, j0: j0, mask: mask })
+}
+
+priv fn ri_gcm_ctr(key: [u8], j0: [u8; 16], input: [u8]) -> Option<Vec<u8>> needs { AesBlock } {
+    let counter: [u8; 16] = [0u8; 16]
+    for i in 0..16 { counter[i] = j0[i] }
+    ri_inc32(mut counter)
+    let out = Vec.zeroed_u8(input.len())
+    let counters = Vec.zeroed_u8(2048 * 16)
+    let at: u64 = 0
+    while at < input.len() {
+        let remaining = input.len() - at
+        let blocks = std.num.min<u64>((remaining + 15) / 16, 2048)
+        for i in 0..blocks {
+            let off = i * 16
+            for k in 0..16 { counters[off + k] = counter[k] }
+            ri_inc32(mut counter)
+        }
+        let stream = ri_aes_blocks(key, counters[0..blocks * 16])?
+        let chunk = std.num.min(remaining, blocks * 16)
+        for i in 0..chunk { out[at + i] = input[at + i] ^ stream[i] }
+        at += chunk
+    }
+    .Some(out)
+}
+
+priv fn ri_gcm_tag(h: [u8; 16], mask: [u8; 16], cipher: [u8]) -> [u8; 16] {
+    let y: [u8; 16] = [0u8; 16]
+    ri_ghash_padded(mut y, h, cipher)
+    let len = ri_length_block(0, cipher.len() * 8)
+    ri_ghash_block(mut y, h, len)
+    let tag: [u8; 16] = [0u8; 16]
+    for i in 0..16 { tag[i] = y[i] ^ mask[i] }
+    tag
+}
+
+priv fn ri_ghash_block(mut y: [u8; 16], h: [u8; 16], block: [u8; 16]) {
+    for i in 0..16 { y[i] ^= block[i] }
+    ri_gf_mul(mut y, h)
+}
+
+priv fn ri_ghash_padded(mut y: [u8; 16], h: [u8; 16], data: [u8]) {
+    let at: u64 = 0
+    while data.len() - at >= 16 {
+        let block: [u8; 16] = [0u8; 16]
+        let _ = std.slice.copy_bytes(mut block, data[at..at + 16])
+        ri_ghash_block(mut y, h, block)
+        at += 16
+    }
+    if at < data.len() {
+        let last: [u8; 16] = [0u8; 16]
+        let _ = std.slice.copy_bytes(mut last, data[at..data.len()])
+        ri_ghash_block(mut y, h, last)
+    }
+}
+
+priv fn ri_gf_mul(mut x: [u8; 16], y: [u8; 16]) {
+    let z: [u8; 16] = [0u8; 16]
+    let v: [u8; 16] = [0u8; 16]
+    for i in 0..16 { v[i] = y[i] }
+    for i in 0..16 {
+        let bit: u32 = 8
+        while bit > 0 {
+            bit -= 1
+            if ((x[i].to_u32() >> bit) & 1) != 0 {
+                for k in 0..16 { z[k] ^= v[k] }
+            }
+            let lsb = (v[15] & 1) != 0
+            let k: u64 = 15
+            while k > 0 {
+                v[k] = (v[k] >> 1) | ((v[k - 1] & 1) << 7)
+                k -= 1
+            }
+            v[0] >>= 1
+            if lsb { v[0] ^= 0xe1 }
+        }
+    }
+    for i in 0..16 { x[i] = z[i] }
+}
+
+priv fn ri_length_block(aad_bits: u64, data_bits: u64) -> [u8; 16] {
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0..8 {
+        out[7 - i] = (aad_bits >> (i * 8)).to_u8()
+        out[15 - i] = (data_bits >> (i * 8)).to_u8()
+    }
+    out
+}
+
+priv fn ri_inc32(mut counter: [u8; 16]) {
+    for step in 0..4 {
+        let i = 15 - step
+        if counter[i] == 0xff {
+            counter[i] = 0
+        } else {
+            counter[i] += 1
+            return
+        }
+    }
+}
+
+// ---- scrypt (RFC 7914) ----
+
+@overflow(wrap)
+priv fn ri_salsa20_8(mut block: [u8; 64]) {
+    let x: [u32; 16] = [0u32; 16]
+    let orig: [u32; 16] = [0u32; 16]
+    for i in 0..16 {
+        let p = i * 4
+        let v: u32 = block[p].to_u32() | (block[p + 1].to_u32() << 8)
+            | (block[p + 2].to_u32() << 16) | (block[p + 3].to_u32() << 24)
+        x[i] = v
+        orig[i] = v
+    }
+    for _ in 0..4 {
+        x[4] ^= (x[0] + x[12]).rotate_left(7)
+        x[8] ^= (x[4] + x[0]).rotate_left(9)
+        x[12] ^= (x[8] + x[4]).rotate_left(13)
+        x[0] ^= (x[12] + x[8]).rotate_left(18)
+        x[9] ^= (x[5] + x[1]).rotate_left(7)
+        x[13] ^= (x[9] + x[5]).rotate_left(9)
+        x[1] ^= (x[13] + x[9]).rotate_left(13)
+        x[5] ^= (x[1] + x[13]).rotate_left(18)
+        x[14] ^= (x[10] + x[6]).rotate_left(7)
+        x[2] ^= (x[14] + x[10]).rotate_left(9)
+        x[6] ^= (x[2] + x[14]).rotate_left(13)
+        x[10] ^= (x[6] + x[2]).rotate_left(18)
+        x[3] ^= (x[15] + x[11]).rotate_left(7)
+        x[7] ^= (x[3] + x[15]).rotate_left(9)
+        x[11] ^= (x[7] + x[3]).rotate_left(13)
+        x[15] ^= (x[11] + x[7]).rotate_left(18)
+        x[1] ^= (x[0] + x[3]).rotate_left(7)
+        x[2] ^= (x[1] + x[0]).rotate_left(9)
+        x[3] ^= (x[2] + x[1]).rotate_left(13)
+        x[0] ^= (x[3] + x[2]).rotate_left(18)
+        x[6] ^= (x[5] + x[4]).rotate_left(7)
+        x[7] ^= (x[6] + x[5]).rotate_left(9)
+        x[4] ^= (x[7] + x[6]).rotate_left(13)
+        x[5] ^= (x[4] + x[7]).rotate_left(18)
+        x[11] ^= (x[10] + x[9]).rotate_left(7)
+        x[8] ^= (x[11] + x[10]).rotate_left(9)
+        x[9] ^= (x[8] + x[11]).rotate_left(13)
+        x[10] ^= (x[9] + x[8]).rotate_left(18)
+        x[12] ^= (x[15] + x[14]).rotate_left(7)
+        x[13] ^= (x[12] + x[15]).rotate_left(9)
+        x[14] ^= (x[13] + x[12]).rotate_left(13)
+        x[15] ^= (x[14] + x[13]).rotate_left(18)
+    }
+    for k in 0..16 {
+        let v = x[k] + orig[k]
+        let p = k * 4
+        block[p] = (v & 0xff).to_u8()
+        block[p + 1] = ((v >> 8) & 0xff).to_u8()
+        block[p + 2] = ((v >> 16) & 0xff).to_u8()
+        block[p + 3] = ((v >> 24) & 0xff).to_u8()
+    }
+}
+
+priv fn ri_block_mix(input: [u8], mut out: [u8], r: u32) {
+    let x: [u8; 64] = [0u8; 64]
+    let start = (2 * r.to_u64() - 1) * 64
+    let _ = std.slice.copy_bytes(mut x, input[start..start + 64])
+    let rounds = 2 * r.to_u64()
+    for i in 0..rounds {
+        let at = i * 64
+        for k in 0..64 { x[k] ^= input[at + k] }
+        ri_salsa20_8(mut x)
+        let dest = if i % 2 == 0 { i / 2 } else { r.to_u64() + i / 2 }
+        let d = dest * 64
+        let _ = std.slice.copy_bytes(mut out[d..d + 64], x)
+    }
+}
+
+priv fn ri_integerify(x: [u8], r: u32) -> u32 {
+    let p = (2 * r.to_u64() - 1) * 64
+    std.bytes.load_u32_le(x, p)
+}
+
+priv fn ri_romix(mut b: [u8], n: u64, r: u32) {
+    let block_len = 128 * r.to_u64()
+    let v = Vec.zeroed_u8(n * block_len)
+    let x = Vec.zeroed_u8(block_len)
+    let y = Vec.zeroed_u8(block_len)
+    let _ = std.slice.copy_bytes(mut x, b[0..block_len])
+    let i: u64 = 0
+    while i < n {
+        let off = i * block_len
+        let _ = std.slice.copy_bytes(mut v[off..off + block_len], x)
+        let x_slice: [u8] = x.view_of()
+        let y_slice: [u8] = y.view_of_mut()
+        ri_block_mix(x_slice, mut y_slice, r)
+        std.mem.swap(mut x, mut y)
+        i += 1
+    }
+    let i: u64 = 0
+    while i < n {
+        let j = ri_integerify(x.view_of(), r).to_u64() % n
+        let off = j * block_len
+        for k in 0..block_len { x[k] ^= v[off + k] }
+        let x_slice: [u8] = x.view_of()
+        let y_slice: [u8] = y.view_of_mut()
+        ri_block_mix(x_slice, mut y_slice, r)
+        std.mem.swap(mut x, mut y)
+        i += 1
+    }
+    let x_slice: [u8] = x.view_of()
+    let _ = std.slice.copy_bytes(mut b[0..block_len], x_slice)
+}
+
+priv fn ri_pbkdf2(pass: [u8], salt: [u8], iterations: u64, mut out: [u8]) -> bool {
+    if pass.len() > 0x7fffffff || salt.len() > 0x7fffffff || out.len() == 0 || out.len() > 0x7fffffff
+        || iterations == 0 {
+        return false
+    }
+    let blocks = (out.len() + 31) / 32
+    let produced: u64 = 0
+    let index: u64 = 1
+    while index <= blocks {
+        let counter: [u8; 4] = [0u8; 4]
+        counter[0] = (index >> 24).to_u8()
+        counter[1] = (index >> 16).to_u8()
+        counter[2] = (index >> 8).to_u8()
+        counter[3] = index.to_u8()
+        let first = std.crypto.HmacSha256.new(pass)
+        first.update(salt)
+        first.update(counter)
+        let u = first.finish()
+        let t: [u8; 32] = [0u8; 32]
+        let _ = std.slice.copy_bytes(mut t, u)
+        let round: u64 = 1
+        while round < iterations {
+            let again = std.crypto.HmacSha256.new(pass)
+            again.update(u)
+            let next = again.finish()
+            for k in 0..32 { t[k] ^= next[k] }
+            let _ = std.slice.copy_bytes(mut u, next)
+            round += 1
+        }
+        let take = std.num.min<u64>(32, out.len() - produced)
+        for k in 0..take { out[produced + k] = t[k] }
+        produced += take
+        index += 1
+    }
+    true
+}
+
+/// RFC 7914 scrypt. Empty when the parameters are invalid or key derivation fails.
+pub fn scrypt(pass: [u8], salt: [u8], n: u64, r: u32, p: u32, dk_len: u64) -> Vec<u8> {
+    if n < 2 || (n & (n - 1)) != 0 || r == 0 || p == 0 || dk_len == 0 { return [] }
+    let block_len = 128 * r.to_u64()
+    if block_len > std.u64.MAX / p.to_u64() { return [] }
+    let b_len = block_len * p.to_u64()
+    if b_len > 0x7fffffff { return [] }
+    let b = Vec.zeroed_u8(b_len)
+    {
+        let b_slice: [u8] = b.view_of_mut()
+        if !ri_pbkdf2(pass, salt, 1, mut b_slice) { return [] }
+    }
+    let i: u32 = 0
+    while i < p {
+        let start = i.to_u64() * block_len
+        let block: [u8] = b.slice_mut(start, start + block_len)
+        ri_romix(mut block, n, r)
+        i += 1
+    }
+    let out = Vec.zeroed_u8(dk_len)
+    {
+        let out_slice: [u8] = out.view_of_mut()
+        if !ri_pbkdf2(pass, b.view_of(), 1, mut out_slice) { return [] }
+    }
+    std.Vec.zeroize(mut b)
+    out
+}

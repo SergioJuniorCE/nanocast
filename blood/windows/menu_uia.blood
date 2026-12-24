@@ -1,0 +1,387 @@
+// UI Automation fallback for menu bars that are not classic HMENU menus: walks the MenuBar > MenuItem tree on a
+// worker, expands submenus as needed and invokes a leaf by its path, with the same timeouts as the C++.
+// Port of src/menuautomation.h. AGPL-3.0, as Tinycast.
+namespace nanocast.windows
+
+const UIA_CLSID_AUTOMATION8: Guid = Guid { a: 0xE22AD333, b: 0xB25F, c: 0x460C, d: [0x83, 0xD0, 0x05, 0x81, 0x10, 0x73, 0x95, 0xC9] }
+const UIA_CLSID_AUTOMATION: Guid = Guid { a: 0xFF48DBA4, b: 0x60EF, c: 0x4201, d: [0xAA, 0x87, 0x54, 0x10, 0x3E, 0xEF, 0x59, 0x4E] }
+const UIA_IID_AUTOMATION: Guid = Guid { a: 0x30CBE57D, b: 0xD9D0, c: 0x452A, d: [0xAB, 0x13, 0x7A, 0xC5, 0xAC, 0x48, 0x25, 0xEE] }
+const UIA_IID_AUTOMATION2: Guid = Guid { a: 0x34723AFF, b: 0x0C9D, c: 0x49D0, d: [0x98, 0x96, 0x7A, 0xB5, 0x2D, 0xF8, 0xCD, 0x8A] }
+const UIA_IID_ELEMENT: Guid = Guid { a: 0xD22108AA, b: 0x8AC5, c: 0x49A5, d: [0x83, 0x7B, 0x37, 0xBB, 0xB3, 0xD7, 0x59, 0x1E] }
+const UIA_IID_TREE_WALKER: Guid = Guid { a: 0x4042C624, b: 0x389C, c: 0x4AFC, d: [0xA6, 0x30, 0x9D, 0xF8, 0x54, 0xA5, 0x41, 0xFC] }
+const UIA_IID_INVOKE_PATTERN: Guid = Guid { a: 0xFB377FBE, b: 0x8EA6, c: 0x46D5, d: [0x9C, 0x73, 0x64, 0x99, 0x64, 0x2D, 0x30, 0x59] }
+const UIA_IID_EXPAND_COLLAPSE_PATTERN: Guid = Guid { a: 0x619BE086, b: 0x1F4E, c: 0x4EE4, d: [0xBA, 0xFA, 0x21, 0x01, 0x28, 0x73, 0x87, 0x30] }
+
+const UIA_CONTROL_TYPE_PROPERTY: i32 = 30003
+const UIA_MENU_CONTROL: u32 = 50009
+const UIA_MENU_BAR_CONTROL: u32 = 50010
+const UIA_MENU_ITEM_CONTROL: u32 = 50011
+const UIA_SEPARATOR_CONTROL: u32 = 50038
+const UIA_INVOKE_PATTERN: i32 = 10000
+const UIA_EXPAND_COLLAPSE_PATTERN: i32 = 10005
+const UIA_TREE_DESCENDANTS: u32 = 4
+const UIA_VT_I4: u16 = 3
+const UIA_STATE_COLLAPSED: u32 = 0
+const UIA_STATE_EXPANDED: u32 = 1
+const UIA_STATE_LEAF: u32 = 3
+const UIA_CLSCTX_INPROC: u32 = 1
+const UIA_WALK_BUDGET_MS: u64 = 1000
+const UIA_INVOKE_BUDGET_MS: u64 = 2000
+const UIA_MAX_NODES: u64 = 4000
+const UIA_CONNECTION_TIMEOUT: u32 = 200
+const UIA_TRANSACTION_TIMEOUT: u32 = 200
+const UIA_PUT_CONNECTION_TIMEOUT: u64 = 61
+const UIA_PUT_TRANSACTION_TIMEOUT: u64 = 63
+const UIA_ELEMENT_FROM_HANDLE: u64 = 6
+const UIA_CREATE_PROPERTY_CONDITION: u64 = 23
+const UIA_GET_CONTROL_VIEW_WALKER: u64 = 14
+const UIA_GET_RAW_VIEW_WALKER: u64 = 16
+const UIA_ELEMENT_FIND_FIRST: u64 = 5
+const UIA_ELEMENT_GET_PATTERN_AS: u64 = 14
+const UIA_ELEMENT_CONTROL_TYPE: u64 = 21
+const UIA_ELEMENT_NAME: u64 = 23
+const UIA_ELEMENT_ACCELERATOR: u64 = 24
+const UIA_ELEMENT_ENABLED: u64 = 28
+const UIA_ELEMENT_OFFSCREEN: u64 = 38
+const UIA_WALKER_FIRST_CHILD: u64 = 4
+const UIA_WALKER_NEXT_SIBLING: u64 = 6
+const UIA_EXPAND: u64 = 3
+const UIA_COLLAPSE: u64 = 4
+const UIA_EXPAND_STATE: u64 = 5
+const UIA_INVOKE: u64 = 3
+
+@derive(Copy)
+priv struct UiaWalker {
+    tree: u64 = 0
+    deadline: u64 = 0
+    nodes: u64 = 0
+}
+
+pub struct UiaWalk {
+    pub bar: bool = false
+    pub items: Vec<nanocast.menusearch.Item> = []
+}
+
+/// The text of a BSTR that UI Automation gave away.
+priv fn take_bstr(text: u64) -> str needs { Win } {
+    let read = bstr_text(text)
+    if text != 0 { Win.bstr_free(text) }
+    read
+}
+
+priv fn name_of(element: u64) -> str needs { Win, Com } {
+    let text: u64 = 0
+    if Com.call_out(method(element, UIA_ELEMENT_NAME), element, mut text) < 0 { return "" }
+    take_bstr(text)
+}
+
+priv fn accelerator_of(element: u64) -> str needs { Win, Com } {
+    let text: u64 = 0
+    if Com.call_out(method(element, UIA_ELEMENT_ACCELERATOR), element, mut text) < 0 { return "" }
+    take_bstr(text)
+}
+
+priv fn control_type_of(element: u64) -> u32 needs { Win, Com } {
+    let kind: u32 = 0
+    if Com.call_out_u32(method(element, UIA_ELEMENT_CONTROL_TYPE), element, mut kind) < 0 { return 0 }
+    kind
+}
+
+priv fn bool_of(element: u64, slot: u64, fallback: bool) -> bool needs { Win, Com } {
+    let value: u32 = 0
+    if Com.call_bool_get(method(element, slot), element, mut value) < 0 { return fallback }
+    value != 0
+}
+
+/// A fresh automation object with the hung-target timeouts the C++ sets.
+priv fn create_automation() -> u64 needs { Win, Com } {
+    let uia: u64 = 0
+    if Win.create_com(UIA_CLSID_AUTOMATION8, 0, UIA_CLSCTX_INPROC, UIA_IID_AUTOMATION, mut uia) < 0 || uia == 0 {
+        if Win.create_com(UIA_CLSID_AUTOMATION, 0, UIA_CLSCTX_INPROC, UIA_IID_AUTOMATION, mut uia) < 0 || uia == 0 {
+            return 0
+        }
+    }
+    let timed: u64 = 0
+    if Com.call_query(method(uia, 0), uia, UIA_IID_AUTOMATION2, mut timed) >= 0 && timed != 0 {
+        let _ = Com.call_number(method(timed, UIA_PUT_CONNECTION_TIMEOUT), timed, UIA_CONNECTION_TIMEOUT)
+        let _ = Com.call_number(method(timed, UIA_PUT_TRANSACTION_TIMEOUT), timed, UIA_TRANSACTION_TIMEOUT)
+        release(timed)
+    }
+    uia
+}
+
+priv fn tree_walker(uia: u64) -> u64 needs { Win, Com } {
+    let tree: u64 = 0
+    if Com.call_out(method(uia, UIA_GET_CONTROL_VIEW_WALKER), uia, mut tree) < 0 || tree == 0 {
+        tree = 0
+        if Com.call_out(method(uia, UIA_GET_RAW_VIEW_WALKER), uia, mut tree) < 0 { tree = 0 }
+    }
+    tree
+}
+
+priv fn find_menu_bar(uia: u64, root: u64) -> u64 needs { Win, Com } {
+    let value = Variant { kind: UIA_VT_I4, low: UIA_MENU_BAR_CONTROL.to_u64() }
+    let condition: u64 = 0
+    if Com.call_condition(method(uia, UIA_CREATE_PROPERTY_CONDITION), uia, UIA_CONTROL_TYPE_PROPERTY, value, mut condition) < 0
+        || condition == 0 {
+        return 0
+    }
+    let bar: u64 = 0
+    let _ = Com.call_find_first(method(root, UIA_ELEMENT_FIND_FIRST), root, UIA_TREE_DESCENDANTS, condition, mut bar)
+    release(condition)
+    bar
+}
+
+priv fn first_child(tree: u64, parent: u64) -> u64 needs { Win, Com } {
+    let child: u64 = 0
+    if Com.call_walker(method(tree, UIA_WALKER_FIRST_CHILD), tree, parent, mut child) < 0 { return 0 }
+    child
+}
+
+priv fn next_sibling(tree: u64, element: u64) -> u64 needs { Win, Com } {
+    let next: u64 = 0
+    if Com.call_walker(method(tree, UIA_WALKER_NEXT_SIBLING), tree, element, mut next) < 0 { return 0 }
+    next
+}
+
+priv fn UiaWalker.done(w: UiaWalker) -> bool needs { Win } {
+    Win.ticks() >= w.deadline || w.nodes >= UIA_MAX_NODES
+}
+
+/// Walks the MenuBar > MenuItem tree of `hwnd`, expanding collapsed submenus as needed and collapsing them again.
+/// Returns bar false when the app exposes no UIA menu bar. The calling thread must not own a COM apartment.
+pub fn walk_uia(hwnd: u64) -> UiaWalk needs { Win, Com } {
+    let result = UiaWalk {}
+    if hwnd == 0 || Win.is_window(hwnd) == 0 { return result }
+    if Win.com_start(0, 0) < 0 { return result }
+    defer {
+        Win.com_free_unused(0, 0)
+        Win.com_stop()
+    }
+    let uia = create_automation()
+    if uia == 0 { return result }
+    defer { release(uia) }
+    let root: u64 = 0
+    if Com.call_from_handle(method(uia, UIA_ELEMENT_FROM_HANDLE), uia, hwnd, mut root) < 0 || root == 0 { return result }
+    defer { release(root) }
+    let bar = find_menu_bar(uia, root)
+    if bar == 0 { return result }
+    defer { release(bar) }
+    result.bar = true
+    let tree = tree_walker(uia)
+    if tree == 0 { return result }
+    defer { release(tree) }
+    let walker = UiaWalker { tree, deadline: Win.ticks() + UIA_WALK_BUDGET_MS, nodes: 0 }
+    let roots: Vec<nanocast.menusearch.Node> = []
+    read_children(mut walker, bar, 0, 0, mut roots)
+    result.items = nanocast.menusearch.collect_all(roots)
+    result
+}
+
+/// Reads the menu children of `parent`; false once the walk budget or node cap ended it.
+priv fn read_children(mut walker: UiaWalker, parent: u64, depth: u64, container_depth: u64, mut out: Vec<nanocast.menusearch.Node>) -> bool needs { Win, Com } {
+    if container_depth > 4 || depth >= nanocast.menusearch.MAX_DEPTH { return true }
+    let child = first_child(walker.tree, parent)
+    while child != 0 {
+        if walker.done() { release(child); return false }
+        let kind = control_type_of(child)
+        let keep_going = true
+        if kind == UIA_MENU_CONTROL {
+            keep_going = read_children(mut walker, child, depth, container_depth + 1, mut out)
+        } else if kind == UIA_MENU_ITEM_CONTROL || kind == UIA_SEPARATOR_CONTROL {
+            if walker.done() { release(child); return false }
+            walker.nodes += 1
+            let node = read_node(mut walker, child, kind, depth)
+            out.push(move node)
+            keep_going = !walker.done()
+        }
+        let next = if keep_going { next_sibling(walker.tree, child) } else { 0 }
+        release(child)
+        if !keep_going { return false }
+        child = next
+    }
+    true
+}
+
+priv fn read_node(mut walker: UiaWalker, element: u64, kind: u32, depth: u64) -> nanocast.menusearch.Node needs { Win, Com } {
+    let title = name_of(element)
+    let shortcut = accelerator_of(element)
+    let enabled = bool_of(element, UIA_ELEMENT_ENABLED, true)
+    let hidden = bool_of(element, UIA_ELEMENT_OFFSCREEN, false)
+    let separator = kind == UIA_SEPARATOR_CONTROL
+    let node = nanocast.menusearch.Node {
+        title
+        shortcut
+        enabled
+        hidden
+        separator
+        can_press: enabled
+        uia: true
+    }
+    let expandable: u64 = 0
+    let has_pattern = Com.call_pattern_as(method(element, UIA_ELEMENT_GET_PATTERN_AS), element,
+        UIA_EXPAND_COLLAPSE_PATTERN, UIA_IID_EXPAND_COLLAPSE_PATTERN, mut expandable) >= 0 && expandable != 0
+    let state: u32 = UIA_STATE_LEAF
+    let has_children = false
+    if has_pattern {
+        let value: u32 = UIA_STATE_LEAF
+        if Com.call_out_u32(method(expandable, UIA_EXPAND_STATE), expandable, mut value) >= 0 && value != UIA_STATE_LEAF {
+            has_children = true
+        }
+        state = value
+    }
+    node.has_submenu = has_children
+    if has_children {
+        let expanded_by_us = false
+        if state != UIA_STATE_EXPANDED && Com.call(method(expandable, UIA_EXPAND), expandable) >= 0 {
+            expanded_by_us = true
+            // Some providers populate the submenu just after Expand returns.
+            let probe = first_child(walker.tree, element)
+            if probe != 0 {
+                release(probe)
+            } else {
+                for _ in 0..4u64 {
+                    if walker.done() { break }
+                    Win.sleep(10)
+                    let again = first_child(walker.tree, element)
+                    if again != 0 {
+                        release(again)
+                        break
+                    }
+                }
+            }
+        }
+        let children: Vec<nanocast.menusearch.Node> = []
+        let _ = read_children(mut walker, element, depth + 1, 0, mut children)
+        node.children = move children
+        if expanded_by_us { let _ = Com.call(method(expandable, UIA_COLLAPSE), expandable) }
+    } else if !separator {
+        let invoke: u64 = 0
+        if Com.call_pattern_as(method(element, UIA_ELEMENT_GET_PATTERN_AS), element,
+            UIA_INVOKE_PATTERN, UIA_IID_INVOKE_PATTERN, mut invoke) >= 0 && invoke != 0 {
+            node.can_press = true
+            release(invoke)
+        } else {
+            node.can_press = false
+        }
+    }
+    if expandable != 0 { release(expandable) }
+    node
+}
+
+/// Resolves a leaf by menu path again and invokes it with InvokePattern, collapsing submenus it opened.
+/// The calling thread must not own a COM apartment.
+pub fn invoke_uia(hwnd: u64, parents: [str], title: str) -> bool needs { Win, Com } {
+    if hwnd == 0 || Win.is_window(hwnd) == 0 || title.is_empty() { return false }
+    if Win.com_start(0, 0) < 0 { return false }
+    defer {
+        Win.com_free_unused(0, 0)
+        Win.com_stop()
+    }
+    let uia = create_automation()
+    if uia == 0 { return false }
+    defer { release(uia) }
+    let root: u64 = 0
+    if Com.call_from_handle(method(uia, UIA_ELEMENT_FROM_HANDLE), uia, hwnd, mut root) < 0 || root == 0 { return false }
+    defer { release(root) }
+    let bar = find_menu_bar(uia, root)
+    if bar == 0 { return false }
+    defer { release(bar) }
+    let tree = tree_walker(uia)
+    if tree == 0 { return false }
+    defer { release(tree) }
+    let path: Vec<str> = std.slice.to_vec(parents)
+    path.push(title.clone())
+    let expanded: Vec<u64> = []
+    let ok = invoke_from(tree, bar, path, path.len(), 0, Win.ticks() + UIA_INVOKE_BUDGET_MS, mut expanded)
+    while !expanded.is_empty() {
+        let pattern = expanded.pop() ?? 0
+        if pattern != 0 {
+            let _ = Com.call(method(pattern, UIA_COLLAPSE), pattern)
+            release(pattern)
+        }
+    }
+    ok
+}
+
+priv fn invoke_from(tree: u64, parent: u64, path: [str], count: u64, index: u64, deadline: u64, mut expanded: Vec<u64>) -> bool needs { Win, Com } {
+    if Win.ticks() >= deadline { return false }
+    invoke_named(tree, parent, path[index], path, count, index, deadline, mut expanded)
+}
+
+/// Finds a matching menu item under `parent`, looking through submenu containers without adding a path segment.
+priv fn invoke_named(tree: u64, parent: u64, want: str, path: [str], count: u64, index: u64, deadline: u64, mut expanded: Vec<u64>) -> bool needs { Win, Com } {
+    invoke_named_depth(tree, parent, want, path, count, index, deadline, mut expanded, 0)
+}
+
+priv fn invoke_named_depth(tree: u64, parent: u64, want: str, path: [str], count: u64, index: u64, deadline: u64, mut expanded: Vec<u64>, depth: u64) -> bool needs { Win, Com } {
+    if depth > 4 { return false }
+    let element = first_child(tree, parent)
+    while element != 0 {
+        let kind = control_type_of(element)
+        if kind == UIA_MENU_CONTROL {
+            if invoke_named_depth(tree, element, want, path, count, index, deadline, mut expanded, depth + 1) {
+                release(element)
+                return true
+            }
+        } else if kind == UIA_MENU_ITEM_CONTROL {
+            if name_of(element) == want {
+                if invoke_visit(tree, element, path, count, index, deadline, mut expanded) {
+                    release(element)
+                    return true
+                }
+            }
+        }
+        let next = next_sibling(tree, element)
+        release(element)
+        element = next
+    }
+    false
+}
+
+priv fn invoke_visit(tree: u64, element: u64, path: [str], count: u64, index: u64, deadline: u64, mut expanded: Vec<u64>) -> bool needs { Win, Com } {
+    let last = index + 1 == count
+    if last {
+        if !bool_of(element, UIA_ELEMENT_ENABLED, true) { return false }
+        let invoke: u64 = 0
+        if Com.call_pattern_as(method(element, UIA_ELEMENT_GET_PATTERN_AS), element,
+            UIA_INVOKE_PATTERN, UIA_IID_INVOKE_PATTERN, mut invoke) < 0 || invoke == 0 {
+            return false
+        }
+        let done = Com.call(method(invoke, UIA_INVOKE), invoke) >= 0
+        release(invoke)
+        return done
+    }
+    let expandable: u64 = 0
+    if Com.call_pattern_as(method(element, UIA_ELEMENT_GET_PATTERN_AS), element,
+        UIA_EXPAND_COLLAPSE_PATTERN, UIA_IID_EXPAND_COLLAPSE_PATTERN, mut expandable) < 0 || expandable == 0 {
+        return false
+    }
+    let state: u32 = UIA_STATE_LEAF
+    if Com.call_out_u32(method(expandable, UIA_EXPAND_STATE), expandable, mut state) < 0 || state == UIA_STATE_LEAF {
+        release(expandable)
+        return false
+    }
+    let expanded_by_us = false
+    if state != UIA_STATE_EXPANDED {
+        if Com.call(method(expandable, UIA_EXPAND), expandable) < 0 {
+            release(expandable)
+            return false
+        }
+        expanded_by_us = true
+        expanded.push(expandable)
+    } else {
+        release(expandable)
+    }
+    if invoke_from(tree, element, path, count, index + 1, deadline, mut expanded) {
+        return true
+    }
+    if expanded_by_us && !expanded.is_empty() {
+        let pattern = expanded.pop() ?? 0
+        if pattern != 0 {
+            let _ = Com.call(method(pattern, UIA_COLLAPSE), pattern)
+            release(pattern)
+        }
+    }
+    false
+}

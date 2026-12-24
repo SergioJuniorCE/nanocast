@@ -1,0 +1,123 @@
+// Search Snippets: snippets.ini, fuzzy search, preview, placeholder expansion and paste with the
+// caret moved back for {cursor}. Port of the snippets screen and snippetContext in main.cpp.
+namespace nanocast.windows
+
+/// How far {cursor} can move left, as in snippetsActivate.
+pub const MAX_SNIPPET_ARROWS: u64 = 200
+
+pub struct SnippetsScreen {
+    pub snippets: Vec<nanocast.snippets.Snippet> = []
+    pub dirty: bool = true
+}
+
+pub fn SnippetsScreen.forget(mut screen: SnippetsScreen) {
+    screen.snippets = []
+    screen.dirty = true
+}
+
+/// The snippets matching `query`, best first, in one Snippets section.
+pub fn SnippetsScreen.list(screen: SnippetsScreen, query: str) -> Vec<Row> {
+    let places: Vec<u64> = nanocast.snippets.search(screen.snippets, query)
+    place_rows(places, "Snippets")
+}
+
+pub fn SnippetsScreen.describe(screen: SnippetsScreen, place: u64) -> View {
+    if place >= screen.snippets.len() { return View { enter: "Paste Snippet" } }
+    let snippet = screen.snippets[place]
+    View {
+        title: snippet.name.clone()
+        detail: nanocast.snippets.preview(snippet.text)
+        glyph: Glyph { code: "\u{E943}", tint: TINT_GREY }
+        enter: "Paste Snippet"
+    }
+}
+
+/// What Enter does: paste the expanded text with its cursor offset; Ctrl+Enter copies it, as the
+/// launcher does for Next.PastePlaced.
+pub fn SnippetsScreen.open(screen: SnippetsScreen, place: u64, ctx: nanocast.snippets.Context) -> Next {
+    if place >= screen.snippets.len() { return .Stay }
+    let expanded = nanocast.snippets.expand(screen.snippets[place], ctx)
+    let arrows = match expanded.cursor_offset_from_end {
+        .Some(offset) => std.num.min(offset, MAX_SNIPPET_ARROWS)
+        .None => 0
+    }
+    .PastePlaced(expanded.text, arrows)
+}
+
+/// Replaces the loaded list with snippets.ini and gives its keywords to the keyword hook while it is on.
+pub fn Launcher.load_snippets(mut launcher: Launcher) needs { Win, std.sys.Fs } {
+    launcher.snippets_screen.snippets = nanocast.snippets.load(launcher.paths.snippets)
+    launcher.snippets_screen.dirty = false
+    if launcher.snippet_hooks.state != 0 {
+        let keywords: Vec<nanocast.snippets.Keyword> = []
+        for i in 0..launcher.snippets_screen.snippets.len() {
+            if !launcher.snippets_screen.snippets[i].keyword.is_empty() {
+                keywords.push(nanocast.snippets.Keyword {
+                    snippet: i.to_i64()
+                    value: launcher.snippets_screen.snippets[i].keyword.clone()
+                })
+            }
+        }
+        set_hook_keywords(launcher.snippet_hooks.state, keywords)
+    }
+}
+
+/// The expansion context: the current clipboard, text clipboard history, local time and new UUIDs.
+/// Port of snippetContext.
+pub fn Launcher.snippet_context(launcher: Launcher, source: str) -> nanocast.snippets.Context
+    needs { Win, std.sys.Fs, nanocast.clipboard.Protector } {
+    let ctx = nanocast.snippets.Context {}
+    if read_clipboard_text(launcher.palette.window) is .Some(clip) {
+        ctx.clipboard_history.push(clip)
+    }
+    for entry in launcher.clipboard.history.entries {
+        if entry.kind != .Text { continue }
+        if launcher.clipboard.history.load_text(entry) is .Some(text) {
+            let duplicate = !ctx.clipboard_history.is_empty()
+                && ctx.clipboard_history[ctx.clipboard_history.len() - 1] == text
+            if !duplicate { ctx.clipboard_history.push(text) }
+        }
+    }
+    let current = SystemTime {}
+    Win.local_time(mut current)
+    ctx.now = nanocast.snippets.Moment {
+        year: current.year.to_i32()
+        month: current.month.to_u8()
+        day: current.day.to_u8()
+        hour: current.hour.to_u8()
+        minute: current.minute.to_u8()
+        second: current.second.to_u8()
+        millisecond: current.millisecond
+    }
+    let uuids: u64 = 0
+    for i in 0..source.len() {
+        if source.byte(i) == '{' { uuids += 1 }
+    }
+    for _ in 0..uuids { ctx.uuids.push(snippet_uuid()) }
+    ctx
+}
+
+/// A new GUID in the C++ snippetUUID format: uppercase, braces left off as printf produced.
+pub fn snippet_uuid() -> str needs { Win } {
+    let guid = Guid { a: 0, b: 0, c: 0, d: [0; 8] }
+    if Win.co_create_guid(mut guid) < 0 { return "" }
+    let out: str = ""
+    push_hex(mut out, guid.a, 8)
+    out.push("-")
+    push_hex(mut out, guid.b.to_u32(), 4)
+    out.push("-")
+    push_hex(mut out, guid.c.to_u32(), 4)
+    out.push("-")
+    for i in 0..2 { push_hex(mut out, guid.d[i].to_u32(), 2) }
+    out.push("-")
+    for i in 2..8 { push_hex(mut out, guid.d[i].to_u32(), 2) }
+    out
+}
+
+priv fn push_hex(mut out: str, value: u32, digits: u64) {
+    for i in 0..digits {
+        let shift = (digits - 1 - i) * 4
+        let digit = ((value >> shift.to_u32()) & 15).to_u64()
+        out.push_scalar("0123456789ABCDEF".byte(digit).to_u32())
+    }
+}

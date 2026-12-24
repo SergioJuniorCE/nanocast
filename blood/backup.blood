@@ -1,0 +1,14 @@
+// Port of the backup and restore half of src/backup.h: the Windows data model, manifest, upstream
+// Tinycast JSON slices, snippet Markdown, bundle build/parse, settings patch, and the data folder
+// export/restore. The archive container itself is nanocast.backuparchive. AGPL-3.0, as Tinycast.
+namespace nanocast.backup
+
+/// The backup format version written to manifest.json and required when restoring.
+pub const FORMAT: i64 = 2
+
+/// How a text file is stored: settings.ini is UTF-16LE with a byte-order mark, the others UTF-8.
+@derive(Copy, Eq)
+pub enum TextForm {
+    Utf8
+    Utf16Le
+}

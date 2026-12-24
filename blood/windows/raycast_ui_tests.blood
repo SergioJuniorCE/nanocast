@@ -1,0 +1,45 @@
+// The pure texts and clip decisions of the Raycast import. AGPL-3.0, as NanoCast.
+namespace nanocast.windows
+
+test "Raycast backup copies count up beside the file with their stamp" {
+    assert raycast_backup_name("C:\\nc\\settings.ini", "20261223-040506", 1) == "C:\\nc\\settings.ini.bak-20261223-040506"
+    assert raycast_backup_name("C:\\nc\\settings.ini", "20261223-040506", 2) == "C:\\nc\\settings.ini.bak-20261223-040506-2"
+}
+
+test "Raycast clips skip blank and overlong text" {
+    assert !raycast_clip_importable("")
+    assert !raycast_clip_importable(" \t\r\n ")
+    assert raycast_clip_importable("hello")
+    let full = ""
+    for _ in 0..nanocast.clipboard.MAX_CHARS { full.push("a") }
+    assert raycast_clip_importable(full)
+    full.push("a")
+    assert !raycast_clip_importable(full)
+}
+
+test "Raycast clips will change only when a valid unseen one is present" {
+    let history = nanocast.clipboard.History {}
+    history.entries.push(nanocast.clipboard.Entry { text: "visible" })
+    assert !raycast_clip_will_change(history, nanocast.raycastimport.Parsed {})
+    let same = nanocast.raycastimport.Parsed {}
+    same.clips.push(nanocast.raycastimport.Clip { text: "visible" })
+    same.clips.push(nanocast.raycastimport.Clip { text: "  " })
+    assert !raycast_clip_will_change(history, same)
+    let fresh = nanocast.raycastimport.Parsed {}
+    fresh.clips.push(nanocast.raycastimport.Clip { text: "visible" })
+    fresh.clips.push(nanocast.raycastimport.Clip { text: "new" })
+    assert raycast_clip_will_change(history, fresh)
+}
+
+test "Raycast summary matches the counts and notes saved backups only when something changed" {
+    let summary = nanocast.raycastimport.Summary {}
+    assert raycast_summary_text(summary) ==
+        "Raycast import finished.\n\nQuicklinks: 0 imported, 0 skipped\nSnippets: 0 imported, 0 skipped\nAliases: 0 imported, 0 skipped\nFavorites: 0 imported, 0 skipped\nHotkeys: 0 imported, 0 skipped\nClipboard: 0 imported, 0 skipped\n"
+    summary.quicklinks.imported = 2
+    summary.quicklinks.skipped = 1
+    summary.clipboard.imported = 3
+    summary.clipboard.skipped = 4
+    summary.settings_changed = true
+    assert raycast_summary_text(summary) ==
+        "Raycast import finished.\n\nQuicklinks: 2 imported, 1 skipped\nSnippets: 0 imported, 0 skipped\nAliases: 0 imported, 0 skipped\nFavorites: 0 imported, 0 skipped\nHotkeys: 0 imported, 0 skipped\nClipboard: 3 imported, 4 skipped\n\nBackups of changed files were saved beside them."
+}

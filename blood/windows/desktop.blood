@@ -1,0 +1,219 @@
+// Windows shared by the window commands, saved layouts and rooms: monitors, visible frames, window identity.
+namespace nanocast.windows
+
+pub const WL_NEAREST_MONITOR: u32 = 2
+pub const WL_ROOT: u32 = 2
+pub const WL_ROOT_OWNER: u32 = 3
+pub const WL_STYLE: i32 = -16
+pub const WL_EXTENDED_STYLE: i32 = -20
+pub const WL_THICKFRAME: u64 = 0x0004_0000
+pub const WL_APPWINDOW: u64 = 0x0004_0000
+pub const WL_TOOLWINDOW: u64 = 0x0000_0080
+pub const WL_CLOAKED: u32 = 14
+pub const WL_EXTENDED_BOUNDS: u32 = 9
+pub const WL_NO_ZORDER: u32 = 0x4
+pub const WL_NO_SIZE: u32 = 0x1
+pub const WL_NO_MOVE: u32 = 0x2
+pub const WL_NO_ACTIVATE: u32 = 0x10
+
+pub const SW_HIDE: i32 = 0
+pub const SW_SHOWNORMAL: i32 = 1
+pub const SW_SHOWMINIMIZED: i32 = 2
+pub const SW_SHOWMAXIMIZED: i32 = 3
+pub const SW_SHOW: i32 = 5
+pub const SW_MINIMIZE: i32 = 6
+pub const SW_RESTORE: i32 = 9
+pub const SW_MAXIMIZE: i32 = 3
+
+/// One connected display: its monitor handle, device name, full bounds and work area.
+pub struct Monitor {
+    pub handle: u64 = 0
+    pub device: str = ""
+    pub frame: nanocast.windowlayout.Rect = nanocast.windowlayout.Rect {}
+    pub work: nanocast.windowlayout.Rect = nanocast.windowlayout.Rect {}
+}
+
+@c_fn("nanocast_monitor_proc")
+pub fn monitor_proc(monitor: u64, _dc: u64, _clip: u64, data: i64) -> i32 needs { Win } {
+    let info = MonitorInfoEx {}
+    if Win.monitor_info_ex(monitor, mut info) == 0 { return 1 }
+    let handle = data.to_u64()
+    let monitors = std.hot.box_take<Vec<Monitor>>(handle)
+    monitors.push(Monitor {
+        handle: monitor
+        device: fixed_text(info.device)
+        frame: from_win_rect(info.monitor)
+        work: from_win_rect(info.work)
+    })
+    std.hot.box_put(handle, move monitors)
+    1
+}
+
+pub fn fixed_text(units: [u16]) -> str {
+    let length: u64 = 0
+    while length < units.len() && units[length] != 0 { length += 1 }
+    std.utf16.utf16_to_utf8_lossy(units[0..length])
+}
+
+pub fn connected_monitors() -> Vec<Monitor> needs { Win } {
+    let none: Vec<Monitor> = []
+    let handle = std.hot.box_new<Vec<Monitor>>(move none)
+    let _ = Win.enum_monitors(0, 0, Win.monitor_proc(), handle.to_i64())
+    std.hot.box_into_inner<Vec<Monitor>>(handle)
+}
+
+pub fn connected_screens() -> Vec<nanocast.windowlayout.Screen> needs { Win } {
+    let screens: Vec<nanocast.windowlayout.Screen> = []
+    for m in connected_monitors() {
+        screens.push(nanocast.windowlayout.Screen { id: m.handle, frame: m.frame, work: m.work })
+    }
+    screens
+}
+
+pub fn room_displays() -> Vec<nanocast.rooms.Display> needs { Win } {
+    let displays: Vec<nanocast.rooms.Display> = []
+    for m in connected_monitors() {
+        displays.push(nanocast.rooms.Display { device: m.device.clone(), frame: m.frame, work: m.work })
+    }
+    displays
+}
+
+pub fn layout_displays() -> Vec<nanocast.layouts.Display> needs { Win } {
+    let displays: Vec<nanocast.layouts.Display> = []
+    for m in connected_monitors() {
+        displays.push(nanocast.layouts.Display { device: m.device.clone(), work: m.work })
+    }
+    displays
+}
+
+pub fn display_from_monitor(monitor: u64) -> Option<nanocast.rooms.Display> needs { Win } {
+    let info = MonitorInfoEx {}
+    if monitor == 0 || Win.monitor_info_ex(monitor, mut info) == 0 { return .None }
+    .Some(nanocast.rooms.Display { device: fixed_text(info.device), frame: from_win_rect(info.monitor), work: from_win_rect(info.work) })
+}
+
+pub fn cursor_display() -> Option<nanocast.rooms.Display> needs { Win } {
+    let at = Point {}
+    if Win.cursor_position(mut at) == 0 { return .None }
+    let monitor = Win.monitor_at(at, WL_NEAREST_MONITOR)
+    display_from_monitor(monitor)
+}
+
+pub fn from_win_rect(r: Rect) -> nanocast.windowlayout.Rect {
+    nanocast.windowlayout.Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
+}
+
+pub fn to_win_rect(r: nanocast.windowlayout.Rect) -> Rect {
+    Rect { left: r.left, top: r.top, right: r.right, bottom: r.bottom }
+}
+
+/// The window's visible frame: DWM's extended bounds without the invisible resize borders, else GetWindowRect.
+pub fn visible_bounds(hwnd: u64) -> nanocast.windowlayout.Rect needs { Win } {
+    let window = Rect {}
+    let _ = Win.window_rect(hwnd, mut window)
+    let extended = Rect {}
+    if Win.read_bounds(hwnd, WL_EXTENDED_BOUNDS, mut extended, 16) >= 0 &&
+        extended.right > extended.left && extended.bottom > extended.top {
+        return from_win_rect(extended)
+    }
+    from_win_rect(window)
+}
+
+pub fn extended_bounds(hwnd: u64, window: Rect) -> Rect needs { Win } {
+    let extended = Rect {}
+    if Win.read_bounds(hwnd, WL_EXTENDED_BOUNDS, mut extended, 16) < 0 ||
+        extended.right <= extended.left || extended.bottom <= extended.top {
+        return window
+    }
+    extended
+}
+
+pub fn is_desktop_or_shell(hwnd: u64) -> bool needs { Win } {
+    if hwnd == Win.desktop_window() || hwnd == Win.shell_window() { return true }
+    let units: Vec<u16> = Vec.filled(64, 0)
+    let length = Win.class_name(hwnd, mut units, 64)
+    let name = std.utf16.utf16_to_utf8_lossy(units[0..length.to_u64()])
+    for shell in ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
+        if std.text.eq_fold(name, shell) { return true }
+    }
+    false
+}
+
+pub fn window_pid(hwnd: u64) -> u32 needs { Win } {
+    let pid: u32 = 0
+    let _ = Win.window_process(hwnd, mut pid)
+    pid
+}
+
+pub fn wl_owned_by_another(hwnd: u64) -> bool needs { Win } {
+    let walk = Win.ancestor(hwnd, WL_ROOT_OWNER)
+    if walk == 0 { return true }
+    loop {
+        let popup = Win.last_popup(walk)
+        if popup == walk || Win.is_visible(popup) != 0 { break }
+        walk = popup
+    }
+    walk != hwnd
+}
+
+pub fn app_name_of_path(path: str) -> str needs { Win } {
+    let described = file_description(path)
+    if described.is_empty() { file_stem(path) } else { described }
+}
+
+const IID_PROPERTY_STORE: Guid = Guid {
+    a: 0x886D8EEB
+    b: 0x8CF2
+    c: 0x4446
+    d: [0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99]
+}
+const PKEY_APP_USER_MODEL_ID: PropertyKey = PropertyKey {
+    fmtid: Guid {
+        a: 0x9F4C2855
+        b: 0x9F79
+        c: 0x4B39
+        d: [0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3]
+    }
+    pid: 5
+}
+const VT_LPWSTR: u16 = 31
+
+/// The window's AppUserModelID, or "" when Windows will not say.
+pub fn app_user_model_id(hwnd: u64) -> str needs { Win, Com } {
+    let result = ""
+    let store: u64 = 0
+    if Win.property_store(hwnd, IID_PROPERTY_STORE, mut store) >= 0 && store != 0 {
+        let value = PropVariant {}
+        if Com.call_value(method(store, 5), store, PKEY_APP_USER_MODEL_ID, mut value) >= 0 {
+            if value.kind == VT_LPWSTR && value.data != 0 { result = text_at(value.data) }
+        }
+        let _ = Win.clear_variant(mut value)
+        release(store)
+    }
+    result
+}
+
+pub fn normal_frame(hwnd: u64, frame: nanocast.windowlayout.Rect) -> nanocast.windowlayout.Rect needs { Win } {
+    let placement = WindowPlacement {}
+    if Win.window_placement(hwnd, mut placement) != 0 {
+        let normal = from_win_rect(placement.normal)
+        if nanocast.windowlayout.width(normal) > 0 && nanocast.windowlayout.height(normal) > 0 { return normal }
+    }
+    frame
+}
+
+const NIM_MODIFY: u32 = 1
+const NIF_INFO: u32 = 0x10
+const NIIF_INFO: u32 = 0x1
+const BALLOON_TITLE_ROOM: u64 = 63
+const BALLOON_TEXT_ROOM: u64 = 255
+
+/// Shows the same tray balloon the C++ app uses for room notices.
+pub fn tray_balloon(window: u64, title: str, text: str) needs { Win } {
+    let data = TrayData { hwnd: window, id: 1, flags: NIF_INFO, info_flags: NIIF_INFO }
+    let title_units = std.utf16.utf8_to_utf16(title)
+    for i in 0..std.num.min(title_units.len(), BALLOON_TITLE_ROOM) { data.info_title[i] = title_units[i] }
+    let text_units = std.utf16.utf8_to_utf16(text)
+    for i in 0..std.num.min(text_units.len(), BALLOON_TEXT_ROOM) { data.info[i] = text_units[i] }
+    let _ = Win.tray(NIM_MODIFY, data)
+}

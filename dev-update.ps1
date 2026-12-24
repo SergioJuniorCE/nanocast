@@ -1,6 +1,6 @@
 # Builds this checkout and replaces the installed NanoCast with it (local dev
 # channel). The -dev.<sha> version makes the app ignore GitHub release updates,
-# so stable releases never overwrite a dev build.
+# so stable releases never overwrite a dev build. Needs Blood on PATH.
 param(
     [switch]$Pull,
     [switch]$InstallTask,
@@ -44,7 +44,7 @@ try {
         throw "NanoCast is not installed at $installDir"
     }
 
-    $base = (Get-Content -Raw mygo.json | ConvertFrom-Json).version
+    $base = [regex]::Match((Get-Content -Raw res\version.h), 'VERSION_STR "([^"]+)"').Groups[1].Value
     $sha = (& git rev-parse --short HEAD).Trim()
     $dirty = if (& git status --porcelain) { '-dirty' } else { '' }
     $version = "$base-dev.$sha$dirty"
@@ -56,17 +56,19 @@ try {
         return
     }
 
-    $resources = 'resources\dictionary.bin', 'resources\emoji.bin', 'resources\nanocast-ext.exe'
-    if ($resources | Where-Object { -not (Test-Path -LiteralPath $_) }) {
-        & go generate ./...
-        if ($LASTEXITCODE -ne 0) { throw 'go generate failed' }
+    # The version is stamped into two files for the build only.
+    $stamped = 'res\version.h', 'blood\windows\update.blood'
+    $before = $stamped | ForEach-Object { , [IO.File]::ReadAllBytes((Join-Path $PWD $_)) }
+    try {
+        & .\tools\set-version.ps1 $version
+        & .\blood\windows\build.ps1
+    } finally {
+        for ($i = 0; $i -lt $stamped.Count; $i++) { [IO.File]::WriteAllBytes((Join-Path $PWD $stamped[$i]), $before[$i]) }
     }
+    if (-not (Test-Path build\dictionary.bin)) { & .\res\make-dictionary.ps1 }
 
-    & go tool mygo build -skip-installer -version $version
-    if ($LASTEXITCODE -ne 0) { throw 'mygo build failed' }
-
-    $buildDir = Join-Path $PWD 'build\windows-amd64'
-    $files = @(Get-Content -LiteralPath (Join-Path $buildDir '.mygo-files') | Where-Object { $_.Trim() })
+    $buildDir = Join-Path $PWD 'build'
+    $files = 'nanocast.exe', 'nanocast-ext.exe', 'dictionary.bin'
     foreach ($name in $files) {
         if (-not (Test-Path -LiteralPath (Join-Path $buildDir $name))) {
             throw "Build output is missing $name"

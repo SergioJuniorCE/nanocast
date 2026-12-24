@@ -1,0 +1,147 @@
+// Pure pieces of the extension helper: preference defaults and overrides, the environment/config JSON
+// and HTTP request headers. Port of preferredJson, preferenceOverrideJson and performFetch's header loop.
+namespace nanocast.extension
+
+pub fn preference_override_json(preference: nanocast.extensions.Preference, value: nanocast.json.Json) -> str {
+    let chosen = value.clone()
+    if value.is_object() {
+        if value.get("windows") is .Some(windows) {
+            chosen = windows
+        } else if value.get("macOS") is .Some(macos) {
+            chosen = macos
+        }
+    }
+    if preference.kind == "checkbox" {
+        let on = false
+        if chosen is .Bool(flag) {
+            on = flag
+        } else if chosen is .Int(number) {
+            on = number != 0
+        } else if chosen is .Number(number) {
+            on = number != 0.0
+        } else if chosen is .Text(text) {
+            let lower = std.text.ascii_lower_str(text)
+            on = lower == "1" || lower == "true" || lower == "on" || lower == "yes"
+        }
+        return if on { "true" } else { "false" }
+    }
+    let text = ""
+    match chosen {
+        .Text(chosen_text) => text = chosen_text.clone()
+        .Int(number) => text = "$number"
+        .Number(number) => text = "$number"
+        .Bool(flag) => text = if flag { "true" } else { "false" }
+        _ => ()
+    }
+    nanocast.extensions.json_quote(text)
+}
+
+pub fn preferred_json(manifest: nanocast.extensions.Manifest, command: nanocast.extensions.Command,
+                      overrides: Option<nanocast.json.Json>) -> str {
+    let prefs: Vec<nanocast.extensions.Preference> = []
+    let jsons: Vec<str> = []
+    let names: Vec<str> = []
+    for preference in manifest.preferences { put_preference(mut prefs, mut jsons, mut names, preference) }
+    for preference in command.preferences { put_preference(mut prefs, mut jsons, mut names, preference) }
+    if overrides is .Some(override_value) {
+        if override_value.is_object() {
+            for i in 0..prefs.len() {
+                if override_value.get(names[i]) is .Some(value) {
+                    jsons[i] = preference_override_json(prefs[i], value)
+                }
+            }
+        }
+    }
+    let out = "{"
+    for i in 0..prefs.len() {
+        if i > 0 { out.push(",") }
+        out.push(nanocast.extensions.json_quote(names[i]))
+        out.push(":")
+        out.push(jsons[i])
+    }
+    out.push("}")
+    out
+}
+
+priv fn put_preference(mut prefs: Vec<nanocast.extensions.Preference>, mut jsons: Vec<str>, mut names: Vec<str>,
+                       preference: nanocast.extensions.Preference) {
+    let json = nanocast.extensions.json_stringify(nanocast.extensions.effective_preference_default(preference))
+    for i in 0..prefs.len() {
+        if names[i] == preference.name {
+            prefs[i] = preference.clone()
+            jsons[i] = json
+            return
+        }
+    }
+    names.push(preference.name.clone())
+    prefs.push(preference.clone())
+    jsons.push(json)
+}
+
+pub fn environment_json(manifest: nanocast.extensions.Manifest, command: nanocast.extensions.Command,
+                        extension_dir: str, support_dir: str) -> str {
+    let out = "{"
+    out.push("\"extensionName\":")
+    out.push(nanocast.extensions.json_quote(manifest.name))
+    out.push(",\"extensionTitle\":")
+    out.push(nanocast.extensions.json_quote(manifest.title))
+    out.push(",\"ownerOrAuthorName\":")
+    out.push(nanocast.extensions.json_quote(manifest.title))
+    out.push(",\"commandName\":")
+    out.push(nanocast.extensions.json_quote(command.command_name))
+    out.push(",\"commandMode\":")
+    out.push(nanocast.extensions.json_quote(command.mode))
+    out.push(",\"assetsPath\":")
+    let assets = extension_dir.clone()
+    assets.push("\\assets")
+    out.push(nanocast.extensions.json_quote(assets))
+    out.push(",\"supportPath\":")
+    out.push(nanocast.extensions.json_quote(support_dir))
+    out.push(",\"isDevelopment\":false,\"raycastVersion\":\"2.0.3\",\"textSize\":\"medium\"")
+    out.push(",\"appearance\":\"dark\",\"launchType\":\"userInitiated\",\"canAccess\":false}")
+    out
+}
+
+pub fn config_json(manifest: nanocast.extensions.Manifest, command: nanocast.extensions.Command,
+                   extension_dir: str, support_dir: str, overrides: Option<nanocast.json.Json>) -> str {
+    let out = "{\"environment\":"
+    out.push(environment_json(manifest, command, extension_dir, support_dir))
+    out.push(",\"preferences\":")
+    out.push(preferred_json(manifest, command, overrides))
+    out.push(",\"launchProps\":{\"launchType\":\"userInitiated\",\"arguments\":{}},\"mode\":")
+    out.push(nanocast.extensions.json_quote(command.mode))
+    out.push("}")
+    out
+}
+
+/// Builds the WinHTTP extra-headers block from the JSON array the runtime passes: [[name, value], ...].
+pub fn headers_block(headers_json: str) -> str {
+    let parsed = nanocast.json.parse_limited(headers_json, nanocast.extensions.JSON_DEPTH) ?? return ""
+    if !parsed.is_list() { return "" }
+    let out = ""
+    for entry in parsed.items() {
+        if !entry.is_list() { continue }
+        let pair = entry.items()
+        if pair.len() != 2 { continue }
+        let name_value = pair[0].as_text() ?? continue
+        let value_value = pair[1].as_text() ?? continue
+        let name = ""
+        for c in name_value.chars() {
+            let unit: u32 = c
+            let bad = unit == 0x0D || unit == 0x0A || unit == ':'
+            name.push_scalar(if bad { '_' } else { unit })
+        }
+        if name.is_empty() { continue }
+        let value = ""
+        for c in value_value.chars() {
+            let unit: u32 = c
+            let bad = unit == 0x0D || unit == 0x0A
+            value.push_scalar(if bad { ' ' } else { unit })
+        }
+        out.push(name)
+        out.push(": ")
+        out.push(value)
+        out.push("\r\n")
+    }
+    out
+}

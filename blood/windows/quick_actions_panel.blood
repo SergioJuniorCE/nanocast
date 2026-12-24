@@ -1,0 +1,462 @@
+// Floating result panel for Quick actions: shows "Working..." or the result text (scrollable) with
+// Replace, Copy and Close. Created on demand and destroyed on close; resources exist only while open.
+// Port of src/quickactionsui.h. Messages Windows sends are answered in quick_panel_proc; input goes
+// through a panel inbox to the message loop, as the palette does.
+namespace nanocast.windows
+
+const PANEL_CLASS: str = "NanoCastQuickActionPanel"
+const PANEL_TITLE: str = "NanoCast"
+const PANEL_USER_DATA: i32 = -21
+const PANEL_W: i32 = 440
+const PANEL_H: i32 = 240
+const PANEL_TOOL_WINDOW: u32 = 0x80
+const PANEL_TOPMOST: u32 = 0x8
+const PANEL_POPUP: u32 = 0x8000_0000
+const PANEL_ARROW: u64 = 32512
+const PANEL_SHOW: i32 = 5
+const PANEL_DARK_MODE: u32 = 20
+const PANEL_CORNERS: u32 = 33
+const PANEL_ROUND: u32 = 2
+const PANEL_WEIGHT: i32 = 400
+const PANEL_CHARSET: u32 = 1
+const PANEL_QUALITY: u32 = 5
+const PANEL_NEAREST_MONITOR: u32 = 2
+const PANEL_EFFECTIVE_DPI: i32 = 0
+const PANEL_SCROLL_STEP: i32 = 32
+const PANEL_SCROLL_PAGE: i32 = 180
+const PANEL_SCROLL_WHEEL: i32 = 48
+const PANEL_SCROLL_END: i32 = 1 << 24
+const PANEL_VK_ESCAPE: u32 = 0x1B
+const PANEL_VK_RETURN: u32 = 0x0D
+const PANEL_VK_C: u32 = 0x43
+const PANEL_VK_LEFT: u32 = 0x25
+const PANEL_VK_UP: u32 = 0x26
+const PANEL_VK_RIGHT: u32 = 0x27
+const PANEL_VK_DOWN: u32 = 0x28
+const PANEL_VK_END: u32 = 0x23
+const PANEL_VK_HOME: u32 = 0x24
+const PANEL_VK_NEXT: u32 = 0x22
+const PANEL_VK_PRIOR: u32 = 0x21
+
+@derive(Copy, Eq)
+pub enum PanelEvent { Close, Replace, Copy, Key(u32), Wheel(i32), Click(i32, i32) }
+
+@derive(Copy, Eq)
+pub enum PanelButton { Close, Replace, Copy }
+
+/// What the panel window shares with the message loop: input events, and the picture WM_PAINT copies.
+pub struct PanelInbox {
+    pub events: Vec<PanelEvent> = []
+    pub picture: u64 = 0
+    pub width: i32 = 0
+    pub height: i32 = 0
+}
+
+pub struct QuickPanel {
+    pub window: u64 = 0
+    pub inbox: u64 = 0
+    pub dpi: u32 = 96
+    pub bg: u64 = 0
+    pub title_font: u64 = 0
+    pub text_font: u64 = 0
+    pub button_font: u64 = 0
+    pub picture: Picture = Picture {}
+    pub title: str = ""
+    pub result: str = ""
+    pub working: bool = false
+    pub scroll: i32 = 0
+    pub size: Size = Size {}
+}
+
+struct PanelLayout {
+    pub header: Rect = Rect {}
+    pub body: Rect = Rect {}
+    pub replace: Rect = Rect {}
+    pub copy: Rect = Rect {}
+    pub close: Rect = Rect {}
+    pub scrollbar: Rect = Rect {}
+    pub has_scrollbar: bool = false
+}
+
+@derive(Copy)
+struct ButtonLook {
+    pub primary: bool = false
+    pub enabled: bool = false
+}
+
+pub fn QuickPanel.visible(panel: QuickPanel) -> bool { panel.window != 0 }
+
+/// Shows or updates the panel beside `anchor`.
+pub fn QuickPanel.show(mut panel: QuickPanel, anchor: Point, title: str, result: str, working: bool) needs { Win } {
+    if panel.window != 0 {
+        panel.title = title.clone()
+        panel.result = result.clone()
+        panel.working = working
+        panel.scroll = 0
+        panel.render()
+        return
+    }
+    panel.title = title.clone()
+    panel.result = result.clone()
+    panel.working = working
+    panel.scroll = 0
+    let instance = Win.module(.None)
+    let class_text = wide(PANEL_CLASS)
+    let _ = Win.register_class(WindowClass {
+        proc: Win.quick_panel_proc()
+        instance
+        cursor: Win.load_cursor(0, PANEL_ARROW)
+        class_name: Win.address(class_text, 0, 0)
+    })
+    let monitor = Win.monitor_at(anchor, PANEL_NEAREST_MONITOR)
+    let dpi_x: u32 = 96
+    let dpi_y: u32 = 96
+    if Win.monitor_dpi(monitor, PANEL_EFFECTIVE_DPI, mut dpi_x, mut dpi_y) < 0 { dpi_x = 96 }
+    panel.dpi = dpi_x
+    let info = MonitorInfo {}
+    let _ = Win.monitor_info(monitor, mut info)
+    let dpi = panel.dpi.to_i32()
+    panel.size = Size { cx: scaled(PANEL_W, dpi), cy: scaled(PANEL_H, dpi) }
+    panel.bg = Win.solid_brush(COLOR_BACK)
+    let face = launcher_face()
+    panel.title_font = Win.create_font(-scaled(12, dpi), 0, 0, 0, PANEL_WEIGHT, 0, 0, 0, PANEL_CHARSET, 0, 0,
+        PANEL_QUALITY, 0, wide(face))
+    panel.text_font = Win.create_font(-scaled(14, dpi), 0, 0, 0, PANEL_WEIGHT, 0, 0, 0, PANEL_CHARSET, 0, 0,
+        PANEL_QUALITY, 0, wide(face))
+    panel.button_font = Win.create_font(-scaled(13, dpi), 0, 0, 0, PANEL_WEIGHT, 0, 0, 0, PANEL_CHARSET, 0, 0,
+        PANEL_QUALITY, 0, wide(face))
+    let placed = nanocast.quickactions.place_panel(
+        nanocast.quickactions.Point { x: anchor.x, y: anchor.y },
+        nanocast.quickactions.Size { cx: panel.size.cx, cy: panel.size.cy },
+        nanocast.quickactions.Rect { left: info.work.left, top: info.work.top, right: info.work.right, bottom: info.work.bottom },
+        scaled(12, dpi))
+    let window = Win.create_window(PANEL_TOOL_WINDOW | PANEL_TOPMOST, class_text, wide(PANEL_TITLE), PANEL_POPUP,
+        placed.left, placed.top, panel.size.cx, panel.size.cy, 0, 0, instance, 0)
+    if window == 0 {
+        panel.destroy_resources()
+        return
+    }
+    panel.window = window
+    panel.inbox = std.hot.box_new<PanelInbox>(PanelInbox {})
+    let _ = Win.set_window_long(window, PANEL_USER_DATA, panel.inbox)
+    let dark: u32 = 1
+    let _ = Win.window_attribute(window, PANEL_DARK_MODE, mut dark, 4)
+    let corners: u32 = PANEL_ROUND
+    let _ = Win.window_attribute(window, PANEL_CORNERS, mut corners, 4)
+    panel.render()
+    let _ = Win.show_window(window, PANEL_SHOW)
+    let _ = Win.set_foreground(window)
+    let _ = Win.set_focus(window)
+}
+
+pub fn QuickPanel.set_result(mut panel: QuickPanel, result: str) needs { Win } {
+    panel.working = false
+    panel.result = result.clone()
+    panel.scroll = 0
+    if panel.window != 0 { panel.render() }
+}
+
+pub fn QuickPanel.close(mut panel: QuickPanel) needs { Win } {
+    let window = panel.window
+    panel.window = 0
+    if window != 0 { let _ = Win.destroy_window(window) }
+    panel.destroy_resources()
+    panel.title = ""
+    panel.result = ""
+    panel.scroll = 0
+    panel.working = false
+}
+
+priv fn QuickPanel.destroy_resources(mut panel: QuickPanel) needs { Win } {
+    if panel.title_font != 0 { let _ = Win.delete_object(panel.title_font) }
+    if panel.text_font != 0 { let _ = Win.delete_object(panel.text_font) }
+    if panel.button_font != 0 { let _ = Win.delete_object(panel.button_font) }
+    if panel.bg != 0 { let _ = Win.delete_object(panel.bg) }
+    panel.title_font = 0
+    panel.text_font = 0
+    panel.button_font = 0
+    panel.bg = 0
+    panel.free_picture()
+    if panel.inbox != 0 {
+        std.hot.box_drop<PanelInbox>(panel.inbox)
+        panel.inbox = 0
+    }
+}
+
+priv fn launcher_face() -> str needs { Win } {
+    if has_face("Segoe UI Variable Text") { "Segoe UI Variable Text" } else { "Segoe UI" }
+}
+
+pub fn QuickPanel.scroll_by(mut panel: QuickPanel, delta: i32) needs { Win } {
+    if panel.window == 0 || panel.working { return }
+    let dc = Win.window_dc(panel.window)
+    if dc == 0 { return }
+    let layout = panel.compute_layout(dc)
+    let maximum = panel.scroll_max(dc, layout.body)
+    let _ = Win.release_dc(panel.window, dc)
+    panel.scroll = std.num.max(0, std.num.min(maximum, panel.scroll + delta))
+    panel.render()
+}
+
+/// What a click at panel coordinates hits, honouring the disabled buttons while working.
+pub fn QuickPanel.hit(panel: QuickPanel, x: i32, y: i32) -> Option<PanelButton> needs { Win } {
+    if panel.window == 0 { return .None }
+    let dc = Win.window_dc(panel.window)
+    if dc == 0 { return .None }
+    let layout = panel.compute_layout(dc)
+    let _ = Win.release_dc(panel.window, dc)
+    if panel_inside(layout.close, x, y) { return .Some(.Close) }
+    if !panel.working && panel_inside(layout.replace, x, y) { return .Some(.Replace) }
+    if !panel.working && panel_inside(layout.copy, x, y) { return .Some(.Copy) }
+    .None
+}
+
+priv fn panel_inside(area: Rect, x: i32, y: i32) -> bool {
+    x >= area.left && x < area.right && y >= area.top && y < area.bottom
+}
+
+priv fn panel_muldiv(value: i32, numerator: i32, denominator: i32) -> i32 {
+    if denominator == 0 { return -1 }
+    ((value.to_i64() * numerator.to_i64() + denominator.to_i64() / 2) / denominator.to_i64()).to_i32()
+}
+
+/// Takes the input events the panel left for the message loop.
+pub fn panel_take_events(handle: u64) -> Vec<PanelEvent> {
+    if handle == 0 { return [] }
+    let inbox = std.hot.box_take<PanelInbox>(handle)
+    let events = inbox.events
+    inbox.events = []
+    std.hot.box_put<PanelInbox>(handle, move inbox)
+    events
+}
+
+priv fn panel_push(hwnd: u64, handle: u64, event: PanelEvent) needs { Win } {
+    let inbox = std.hot.box_take<PanelInbox>(handle)
+    inbox.events.push(event)
+    std.hot.box_put<PanelInbox>(handle, move inbox)
+    let _ = Win.post(hwnd, WM_INBOX, 0, 0)
+}
+
+priv fn panel_set_picture(handle: u64, picture: u64, width: i32, height: i32) {
+    let inbox = std.hot.box_take<PanelInbox>(handle)
+    inbox.picture = picture
+    inbox.width = width
+    inbox.height = height
+    std.hot.box_put<PanelInbox>(handle, move inbox)
+}
+
+@c_fn("nanocast_quick_panel_proc")
+pub fn quick_panel_proc(hwnd: u64, message: u32, wparam: u64, lparam: i64) -> i64 needs { Win } {
+    let handle = Win.window_long(hwnd, PANEL_USER_DATA)
+    if handle == 0 { return Win.default_proc(hwnd, message, wparam, lparam) }
+    match message {
+        WM_ERASEBKGND => 1
+        WM_PAINT => {
+            panel_paint_window(hwnd, handle)
+            0
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.to_u32()
+            if vk == PANEL_VK_ESCAPE {
+                panel_push(hwnd, handle, .Close)
+            } else if vk == PANEL_VK_RETURN {
+                panel_push(hwnd, handle, .Replace)
+            } else if vk == PANEL_VK_C && (Win.key_state(0x11).to_u16() & 0x8000) != 0 {
+                panel_push(hwnd, handle, .Copy)
+            } else {
+                panel_push(hwnd, handle, .Key(vk))
+            }
+            0
+        }
+        WM_CHAR => 0
+        WM_MOUSEWHEEL => {
+            let delta = high_word(wparam.to_i64())
+            let steps = delta / 120
+            if steps != 0 { panel_push(hwnd, handle, .Wheel(steps)) }
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let x = low_word(lparam).to_i16().to_i32()
+            let y = high_word(lparam).to_i16().to_i32()
+            panel_push(hwnd, handle, .Click(x, y))
+            0
+        }
+        WM_CLOSE => {
+            panel_push(hwnd, handle, .Close)
+            0
+        }
+        _ => Win.default_proc(hwnd, message, wparam, lparam)
+    }
+}
+
+/// The signed high 16 bits of a message word, as GET_WHEEL_DELTA_WPARAM and GET_Y_LPARAM read it.
+priv fn high_word(value: i64) -> i32 {
+    let raw = ((value >> 16) & 0xFFFF).to_u16()
+    raw.to_i16().to_i32()
+}
+
+priv fn low_word(value: i64) -> i32 {
+    let raw = (value & 0xFFFF).to_u16()
+    raw.to_i16().to_i32()
+}
+
+priv fn panel_paint_window(hwnd: u64, handle: u64) needs { Win } {
+    let inbox = std.hot.box_take<PanelInbox>(handle)
+    let picture = inbox.picture
+    let width = inbox.width
+    let height = inbox.height
+    std.hot.box_put<PanelInbox>(handle, move inbox)
+    let info = PaintInfo {}
+    let dc = Win.begin_paint(hwnd, mut info)
+    if picture != 0 { let _ = Win.blit(dc, 0, 0, width, height, picture, 0, 0, 0x00CC0020) }
+    let _ = Win.end_paint(hwnd, info)
+}
+
+priv fn QuickPanel.free_picture(mut panel: QuickPanel) needs { Win } {
+    let picture = panel.picture
+    panel.picture = Picture {}
+    if panel.inbox != 0 { panel_set_picture(panel.inbox, 0, 0, 0) }
+    if picture.dc == 0 { return }
+    let _ = Win.select(picture.dc, picture.old)
+    let _ = Win.delete_object(picture.bitmap)
+    let _ = Win.delete_dc(picture.dc)
+}
+
+priv fn QuickPanel.need_picture(mut panel: QuickPanel) needs { Win } {
+    if panel.picture.dc != 0 && panel.picture.size == panel.size { return }
+    panel.free_picture()
+    let screen = Win.window_dc(panel.window)
+    let dc = Win.memory_dc(screen)
+    let bitmap = Win.create_bitmap(screen, panel.size.cx, panel.size.cy)
+    let _ = Win.release_dc(panel.window, screen)
+    if dc == 0 || bitmap == 0 {
+        if dc != 0 { let _ = Win.delete_dc(dc) }
+        if bitmap != 0 { let _ = Win.delete_object(bitmap) }
+        return
+    }
+    panel.picture = Picture { dc, bitmap, old: Win.select(dc, bitmap), size: panel.size }
+}
+
+priv fn QuickPanel.render(mut panel: QuickPanel) needs { Win } {
+    if panel.window == 0 { return }
+    panel.need_picture()
+    if panel.picture.dc == 0 { return }
+    panel.paint(panel.picture.dc)
+    panel_set_picture(panel.inbox, panel.picture.dc, panel.size.cx, panel.size.cy)
+    let _ = Win.invalidate(panel.window, 0, 0)
+}
+
+priv fn QuickPanel.paint(panel: QuickPanel, dc: u64) needs { Win } {
+    let rc = Rect {}
+    let _ = Win.client_rect(panel.window, mut rc)
+    if panel.bg != 0 { let _ = Win.fill(dc, rc, panel.bg) }
+    let layout = panel.compute_layout(dc)
+    let _ = Win.back_mode(dc, 1)
+    let old = Win.select(dc, panel.title_font)
+    let _ = Win.text_color(dc, COLOR_DIM)
+    let header = layout.header
+    let _ = Win.draw_text(dc, wide(panel.title), -1, mut header, 0x20 | 0x800 | 0x4 | 0x8000)
+    if panel.working {
+        let _ = Win.select(dc, panel.text_font)
+        let _ = Win.text_color(dc, COLOR_DIM)
+        let body = layout.body
+        let _ = Win.draw_text(dc, wide("Working..."), -1, mut body, 0x10 | 0x800)
+    } else if !panel.result.is_empty() {
+        let _ = Win.select(dc, panel.text_font)
+        let _ = Win.text_color(dc, COLOR_TEXT)
+        let saved = Win.save_dc(dc)
+        let _ = Win.intersect_clip(dc, layout.body.left, layout.body.top, layout.body.right, layout.body.bottom)
+        let top = layout.body.top - panel.scroll
+        let area = Rect { left: layout.body.left, top, right: layout.body.right, bottom: top + scaled(4000, panel.dpi.to_i32()) }
+        let _ = Win.draw_text(dc, wide(panel.result), -1, mut area, 0x10 | 0x800 | 0x2000)
+        let _ = Win.restore_dc(dc, saved)
+        if layout.has_scrollbar {
+            let body_h = std.num.max(1, layout.body.bottom - layout.body.top)
+            let total = panel.content_height(dc, layout.body)
+            let thumb_h = std.num.max(scaled(16, panel.dpi.to_i32()), panel_muldiv(body_h, body_h, std.num.max(body_h, total)))
+            let max_scroll = std.num.max(1, total - body_h)
+            let thumb_y = layout.body.top + panel_muldiv(body_h - thumb_h, panel.scroll, max_scroll)
+            panel_fill(dc, layout.scrollbar, COLOR_DIVIDER)
+            panel_fill(dc, Rect { left: layout.scrollbar.left, top: thumb_y, right: layout.scrollbar.right, bottom: thumb_y + thumb_h }, COLOR_DIM)
+        }
+    }
+    let _ = Win.select(dc, old)
+    panel_draw_button(dc, panel, layout.replace, "Replace", ButtonLook { primary: true, enabled: !panel.working })
+    panel_draw_button(dc, panel, layout.copy, "Copy", ButtonLook { primary: false, enabled: !panel.working })
+    panel_draw_button(dc, panel, layout.close, "Close", ButtonLook { primary: false, enabled: true })
+}
+
+priv fn panel_fill(dc: u64, area: Rect, color: u32) needs { Win } {
+    let old = Win.select(dc, Win.stock(STOCK_DC_BRUSH))
+    let _ = Win.brush_color(dc, color)
+    let _ = Win.fill(dc, area, Win.stock(STOCK_DC_BRUSH))
+    let _ = Win.select(dc, old)
+}
+
+priv fn panel_draw_button(dc: u64, panel: QuickPanel, area: Rect, label: str, look: ButtonLook) needs { Win } {
+    let old_brush = Win.select(dc, Win.stock(STOCK_DC_BRUSH))
+    let old_pen = Win.select(dc, Win.stock(STOCK_DC_PEN))
+    let _ = Win.brush_color(dc, if look.primary && look.enabled { COLOR_SELECTED } else { COLOR_BACK })
+    let _ = Win.pen_color(dc, if look.primary && look.enabled { COLOR_SELECTED } else { COLOR_BORDER })
+    let radius = scaled(8, panel.dpi.to_i32())
+    let _ = Win.round_rect(dc, area.left, area.top, area.right, area.bottom, radius, radius)
+    let _ = Win.select(dc, old_brush)
+    let _ = Win.select(dc, old_pen)
+    let old_font = Win.select(dc, panel.button_font)
+    let _ = Win.back_mode(dc, 1)
+    let color = if !look.enabled { COLOR_DIVIDER } else if look.primary { COLOR_TEXT } else { COLOR_DIM }
+    let _ = Win.text_color(dc, color)
+    let text = area
+    let _ = Win.draw_text(dc, wide(label), -1, mut text, 0x1 | 0x4 | 0x20 | 0x800)
+    let _ = Win.select(dc, old_font)
+}
+
+priv fn QuickPanel.compute_layout(panel: QuickPanel, dc: u64) -> PanelLayout needs { Win } {
+    let out = PanelLayout {}
+    let rc = Rect {}
+    let _ = Win.client_rect(panel.window, mut rc)
+    let dpi = panel.dpi.to_i32()
+    let pad = scaled(14, dpi)
+    let footer = scaled(48, dpi)
+    let bh = scaled(32, dpi)
+    let gap = scaled(8, dpi)
+    out.header = Rect { left: pad + scaled(2, dpi), top: pad, right: rc.right - pad, bottom: pad + scaled(20, dpi) }
+    out.body = Rect { left: pad, top: out.header.bottom + scaled(8, dpi), right: rc.right - pad - scaled(8, dpi), bottom: rc.bottom - footer }
+    let top = rc.bottom - footer + (footer - bh) / 2
+    let old = if dc != 0 && panel.button_font != 0 { Win.select(dc, panel.button_font) } else { 0 }
+    let close_w = if dc != 0 { panel_text_width(dc, "Close") + scaled(24, dpi) } else { scaled(40, dpi) }
+    let copy_w = if dc != 0 { panel_text_width(dc, "Copy") + scaled(24, dpi) } else { scaled(36, dpi) }
+    let replace_w = if dc != 0 { panel_text_width(dc, "Replace") + scaled(24, dpi) } else { scaled(56, dpi) }
+    if old != 0 { let _ = Win.select(dc, old) }
+    let x = rc.right - pad
+    out.close = Rect { left: x - close_w, top, right: x, bottom: top + bh }
+    let x2 = x - close_w - gap
+    out.copy = Rect { left: x2 - copy_w, top, right: x2, bottom: top + bh }
+    let x3 = x2 - copy_w - gap
+    out.replace = Rect { left: x3 - replace_w, top, right: x3, bottom: top + bh }
+    out.has_scrollbar = !panel.working && panel.scroll_max(dc, out.body) > 0
+    if out.has_scrollbar {
+        out.scrollbar = Rect { left: rc.right - pad + scaled(2, dpi), top: out.body.top, right: rc.right - pad + scaled(6, dpi), bottom: out.body.bottom }
+    }
+    out
+}
+
+priv fn panel_text_width(dc: u64, text: str) -> i32 needs { Win } {
+    let units = wide(text)
+    let size = Size {}
+    let _ = Win.text_size(dc, units, units.len().to_i32() - 1, mut size)
+    size.cx
+}
+
+priv fn QuickPanel.content_height(panel: QuickPanel, dc: u64, body: Rect) -> i32 needs { Win } {
+    if panel.working || panel.result.is_empty() { return 0 }
+    let calc = Rect { left: body.left, top: 0, right: body.right, bottom: 0 }
+    let old = Win.select(dc, panel.text_font)
+    let _ = Win.draw_text(dc, wide(panel.result), -1, mut calc, 0x400 | 0x10 | 0x800 | 0x2000)
+    let _ = Win.select(dc, old)
+    calc.bottom - calc.top
+}
+
+priv fn QuickPanel.scroll_max(panel: QuickPanel, dc: u64, body: Rect) -> i32 needs { Win } {
+    std.num.max(0, panel.content_height(dc, body) - (body.bottom - body.top))
+}

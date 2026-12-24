@@ -1,0 +1,210 @@
+// Room records, learned arrangements and minimum-size measurements.
+namespace nanocast.rooms
+
+@derive(Copy, Eq)
+pub struct UnitFrame {
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub width: f64 = 1.0
+    pub height: f64 = 1.0
+}
+
+@derive(Eq)
+pub struct Window {
+    pub app: str = ""
+    pub app_id: str = ""
+    pub app_name: str = ""
+    pub title: str = ""
+    // shortcut: window handles are session-only, so rooms match by app and title after a restart.
+    pub hwnd: u64 = 0  // runtime only, never written to rooms.ini
+    pub unit_frame: UnitFrame = UnitFrame {}
+    pub cell: Option<Cell> = .None
+}
+
+@derive(Eq)
+pub struct Room {
+    pub name: str = ""
+    pub windows: Vec<Window> = []
+    pub layout: LayoutKind = .Auto
+    pub layouts_by_display: Map<str, LayoutKind> = Map.new<str, LayoutKind>()
+    pub last_entered: i64 = 0  // unix seconds, 0 never
+}
+
+pub fn Room.layout_on(room: Room, display: str) -> LayoutKind {
+    let key = nanocast.layouts.folded(display)
+    if room.layouts_by_display.lookup(key) is .Some(kind) { return kind }
+    room.layout
+}
+
+priv fn rooms_fraction(value: f64) -> f64 {
+    std.f64.round(value * 10000.0) / 10000.0
+}
+
+pub fn make_unit_frame(frame: nanocast.windowlayout.Rect, visible: nanocast.windowlayout.Rect) -> UnitFrame {
+    let w = visible.right - visible.left
+    let h = visible.bottom - visible.top
+    if w <= 0 || h <= 0 { return UnitFrame {} }
+    let dw = w.to_f64()
+    let dh = h.to_f64()
+    UnitFrame {
+        x: rooms_fraction((frame.left - visible.left).to_f64() / dw)
+        y: rooms_fraction((frame.top - visible.top).to_f64() / dh)
+        width: rooms_fraction((frame.right - frame.left).to_f64() / dw)
+        height: rooms_fraction((frame.bottom - frame.top).to_f64() / dh)
+    }
+}
+
+pub fn frame_in(u: UnitFrame, visible: nanocast.windowlayout.Rect) -> nanocast.windowlayout.Rect {
+    let w = (visible.right - visible.left).to_f64()
+    let h = (visible.bottom - visible.top).to_f64()
+    let left = visible.left.to_f64()
+    let top = visible.top.to_f64()
+    nanocast.windowlayout.rounded(left + u.x * w, top + u.y * h,
+                                  left + (u.x + u.width) * w, top + (u.y + u.height) * h)
+}
+
+// ---- Reading and learning an arrangement ------------------------------------
+
+pub struct Reading {
+    pub kind: LayoutKind = .Saved
+    pub order: Vec<i32> = []
+    pub distance: f64 = 0.0
+    pub cells: Option<Vec<Cell>> = .None
+}
+
+pub fn rect_distance(a: nanocast.windowlayout.Rect, b: nanocast.windowlayout.Rect) -> f64 {
+    let sum = std.i32.abs(a.left - b.left) + std.i32.abs(a.top - b.top) +
+              std.i32.abs(a.right - b.right) + std.i32.abs(a.bottom - b.bottom)
+    sum.to_f64() / 4.0
+}
+
+pub const ARRANGEMENT_TOLERANCE: f64 = 40.0
+
+pub fn read_arrangement(frames_in: [nanocast.windowlayout.Rect], visible: nanocast.windowlayout.Rect,
+                        gap: f64, minimums: [Size] = ROOMS_NO_SIZES) -> Reading {
+    let count = frames_in.len()
+    let identity_order: Vec<i32> = Vec.with_capacity(count)
+    for i in 0..count { identity_order.push(i.to_i32()) }
+    if count <= 1 {
+        return Reading {
+            kind: if count == 1 { .Focus } else { .Saved }
+            order: identity_order
+            distance: 0.0
+            cells: .None
+        }
+    }
+    let best_kind = LayoutKind.Saved
+    let best_order = identity_order.clone()
+    let best_distance = std.f64.INFINITY
+    let kinds: [LayoutKind; 4] = [LayoutKind.Focus, LayoutKind.Stack, LayoutKind.Columns, LayoutKind.Grid]
+    for kind in kinds {
+        let spots = frames(count.to_i32(), kind, visible, gap, minimums)
+        let used: Vec<bool> = Vec.with_capacity(count)
+        for _ in 0..count { used.push(false) }
+        let order: Vec<i32> = []
+        let worst: f64 = 0.0
+        for spot in spots {
+            let nearest: i64 = -1
+            let nearest_distance = std.f64.INFINITY
+            for i in 0..count {
+                if used[i] { continue }
+                let d = rect_distance(frames_in[i], spot)
+                if d < nearest_distance {
+                    nearest_distance = d
+                    nearest = i.to_i64()
+                }
+            }
+            if nearest < 0 { break }
+            let at = nearest.to_u64()
+            used[at] = true
+            order.push(nearest.to_i32())
+            worst = std.f64.max(worst, nearest_distance)
+        }
+        if order.len() == count && worst < best_distance {
+            best_kind = kind
+            best_order = move order
+            best_distance = worst
+        }
+    }
+    if best_distance <= ARRANGEMENT_TOLERANCE {
+        return Reading { kind: best_kind, order: best_order, distance: best_distance, cells: .None }
+    }
+    if cells_for(frames_in, visible, gap) is .Some(cells) {
+        return Reading { kind: .Custom, order: identity_order, distance: best_distance, cells: .Some(cells) }
+    }
+    Reading { kind: .Saved, order: identity_order, distance: best_distance, cells: .None }
+}
+
+@derive(Eq)
+pub struct LiveWindow {
+    pub hwnd: u64 = 0
+    pub app: str = ""
+    pub app_id: str = ""
+    pub app_name: str = ""
+    pub title: str = ""
+    pub frame: nanocast.windowlayout.Rect = nanocast.windowlayout.Rect {}
+    pub minimized: bool = false
+    pub maximized: bool = false
+}
+
+@derive(Copy, Eq)
+pub struct LearnOptions {
+    pub spans_displays: bool = false
+    pub keeps_order: bool = false
+}
+
+// `room` rebuilt from open windows, then `kept`: members no open window filled.
+pub fn learn_room(room: Room, windows: [LiveWindow], kept: [Window], screen: Display,
+                  gap: f64, minimums: [Size], options: LearnOptions) -> (Room, Reading) {
+    let spans_displays = options.spans_displays
+    let keeps_order = options.keeps_order
+    let frames_in: Vec<nanocast.windowlayout.Rect> = Vec.with_capacity(windows.len())
+    for w in windows { frames_in.push(w.frame) }
+    let reading = read_arrangement(frames_in, screen.work, gap, minimums)
+    if spans_displays || (keeps_order && reading.kind == .Saved) {
+        let order: Vec<i32> = Vec.with_capacity(windows.len())
+        for i in 0..windows.len() { order.push(i.to_i32()) }
+        reading.kind = .Auto
+        reading.order = order
+        reading.cells = .None
+    }
+    let ordered: Vec<u64> = Vec.with_capacity(windows.len())
+    if keeps_order {
+        for i in 0..windows.len() { ordered.push(i) }
+    } else {
+        for index in reading.order {
+            if index >= 0 && index < windows.len().to_i32() { ordered.push(index.to_u64()) }
+        }
+        if ordered.len() != windows.len() {
+            ordered.clear()
+            for i in 0..windows.len() { ordered.push(i) }
+        }
+    }
+    let learned: Vec<Window> = Vec.with_capacity(ordered.len())
+    for i in ordered {
+        let live = windows[i]
+        learned.push(Window {
+            app: live.app.clone()
+            app_id: live.app_id.clone()
+            app_name: live.app_name.clone()
+            title: live.title.clone()
+            hwnd: live.hwnd
+            unit_frame: make_unit_frame(live.frame, screen.work)
+        })
+    }
+    if reading.kind == .Custom {
+        match reading.cells {
+            .Some(cells) => {
+                if cells.len() == learned.len() {
+                    for i in 0..learned.len() { learned[i].cell = .Some(cells[i]) }
+                }
+            }
+            .None => {}
+        }
+    }
+    let updated = room.clone()
+    updated.windows = move learned
+    for w in kept { updated.windows.push(w.clone()) }
+    updated.layouts_by_display.insert(nanocast.layouts.folded(screen.device), reading.kind)
+    (updated, reading)
+}

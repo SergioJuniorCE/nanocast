@@ -1,0 +1,544 @@
+// Port of src/calc.h: CalcTokenizer, CalcExpressionParser, CalcMath and CalcFormatter from Tinycast, cut to plain
+// numbers. AGPL-3.0, as Tinycast. Pure: no UI, no I/O.
+// shortcut: no currency, dates, time zones, number bases, bitwise or comparison operators, and English number format
+// only ("1,5" is not 1.5); port the matching Features/Calculator/Model file when one is wanted.
+namespace nanocast.calc
+
+@derive(Eq)
+pub struct Answer {
+    /// Grouped: "1,234.5".
+    pub display: str
+    /// What lands on the clipboard: "1234.5".
+    pub copy: str
+}
+
+pub enum Token {
+    Number(f64)
+    Ident(str)
+    /// + - * / ^ ( ) ! % , and 'm' for a remainder.
+    Op(u32)
+}
+
+const PI: f64 = 3.141592653589793
+const E: f64 = 2.718281828459045
+const PHI: f64 = 1.618033988749895
+/// 2^53: every integer below is exact in a double.
+const MAX_EXACT: f64 = 9007199254740992.0
+/// A longer query is not a sum anyone typed.
+pub const QUERY_LIMIT: u64 = 256
+
+priv fn is_letter(c: u32) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == 0x3C0 || c == 0x3C4
+}
+pub fn is_digit(c: u32) -> bool { c >= '0' && c <= '9' }
+pub fn is_blank(c: u32) -> bool {
+    c == ' ' || (c >= 9 && c <= 13) || c == 0xA0 || (c >= 0x2000 && c <= 0x200A) || c == 0x202F || c == 0x205F
+        || c == 0x3000
+}
+
+pub fn chars(s: str) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(s.len())
+    for c in s.chars() {
+        let unit: u32 = c
+        out.push(unit)
+    }
+    out
+}
+
+priv fn digit_at(s: [u32], i: u64) -> bool { i < s.len() && is_digit(s[i]) }
+priv fn blank_at(s: [u32], i: u64) -> bool { i < s.len() && is_blank(s[i]) }
+
+priv fn ends_operand(tokens: [Token]) -> bool {
+    if tokens.len() == 0 { return false }
+    match tokens[tokens.len() - 1] {
+        .Number(_) => true
+        .Op(op) => op == ')' || op == '!' || op == '%'
+        .Ident(_) => false
+    }
+}
+
+/// `None` on any character that can't be calculator input: "not a calculation", not an error.
+pub fn tokenize(s: [u32]) -> Option<Vec<Token>> {
+    let tokens: Vec<Token> = []
+    let i: u64 = 0
+    let depth: i64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if is_blank(c) {
+            i += 1
+        } else if is_digit(c) || (c == '.' && digit_at(s, i + 1)) {
+            tokens.push(.Number(read_number(s, mut i, depth)?))
+        } else if is_letter(c) {
+            read_word(s, mut i, mut tokens)
+        } else {
+            let op: u32 = match c {
+                '+' | '!' | '^' | ',' | '-' | '/' | '(' | ')' => c
+                // 2**3
+                '*' => if i + 1 < s.len() && s[i + 1] == '*' { '^' } else { '*' }
+                // × ÷ −
+                0xD7 => '*'
+                0xF7 => '/'
+                0x2212 => '-'
+                // A percent hugs its number, so only `12 % 5` is a remainder; `12% 5` stays a percent.
+                '%' => if i > 0 && is_blank(s[i - 1]) && blank_at(s, i + 1) && ends_operand(tokens) { 'm' } else { '%' }
+                _ => return .None
+            }
+            if c == '(' { depth += 1 }
+            if c == ')' { depth -= 1 }
+            i += if c == '*' && op == '^' { 2 } else { 1 }
+            tokens.push(.Op(op))
+        }
+    }
+    .Some(tokens)
+}
+
+priv fn read_number(s: [u32], mut i: u64, depth: i64) -> Option<f64> {
+    let text: str = ""
+    let dots: u64 = 0
+    while i < s.len() {
+        if is_digit(s[i]) || s[i] == '.' {
+            if s[i] == '.' { dots += 1 }
+            text.push_scalar(s[i])
+            i += 1
+        } else if s[i] == ',' && depth == 0 && dots == 0 && digit_at(s, i + 1) && digit_at(s, i + 2)
+            && digit_at(s, i + 3) && !digit_at(s, i + 4) {
+            // `1,000` groups thousands, but only outside parentheses, where a comma separates arguments.
+            i += 1
+        } else {
+            break
+        }
+    }
+    if dots > 1 { return .None }
+    // Only while the exponent hugs the mantissa: a spaced `2 e` stays 2 × e.
+    if i + 1 < s.len() && (s[i] == 'e' || s[i] == 'E') {
+        let j = if s[i + 1] == '+' || s[i + 1] == '-' { i + 2 } else { i + 1 }
+        if digit_at(s, j) {
+            // "1.e5" has no digits after its point, which parse_f64 refuses.
+            if text.ends_with(".") { text.push("0") }
+            while i < j || digit_at(s, i) {
+                text.push_scalar(s[i])
+                i += 1
+            }
+        }
+    }
+    if text.ends_with(".") { text.push("0") }
+    (try std.num.parse_f64("0$text")).ok()
+}
+
+priv fn read_word(s: [u32], mut i: u64, mut tokens: Vec<Token>) {
+    let word: str = ""
+    while i < s.len() && is_letter(s[i]) {
+        word.push_scalar(if s[i] >= 'A' && s[i] <= 'Z' { s[i] + 32 } else { s[i] })
+        i += 1
+    }
+    // log2, atan2
+    if i < s.len() && s[i] == '2' && (word == "log" || word == "atan") {
+        word.push("2")
+        i += 1
+    }
+    // `2x3` and `2 x 3` multiply: an x between two operands.
+    if word == "x" && ends_operand(tokens) {
+        let j = i
+        while blank_at(s, j) { j += 1 }
+        if j < s.len() && (is_digit(s[j]) || s[j] == '.' || s[j] == '(') {
+            tokens.push(.Op('*'))
+            return
+        }
+    }
+    match word {
+        "plus" => tokens.push(.Op('+'))
+        "minus" => tokens.push(.Op('-'))
+        "times" => tokens.push(.Op('*'))
+        "mod" => tokens.push(.Op('m'))
+        "percent" => tokens.push(.Op('%'))
+        "squared" | "cubed" => {
+            tokens.push(.Op('^'))
+            tokens.push(.Number(if word == "squared" { 2.0 } else { 3.0 }))
+        }
+        _ => tokens.push(.Ident(word))
+    }
+}
+
+priv fn constant(name: str) -> Option<f64> {
+    match name {
+        "pi" | "π" => .Some(PI)
+        "e" => .Some(E)
+        "tau" | "τ" => .Some(2.0 * PI)
+        "phi" => .Some(PHI)
+        "half" => .Some(0.5)
+        _ => .None
+    }
+}
+
+/// CalcMath.functions: one argument, applied to the operand that follows ("sqrt 16", "sqrt(16)").
+priv fn unary(name: str, x: f64) -> Option<f64> {
+    .Some(match name {
+        "sqrt" => x.sqrt()
+        "log" => std.f64.log10(x)
+        "ln" => std.f64.ln(x)
+        "sin" => std.f64.sin(x)
+        "cos" => std.f64.cos(x)
+        "tan" => std.f64.tan(x)
+        "abs" => x.abs()
+        "floor" => std.f64.floor(x)
+        "ceil" => std.f64.ceil(x)
+        "round" => std.f64.round(x)
+        "cot" => 1.0 / std.f64.tan(x)
+        "sec" => 1.0 / std.f64.cos(x)
+        "csc" => 1.0 / std.f64.sin(x)
+        "asin" | "arcsin" => std.f64.asin(x)
+        "acos" | "arccos" => std.f64.acos(x)
+        "atan" | "arctan" => std.f64.atan(x)
+        "sinh" => std.f64.sinh(x)
+        "cosh" => std.f64.cosh(x)
+        "tanh" => std.f64.tanh(x)
+        "asinh" => asinh(x)
+        "acosh" => std.f64.ln(x + (x * x - 1.0).sqrt())
+        "atanh" => 0.5 * std.f64.log1p(2.0 * x / (1.0 - x))
+        "cbrt" => std.f64.cbrt(x)
+        "exp" => std.f64.exp(x)
+        "log2" => std.f64.log2(x)
+        "sign" => if x > 0.0 { 1.0 } else if x < 0.0 { -1.0 } else { 0.0 }
+        "trunc" => std.f64.trunc(x)
+        _ => return .None
+    })
+}
+
+priv fn asinh(x: f64) -> f64 {
+    let a = x.abs()
+    std.f64.copysign(std.f64.log1p(a + a * a / (1.0 + (a * a + 1.0).sqrt())), x)
+}
+
+priv fn is_unary(name: str) -> bool { unary(name, 0.0).is_some() }
+
+priv fn is_multi(name: str) -> bool {
+    match name {
+        "hypot" | "round" | "log" | "gcd" | "lcm" | "atan2" | "pow" | "root" | "fmod" | "min" | "max" | "sum" | "avg"
+            | "mean" | "average" | "median" | "count" | "stddev" | "stdev" => true
+        _ => false
+    }
+}
+
+priv fn finite(x: f64) -> Option<f64> { if std.f64.is_finite(x) { .Some(x) } else { .None } }
+
+priv fn mean(v: [f64]) -> f64 {
+    let m = 0.0
+    for x in v { m += x / v.len().to_f64() }
+    m
+}
+
+/// CalcMath.evaluate: functions written with parentheses and commas.
+priv fn apply_function(name: str, v: Vec<f64>) -> Option<f64> {
+    if v.is_empty() { return .None }
+    for x in v { if !std.f64.is_finite(x) { return .None } }
+    let first = v[0]
+    let total = first
+    match name {
+        "min" => {
+            for x in v { total = std.f64.min(total, x) }
+            .Some(total)
+        }
+        "max" => {
+            for x in v { total = std.f64.max(total, x) }
+            .Some(total)
+        }
+        "sum" => {
+            total = 0.0
+            for x in v { total += x }
+            finite(total)
+        }
+        "avg" | "mean" | "average" => finite(mean(v))
+        "median" => {
+            let sorted = v.clone()
+            sorted.sort()
+            let mid = sorted.len() / 2
+            finite(if sorted.len() % 2 == 1 { sorted[mid] } else { (sorted[mid - 1] + sorted[mid]) / 2.0 })
+        }
+        "count" => .Some(v.len().to_f64())
+        "stddev" | "stdev" => {
+            // The sample deviation, as spreadsheets' STDEV: a typed list is a sample, not a population.
+            if v.len() < 2 { return .None }
+            let m = mean(v)
+            let squares = 0.0
+            for x in v { squares += (x - m) * (x - m) }
+            finite((squares / (v.len() - 1).to_f64()).sqrt())
+        }
+        "hypot" => {
+            total = 0.0
+            for x in v { total = std.f64.hypot(total, x) }
+            finite(total)
+        }
+        "gcd" | "lcm" => common(name == "gcd", v)
+        _ => {
+            if v.len() == 1 { return finite(unary(name, first)?) }
+            if v.len() != 2 { return .None }
+            binary(name, first, v[1])
+        }
+    }
+}
+
+priv fn gcd(a: u64, b: u64) -> u64 { if b == 0 { a } else { gcd(b, a % b) } }
+
+/// Greatest common divisor or least common multiple of whole numbers a double holds exactly.
+priv fn common(divisor: bool, v: [f64]) -> Option<f64> {
+    let acc: u64 = if divisor { 0 } else { 1 }
+    for x in v {
+        if x.abs() >= MAX_EXACT || x != std.f64.trunc(x) { return .None }
+        let n = x.abs().to_u64()
+        let shared = gcd(acc, n)
+        if divisor {
+            acc = shared
+        } else if shared == 0 {
+            acc = 0
+        } else {
+            let step = acc / shared
+            if n > 0 && step > MAX_EXACT.to_u64() / n { return .None }
+            acc = step * n
+        }
+    }
+    if acc.to_f64() >= MAX_EXACT { .None } else { .Some(acc.to_f64()) }
+}
+
+priv fn binary(name: str, x: f64, y: f64) -> Option<f64> {
+    match name {
+        "round" => {
+            if y != std.f64.trunc(y) || y.abs() > 308.0 { return .None }
+            let factor = std.f64.pow(10.0, y)
+            let scaled = x * factor
+            finite(if std.f64.is_finite(scaled) { std.f64.round(scaled) / factor } else { x })
+        }
+        "log" => if x <= 0.0 || y <= 0.0 || y == 1.0 { .None } else { finite(std.f64.ln(x) / std.f64.ln(y)) }
+        "atan2" => finite(std.f64.atan2(x, y))
+        "pow" => finite(std.f64.pow(x, y))
+        "root" => {
+            if y == 0.0 { return .None }
+            let odd = y == std.f64.round(y) && y % 2.0 != 0.0
+            finite(if x < 0.0 && odd { -std.f64.pow(-x, 1.0 / y) } else { std.f64.pow(x, 1.0 / y) })
+        }
+        "fmod" => finite(x % y)
+        _ => .None
+    }
+}
+
+@derive(Copy)
+priv struct Value {
+    amount: f64
+    percent: bool = false
+}
+
+priv fn effective(v: Value) -> f64 { if v.percent { v.amount / 100.0 } else { v.amount } }
+
+/// A Pratt parser, as CalcExpressionParser: + - bind 10, * / mod of 20, unary minus 25, ^ 30 (right).
+priv struct Parser {
+    tokens: Vec<Token>
+    pos: u64 = 0
+    operations: u64 = 0
+}
+
+priv fn op_at(p: Parser, at: u64) -> u32 {
+    if at >= p.tokens.len() { return 0 }
+    match p.tokens[at] {
+        .Op(op) => op
+        _ => 0
+    }
+}
+
+/// The operator the next token stands for, how tightly it binds, and whether it is spelled out.
+@derive(Copy)
+priv struct Infix {
+    op: u32
+    power: u64
+    consumes: bool = true
+}
+
+priv fn infix(p: Parser) -> Option<Infix> {
+    if p.pos >= p.tokens.len() { return .None }
+    match p.tokens[p.pos] {
+        .Number(_) => .None
+        .Op(op) => match op {
+            '+' | '-' => .Some(Infix { op, power: 10 })
+            '*' | '/' | 'm' => .Some(Infix { op, power: 20 })
+            '^' => .Some(Infix { op, power: 30 })
+            // 2(3) is 2 × 3
+            '(' => .Some(Infix { op: '*', power: 20, consumes: false })
+            _ => .None
+        }
+        .Ident(name) => {
+            // "20% of 50"
+            if name == "of" { return .Some(Infix { op: '*', power: 20 }) }
+            // 2pi, 3 sqrt 4
+            if constant(name).is_some() || is_unary(name) || is_multi(name) {
+                .Some(Infix { op: '*', power: 20, consumes: false })
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn expression(mut p: Parser, min_power: u64) -> Option<Value> {
+    let left = operand(mut p)?
+    if !std.f64.is_finite(effective(left)) { return .None }
+    while infix(p) is .Some(next) && next.power >= min_power {
+        if next.consumes { p.pos += 1 }
+        p.operations += 1
+        let right = expression(mut p, if next.op == '^' { next.power } else { next.power + 1 })?
+        left = combine(next.op, left, right)?
+        if !std.f64.is_finite(effective(left)) { return .None }
+    }
+    .Some(left)
+}
+
+priv fn combine(op: u32, l: Value, r: Value) -> Option<Value> {
+    let x = effective(l)
+    let y = effective(r)
+    // `100 + 10%` is 110: a percent added or taken off scales the left side.
+    let amount = match op {
+        '+' => if r.percent { x * (1.0 + r.amount / 100.0) } else { x + y }
+        '-' => if r.percent { x * (1.0 - r.amount / 100.0) } else { x - y }
+        '*' => x * y
+        '/' => {
+            if y == 0.0 { return .None }
+            x / y
+        }
+        'm' => x % y
+        '^' => std.f64.pow(x, y)
+        _ => return .None
+    }
+    .Some(Value { amount })
+}
+
+/// A prefix, then any postfix % or !.
+priv fn operand(mut p: Parser) -> Option<Value> {
+    let value = prefix(mut p)?
+    loop {
+        let op = op_at(p, p.pos)
+        if op == '%' {
+            if value.percent { return .None }
+            value.percent = true
+        } else if op == '!' {
+            // 170! is the last factorial a double holds.
+            let x = value.amount
+            if value.percent || x < 0.0 || x != std.f64.round(x) || x > 170.0 { return .None }
+            let f = 1.0
+            for k in 2..=x.to_u64() { f *= k.to_f64() }
+            value.amount = f
+        } else {
+            break
+        }
+        p.pos += 1
+    }
+    .Some(value)
+}
+
+priv fn prefix(mut p: Parser) -> Option<Value> {
+    if p.pos >= p.tokens.len() { return .None }
+    let token = p.tokens[p.pos].clone()
+    match token {
+        .Number(amount) => {
+            p.pos += 1
+            .Some(Value { amount })
+        }
+        .Op(op) => {
+            p.pos += 1
+            if op == '-' { return .Some(Value { amount: -effective(expression(mut p, 25)?) }) }
+            if op == '+' { return expression(mut p, 25) }
+            if op != '(' { return .None }
+            let inner = expression(mut p, 0)?
+            if op_at(p, p.pos) != ')' { return .None }
+            p.pos += 1
+            .Some(inner)
+        }
+        .Ident(name) => named(mut p, name)
+    }
+}
+
+/// A constant, a call with parentheses, or a one-argument function before its operand.
+priv fn named(mut p: Parser, name: str) -> Option<Value> {
+    if constant(name) is .Some(amount) {
+        p.pos += 1
+        return .Some(Value { amount })
+    }
+    if is_multi(name) && op_at(p, p.pos + 1) == '(' {
+        p.pos += 2
+        let args: Vec<f64> = []
+        loop {
+            args.push(effective(expression(mut p, 0)?))
+            let op = op_at(p, p.pos)
+            p.pos += 1
+            if op == ')' { break }
+            if op != ',' { return .None }
+        }
+        p.operations += 1
+        return .Some(Value { amount: apply_function(name, args)? })
+    }
+    if !is_unary(name) { return .None }
+    p.pos += 1
+    let arg = operand(mut p)?
+    p.operations += 1
+    .Some(Value { amount: unary(name, effective(arg))? })
+}
+
+@derive(Copy)
+pub struct Scalar {
+    pub value: f64
+    pub operations: u64
+    pub tokens: u64
+}
+
+/// The whole of `s` as one finite number, or `None` when it reads as anything else.
+pub fn scalar(s: [u32]) -> Option<Scalar> {
+    let p = Parser { tokens: tokenize(s)? }
+    let value = effective(expression(mut p, 0)?)
+    if p.pos != p.tokens.len() || !std.f64.is_finite(value) { return .None }
+    .Some(Scalar { value, operations: p.operations, tokens: p.tokens.len() })
+}
+
+/// Every integer up to 2^53 prints exactly; past that, and for fractions, ten significant digits.
+pub fn copy_text(v: f64) -> str {
+    if v == std.f64.trunc(v) && v.abs() <= MAX_EXACT { return "${v.to_i64()}" }
+    ten_digits(v)
+}
+
+/// C's %.10g.
+priv fn ten_digits(v: f64) -> str {
+    // "1.234500000e-05"
+    let parts = std.text.fmt_f64_sci(v, 9).split("e")
+    let power = std.num.parse_i64(parts[1].replace("+", "")) ?? 0
+    if power < -4 || power >= 10 { return "${without_zeros(parts[0])}e${parts[1]}" }
+    without_zeros(std.text.fmt_f64_fixed(v, (9 - power).to_u64()))
+}
+
+priv fn without_zeros(s: str) -> str {
+    if !s.contains(".") { return s.clone() }
+    let end = s.len()
+    while s.byte(end - 1) == '0' { end -= 1 }
+    if s.byte(end - 1) == '.' { end -= 1 }
+    s[..end].clone()
+}
+
+/// A `,` every three integer digits; exponent form passes through untouched.
+pub fn grouped(text: str) -> str {
+    if text.contains("e") { return text.clone() }
+    let sign: u64 = if text.starts_with("-") { 1 } else { 0 }
+    let integer = text.find(".") ?? text.len()
+    let out: str = ""
+    for i in 0..text.len() {
+        if i > sign && i < integer && (integer - i) % 3 == 0 { out.push(",") }
+        out.push_scalar(text.byte(i).to_u32())
+    }
+    out
+}
+
+/// The answer to a query that reads as arithmetic or a conversion; `None` for anything else, including a lone number.
+pub fn evaluate(query: str) -> Option<Answer> {
+    let s = chars(query)
+    if s.len() > QUERY_LIMIT { return .None }
+    let converted = nanocast.units.evaluate(s)
+    if converted.is_some() { return converted }
+    let result = scalar(s)?
+    // A lone literal or constant reads as an app search, so no answer.
+    if result.operations == 0 && result.tokens < 2 { return .None }
+    let copy = copy_text(result.value)
+    .Some(Answer { display: grouped(copy), copy })
+}

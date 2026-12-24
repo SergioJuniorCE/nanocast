@@ -1,0 +1,47 @@
+// Camera window pure decisions: DIB bytes for the clipboard, section parsing and the command gate.
+namespace nanocast.windows
+
+test "camera DIB header and bottom-up rows match CF_DIB" {
+    // 2x2 frame: top row red, green; bottom row blue, white.
+    let frame = nanocast.camera.Frame {
+        width: 2
+        height: 2
+        bgra: [0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255, 255, 255, 255, 255]
+    }
+    let dib = frame_dib(frame) ?? []
+    assert dib.len() == 40 + 16
+    assert dib[0] == 40 && dib[4] == 2 && dib[8] == 2
+    assert dib[12] == 1 && dib[14] == 32
+    assert dib[20] == 16
+    // Bottom row first in a CF_DIB.
+    assert dib[40] == 255 && dib[41] == 0 && dib[42] == 0
+    assert dib[48] == 0 && dib[49] == 0 && dib[50] == 255
+    let empty = nanocast.camera.Frame { width: 0, height: 2, bgra: [] }
+    assert frame_dib(empty) is .None
+    let short = nanocast.camera.Frame { width: 2, height: 2, bgra: [0, 0, 0] }
+    assert frame_dib(short) is .None
+}
+
+test "camera setting comes from the Camera section only" {
+    let text = "[General]\r\nenabled=1\r\n[Camera]\r\nenabled=1\r\nother=2\r\n[Dictation]\r\nenabled=0\r\n"
+    assert nanocast.camera.enabled_from_section(section_nul(text, "Camera"))
+    let off = "[Camera]\r\nenabled=0\r\n"
+    assert !nanocast.camera.enabled_from_section(section_nul(off, "Camera"))
+    assert !nanocast.camera.enabled_from_section(section_nul("[General]\r\nenabled=1\r\n", "Camera"))
+}
+
+test "camera command is gated by the Camera setting" {
+    let command = Command { name: "", id: "", does: .Camera, gate: .Camera }
+    let found = false
+    for item in COMMANDS {
+        if item.id == "nanocast:camera" && item.name == "Camera" && item.does is .Camera { found = true }
+    }
+    assert found
+    let launcher = Launcher {
+        palette: Palette { faces: Faces { text: "", display: "", icons: "", sparkle: "" } }
+        paths: Paths {}
+    }
+    assert !command_available(launcher, command)
+    launcher.camera.enabled = true
+    assert command_available(launcher, command)
+}

@@ -1,0 +1,442 @@
+// The rooms screen and the actions on a room: enter, previous, tidy, cycle layout, remember, delete.
+namespace nanocast.windows
+
+const ROOM_MESSAGE_ERROR: u32 = 0x10
+const ROOM_OK_CANCEL: u32 = 0x1
+const ROOM_ICON_QUESTION: u32 = 0x20
+const ROOM_IDOK: i32 = 1
+
+pub struct RoomsScreen {
+    pub typed: str = ""
+    pub existing: i64 = -1
+}
+
+pub fn RoomsScreen.list(mut screen: RoomsScreen, rooms: [nanocast.rooms.Room], query: str) -> Vec<Row> {
+    let places = nanocast.rooms.search(rooms, query)
+    screen.typed = query.clone()
+    screen.existing = -1
+    if !query.is_empty() {
+        let existing = nanocast.rooms.find_by_name(rooms, query)
+        if existing >= 0 {
+            screen.existing = existing
+            places.push(rooms.len() + 1)
+        } else {
+            places.push(rooms.len())
+        }
+    }
+    place_rows(places, "Rooms")
+}
+
+pub fn Launcher.describe_room(mut launcher: Launcher, place: u64) -> View needs { Win } {
+    let count = launcher.rooms.len()
+    if place == count {
+        return View {
+            title: "Create Room \u{201C}${launcher.rooms_screen.typed}\u{201D}"
+            detail: "Pick the open windows that belong in it"
+            glyph: Glyph { code: "\u{E710}", tint: TINT_GREEN }
+            enter: "Create Room"
+        }
+    }
+    if place == count + 1 {
+        let existing = launcher.rooms_screen.existing
+        let name = if existing >= 0 && existing < count.to_i64() {
+            launcher.rooms[existing.to_u64()].name.clone()
+        } else {
+            launcher.rooms_screen.typed.clone()
+        }
+        return View {
+            title: "Choose Windows for \u{201C}$name\u{201D}"
+            detail: "Pick the open windows that belong in it"
+            glyph: Glyph { code: "\u{E8B5}", tint: TINT_GREEN }
+            enter: "Edit Room"
+        }
+    }
+    if place >= count { return View { enter: "" } }
+    let room = launcher.rooms[place].clone()
+    let detail = ""
+    if !launcher.current_room.is_empty() && std.text.eq_fold(launcher.current_room, room.name) {
+        detail = "Current · "
+    }
+    let device = ""
+    if rooms_target_display() is .Some(target) { device = target.device }
+    detail.push(nanocast.rooms.summary(room))
+    detail.push(" · ")
+    detail.push(nanocast.rooms.kind_title(room.layout_on(device)))
+    View {
+        title: room.name.clone()
+        detail
+        sub: nanocast.rooms.app_names(room)
+        glyph: Glyph { code: "\u{E7C4}", tint: TINT_GREY }
+        enter: "Enter Room"
+    }
+}
+
+/// One open window as rooms see it, with its normal frame and state.
+pub fn snapshot_room_windows() -> Vec<nanocast.rooms.LiveWindow> needs { Win, Com } {
+    let out: Vec<nanocast.rooms.LiveWindow> = []
+    let hwnd = Win.top_window(0)
+    for _ in 0..MOST_WINDOWS {
+        if hwnd == 0 { return out }
+        if Win.is_visible(hwnd) != 0 {
+            let cloaked: u32 = 0
+            if Win.read_attribute(hwnd, WL_CLOAKED, mut cloaked, 4) < 0 { cloaked = 0 }
+            let ex = Win.window_long(hwnd, WL_EXTENDED_STYLE)
+            let pid = window_pid(hwnd)
+            let facts = nanocast.windowlist.Facts {
+                visible: true
+                cloaked: cloaked != 0
+                tool_window: (ex & WL_TOOLWINDOW) != 0
+                app_window: (ex & WL_APPWINDOW) != 0
+                owned: wl_owned_by_another(hwnd)
+                has_title: true
+                is_self: pid == Win.this_process()
+            }
+            let core_window = class_is_core_window(hwnd)
+            if nanocast.windowlist.eligible(facts) && !is_desktop_or_shell(hwnd) && !core_window {
+                let title = title_of(hwnd)
+                if !nanocast.userlists.trim(title).is_empty() {
+                    let minimized = Win.is_minimized(hwnd) != 0
+                    let maximized = Win.is_zoomed(hwnd) != 0
+                    let visible = visible_bounds(hwnd)
+                    let frame = if minimized || maximized { normal_frame(hwnd, visible) } else { visible }
+                    if nanocast.windowlayout.width(frame) >= 100 && nanocast.windowlayout.height(frame) >= 60 &&
+                        !is_full_screen_window(hwnd, frame) {
+                        let app = program_of(hwnd)
+                        let app_id = app_user_model_id(hwnd)
+                        let app_name = app_name_of_path(app)
+                        if app_name.is_empty() { app_name = app_id.clone() }
+                        out.push(nanocast.rooms.LiveWindow {
+                            hwnd
+                            app
+                            app_id
+                            app_name
+                            title
+                            frame
+                            minimized
+                            maximized
+                        })
+                    }
+                }
+            }
+        }
+        hwnd = Win.related(hwnd, NEXT_DOWN)
+    }
+    out
+}
+
+priv fn class_is_core_window(hwnd: u64) -> bool needs { Win } {
+    let units: Vec<u16> = Vec.filled(64, 0)
+    let length = Win.class_name(hwnd, mut units, 64)
+    let name = std.utf16.utf16_to_utf8_lossy(units[0..length.to_u64()])
+    std.text.eq_fold(name, "Windows.UI.Core.CoreWindow")
+}
+
+priv fn is_full_screen_window(hwnd: u64, frame: nanocast.windowlayout.Rect) -> bool needs { Win } {
+    if Win.is_minimized(hwnd) != 0 || Win.is_zoomed(hwnd) != 0 { return false }
+    let monitor = Win.monitor_from_window(hwnd, WL_NEAREST_MONITOR)
+    let info = MonitorInfo {}
+    if monitor == 0 || Win.monitor_info(monitor, mut info) == 0 { return false }
+    let screen = from_win_rect(info.monitor)
+    nanocast.rooms.covers_screen(frame, screen)
+}
+
+pub fn Launcher.save_rooms_or_report(mut launcher: Launcher) needs { Win, std.sys.Fs } {
+    if !nanocast.rooms.save_rooms(launcher.rooms, launcher.paths.rooms) {
+        let _ = Win.message_box(launcher.palette.window, wide("Could not write rooms.ini."), wide("NanoCast"),
+            ROOM_MESSAGE_ERROR)
+    }
+}
+
+/// Opens a row of the rooms screen: a room, a new room's name, or the edit row for an existing one.
+pub fn Launcher.open_room_place(mut launcher: Launcher, place: u64) needs { App } {
+    let count = launcher.rooms.len()
+    if place < count {
+        let room = launcher.rooms[place].clone()
+        launcher.remember(nanocast.rooms.id(room.name))
+        launcher.enter_room_at(place.to_i64())
+    } else if place == count {
+        let typed = launcher.rooms_screen.typed.clone()
+        launcher.open_room_picker("", typed)
+    } else if place == count + 1 {
+        let existing = launcher.rooms_screen.existing
+        let name = if existing >= 0 && existing < count.to_i64() {
+            launcher.rooms[existing.to_u64()].name.clone()
+        } else {
+            launcher.rooms_screen.typed.clone()
+        }
+        launcher.open_room_picker(name, name)
+    }
+}
+
+/// Writes the picker's room: learns the live windows' frames, validates, saves, then enters it.
+pub fn Launcher.save_room_picker(mut launcher: Launcher) needs { Win, Com, std.sys.Fs, std.sys.Clock } {
+    if launcher.room_picker.picks.is_empty() {
+        tray_balloon(launcher.palette.window, "NanoCast", "Pick at least one window or app for the room")
+        return
+    }
+    let name = nanocast.layouts.trim(launcher.room_picker.name)
+    if name.is_empty() {
+        tray_balloon(launcher.palette.window, "NanoCast", "Type a name for the room first")
+        return
+    }
+    let editing = launcher.room_picker.editing.clone()
+    let editing_index = if editing.is_empty() { -1 } else { nanocast.rooms.find_by_name(launcher.rooms, editing) }
+    let base = if editing_index >= 0 {
+        launcher.rooms[editing_index.to_u64()].clone()
+    } else {
+        nanocast.rooms.Room {}
+    }
+    base.name = name.clone()
+    let live_picked: Vec<nanocast.rooms.LiveWindow> = []
+    for pick in launcher.room_picker.picks {
+        if !pick.is_app { live_picked.push(pick.live.clone()) }
+    }
+    let room = base.clone()
+    if !live_picked.is_empty() {
+        let displays = room_displays()
+        let choice = choose_host(live_picked, displays)
+        let host_opt: Option<nanocast.rooms.Display> = if choice.display is .Some(host) { .Some(host) } else { rooms_target_display() }
+        if host_opt is .Some(host) {
+            let minimums: Vec<nanocast.rooms.Size> = []
+            for window in live_picked {
+                minimums.push(launcher.room_minimums.size_for(
+                    nanocast.rooms.window_key(window.app, window.app_id, window.app_name)))
+            }
+            let learned = nanocast.rooms.learn_room(base, live_picked, [], host,
+                launcher.window_gap.to_f64(), minimums,
+                nanocast.rooms.LearnOptions { spans_displays: choice.spans, keeps_order: true })
+            let learned_room = learned.0
+            let learned_windows = learned_room.windows.clone()
+            room = learned_room
+            let rebuilt: Vec<nanocast.rooms.Window> = []
+            let next: u64 = 0
+            for pick in launcher.room_picker.picks {
+                if !pick.is_app {
+                    if next < learned_windows.len() {
+                        rebuilt.push(learned_windows[next].clone())
+                        next += 1
+                    }
+                } else {
+                    rebuilt.push(nanocast.rooms.Window {
+                        app: pick.app.clone()
+                        app_id: pick.app_id.clone()
+                        app_name: pick.app_name.clone()
+                    })
+                }
+            }
+            room.windows = move rebuilt
+        } else {
+            let rebuilt: Vec<nanocast.rooms.Window> = []
+            for pick in launcher.room_picker.picks {
+                let w = nanocast.rooms.Window {
+                    app: pick.app.clone()
+                    app_id: pick.app_id.clone()
+                    app_name: pick.app_name.clone()
+                }
+                if !pick.is_app {
+                    w.title = pick.live.title.clone()
+                    w.hwnd = pick.live.hwnd
+                }
+                rebuilt.push(w)
+            }
+            room.windows = move rebuilt
+        }
+    } else {
+        let rebuilt: Vec<nanocast.rooms.Window> = []
+        for pick in launcher.room_picker.picks {
+            rebuilt.push(nanocast.rooms.Window {
+                app: pick.app.clone()
+                app_id: pick.app_id.clone()
+                app_name: pick.app_name.clone()
+            })
+        }
+        room.windows = move rebuilt
+    }
+    room.name = nanocast.layouts.trim(name)
+    let validation = nanocast.rooms.validate_room(launcher.rooms, mut room, editing)
+    if validation != .Ok {
+        tray_balloon(launcher.palette.window, "NanoCast", validation_message(validation))
+        return
+    }
+    let saved_name = room.name.clone()
+    if editing_index >= 0 {
+        launcher.rooms[editing_index.to_u64()] = room.clone()
+    } else {
+        launcher.rooms.push(room.clone())
+    }
+    let sorted = launcher.rooms.clone()
+    sorted.sort_by { a, b => nanocast.layouts.folded(a.name).cmp(nanocast.layouts.folded(b.name)) }
+    launcher.rooms = move sorted
+    if !nanocast.rooms.save_rooms(launcher.rooms, launcher.paths.rooms) {
+        let _ = Win.message_box(launcher.palette.window, wide("Could not write rooms.ini."), wide("NanoCast"),
+            ROOM_MESSAGE_ERROR)
+        return
+    }
+    launcher.collect()
+    launcher.clear_room_picker()
+    launcher.hide()
+    let index = nanocast.rooms.find_by_name(launcher.rooms, saved_name)
+    if index >= 0 { launcher.enter_room_at(index) }
+}
+
+pub fn Launcher.enter_room_at(mut launcher: Launcher, index: i64) needs { Win, Com, std.sys.Fs, std.sys.Clock } {
+    if index < 0 || index >= launcher.rooms.len().to_i64() { return }
+    if launcher.is_shown() { launcher.hide() }
+    let room = launcher.rooms[index.to_u64()].clone()
+    let .Some(target) = rooms_target_display() else { return }
+    let claimed = nanocast.rooms.claimed_hwnds(launcher.rooms, room.name)
+    let gap = launcher.window_gap.to_f64()
+    let ledger_path = launcher.paths.ledger.clone()
+    let minimums_path = launcher.paths.minimums.clone()
+    let outcome = enter_room(room, mut launcher.room_ledger, mut launcher.room_minimums, gap, target,
+                             ledger_path, minimums_path, claimed)
+    if outcome.placed == 0 {
+        let text = "Couldn't Enter \"${room.name}\"\n\nNone of its windows are open. Open them, then choose them again."
+        let _ = Win.message_box(0, wide(text), wide("NanoCast"), ROOM_MESSAGE_ERROR)
+        return
+    }
+    launcher.current_room = room.name.clone()
+    let found = nanocast.rooms.find_by_name(launcher.rooms, room.name)
+    if found >= 0 {
+        launcher.rooms[found.to_u64()].last_entered = std.sys.Clock.wall().ns / 1_000_000_000
+        if !nanocast.rooms.save_rooms(launcher.rooms, launcher.paths.rooms) {
+            tray_balloon(launcher.palette.window, "NanoCast", "Could not write rooms.ini.")
+        }
+    }
+    if !outcome.missing.is_empty() {
+        let missing = std.text.join(outcome.missing, ", ")
+        tray_balloon(launcher.palette.window, "NanoCast", "${room.name} — $missing not open")
+    }
+}
+
+/// What the actions menu offers on the room at `index`.
+pub fn Launcher.room_action_target(launcher: Launcher, index: u64) -> Option<ActionTarget> {
+    if index >= launcher.rooms.len() { return .None }
+    .Some(ActionTarget { kind: .Room, title: launcher.rooms[index].name.clone() })
+}
+
+pub fn Launcher.room_action(mut launcher: Launcher, index: u64, id: nanocast.actions.Id) -> Option<Next> needs { App } {
+    if index >= launcher.rooms.len() { return .None }
+    let at = index.to_i64()
+    match id {
+        nanocast.actions.Id.EnterRoom => launcher.enter_room_at(at)
+        nanocast.actions.Id.NextLayout => launcher.cycle_room_layout(at, false)
+        nanocast.actions.Id.RememberArrangement => launcher.remember_room_arrangement(at)
+        nanocast.actions.Id.ChooseWindows => {
+            let name = launcher.rooms[index].name.clone()
+            launcher.open_room_picker(name, name)
+        }
+        nanocast.actions.Id.DeleteRoom => launcher.delete_room_at(at)
+        _ => return .None
+    }
+    .Some(.Stay)
+}
+
+pub fn Launcher.enter_previous_room(mut launcher: Launcher) needs { Win, Com, std.sys.Fs, std.sys.Clock } {
+    let index = nanocast.rooms.previous(launcher.rooms, launcher.current_room)
+    if index < 0 {
+        tray_balloon(launcher.palette.window, "NanoCast", "No room to go back to")
+        return
+    }
+    launcher.enter_room_at(index)
+}
+
+pub fn Launcher.tidy_current_room(mut launcher: Launcher) needs { Win, Com, std.sys.Fs, std.sys.Clock } {
+    let index = if launcher.current_room.is_empty() {
+        -1
+    } else {
+        nanocast.rooms.find_by_name(launcher.rooms, launcher.current_room)
+    }
+    if index < 0 {
+        tray_balloon(launcher.palette.window, "NanoCast", "Enter a room first")
+        return
+    }
+    launcher.enter_room_at(index)
+}
+
+/// Tab on the rooms screen: steps to the next layout that fits this room's windows.
+pub fn Launcher.cycle_room_layout(mut launcher: Launcher, index: i64, backwards: bool) needs { Win, Com, std.sys.Fs } {
+    if index < 0 || index >= launcher.rooms.len().to_i64() { return }
+    let .Some(target) = rooms_target_display() else { return }
+    let room = launcher.rooms[index.to_u64()].clone()
+    let live = snapshot_room_windows()
+    let claimed = nanocast.rooms.claimed_hwnds(launcher.rooms, room.name)
+    let choices = nanocast.rooms.layout_choices(room, live, target, launcher.window_gap.to_f64(),
+        launcher.room_minimums.sizes, claimed)
+    let next = nanocast.rooms.next_layout(room.layout_on(target.device), choices, backwards)
+    let .Some(kind) = next else {
+        tray_balloon(launcher.palette.window, "NanoCast", "Only one layout fits these windows here")
+        return
+    }
+    launcher.rooms[index.to_u64()].layouts_by_display.insert(nanocast.layouts.folded(target.device), kind)
+    launcher.save_rooms_or_report()
+    if launcher.is_shown() { launcher.palette.dirty = true }
+}
+
+/// Re-reads the open windows' frames into the room's arrangement, learning minimum sizes as needed.
+pub fn Launcher.remember_room_arrangement(mut launcher: Launcher, index: i64) needs { Win, Com, std.sys.Fs } {
+    if index < 0 || index >= launcher.rooms.len().to_i64() { return }
+    let room = launcher.rooms[index.to_u64()].clone()
+    let live = snapshot_room_windows()
+    let claimed = nanocast.rooms.claimed_hwnds(launcher.rooms, room.name)
+    let assignment = nanocast.rooms.match_windows(room.windows, live, claimed)
+    let arranged: Vec<nanocast.rooms.LiveWindow> = []
+    let kept: Vec<nanocast.rooms.Window> = []
+    for i in 0..room.windows.len() {
+        let found = assignment[i]
+        if found >= 0 && !live[found.to_u64()].minimized {
+            arranged.push(live[found.to_u64()].clone())
+        } else {
+            kept.push(room.windows[i].clone())
+        }
+    }
+    if arranged.is_empty() {
+        tray_balloon(launcher.palette.window, "NanoCast", "None of ${room.name}'s windows are open")
+        return
+    }
+    let displays = room_displays()
+    let choice = choose_host(arranged, displays)
+    let host_opt: Option<nanocast.rooms.Display> = if choice.display is .Some(host) { .Some(host) } else { rooms_target_display() }
+    let .Some(host) = host_opt else { return }
+    let minimums: Vec<nanocast.rooms.Size> = []
+    for window in arranged {
+        minimums.push(launcher.room_minimums.size_for(
+            nanocast.rooms.window_key(window.app, window.app_id, window.app_name)))
+    }
+    let learned = nanocast.rooms.learn_room(room, arranged, kept, host, launcher.window_gap.to_f64(), minimums,
+        nanocast.rooms.LearnOptions { spans_displays: choice.spans, keeps_order: false })
+    let updated = learned.0.clone()
+    let validation = nanocast.rooms.validate_room(launcher.rooms, mut updated, room.name)
+    if validation != .Ok {
+        tray_balloon(launcher.palette.window, "NanoCast", validation_message(validation))
+        return
+    }
+    launcher.rooms[index.to_u64()] = updated
+    if !nanocast.rooms.save_rooms(launcher.rooms, launcher.paths.rooms) {
+        let _ = Win.message_box(launcher.palette.window, wide("Could not write rooms.ini."), wide("NanoCast"),
+            ROOM_MESSAGE_ERROR)
+        return
+    }
+    tray_balloon(launcher.palette.window, "NanoCast",
+        "${room.name} — remembered as ${nanocast.rooms.kind_title(learned.1.kind)}")
+    if launcher.is_shown() { launcher.palette.dirty = true }
+}
+
+/// Asks, then removes the room; its windows stay open and the rooms.ini is written.
+pub fn Launcher.delete_room_at(mut launcher: Launcher, index: i64) needs { App } {
+    if index < 0 || index >= launcher.rooms.len().to_i64() { return }
+    let name = launcher.rooms[index.to_u64()].name.clone()
+    let question = "Delete \"$name\"?\n\nIts windows stay open. Its shortcut goes with it."
+    let answer = Win.message_box(launcher.palette.window, wide(question), wide("NanoCast"),
+        ROOM_OK_CANCEL | ROOM_ICON_QUESTION)
+    if answer != ROOM_IDOK { return }
+    if std.text.eq_fold(launcher.current_room, name) { launcher.current_room = "" }
+    let kept: Vec<nanocast.rooms.Room> = []
+    for i in 0..launcher.rooms.len() {
+        if i != index.to_u64() { kept.push(launcher.rooms[i].clone()) }
+    }
+    launcher.rooms = move kept
+    launcher.collect()
+    launcher.save_rooms_or_report()
+    if launcher.is_shown() { launcher.find() }
+}

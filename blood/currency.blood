@@ -1,0 +1,670 @@
+// Currency parsing, ECB reference-rate XML, cache text and conversion for the calculator.
+// Port of src/currency.h from Tinycast's CalcCurrency / CurrencyRates / CalcFormatter.currency, with the ECB
+// daily XML standing in for the upstream JSON feed. AGPL-3.0, as Tinycast. Pure: no I/O, no clock, no network.
+// shortcut: only the ECB currency set plus a few common unquoted codes; add entries when a missing
+// currency is asked for. Crypto, money arithmetic and cross-unit rates ("usd/gal") are not ported.
+// shortcut: the cache keeps a single ECB date and per-EUR rates; historical tables are not stored.
+namespace nanocast.currency
+
+/// The ECB daily reference-rate feed, for a caller that downloads it.
+pub const ECB_URL: str = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-daily.xml"
+
+pub struct Def {
+    pub code: str
+    pub name: str
+    /// '|' separated lower-case names and symbols.
+    pub aliases: str
+}
+
+/// Codes, CLDR-style names and unambiguous nouns/signs. Contested words go to the one people mean
+/// (`dollars` USD, `pounds` GBP, `francs` CHF, `pesos` MXN, `lira` TRY), as upstream's table does.
+pub const DEFS: [Def; 41] = [
+    Def { code: "EUR", name: "Euro", aliases: "€|eur|euro|euros" },
+    Def { code: "USD", name: "US Dollar", aliases: "$|usd|dollar|dollars|us dollar|us dollars" },
+    Def { code: "JPY", name: "Japanese Yen", aliases: "¥|jpy|yen|japanese yen" },
+    Def { code: "GBP", name: "British Pound", aliases: "£|gbp|pound|pounds|sterling|british pound|british pounds|pound sterling" },
+    Def { code: "CHF", name: "Swiss Franc", aliases: "chf|franc|francs|swiss franc|swiss francs" },
+    Def { code: "AUD", name: "Australian Dollar", aliases: "a$|aud|australian dollar|australian dollars" },
+    Def { code: "CAD", name: "Canadian Dollar", aliases: "c$|cad|canadian dollar|canadian dollars" },
+    Def { code: "NZD", name: "New Zealand Dollar", aliases: "nz$|nzd|new zealand dollar|new zealand dollars" },
+    Def { code: "CNY", name: "Chinese Yuan", aliases: "cny|yuan|renminbi|rmb|chinese yuan" },
+    Def { code: "HKD", name: "Hong Kong Dollar", aliases: "hk$|hkd|hong kong dollar|hong kong dollars" },
+    Def { code: "SGD", name: "Singapore Dollar", aliases: "s$|sgd|singapore dollar|singapore dollars" },
+    Def { code: "INR", name: "Indian Rupee", aliases: "₹|inr|rupee|rupees|indian rupee|indian rupees" },
+    Def { code: "KRW", name: "South Korean Won", aliases: "₩|krw|won|south korean won" },
+    Def { code: "MXN", name: "Mexican Peso", aliases: "mxn|mexican peso|mexican pesos|peso|pesos" },
+    Def { code: "BRL", name: "Brazilian Real", aliases: "r$|brl|brazilian real|brazilian reals|real|reals" },
+    Def { code: "ZAR", name: "South African Rand", aliases: "zar|rand|south african rand" },
+    Def { code: "SEK", name: "Swedish Krona", aliases: "sek|swedish krona|swedish kronor" },
+    Def { code: "NOK", name: "Norwegian Krone", aliases: "nok|norwegian krone|norwegian kroner" },
+    Def { code: "DKK", name: "Danish Krone", aliases: "dkk|danish krone|danish kroner" },
+    Def { code: "PLN", name: "Polish Zloty", aliases: "zł|pln|zloty|zlotys|polish zloty" },
+    Def { code: "CZK", name: "Czech Koruna", aliases: "kč|czk|czech koruna|czech korunas|koruna|korunas" },
+    Def { code: "HUF", name: "Hungarian Forint", aliases: "huf|forint|forints" },
+    Def { code: "RON", name: "Romanian Leu", aliases: "ron|romanian leu|romanian lei|leu|lei" },
+    Def { code: "TRY", name: "Turkish Lira", aliases: "₺|try|turkish lira|turkish liras|lira|liras" },
+    Def { code: "ILS", name: "Israeli New Shekel", aliases: "₪|ils|shekel|shekels|israeli shekel|israeli new shekel" },
+    Def { code: "THB", name: "Thai Baht", aliases: "฿|thb|baht" },
+    Def { code: "PHP", name: "Philippine Peso", aliases: "₱|php|philippine peso|philippine pesos" },
+    Def { code: "IDR", name: "Indonesian Rupiah", aliases: "idr|rupiah|rupiahs|indonesian rupiah" },
+    Def { code: "MYR", name: "Malaysian Ringgit", aliases: "myr|ringgit|ringgits|malaysian ringgit" },
+    Def { code: "ISK", name: "Icelandic Krona", aliases: "isk|icelandic krona|icelandic kronur|króna|krónur|kronur" },
+    Def { code: "BGN", name: "Bulgarian Lev", aliases: "bgn|lev|leva|bulgarian lev" },
+    Def { code: "RUB", name: "Russian Ruble", aliases: "₽|rub|ruble|rubles|russian ruble|russian rubles" },
+    Def { code: "AED", name: "UAE Dirham", aliases: "aed|dirham|dirhams|uae dirham" },
+    Def { code: "SAR", name: "Saudi Riyal", aliases: "sar|riyal|riyals|saudi riyal" },
+    Def { code: "TWD", name: "New Taiwan Dollar", aliases: "ntd|twd|taiwan dollar|new taiwan dollar" },
+    Def { code: "VND", name: "Vietnamese Dong", aliases: "₫|vnd|dong|vietnamese dong" },
+    Def { code: "UAH", name: "Ukrainian Hryvnia", aliases: "₴|uah|hryvnia|hryvnias" },
+    Def { code: "NGN", name: "Nigerian Naira", aliases: "₦|ngn|naira" },
+    Def { code: "KES", name: "Kenyan Shilling", aliases: "kes|shilling|shillings" },
+    Def { code: "BDT", name: "Bangladeshi Taka", aliases: "৳|bdt|taka" },
+    Def { code: "ZMW", name: "Zambian Kwacha", aliases: "zmw|zambian kwacha" },
+]
+
+pub struct Rate {
+    pub code: str
+    pub value: f64 = 0.0
+}
+
+pub struct Rates {
+    /// ECB reference date, YYYY-MM-DD; empty until a feed lands.
+    pub date: str = ""
+    /// Unix time of the last fetch attempt, success or failure.
+    pub checked: i64 = 0
+    /// Units per 1 EUR; EUR itself is implicit.
+    pub rates: Vec<Rate> = []
+}
+
+pub struct Query {
+    pub amount: f64 = 1.0
+    pub from: str = ""
+    pub to: str = ""
+}
+
+pub fn Rates.usable(r: Rates) -> bool { !r.date.is_empty() && !r.rates.is_empty() }
+
+pub fn Rates.rate_for(r: Rates, code: str) -> Option<f64> {
+    if code == "EUR" { return .Some(1.0) }
+    for rate in r.rates {
+        if rate.code == code && rate.value > 0.0 && std.f64.is_finite(rate.value) { return .Some(rate.value) }
+    }
+    .None
+}
+
+pub fn Rates.convert(r: Rates, amount: f64, from: str, to: str) -> Option<f64> {
+    if !std.f64.is_finite(amount) { return .None }
+    if from == to { return .Some(amount) }
+    let source = r.rate_for(from)?
+    let target = r.rate_for(to)?
+    let output = amount / source * target
+    if std.f64.is_finite(output) { .Some(output) } else { .None }
+}
+
+priv struct CurMoney {
+    amount: f64 = 1.0
+    code: str
+    has_amount: bool = false
+}
+
+@derive(Copy)
+priv struct CurDate {
+    y: i64
+    m: i64
+    d: i64
+}
+
+priv fn cur_is_ascii_letter(c: u32) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+priv fn cur_is_digit_byte(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn cur_trim_view_text(text: str) -> str {
+    let from: u64 = 0
+    while from < text.len() {
+        let d = std.text.decode_char(text, from)
+        let unit: u32 = d.c
+        if !nanocast.calc.is_blank(unit) { break }
+        from += d.len
+    }
+    let to = text.len()
+    while to > from {
+        let start = std.text.floor_char_boundary(text, to - 1)
+        let d = std.text.decode_char(text, start)
+        let unit: u32 = d.c
+        if !nanocast.calc.is_blank(unit) { break }
+        to = start
+    }
+    text[from..to].clone()
+}
+
+priv fn cur_scalar_at(text: str, at: u64) -> u32 {
+    let d = std.text.decode_char(text, at)
+    let unit: u32 = d.c
+    unit
+}
+
+priv fn cur_scalar_before(text: str, before: u64) -> u32 {
+    let start = std.text.floor_char_boundary(text, before - 1)
+    cur_scalar_at(text, start)
+}
+
+priv fn cur_segment_matches(text: str, text_at: u64, aliases: str, start: u64, end: u64) -> bool {
+    let len = end - start
+    if text_at > text.len() || len > text.len() - text_at { return false }
+    for i in 0..len {
+        if text.byte(text_at + i) != aliases.byte(start + i) { return false }
+    }
+    true
+}
+
+priv fn cur_alias_equal(aliases: str, text: str) -> bool {
+    if text.is_empty() { return false }
+    let p: u64 = 0
+    while p < aliases.len() {
+        let end = aliases.find_from("|", p) ?? aliases.len()
+        if end - p == text.len() && cur_segment_matches(text, 0, aliases, p, end) { return true }
+        p = if end < aliases.len() { end + 1 } else { aliases.len() }
+    }
+    false
+}
+
+// Trim, collapse blanks, lowercase and drop a trailing question mark.
+priv fn cur_normalize(text: str) -> str {
+    let out: str = ""
+    let pending_space = false
+    for c in text.chars() {
+        let unit: u32 = c
+        if nanocast.calc.is_blank(unit) {
+            if !out.is_empty() { pending_space = true }
+            continue
+        }
+        if pending_space {
+            out.push(" ")
+            pending_space = false
+        }
+        let lowered: u32 = std.text.lower_char(c)
+        out.push_scalar(lowered)
+    }
+    if !out.is_empty() && out.byte(out.len() - 1) == '?' {
+        let end = out.len() - 1
+        while end > 0 && out.byte(end - 1) == ' ' { end -= 1 }
+        out = out[..end].clone()
+    }
+    out
+}
+
+// Callers pass lower-case normalized text.
+priv fn cur_def_index(text: str) -> Option<u64> {
+    if text.is_empty() { return .None }
+    for i in 0..DEFS.len() {
+        if text == std.text.ascii_lower_str(DEFS[i].code) || cur_alias_equal(DEFS[i].aliases, text) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn cur_scalar_amount(text: str) -> Option<f64> {
+    let value = nanocast.calc.scalar(nanocast.calc.chars(text))?
+    if !std.f64.is_finite(value.value) { return .None }
+    .Some(value.value)
+}
+
+// One currency alias at the start of `text`, followed by an amount (€20, $ 20, usd 100).
+priv fn cur_prefix_money(text: str) -> Option<CurMoney> {
+    for d in 0..DEFS.len() {
+        let aliases = DEFS[d].aliases
+        let p: u64 = 0
+        while p < aliases.len() {
+            let end = aliases.find_from("|", p) ?? aliases.len()
+            let len = end - p
+            if len > 0 && text.len() >= len && cur_segment_matches(text, 0, aliases, p, end) {
+                let allowed = if text.len() > len {
+                    let after = cur_scalar_at(text, len)
+                    nanocast.calc.is_blank(after) || nanocast.calc.is_digit(after) || after == '(' || after == '-'
+                        || after == '+'
+                } else { true }
+                if allowed {
+                    let rest = cur_trim_view_text(text[len..])
+                    if !rest.is_empty() {
+                        if cur_scalar_amount(rest) is .Some(amount) {
+                            return .Some(CurMoney { amount, code: DEFS[d].code.clone(), has_amount: true })
+                        }
+                    }
+                }
+            }
+            p = if end < aliases.len() { end + 1 } else { aliases.len() }
+        }
+    }
+    .None
+}
+
+// One currency alias at the end of `text`, preceded by an amount (100 usd, 20€, 2*50 usd).
+priv fn cur_suffix_money(text: str) -> Option<CurMoney> {
+    for d in 0..DEFS.len() {
+        let aliases = DEFS[d].aliases
+        let p: u64 = 0
+        while p < aliases.len() {
+            let end = aliases.find_from("|", p) ?? aliases.len()
+            let len = end - p
+            if len > 0 && text.len() >= len {
+                let before = text.len() - len
+                if cur_segment_matches(text, before, aliases, p, end) {
+                    let boundary = before == 0 || !cur_is_ascii_letter(cur_scalar_before(text, before))
+                    if boundary {
+                        let rest = cur_trim_view_text(text[0..before])
+                        if !rest.is_empty() {
+                            if cur_scalar_amount(rest) is .Some(amount) {
+                                return .Some(CurMoney { amount, code: DEFS[d].code.clone(), has_amount: true })
+                            }
+                        }
+                    }
+                }
+            }
+            p = if end < aliases.len() { end + 1 } else { aliases.len() }
+        }
+    }
+    .None
+}
+
+priv fn cur_parse_money(raw: str, allow_empty_amount: bool) -> Option<CurMoney> {
+    let text = cur_normalize(raw)
+    if text.is_empty() { return .None }
+    let by_suffix = cur_suffix_money(text)
+    if by_suffix.is_some() { return by_suffix }
+    let by_prefix = cur_prefix_money(text)
+    if by_prefix.is_some() { return by_prefix }
+    if allow_empty_amount {
+        let .Some(index) = cur_def_index(text) else { return .None }
+        return .Some(CurMoney { amount: 1.0, code: DEFS[index].code.clone(), has_amount: false })
+    }
+    .None
+}
+
+pub fn code_of(name: str) -> Option<str> {
+    let text = cur_normalize(name)
+    let .Some(index) = cur_def_index(text) else { return .None }
+    .Some(DEFS[index].code.clone())
+}
+
+// When the local currency equals the source, upstream picks the other side of USD/EUR rather than
+// returning the same amount unchanged.
+priv fn cur_region_target(local_code: str, from: str) -> str {
+    let normalized = cur_normalize(local_code)
+    let local = cur_def_index(normalized)
+    if local is .None { return from.clone() }
+    let index = local ?? 0
+    let code = DEFS[index].code
+    if code != from { return code.clone() }
+    if from == "USD" { "EUR" } else { "USD" }
+}
+
+priv fn cur_conversion_from(left: str, right: str) -> Option<Query> {
+    let .Some(to) = code_of(right) else { return .None }
+    let .Some(from) = cur_parse_money(left, true) else { return .None }
+    .Some(Query { amount: from.amount, from: from.code.clone(), to })
+}
+
+// Connector words as whole tokens, plus `->` and `→` anywhere.
+priv fn cur_connected(text: str) -> Option<Query> {
+    // Arrows can hug the operands, so check them first from the right.
+    let at = text.len()
+    while at > 0 {
+        if at >= 3 && text.byte(at - 3) == 0xE2 && text.byte(at - 2) == 0x86 && text.byte(at - 1) == 0x92 {
+            let pos = at - 3
+            let query = cur_conversion_from(text[0..pos], text[pos + 3..])
+            if query.is_some() { return query }
+        } else if at >= 2 && text.byte(at - 2) == '-' && text.byte(at - 1) == '>' {
+            let pos = at - 2
+            let query = cur_conversion_from(text[0..pos], text[pos + 2..])
+            if query.is_some() { return query }
+        }
+        at -= 1
+    }
+    // Split into single-space tokens (normalize collapsed blanks already).
+    let spans: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < text.len() {
+        while i < text.len() && text.byte(i) == ' ' { i += 1 }
+        let start = i
+        while i < text.len() && text.byte(i) != ' ' { i += 1 }
+        if i > start { spans.push((start, i)) }
+    }
+    for back in 0..spans.len() {
+        let index = spans.len() - 1 - back
+        let start = spans[index].0
+        let end = spans[index].1
+        let len = end - start
+        let connector = (len == 2 && (cur_span_equals(text, start, "to") || cur_span_equals(text, start, "in")
+                || cur_span_equals(text, start, "as")))
+            || (len == 4 && cur_span_equals(text, start, "into"))
+        if !connector { continue }
+        let left_end = if index > 0 { spans[index - 1].1 } else { 0 }
+        let right_start = if index + 1 < spans.len() { end } else { text.len() }
+        let query = cur_conversion_from(text[0..left_end], text[right_start..])
+        if query.is_some() { return query }
+    }
+    .None
+}
+
+priv fn cur_span_equals(text: str, at: u64, word: str) -> bool {
+    std.text.matches_at(text, at, word)
+}
+
+// `100 usd eur`: amount required, as bare codes double as words and "try all" is a search.
+priv fn cur_pair(text: str) -> Option<Query> {
+    for d in 0..DEFS.len() {
+        let aliases = DEFS[d].aliases
+        let p: u64 = 0
+        while p < aliases.len() {
+            let end = aliases.find_from("|", p) ?? aliases.len()
+            let len = end - p
+            if len > 0 && text.len() > len {
+                let before = text.len() - len
+                if text.byte(before - 1) == ' ' && cur_segment_matches(text, before, aliases, p, end) {
+                    let left = cur_trim_view_text(text[0..before])
+                    if cur_parse_money(left, false) is .Some(from) && from.has_amount {
+                        return .Some(Query {
+                            amount: from.amount
+                            from: from.code.clone()
+                            to: DEFS[d].code.clone()
+                        })
+                    }
+                }
+            }
+            p = if end < aliases.len() { end + 1 } else { aliases.len() }
+        }
+    }
+    .None
+}
+
+priv fn cur_utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        let unit: u32 = c
+        n += if unit > 0xFFFF { 2 } else { 1 }
+    }
+    n
+}
+
+/// The calculator query, if it reads as money. `localCode` is the user's regional currency; a bare
+/// amount converts into it.
+pub fn parse(raw: str, local_code: str) -> Option<Query> {
+    if cur_utf16_len(raw) > 256 { return .None }
+    let text = cur_normalize(raw)
+    if text.is_empty() { return .None }
+    let connected_query = cur_connected(text)
+    if connected_query.is_some() { return connected_query }
+    let pair_query = cur_pair(text)
+    if pair_query.is_some() { return pair_query }
+    let money = cur_parse_money(text, false)?
+    if !money.has_amount { return .None }
+    let to = cur_region_target(local_code, money.code)
+    .Some(Query { amount: money.amount, from: money.code, to })
+}
+
+priv fn cur_parse_iso_date(text: str) -> Option<CurDate> {
+    if text.len() != 10 || text.byte(4) != '-' || text.byte(7) != '-' { return .None }
+    for i in [0u64, 1, 2, 3, 5, 6, 8, 9] {
+        if !cur_is_digit_byte(text.byte(i)) { return .None }
+    }
+    let y: i64 = (text.byte(0) - '0').to_i64() * 1000 + (text.byte(1) - '0').to_i64() * 100
+        + (text.byte(2) - '0').to_i64() * 10 + (text.byte(3) - '0').to_i64()
+    let m: i64 = (text.byte(5) - '0').to_i64() * 10 + (text.byte(6) - '0').to_i64()
+    let d: i64 = (text.byte(8) - '0').to_i64() * 10 + (text.byte(9) - '0').to_i64()
+    if y < 1 || y > 9999 || m < 1 || m > 12 || d < 1 || d > 31 { return .None }
+    let days: [i64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    let limit = days[(m - 1).to_u64()]
+    if m == 2 && y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) { limit = 29 }
+    if d > limit { return .None }
+    .Some(CurDate { y, m, d })
+}
+
+priv fn cur_days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let year = y
+    if m <= 2 { year -= 1 }
+    let era = if year >= 0 { year / 400 } else { (year - 399) / 400 }
+    let yoe = year - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn cur_is_xml_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+priv fn cur_is_num_trim(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' }
+
+priv fn cur_upper_code_range(text: str, at: u64, length: u64) -> str {
+    if at > text.len() || length > text.len() - at { return "" }
+    let out: str = ""
+    for i in 0..length {
+        let raw = text.byte(at + i)
+        let c: u8 = if raw >= 'a' && raw <= 'z' { raw - 'a' + 'A' } else { raw }
+        if !(c >= 'A' && c <= 'Z') { return "" }
+        out.push_byte(c)
+    }
+    out
+}
+
+priv fn cur_upper_code(text: str) -> str { cur_upper_code_range(text, 0, text.len()) }
+
+priv fn cur_parse_number_range(text: str, from: u64, to: u64) -> Option<f64> {
+    if from > to || to > text.len() { return .None }
+    let bytes: [u8] = text
+    let a = from
+    let b = to
+    while a < b && cur_is_num_trim(bytes[a]) { a += 1 }
+    while b > a && cur_is_num_trim(bytes[b - 1]) { b -= 1 }
+    if a == b { return .None }
+    if bytes[a] == '+' { return .None }
+    let value = (try std.num.parse_f64_bytes(bytes[a..b])).ok()?
+    if !std.f64.is_finite(value) { return .None }
+    .Some(value)
+}
+
+priv fn cur_parse_number(text: str) -> Option<f64> { cur_parse_number_range(text, 0, text.len()) }
+
+priv fn cur_parse_signed_range(text: str, from: u64, to: u64) -> Option<i64> {
+    if from > to || to > text.len() { return .None }
+    let bytes: [u8] = text
+    let a = from
+    let b = to
+    while a < b && cur_is_num_trim(bytes[a]) { a += 1 }
+    while b > a && cur_is_num_trim(bytes[b - 1]) { b -= 1 }
+    if a == b { return .None }
+    if bytes[a] == '+' { return .None }
+    (try std.num.parse_i64_bytes(bytes[a..b])).ok()
+}
+
+priv fn cur_xml_attr(attrs: str, key: str) -> Option<str> {
+    let pos: u64 = 0
+    while pos < attrs.len() {
+        let found = attrs.find_from(key, pos) ?? attrs.len()
+        if found == attrs.len() { return .None }
+        pos = found
+        let left_ok = pos == 0 || cur_is_xml_space(attrs.byte(pos - 1))
+        let j = pos + key.len()
+        while j < attrs.len() && cur_is_xml_space(attrs.byte(j)) { j += 1 }
+        if !left_ok || j >= attrs.len() || attrs.byte(j) != '=' {
+            pos += key.len()
+            continue
+        }
+        j += 1
+        while j < attrs.len() && cur_is_xml_space(attrs.byte(j)) { j += 1 }
+        if j >= attrs.len() || (attrs.byte(j) != '\'' && attrs.byte(j) != '"') {
+            pos += key.len()
+            continue
+        }
+        let quote = attrs.byte(j)
+        j += 1
+        let quote_text: str = if quote == '\'' { "'" } else { "\"" }
+        let end = attrs.find_from(quote_text, j) ?? attrs.len()
+        if end == attrs.len() { return .None }
+        return .Some(attrs[j..end].clone())
+    }
+    .None
+}
+
+/// Parses the ECB eurofxref-daily XML (`<Cube time='...'><Cube currency='USD' rate='...'/>...`).
+pub fn parse_ecb_xml(xml: str) -> Option<Rates> {
+    let date: str = ""
+    let saw_date = false
+    let parsed: Vec<Rate> = []
+    let pos: u64 = 0
+    while pos <= xml.len() {
+        let found = xml.find_from("<Cube", pos) ?? xml.len()
+        if found == xml.len() { break }
+        let end = xml.find_from(">", found + 5) ?? xml.len()
+        if end == xml.len() { return .None }
+        let attrs = xml[found + 5..end].clone()
+        pos = end + 1
+        let time = cur_xml_attr(attrs, "time")
+        if time is .Some(time_text) {
+            if cur_parse_iso_date(time_text) is .None { return .None }
+            if !saw_date {
+                date = time_text.clone()
+                saw_date = true
+            }
+        }
+        let currency = cur_xml_attr(attrs, "currency")
+        let rate = cur_xml_attr(attrs, "rate")
+        if currency is .Some(currency_text) {
+            if rate is .Some(rate_text) {
+                if currency_text.len() == 3 {
+                    let code = cur_upper_code(currency_text)
+                    if !code.is_empty() && code != "EUR" {
+                        if cur_parse_number(rate_text) is .Some(value) && value > 0.0 && std.f64.is_finite(value) {
+                            let replaced = for entry in 0..parsed.len() {
+                                if parsed[entry].code == code {
+                                    parsed[entry].value = value
+                                    break true
+                                }
+                            } else {
+                                false
+                            }
+                            if !replaced { parsed.push(Rate { code, value }) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !saw_date || parsed.is_empty() { return .None }
+    .Some(Rates { date, rates: parsed })
+}
+
+pub fn serialize_rates(rates: Rates) -> str {
+    let out = "nanocast-currency 1\n"
+    out.push("checked ")
+    out.push_i64(rates.checked)
+    out.push("\n")
+    if !rates.date.is_empty() {
+        out.push("date ")
+        out.push(rates.date)
+        out.push("\n")
+    }
+    for rate in rates.rates {
+        if !std.f64.is_finite(rate.value) { continue }
+        let value = ""
+        value.push_f64_shortest_compact(rate.value)
+        out.push(rate.code)
+        out.push(" ")
+        out.push(value)
+        out.push("\n")
+    }
+    out
+}
+
+pub fn parse_cache(text: str) -> Option<Rates> {
+    let body = text.strip_prefix("\u{FEFF}") ?? text.clone()
+    let result: Rates = Rates {}
+    let header = false
+    for line in body.lines() {
+        if line.is_empty() { continue }
+        if !header {
+            if line != "nanocast-currency 1" { return .None }
+            header = true
+            continue
+        }
+        if std.text.starts_with(line, "checked ") {
+            if cur_parse_signed_range(line, 8, line.len()) is .Some(value) && value >= 0 { result.checked = value }
+        } else if std.text.starts_with(line, "date ") {
+            let date_text = line[5..]
+            if cur_parse_iso_date(date_text) is .Some(_) { result.date = date_text.clone() }
+        } else if line.len() >= 5 && line.byte(3) == ' ' {
+            let code = cur_upper_code_range(line, 0, 3)
+            if code.is_empty() || code == "EUR" { continue }
+            if cur_parse_number_range(line, 4, line.len()) is .Some(value) && value > 0.0
+                && std.f64.is_finite(value) {
+                let replaced = for entry in 0..result.rates.len() {
+                    if result.rates[entry].code == code {
+                        result.rates[entry].value = value
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !replaced { result.rates.push(Rate { code, value }) }
+            }
+        }
+    }
+    if !header { return .None }
+    if result.rates.is_empty() { result.date = "" }
+    .Some(result)
+}
+
+pub fn fetch_due(checked: i64, now: i64, interval_seconds: i64 = 86400) -> bool {
+    if checked <= 0 { return true }
+    if checked > now { return true }
+    now - checked >= interval_seconds
+}
+
+// Two decimals, widening below a cent, matching upstream's CalcFormatter.currency.
+pub fn format_money(value: f64) -> str {
+    let magnitude = value.abs()
+    if !std.f64.is_finite(value) || magnitude < 1e-9 { return "0.00" }
+    if magnitude >= 0.01 { return std.text.fmt_f64_fixed_ties_even(value, 2) }
+    let decimals = 3 - std.f64.floor(std.f64.log10(magnitude)).to_i64()
+    let clamped = if decimals < 3 { 3 } else if decimals > 15 { 15 } else { decimals }
+    let text = std.text.fmt_f64_fixed_ties_even(value, clamped.to_u64())
+    if !text.contains(".") { return text }
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '0' { end -= 1 }
+    if end > 0 && text.byte(end - 1) == '.' {
+        let out = text[..end].clone()
+        out.push("0")
+        return out
+    }
+    text[..end].clone()
+}
+
+pub fn money_result(value: f64, code: str) -> nanocast.calc.Answer {
+    let copy = "${format_money(value)} $code"
+    let display = nanocast.calc.grouped(copy)
+    nanocast.calc.Answer { display, copy }
+}
+
+pub fn rate_age_days(source_date: str, today_date: str) -> i64 {
+    let .Some(source) = cur_parse_iso_date(source_date) else { return 0 }
+    let .Some(today) = cur_parse_iso_date(today_date) else { return 0 }
+    let difference = cur_days_from_civil(today.y, today.m, today.d)
+        - cur_days_from_civil(source.y, source.m, source.d)
+    if difference <= 0 { return 0 }
+    if difference > 100000 { return 100000 }
+    difference
+}
+
+pub fn rate_note(source_date: str, offline: bool, today_date: str) -> str {
+    if source_date.is_empty() { return "Currency" }
+    if !offline { return "ECB rates $source_date" }
+    let days = rate_age_days(source_date, today_date)
+    let age = if days == 0 { "today" } else if days == 1 { "1 day old" } else { "${days} days old" }
+    "Offline · ECB rates $source_date ($age)"
+}
+
+// [Calculator] currency: on unless set to 0/off/false/no (blank or missing stays on).
+pub fn setting_enabled(value: str) -> bool {
+    let v = cur_normalize(value)
+    !(v == "0" || v == "off" || v == "false" || v == "no")
+}

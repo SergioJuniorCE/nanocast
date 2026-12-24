@@ -1,0 +1,141 @@
+// Every case in tests/currency_test.cpp.
+namespace nanocast.currency
+
+priv const CURRENCY_TEST_XML: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<gesmes:Envelope xmlns:gesmes=\"http://www.gesmes.org/xml/2002-08-01\">\n  <Cube>\n    <Cube time='2026-01-15'>\n      <Cube currency='USD' rate='1.25'/>\n      <Cube currency='JPY' rate=\"150\"/>\n      <Cube currency='GBP' rate='0.8'/>\n      <Cube currency='IDR' rate='16000'/>\n      <Cube currency='BAD' rate='-1'/>\n      <Cube currency='XXX' rate='nope'/>\n    </Cube>\n  </Cube>\n</gesmes:Envelope>\n"
+
+priv fn currency_test_parse(q: str, local: str = "EUR") -> Option<Query> { parse(q, local) }
+
+priv fn currency_test_expect_query(q: str, amount: f64, from: str, to: str, local: str = "EUR") {
+    let got = currency_test_parse(q, local)
+    assert got.is_some()
+    let found = got ?? Query {}
+    assert (found.amount - amount).abs() <= 1e-9 && found.from == from && found.to == to
+}
+
+priv fn currency_test_expect_none(q: str) { assert currency_test_parse(q).is_none() }
+
+priv fn currency_test_expect_money(value: f64, want: str) { assert format_money(value) == want }
+
+test "ECB daily XML shape, including an outer Cube with no attributes and both quote styles" {
+    let parsed = parse_ecb_xml(CURRENCY_TEST_XML)
+    assert parsed.is_some()
+    let rates = parsed ?? Rates {}
+    assert rates.date == "2026-01-15" && rates.rates.len() == 4
+    let usd = rates.rate_for("USD") ?? 0.0
+    let jpy = rates.rate_for("JPY") ?? 0.0
+    assert (usd - 1.25).abs() < 1e-12
+    assert (jpy - 150.0).abs() < 1e-12
+    assert (rates.rate_for("EUR") ?? 0.0) == 1.0
+    assert rates.rate_for("RUB").is_none()
+    assert parse_ecb_xml("<Envelope><Cube/></Envelope>").is_none()
+    assert parse_ecb_xml("<Cube time='2026-01-15'><Cube currency='USD' rate='0'/></Cube>").is_none()
+}
+
+test "cache round trip keeps checked, date and quotes; a checked-only marker has no rates" {
+    let parsed = parse_ecb_xml(CURRENCY_TEST_XML)
+    assert parsed.is_some()
+    let rates = parsed ?? Rates {}
+    assert rates.date == "2026-01-15" && rates.rates.len() == 4
+    rates.checked = 1790000000
+    let restored = parse_cache(serialize_rates(rates)) ?? Rates {}
+    assert restored.checked == 1790000000 && restored.date == "2026-01-15"
+    assert restored.usable() && restored.rates.len() == 4
+    assert (restored.convert(100.0, "USD", "EUR") ?? 0.0) == 80.0
+    assert (restored.convert(100.0, "USD", "JPY") ?? 0.0) == 12000.0
+    assert (restored.convert(20.0, "EUR", "USD") ?? 0.0) == 25.0
+    assert restored.convert(1.0, "RUB", "USD").is_none()
+    assert parse_cache("not a cache").is_none()
+    let marker = parse_cache("nanocast-currency 1\nchecked 123\n")
+    assert marker.is_some()
+    let m = marker ?? Rates {}
+    assert m.checked == 123 && !m.usable()
+}
+
+test "the cache file loads with a byte-order mark and CRLF" {
+    let text = "\u{FEFF}nanocast-currency 1\r\nchecked 1790000000\r\ndate 2026-01-15\r\nUSD 1.25\r\nJPY 150\r\n"
+    let restored = parse_cache(text) ?? Rates {}
+    assert restored.checked == 1790000000 && restored.date == "2026-01-15"
+    assert restored.usable() && restored.rates.len() == 2
+    assert (restored.convert(100.0, "USD", "JPY") ?? 0.0) == 12000.0
+}
+
+test "query parsing: order, connectors, symbols, names, case, arithmetic and pairs" {
+    currency_test_expect_query("100 usd to eur", 100.0, "USD", "EUR")
+    currency_test_expect_query("50 eur in jpy", 50.0, "EUR", "JPY")
+    currency_test_expect_query("€20 to $", 20.0, "EUR", "USD")
+    currency_test_expect_query("20€ to GBP", 20.0, "EUR", "GBP")
+    currency_test_expect_query("$100 to yen", 100.0, "USD", "JPY")
+    currency_test_expect_query("£50 in dollars", 50.0, "GBP", "USD")
+    currency_test_expect_query("100 DOLLARS TO EUROS", 100.0, "USD", "EUR")
+    currency_test_expect_query("100 dollars to yen", 100.0, "USD", "JPY")
+    currency_test_expect_query("1 euro to dollars", 1.0, "EUR", "USD")
+    currency_test_expect_query("2*50 usd to eur", 100.0, "USD", "EUR")
+    currency_test_expect_query("-5 pounds to euros", -5.0, "GBP", "EUR")
+    currency_test_expect_query("100 usd -> eur", 100.0, "USD", "EUR")
+    currency_test_expect_query("100 usd → eur", 100.0, "USD", "EUR")
+    currency_test_expect_query("100 usd eur", 100.0, "USD", "EUR")
+    currency_test_expect_query("usd to eur", 1.0, "USD", "EUR")
+    currency_test_expect_query("100 Canadian dollars to usd", 100.0, "CAD", "USD")
+    currency_test_expect_query("100 € to £", 100.0, "EUR", "GBP")
+    currency_test_expect_query("100 usd to eur?", 100.0, "USD", "EUR")
+}
+
+test "bare amount goes to the user's regional currency, swapping on a same-currency match" {
+    currency_test_expect_query("100 usd", 100.0, "USD", "EUR", "EUR")
+    currency_test_expect_query("100 usd", 100.0, "USD", "GBP", "GBP")
+    currency_test_expect_query("1 usd", 1.0, "USD", "EUR", "USD")
+    currency_test_expect_query("1 eur", 1.0, "EUR", "USD", "EUR")
+    currency_test_expect_query("100 usd", 100.0, "USD", "USD", "ZZZ")
+    currency_test_expect_query("€20", 20.0, "EUR", "USD", "EUR")
+}
+
+test "searches, unit queries and malformed amounts stay silent" {
+    currency_test_expect_none("usd")
+    currency_test_expect_none("try all")
+    currency_test_expect_none("code")
+    currency_test_expect_none("42")
+    currency_test_expect_none("100 usd to nonsense")
+    currency_test_expect_none("100 usd to kg")
+    currency_test_expect_none("10 km to mi")
+    currency_test_expect_none("100 xofx to eur")
+    currency_test_expect_none("100 usd to")
+    currency_test_expect_none("100 usd to eur extra")
+}
+
+test "conversion output: 2 decimals, widening below a cent, grouping in display only" {
+    let result = money_result(12000.0, "JPY")
+    assert result.display == "12,000.00 JPY" && result.copy == "12000.00 JPY"
+    let small = money_result(0.00005539, "USD")
+    assert small.display == "0.00005539 USD" && small.copy == "0.00005539 USD"
+    currency_test_expect_money(100.0, "100.00")
+    currency_test_expect_money(-5.82, "-5.82")
+    currency_test_expect_money(0.005, "0.005")
+    currency_test_expect_money(0.0000000000001, "0.00")
+    currency_test_expect_money(-0.0, "0.00")
+}
+
+test "at most once a day: 24h since the last attempt, clock skew retries" {
+    assert fetch_due(0, 1000)
+    assert fetch_due(1000, 1000 + 86400 - 1) == false
+    assert fetch_due(1000, 1000 + 86400)
+    assert fetch_due(2000, 1000)
+}
+
+test "notes carry the ECB date; offline notes say the age" {
+    assert rate_note("2026-01-15", false, "2026-01-15") == "ECB rates 2026-01-15"
+    assert rate_note("2026-01-15", true, "2026-01-15") == "Offline · ECB rates 2026-01-15 (today)"
+    assert rate_note("2026-01-14", true, "2026-01-15") == "Offline · ECB rates 2026-01-14 (1 day old)"
+    assert rate_note("2026-01-12", true, "2026-01-15") == "Offline · ECB rates 2026-01-12 (3 days old)"
+    assert rate_age_days("2026-02-28", "2026-03-01") == 1
+    assert rate_age_days("2024-02-28", "2024-03-01") == 2
+}
+
+test "currency defaults on, explicit off values turn it off" {
+    assert setting_enabled("")
+    assert setting_enabled("1")
+    assert setting_enabled("on")
+    assert !setting_enabled("0")
+    assert !setting_enabled(" off ")
+    assert !setting_enabled("FALSE")
+    assert !setting_enabled("no")
+}

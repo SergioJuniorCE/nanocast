@@ -1,0 +1,27 @@
+// Pure decisions of the onboarding window.
+namespace nanocast.windows
+
+test "pages have the texts of the wizard" {
+    assert onboarding_page_title(.Welcome) == "Welcome to NanoCast"
+    assert onboarding_page_title(.Import) == "Import from Raycast"
+    assert onboarding_page_title(.Shortcut) == "Set Up Your Launcher"
+    assert onboarding_subtitle(.Welcome) == "Everything on your PC, one keystroke away."
+    assert onboarding_subtitle(.Shortcut) == "Choose the shortcut that opens NanoCast from anywhere."
+    assert onboarding_subtitle(.Import).contains("Bring your shortcuts")
+    assert onboarding_subtitle(.Import).contains("Optional")
+    assert ONBOARDING_FEATURES.len() == 6
+    assert ONBOARDING_FEATURES[0].name == "Calculator"
+    assert ONBOARDING_FEATURES[5].name == "Rooms"
+}
+
+test "layout scales with the DPI and places the footer" {
+    let normal = onboarding_layout_for(660, 460, 96)
+    assert normal.title == Rect { left: 30, top: 44, right: 630, bottom: 82 }
+    assert normal.cards.len() == 6
+    assert normal.cards[1].left == 338
+    assert normal.next == Rect { left: 532, top: 416, right: 636, bottom: 446 }
+    assert normal.footer_line == Rect { left: 0, top: 402, right: 660, bottom: 403 }
+    let big = onboarding_layout_for(1320, 920, 192)
+    assert big.title.left == 60 && big.title.top == 88
+    assert big.next.right == 1272
+}

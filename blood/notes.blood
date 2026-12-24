@@ -1,0 +1,212 @@
+// Port of src/notes.h: Tinycast's Notes model (NoteMarkdownParser, NoteInlineScanner, NoteTitle,
+// NoteMarkdownEditing, NoteRevealPolicy, NoteSearch) and the file rules of NotesRepository.
+// Tinycast is AGPL-3.0; so is this port. Positions are UTF-16 code units, like the RichEdit control.
+namespace nanocast.notes
+
+/// A UTF-16 code-unit range in the source text.
+@derive(Copy, Eq)
+pub struct Range {
+    pub location: i64 = 0
+    pub length: i64 = 0
+}
+
+pub fn Range.end(r: Range) -> i64 { r.location + r.length }
+pub fn Range.empty(r: Range) -> bool { r.length == 0 }
+
+pub fn range_of(start: i64, end: i64) -> Range { Range { location: start, length: end - start } }
+
+pub fn is_space_or_tab(c: u16) -> bool { c == ' ' || c == '\t' }
+pub fn is_digit(c: u16) -> bool { c >= '0' && c <= '9' }
+
+pub fn is_ascii_punctuation(c: u16) -> bool {
+    (c >= 0x21 && c <= 0x2F) || (c >= 0x3A && c <= 0x40) || (c >= 0x5B && c <= 0x60)
+        || (c >= 0x7B && c <= 0x7E)
+}
+
+pub fn is_alphanumeric(c: u16) -> bool {
+    if c < 0x80 {
+        return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+    }
+    if c >= 0xD800 && c <= 0xDFFF { return false }
+    std.text.is_alphanumeric(std.text.Char(c.to_u32()))
+}
+
+pub fn is_whitespace(c: u16) -> bool {
+    if c == ' ' || (c >= 0x09 && c <= 0x0D) { return true }
+    if c < 0x80 { return false }
+    if c == 0x85 || c == 0x2028 || c == 0x2029 { return true }
+    if c >= 0xD800 && c <= 0xDFFF { return false }
+    std.text.is_whitespace(std.text.Char(c.to_u32()))
+}
+
+pub fn is_space(c: u16) -> bool {
+    if is_whitespace(c) { return true }
+    c == 0x0B || c == 0x0C
+}
+
+pub fn str_units(s: str) -> Vec<u16> { std.utf16.utf8_to_utf16(s) }
+
+/// Strict UTF-16 -> UTF-8, falling back to replacement characters for malformed slices.
+pub fn units_text(units: [u16]) -> str {
+    std.utf16.utf16_to_utf8_strict(units) ?? std.utf16.utf16_to_utf8_lossy(units)
+}
+
+pub fn units_slice(units: [u16], start: i64, end: i64) -> Vec<u16> {
+    let out: Vec<u16> = []
+    push_units_range(mut out, units, start, end)
+    out
+}
+
+pub fn push_units_range(mut dst: Vec<u16>, units: [u16], start: i64, end: i64) {
+    if start >= end || start < 0 { return }
+    let a: u64 = start.to_u64()
+    if a >= units.len() { return }
+    let b: u64 = if end.to_u64() > units.len() { units.len() } else { end.to_u64() }
+    let i: u64 = a
+    while i < b {
+        dst.push(units[i])
+        i += 1
+    }
+}
+
+@inline
+priv fn unit_at(units: [u16], i: i64) -> u16 { units[i.to_u64()] }
+
+/// The UTF-16 units of `s[start..end]` as UTF-8.
+pub fn text_range(units: [u16], start: i64, end: i64) -> str {
+    if start >= end { return "" }
+    units_text(units_slice(units, start, end))
+}
+
+priv fn trimmed_bounds(units: [u16], start: i64, end: i64) -> Range {
+    let a = start
+    let b = end
+    while a < b && is_space(unit_at(units, a)) { a += 1 }
+    while b > a && is_space(unit_at(units, b - 1)) { b -= 1 }
+    range_of(a, b)
+}
+
+pub fn trim(s: str) -> str {
+    let units = str_units(s)
+    let r = trimmed_bounds(units, 0, units.len().to_i64())
+    units_text(units_slice(units, r.location, r.end()))
+}
+
+pub fn replace_range(s: str, r: Range, with: str) -> str {
+    let units = str_units(s)
+    let replacement = str_units(with)
+    units_text(replace_units_range(units, r, replacement))
+}
+
+priv fn replace_units_range(units: [u16], r: Range, with: [u16]) -> Vec<u16> {
+    let out: Vec<u16> = []
+    push_units_range(mut out, units, 0, r.location)
+    for c in with { out.push(c) }
+    push_units_range(mut out, units, r.end(), units.len().to_i64())
+    out
+}
+
+pub fn utf8_to_wide(bytes: [u8]) -> Option<Vec<u16>> {
+    let text = try { std.text.from_utf8_slice(bytes)? } catch {
+        std.Malformed { .. } => return .None,
+    };
+    .Some(str_units(text))
+}
+
+pub fn wide_to_utf8(units: [u16]) -> Option<str> {
+    try { Option.Some(std.utf16.utf16_to_utf8_strict(units)?) } catch {
+        std.Malformed { .. } => Option.None,
+    }
+}
+
+pub fn run_end(units: [u16], unit: u16, from: i64, content: Range) -> i64 {
+    let i = from
+    while i < content.end() && unit_at(units, i) == unit { i += 1 }
+    i
+}
+
+// ---- Markdown blocks -----------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum LineType {
+    Blank, Paragraph, Heading, Bullet, Ordered, Task, Quote, Rule, FenceOpen, FenceClose, Code, Table
+}
+
+@derive(Eq)
+pub enum LineKind {
+    Blank
+    Paragraph
+    Heading(i64)
+    Bullet
+    Ordered(i64)
+    Task(bool)
+    Quote(i64)
+    Rule
+    FenceOpen(str)
+    FenceClose
+    Code
+    Table
+}
+
+pub fn LineKind.is_list(k: LineKind) -> bool { k is .Bullet | .Ordered(_) | .Task(_) }
+pub fn LineKind.is_fenced(k: LineKind) -> bool { k is .FenceOpen(_) | .FenceClose | .Code }
+pub fn LineKind.is_paragraph(k: LineKind) -> bool { k is .Paragraph }
+pub fn LineKind.is_blank(k: LineKind) -> bool { k is .Blank }
+pub fn LineKind.is_quote(k: LineKind) -> bool { k is .Quote(_) }
+pub fn LineKind.is_table(k: LineKind) -> bool { k is .Table }
+pub fn LineKind.is_rule(k: LineKind) -> bool { k is .Rule }
+
+@derive(Eq)
+pub struct Line {
+    pub kind: LineKind = .Blank
+    pub range: Range = Range {}
+    pub content_range: Range = Range {}
+    pub marker_range: Option<Range> = .None
+    pub checkbox_range: Option<Range> = .None
+    pub level: i64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum InlineType { Strong, Emphasis, StrongEmphasis, Strikethrough, Code, Link, Autolink }
+
+@derive(Eq)
+pub struct Inline {
+    pub kind: InlineType = .Strong
+    pub range: Range = Range {}
+    pub content_range: Range = Range {}
+    pub marker_ranges: Vec<Range> = []
+    pub destination: str = ""
+}
+
+pub struct Markdown {
+    pub units: Vec<u16>
+    pub lines: Vec<Line>
+    /// Inclusive line index ranges.
+    pub fence_blocks: Vec<(i64, i64)> = []
+}
+
+pub fn Markdown.line_index(md: Markdown, location: i64) -> Option<i64> {
+    if md.lines.is_empty() { return .None }
+    let total = md.lines[md.lines.len() - 1].range.end()
+    if location < 0 || location > total { return .None }
+    let low: i64 = 0
+    let high: i64 = md.lines.len().to_i64() - 1
+    while low < high {
+        let middle = (low + high + 1) / 2
+        if md.lines[middle.to_u64()].range.location <= location {
+            low = middle
+        } else {
+            high = middle - 1
+        }
+    }
+    .Some(low)
+}
+
+/// An empty range touches its own line; a range ending at a line start does not reach it.
+pub fn Markdown.line_indexes(md: Markdown, r: Range) -> (i64, i64) {
+    let .Some(first) = md.line_index(r.location) else { return (0, 0) }
+    if r.length <= 0 { return (first, first + 1) }
+    let last = md.line_index(r.end() - 1)
+    let high: i64 = if last is .Some(l) { std.num.max(first, l) + 1 } else { first + 1 }
+    (first, high)
+}

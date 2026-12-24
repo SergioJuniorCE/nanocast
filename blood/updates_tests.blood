@@ -1,0 +1,315 @@
+// Every row of tests/updates_test.cpp that does not use Win32 file locks or MoveFileExW, plus the
+// checksum and marker refusals the Win32 downloader defers to.
+namespace nanocast.updates
+
+priv const UPD_DIGEST_ABC: str =
+    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  nanocast-v0.2.0-x64.zip\r\n"
+
+priv const UPD_FIXTURE: str = r#"{
+  "url": "https://api.github.com/repos/SergioJuniorCE/nanocast/releases/123",
+  "html_url": "https://github.com/SergioJuniorCE/nanocast/releases/tag/v0.2.0",
+  "id": 1234567890123,
+  "author": {"login": "SergioJuniorCE", "id": 42, "site_admin": false},
+  "tag_name": "v0.2.0",
+  "name": "NanoCast 0.2.0",
+  "draft": false,
+  "prerelease": false,
+  "created_at": "2026-01-02T03:04:05Z",
+  "body": "Fixes \"quotes\" and \u0041 [nested, {object}]\n",
+  "reactions": {"total_count": 0, "eyes": 0},
+  "assets": [
+    {
+      "url": "https://api.github.com/repos/SergioJuniorCE/nanocast/releases/assets/1",
+      "id": 1,
+      "name": "nanocast-v0.2.0-x64.zip.sha256",
+      "label": null,
+      "uploader": {"login": "github-actions[bot]", "id": 41898282},
+      "size": 88,
+      "browser_download_url": "https://github.com/SergioJuniorCE/nanocast/releases/download/v0.2.0/nanocast-v0.2.0-x64.zip.sha256"
+    },
+    {
+      "name": "nanocast-v0.2.0-arm64.zip",
+      "size": 200,
+      "browser_download_url": "https://example.invalid/arm64.zip"
+    },
+    {
+      "name": "nanocast-v0.2.0-x64.zip",
+      "size": 1500000,
+      "browser_download_url": "https://github.com/SergioJuniorCE/nanocast/releases/download/v0.2.0/nanocast-v0.2.0-x64.zip"
+    }
+  ],
+  "tarball_url": "https://api.github.com/repos/SergioJuniorCE/nanocast/tarball/v0.2.0"
+}"#
+
+priv const UPD_FALLBACK: str = r#"{"tag_name":"v1.0.0","assets":[{"name":"nanocast-v1.0.0-x64.zip.sha256","size":64,"browser_download_url":"https://x/y.sha256"},{"name":"NanoCast-OTHER.zip","size":10,"browser_download_url":"https://x/other.zip"}]}"#
+
+priv const UPD_BOTH_ASSETS: str = r#"{"tag_name":"v1.0.0","assets":[{"name":"nanocast-v1.0.0-x64.zip.sha256","size":64,"browser_download_url":"https://x/z.sha256"},{"name":"nanocast-v1.0.0-x64.zip","size":100,"browser_download_url":"https://x/z.zip"},{"name":"nanocast-v1.0.0-x64.msi.sha256","size":64,"browser_download_url":"https://x/m.msi.sha256"},{"name":"nanocast-v1.0.0-x64.msi","size":200,"browser_download_url":"https://x/m.msi"}]}"#
+
+priv const UPD_ONE_ZIP: str =
+    r#"[{"name":"nanocast-v1.0.0-x64.zip","size":1,"browser_download_url":"https://x/y.zip"}]"#
+
+priv fn upd_test_must_parse(text: str) -> Release {
+    let release = parse_release_json(text)
+    assert release.is_some()
+    match release {
+        .Some(value) => value
+        .None => Release {}
+    }
+}
+
+priv fn upd_test_version(text: str) -> Version { parse_version(text) ?? Version {} }
+
+priv fn upd_test_with_tag(tag: str, flags: str, assets: str) -> str {
+    let out = "{\"tag_name\":\""
+    out.push(tag)
+    out.push("\",")
+    out.push(flags)
+    out.push(",\"assets\":")
+    out.push(assets)
+    out.push("}")
+    out
+}
+
+test "version parsing and ordering" {
+    // AppVersion port: optional leading v, three numeric fields, optional -beta.N only.
+    let v010 = parse_version("v0.1.0")
+    assert v010 is .Some(v) && v.major == 0 && v.minor == 1 && v.patch == 0 && !is_prerelease(v)
+    assert v010 is .Some(v) && version_string(v) == "0.1.0"
+    let v120 = parse_version("  1.2.3  ")
+    assert v120 is .Some(v) && version_string(v) == "1.2.3"
+    let beta = parse_version("v1.2.3-beta.4")
+    assert beta is .Some(v) && is_prerelease(v) && v.beta == 4 && version_string(v) == "1.2.3-beta.4"
+    assert parse_version("1.2.3-beta.0") is .Some(v) && v.beta == 0
+
+    // Reject malformed, signed, missing or unknown-suffix fields instead of guessing.
+    for text in ["", "   ", "v1.2", "v1.2.3.4", "v1..3", "v-1.2.3", "v+1.2.3", "v1.2.x", "v1.2.3-rc.1",
+                 "v1.2.3-beta", "v1.2.3-beta.x", "v1.2.3-beta.1.2", "v2147483648.0.0"] {
+        assert parse_version(text).is_none()
+    }
+    assert parse_version("2147483647.0.0").is_some()
+
+    // Semver precedence, with prereleases below their stable triple.
+    assert parse_version("0.1.0") < parse_version("0.2.0")
+    assert parse_version("0.2.0") < parse_version("0.10.0")
+    assert parse_version("1.0.0") < parse_version("1.0.1")
+    assert parse_version("1.0.0-beta.2") < parse_version("1.0.0-beta.10")
+    assert parse_version("1.0.0-beta.10") < parse_version("1.0.0")
+    assert parse_version("1.0.0") == parse_version("v1.0.0")
+    assert !(parse_version("1.0.0") < parse_version("1.0.0"))
+    assert !(parse_version("0.2.0") < parse_version("0.1.9"))
+}
+
+test "automatic check schedule and checksum parsing" {
+    // Automatic checks: opt-in setting, due after 12 hours or with no/future stamp.
+    assert setting_enabled("1")
+    assert setting_enabled(" on ")
+    assert setting_enabled("TRUE")
+    assert setting_enabled("Yes")
+    assert !setting_enabled("")
+    assert !setting_enabled("0")
+    assert !setting_enabled("off")
+    assert !setting_enabled("false")
+    assert !setting_enabled("maybe")
+
+    let hour: i64 = 3600
+    assert check_due(0, 1000000)
+    assert check_due(-5, 1000000)
+    assert check_due(1000000 + 12 * hour, 1000000) // future timestamp
+    assert check_due(1000000, 1000000 + 12 * hour)
+    assert check_due(1000000, 1000000 + 12 * hour + 1)
+    assert !check_due(1000000, 1000000 + 12 * hour - 1)
+    assert !check_due(1000000, 1000000)
+    assert parse_unix_time(" 1700000000\r\n") == 1700000000
+    assert parse_unix_time("") == 0
+    assert parse_unix_time("-1") == 0
+    assert parse_unix_time("12abc") == 0
+
+    // Checksum file parsing: sha256sum format, case-insensitive hex, first token only.
+    let digest = parse_checksum(UPD_DIGEST_ABC)
+    assert digest.is_some()
+    assert digest is .Some(d) && d[0] == 0xba && d[1] == 0x78 && d[12] == 0x5d && d[16] == 0xb0
+        && d[31] == 0xad
+    assert parse_checksum("\n\n  BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD\n0000000000000000000000000000000000000000000000000000000000000000  other.zip").is_some()
+    assert parse_checksum("").is_none()
+    assert parse_checksum("ba7816bf").is_none()
+    assert parse_checksum("zz7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  f.zip").is_none()
+    assert parse_checksum("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad0  f.zip").is_none()
+}
+
+test "release JSON, asset choice and MSI detection" {
+    // Fixture in the shape of /repos/.../releases/latest, with extra fields to skip.
+    let r = upd_test_must_parse(UPD_FIXTURE)
+    assert r.tag == "v0.2.0"
+    assert r.version == upd_test_version("0.2.0")
+    assert r.version_text == "0.2.0"
+    assert r.html_url == "https://github.com/SergioJuniorCE/nanocast/releases/tag/v0.2.0"
+    assert r.asset_name == "nanocast-v0.2.0-x64.zip"
+    assert r.asset_url ==
+        "https://github.com/SergioJuniorCE/nanocast/releases/download/v0.2.0/nanocast-v0.2.0-x64.zip"
+    assert r.asset_size == 1500000
+    assert r.checksum_url ==
+        "https://github.com/SergioJuniorCE/nanocast/releases/download/v0.2.0/nanocast-v0.2.0-x64.zip.sha256"
+    assert is_newer(r, upd_test_version("0.1.9"))
+    assert !is_newer(r, upd_test_version("0.2.0"))
+    assert !is_newer(r, upd_test_version("0.3.0"))
+
+    // Asset selection falls back to the first zip (never the .sha256) and leaves checksumUrl empty.
+    let fallback = upd_test_must_parse(UPD_FALLBACK)
+    assert fallback.asset_name == "NanoCast-OTHER.zip"
+    assert fallback.checksum_url.is_empty()
+    assert fallback.asset_size == 10
+    assert release_page(fallback) == RELEASE_PAGE
+    assert parse_release_json("").is_none()
+
+    // MSI installs pick the release's .msi; portable copies still pick the .zip when both exist.
+    let portable = upd_test_must_parse(UPD_BOTH_ASSETS)
+    assert portable.asset_name == "nanocast-v1.0.0-x64.zip"
+    assert portable.checksum_url == "https://x/z.sha256"
+    assert portable.asset_size == 100
+    let msi = parse_release_json(UPD_BOTH_ASSETS, true)
+    assert msi.is_some()
+    assert msi is .Some(chosen) && chosen.asset_name == "nanocast-v1.0.0-x64.msi"
+    assert msi is .Some(chosen) && chosen.asset_url == "https://x/m.msi"
+    assert msi is .Some(chosen) && chosen.checksum_url == "https://x/m.msi.sha256"
+    assert msi is .Some(chosen) && chosen.asset_size == 200
+    // MSI installs never fall back to the zip asset.
+    assert parse_release_json(
+        r#"{"tag_name":"v1.0.0","assets":[{"name":"nanocast-v1.0.0-x64.zip","size":1,"browser_download_url":"https://x/y.zip"}]}"#,
+        true).is_none()
+    let fallback_msi = parse_release_json(
+        r#"{"tag_name":"v1.0.0","assets":[{"name":"NanoCast-OTHER.MSI","size":10,"browser_download_url":"https://x/o.msi"}]}"#,
+        true)
+    assert fallback_msi is .Some(chosen) && chosen.asset_name == "NanoCast-OTHER.MSI"
+    assert fallback_msi is .Some(chosen) && chosen.checksum_url.is_empty()
+
+    // MSI install detection: exe must be under <LOCALAPPDATA>\Programs\NanoCast.
+    let local = "C:\\Users\\me\\AppData\\Local"
+    assert is_msi_install("$local\\Programs\\NanoCast\\nanocast.exe", local)
+    assert is_msi_install("C:\\USERS\\ME\\appdata\\local\\PROGRAMS\\nanocast\\NANOCAST.EXE", "$local\\")
+    assert !is_msi_install("$local\\Programs\\NanoCast2\\nanocast.exe", local)
+    assert !is_msi_install("$local\\Programs\\Other\\nanocast.exe", local)
+    assert !is_msi_install("C:\\Portable\\nanocast.exe", local)
+    assert !is_msi_install("", local)
+    assert !is_msi_install("$local\\Programs\\NanoCast\\nanocast.exe", "")
+}
+
+test "markers, staged updates and balloon text" {
+    let r = upd_test_must_parse(UPD_FIXTURE)
+    // Hands-off automatic updates: balloon wording, staged marker gating, and no duplicate installs.
+    assert auto_msi_balloon_text("0.2.0") == "Version 0.2.0 is ready and will install when NanoCast quits."
+    assert auto_portable_balloon_text("0.2.0") ==
+        "Version 0.2.0 is installed. The new version starts the next time you open NanoCast, or restart now."
+    let pending = pending_msi_version("0.2.0\n", "0.1.1", true)
+    assert pending is .Some(v) && v == upd_test_version("0.2.0")
+    let pending_spaced = pending_msi_version(" v0.2.0 ", "0.1.1", true)
+    assert pending_spaced is .Some(v) && v == upd_test_version("0.2.0")
+    assert pending_msi_version("0.2.0", "0.1.1", false).is_none() // MSI file is gone
+    assert pending_msi_version("0.1.1", "0.1.1", true).is_none() // already running it: never loop
+    assert pending_msi_version("0.1.0", "0.1.1", true).is_none() // stale marker
+    assert pending_msi_version("", "0.1.1", true).is_none()
+    assert pending_msi_version("junk", "0.1.1", true).is_none()
+    assert pending_msi_version("0.2.0", "junk", true).is_none()
+    assert !release_already_staged("", true, r)
+    assert !release_already_staged("", false, r)
+    assert release_already_staged("0.2.0", true, r)
+    assert release_already_staged("0.3.0", true, r)
+    assert !release_already_staged("0.1.9", true, r)
+    assert release_already_staged("0.1.9", false, r) // portable never swaps twice in one process
+    assert release_already_staged("0.2.0", false, r)
+    assert !release_already_staged("junk", true, r)
+    assert release_already_staged("junk", false, r)
+    assert staged_msi_path("C:\\x\\update") == "C:\\x\\update\\download.msi"
+    assert pending_msi_marker_path("C:\\x\\update") == "C:\\x\\update\\pending-msi.txt"
+    assert staged_msi_path("").is_empty()
+
+    // Unusable releases: draft, prerelease, beta tag, bad tag, no zip, malformed JSON.
+    assert parse_release_json(upd_test_with_tag("v1.0.0", "\"draft\":true,\"prerelease\":false", UPD_ONE_ZIP)).is_none()
+    assert parse_release_json(upd_test_with_tag("v1.0.0", "\"draft\":false,\"prerelease\":true", UPD_ONE_ZIP)).is_none()
+    assert parse_release_json(upd_test_with_tag("v1.0.0-beta.1", "\"draft\":false,\"prerelease\":false", UPD_ONE_ZIP)).is_none()
+    assert parse_release_json(upd_test_with_tag("not-a-version", "\"draft\":false,\"prerelease\":false", UPD_ONE_ZIP)).is_none()
+    assert parse_release_json(upd_test_with_tag("v1.0.0", "\"draft\":false,\"prerelease\":false",
+        r#"[{"name":"checksums.txt","size":64,"browser_download_url":"https://x/s"}]"#)).is_none()
+    assert parse_release_json("{\"tag_name\":\"v1.0.0\",\"assets\":[").is_none()
+    assert parse_release_json("{\"tag_name\":\"v1.0.0\" \"assets\":[]}").is_none()
+    assert parse_release_json("[]").is_none()
+
+    // Missing flags default to usable, as GitHub always sends them false for a stable release.
+    let defaults = upd_test_must_parse(upd_test_with_tag("v1.0.0", "\"x\":null", UPD_ONE_ZIP))
+    assert defaults.version_text == "1.0.0"
+}
+
+test "checksum refusals, files and markers" {
+    provide { std.sys.MemFs } {
+        let no_checksum = Release {}
+        assert verify_download(no_checksum, UPD_DIGEST_ABC, std.bytes.of_str("abc")) is .Some(issue)
+            && issue == DownloadIssue.NoChecksum
+        assert DownloadIssue.message(.NoChecksum) ==
+            "This release has no SHA-256 checksum file, so NanoCast will not install it."
+
+        let release = Release { checksum_url: "https://x/nanocast.zip.sha256" }
+        assert verify_download(release, "not a checksum", std.bytes.of_str("abc")) is .Some(issue)
+            && issue == DownloadIssue.UnreadableChecksum
+        assert DownloadIssue.message(.UnreadableChecksum) == "The update checksum file could not be read."
+
+        let expected = parse_checksum(UPD_DIGEST_ABC) ?? [0u8; 32]
+        let abc = std.bytes.of_str("abc")
+        let abd = std.bytes.of_str("abd")
+        assert digest_matches(expected, std.crypto.sha256(abc))
+        assert !digest_matches(expected, std.crypto.sha256(abd))
+        assert verify_download(release, UPD_DIGEST_ABC, abc).is_none()
+        assert verify_download(release, UPD_DIGEST_ABC, abd) is .Some(issue)
+            && issue == DownloadIssue.ChecksumMismatch
+        assert DownloadIssue.message(.ChecksumMismatch) ==
+            "The downloaded update did not match its SHA-256 checksum, so it was discarded."
+
+        std.sys.write_text("good.bin", "abc")?
+        std.sys.write_text("bad.bin", "abd")?
+        assert sha256_file("good.bin") is .Some(d) && d == expected
+        assert sha256_file("missing.bin").is_none()
+        assert verify_download_file(release, UPD_DIGEST_ABC, "good.bin").is_none()
+        assert verify_download_file(release, UPD_DIGEST_ABC, "bad.bin") is .Some(issue)
+            && issue == DownloadIssue.ChecksumMismatch
+        assert verify_download_file(no_checksum, UPD_DIGEST_ABC, "good.bin") is .Some(issue)
+            && issue == DownloadIssue.NoChecksum
+        assert verify_download_file(release, "not a checksum", "good.bin") is .Some(issue)
+            && issue == DownloadIssue.UnreadableChecksum
+
+        assert read_marker("").is_empty()
+        assert read_marker("missing-marker.txt").is_empty()
+        assert !write_marker("", "x")
+        assert write_marker("marker.txt", "v0.2.0\n")
+        assert read_marker("marker.txt") == "v0.2.0\n"
+        assert write_marker("unicode-marker.txt", "café")
+        assert read_marker("unicode-marker.txt") == "caf?"
+        let long_marker = "0123456789012345678901234567890123456789012345678901234567890123456789"
+        assert write_marker("long-marker.txt", long_marker)
+        assert read_marker("long-marker.txt") == "012345678901234567890123456789012345678901234567890123456789012"
+
+        assert !write_last_check("", 1700000000)
+        assert write_last_check("stamp.txt", 1700000000)
+        assert read_last_check("stamp.txt") == 1700000000
+        assert read_last_check("missing-stamp.txt") == 0
+        assert write_last_check("bad-stamp.txt", -5)
+        assert read_last_check("bad-stamp.txt") == 0
+        assert write_marker("garbage-stamp.txt", "12abc")
+        assert read_last_check("garbage-stamp.txt") == 0
+        let bad_utf8: Vec<u8> = [0xFF]
+        std.sys.Fs.write("invalid-marker.txt", bad_utf8)?
+        assert read_marker("invalid-marker.txt").is_empty()
+
+        assert file_exists("marker.txt")
+        assert !file_exists("missing-marker.txt")
+        assert !file_exists("")
+        assert ensure_directory("nested/update")
+        assert !file_exists("nested")
+        assert ensure_directory("nested/update")
+        assert !ensure_directory("")
+        assert write_marker("nested/update/pending.txt", "0.2.0")
+        assert file_exists("nested/update/pending.txt")
+        remove_tree("nested")
+        assert !file_exists("nested/update/pending.txt")
+        assert folder_of("C:\\x\\update\\nanocast.exe") == "C:\\x\\update"
+        assert folder_of("C:\\nanocast.exe") == "C:\\"
+        assert folder_of("nanocast.exe").is_empty()
+    }
+}

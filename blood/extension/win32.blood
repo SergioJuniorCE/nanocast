@@ -1,0 +1,108 @@
+// Win32, WinHTTP and helper-process bindings for the QuickJS extension helper.
+namespace nanocast.extension
+
+pub const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6
+pub const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5
+pub const INVALID_HANDLE_VALUE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+pub const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF
+pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10
+pub const GENERIC_READ: u32 = 0x8000_0000
+pub const GENERIC_WRITE: u32 = 0x4000_0000
+pub const FILE_SHARE_READ: u32 = 1
+pub const FILE_SHARE_WRITE: u32 = 2
+pub const CREATE_ALWAYS: u32 = 2
+pub const OPEN_EXISTING: u32 = 3
+pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x80
+pub const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2
+pub const INFINITE: u32 = 0xFFFF_FFFF
+pub const WAIT_OBJECT_0: u32 = 0
+
+pub shareable extern service Win {
+    fn get_std_handle(which: u32) -> u64 = "GetStdHandle"
+    fn write_file(handle: u64, @ptr buffer: [u8], bytes: u32, mut written: u32, overlapped: u64) -> i32 =
+        "WriteFile"
+    fn read_file(handle: u64, @ptr mut buffer: [u8], bytes: u32, mut read: u32, overlapped: u64) -> i32 =
+        "ReadFile"
+    fn create_file(@ptr name: [u16], access: u32, share: u32, security: u64, creation: u32, attributes: u32,
+                   template: u64) -> u64 = "CreateFileW"
+    fn close_handle(handle: u64) -> i32 = "CloseHandle"
+    fn get_file_size_ex(handle: u64, mut size: i64) -> i32 = "GetFileSizeEx"
+    fn create_directory(@ptr path: [u16], security: u64) -> i32 = "CreateDirectoryW"
+    fn get_file_attributes(@ptr path: [u16]) -> u32 = "GetFileAttributesW"
+    fn get_full_path_name(@ptr path: [u16], room: u32, buffer: u64, part: u64) -> u32 = "GetFullPathNameW"
+    fn get_last_error() -> u32 = "GetLastError"
+    fn bcrypt_gen_random(algorithm: u64, @ptr mut buffer: [u8], length: u32, flags: u32) -> i32 = "BCryptGenRandom"
+    fn get_command_line() -> u64 = "GetCommandLineW"
+    fn command_line_to_argv(line: u64, mut count: i32) -> u64 = "CommandLineToArgvW"
+    fn local_free(memory: u64) -> u64 = "LocalFree"
+    fn copy(@ptr mut into: [u8], from: u64, bytes: u64) -> u64 = "memcpy"
+    /// The address of a wide buffer, for APIs that write through a pointer.
+    fn address(@ptr of: [u16], from: u64, zero: u64) -> u64 = "memcpy"
+    fn buffer_address(@ptr mut of: [u16], from: u64, zero: u64) -> u64 = "memcpy"
+}
+
+pub shareable extern service Http {
+    fn fetch(@ptr method: [u8], method_len: u64, @ptr url: [u8], url_len: u64,
+             @ptr headers: [u8], headers_len: u64, @ptr body: [u8], body_len: u64,
+             has_body: i32, timeout_ms: u32) -> u64 = "ext_http_fetch"
+    fn result_kind(handle: u64) -> i32 = "ext_http_result_kind"
+    fn result_status(handle: u64) -> u32 = "ext_http_result_status"
+    fn result_status_text(handle: u64) -> u64 = "ext_http_result_status_text"
+    fn result_status_text_len(handle: u64) -> u64 = "ext_http_result_status_text_len"
+    fn result_body(handle: u64) -> u64 = "ext_http_result_body"
+    fn result_body_len(handle: u64) -> u64 = "ext_http_result_body_len"
+    fn result_headers(handle: u64) -> u64 = "ext_http_result_headers"
+    fn result_headers_len(handle: u64) -> u64 = "ext_http_result_headers_len"
+    fn result_error(handle: u64) -> u64 = "ext_http_result_error"
+    fn result_error_len(handle: u64) -> u64 = "ext_http_result_error_len"
+    fn result_free(handle: u64) = "ext_http_result_free"
+}
+
+pub shareable extern service Input {
+    fn start(input_handle: u64) -> u64 = "ext_input_start"
+    fn wait(handle: u64, timeout_ms: u32) -> u64 = "ext_input_wait"
+    fn batch_count(handle: u64) -> u64 = "ext_batch_count"
+    fn batch_line(handle: u64, index: u64) -> u64 = "ext_batch_line"
+    fn batch_line_len(handle: u64, index: u64) -> u64 = "ext_batch_line_len"
+    fn batch_eof(handle: u64) -> i32 = "ext_batch_eof"
+    fn batch_free(handle: u64) = "ext_batch_free"
+    fn abandon(handle: u64) = "ext_input_abandon"
+    fn free(handle: u64) = "ext_input_free"
+}
+
+pub shareable extern service Qjs {
+    fn new_runtime() -> u64 = "qjs_new_runtime"
+    fn set_memory_limit(rt: u64, bytes: u64) = "qjs_set_memory_limit"
+    fn set_max_stack(rt: u64, bytes: u64) = "qjs_set_max_stack"
+    fn new_context(rt: u64) -> u64 = "qjs_new_context"
+    fn free_context(ctx: u64) = "qjs_free_context"
+    fn free_runtime(rt: u64) = "qjs_free_runtime"
+    fn set_opaque(ctx: u64, opaque: u64) = "qjs_set_opaque"
+    fn opaque(ctx: u64) -> u64 = "qjs_get_opaque"
+    fn set_native_callback(cb: std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> i32>) = "qjs_set_native_callback"
+    fn setup_native(ctx: u64) = "qjs_setup_native"
+    fn eval(ctx: u64, @ptr code: [u8], len: u64, @ptr filename: [u8], filename_len: u64) -> i32 = "qjs_eval"
+    fn take_exception(ctx: u64) -> u64 = "qjs_take_exception"
+    fn free_ptr(ptr: u64) = "qjs_free"
+    fn cstr_len(ptr: u64) -> u64 = "qjs_cstr_len"
+    fn copy_bytes(from: u64, @ptr mut out: [u8], count: u64) = "qjs_copy_bytes"
+    fn arg_string(ctx: u64, argc: u64, argv: u64, index: u64) -> u64 = "qjs_arg_string"
+    fn arg_to_i32(ctx: u64, argc: u64, argv: u64, index: u64, mut value: i32) -> i32 = "qjs_arg_to_i32"
+    fn arg_bool(ctx: u64, argc: u64, argv: u64, index: u64) -> i32 = "qjs_arg_bool"
+    fn ret_undefined(out: u64) = "qjs_ret_undefined"
+    fn ret_null(out: u64) = "qjs_ret_null"
+    fn ret_bool(out: u64, ctx: u64, value: i32) = "qjs_ret_bool"
+    fn ret_string(out: u64, ctx: u64, @ptr data: [u8], len: u64) = "qjs_ret_string"
+    fn call_start(ctx: u64, @ptr config: [u8], config_len: u64, @ptr code: [u8], code_len: u64,
+                  @ptr filename: [u8], filename_len: u64, @ptr dirname: [u8], dirname_len: u64) -> i32 =
+        "qjs_call_start"
+    fn call_search(ctx: u64, @ptr text: [u8], len: u64) -> i32 = "qjs_call_search"
+    fn call_back(ctx: u64) -> i32 = "qjs_call_back"
+    fn call_action(ctx: u64, @ptr handler: [u8], handler_len: u64, @ptr args: [u8], args_len: u64) -> i32 =
+        "qjs_call_action"
+    fn call_flush_render(ctx: u64, mut rendered: i32) -> i32 = "qjs_call_flush_render"
+    fn call_run_timers(ctx: u64) -> i32 = "qjs_call_run_timers"
+    fn call_next_timer_delay(ctx: u64, mut delay: f64) -> i32 = "qjs_call_next_timer_delay"
+    fn execute_pending_job(rt: u64, mut job_ctx: u64) -> i32 = "qjs_execute_pending_job"
+    @c_symbol("blood_native_callback") fn callback() -> std.ffi.CFn<fn(u64, u64, u64, u64, u64) -> i32>
+}

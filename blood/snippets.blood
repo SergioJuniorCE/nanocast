@@ -1,0 +1,978 @@
+// Port of src/snippets.h: snippets.ini parsing, fuzzy search, placeholder expansion and keyword matching.
+// Port of Tinycast's Features/Snippets/Model (SnippetTemplateEngine, SnippetKeywordPolicy).
+// AGPL-3.0, as Tinycast. Pure logic plus file load; UI, hook and paste live in main.cpp.
+namespace nanocast.snippets
+
+/// C++ wchar_t whitespace: the ASCII set plus Unicode White_Space.
+priv fn snip_is_space(c: u32) -> bool { std.text.is_whitespace(std.text.Char(c)) }
+
+priv fn snip_scalars(s: str) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(s.len())
+    for c in s.chars() {
+        let unit: u32 = c
+        out.push(unit)
+    }
+    out
+}
+
+priv fn snip_text_of(units: [u32]) -> str {
+    let out: str = ""
+    for c in units { out.push_scalar(c) }
+    out
+}
+
+priv fn snip_trim_text(s: str) -> str {
+    let units = snip_scalars(s)
+    let a: u64 = 0
+    let b: u64 = units.len()
+    while a < b && snip_is_space(units[a]) { a += 1 }
+    while b > a && snip_is_space(units[b - 1]) { b -= 1 }
+    snip_text_of(units[a..b])
+}
+
+priv fn snip_lowered(s: str) -> str { std.text.lower(s) }
+
+priv fn snip_char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+pub struct Snippet {
+    pub name: str = ""
+    pub keyword: str = ""
+    pub text: str = ""
+}
+
+@derive(Copy, Eq)
+priv enum SnipParseState { Outside, Header, Body }
+
+priv fn snip_strip_body_break(text: str) -> str {
+    let n = text.len()
+    if n >= 2 && text.byte(n - 2) == '\r' && text.byte(n - 1) == '\n' {
+        text[..n - 2].clone()
+    } else if !text.is_empty() && (text.byte(n - 1) == '\n' || text.byte(n - 1) == '\r') {
+        text[..n - 1].clone()
+    } else {
+        text.clone()
+    }
+}
+
+// snippets.ini: each snippet is a [Name] line, an optional keyword= line, a --- line, the body, and a === line.
+// Comments outside bodies start with ';' or '#'. A body is kept verbatim except for the line break before ===.
+pub fn parse(input: str) -> Vec<Snippet> {
+    let out: Vec<Snippet> = []
+    let pos: u64 = if input.starts_with("\u{FEFF}") { 3 } else { 0 }
+    let state: SnipParseState = .Outside
+    let cur = Snippet {}
+    let body_start: u64 = 0
+    while pos < input.len() {
+        let end = pos
+        while end < input.len() && input.byte(end) != '\n' && input.byte(end) != '\r' { end += 1 }
+        let next = end
+        if next < input.len() {
+            if input.byte(next) == '\r' && next + 1 < input.len() && input.byte(next + 1) == '\n' {
+                next = next + 2
+            } else {
+                next = next + 1
+            }
+        }
+        let raw = input[pos..end].clone()
+        let line = snip_trim_text(raw)
+        let line_start = pos
+        pos = next
+
+        if state == .Outside {
+            if line.len() >= 2 && line.starts_with("[") && line.ends_with("]") {
+                let name = snip_trim_text(line[1..line.len() - 1].clone())
+                if !name.is_empty() {
+                    cur = Snippet {}
+                    cur.name = name
+                    state = .Header
+                }
+            }
+            continue
+        }
+        if state == .Header {
+            if line.is_empty() || line.byte(0) == ';' || line.byte(0) == '#' { continue }
+            if line == "---" {
+                state = .Body
+                body_start = pos
+                continue
+            }
+            if line.len() >= 2 && line.starts_with("[") && line.ends_with("]") {
+                cur = Snippet {}  // a new section before --- abandons the malformed one
+                let name = snip_trim_text(line[1..line.len() - 1].clone())
+                if !name.is_empty() {
+                    cur.name = name
+                } else {
+                    state = .Outside
+                }
+                continue
+            }
+            let eq = line.find("=") ?? std.u64.MAX
+            if eq != std.u64.MAX && std.text.eq_fold(snip_trim_text(line[..eq].clone()), "keyword") {
+                cur.keyword = snip_trim_text(line[eq + 1..].clone())
+            }
+            continue
+        }
+        if line == "===" {
+            let body_end = line_start
+            let text = if body_end >= body_start { input[body_start..body_end].clone() } else { "" }
+            cur.text = snip_strip_body_break(text)
+            out.push(move cur)
+            cur = Snippet {}
+            state = .Outside
+        }
+    }
+    if state == .Body {
+        let text = if input.len() >= body_start { input[body_start..].clone() } else { "" }
+        cur.text = snip_strip_body_break(text)
+        out.push(move cur)
+    }
+    out
+}
+
+// shortcut: snippets.ini is capped at 4 MB; stream or split the library if snippets ever get that large.
+pub fn load(path: str) -> Vec<Snippet> needs { std.sys.Fs } {
+    let bytes: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return [] }
+    if bytes.len() == 0 || bytes.len() > (4 * 1024 * 1024) { return [] }
+    let text = try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => std.text.from_utf8_lossy(bytes) }
+    parse(text)
+}
+
+pub fn preview(text: str, max: u64 = 200) -> str {
+    let out: str = ""
+    let count: u64 = 0
+    let space = false
+    for c in text.chars() {
+        if count >= max { break }
+        let u: u32 = c
+        if snip_is_space(u) {
+            space = !out.is_empty()
+            continue
+        }
+        if space { out.push(" ") }
+        space = false
+        out.push_scalar(u)
+        count += if u > 0xFFFF { 2 } else { 1 }
+    }
+    out
+}
+
+// Fuzzy match on name or keyword, best score first; an empty query lists everything in file order.
+pub fn search(all: Vec<Snippet>, query: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if snip_trim_text(query).is_empty() {
+        for i in 0..all.len() { out.push(i) }
+        return out
+    }
+    let q = nanocast.matching.text(query)
+    let hits: Vec<(i64, u64)> = []
+    for i in 0..all.len() {
+        let best = std.i64.MIN
+        if !all[i].name.is_empty() {
+            if nanocast.matching.find(q, nanocast.matching.text(all[i].name)) is .Some(o) {
+                if nanocast.matching.accepts(o, q.units.len()) && o.value() > best { best = o.value() }
+            }
+        }
+        if !all[i].keyword.is_empty() {
+            if nanocast.matching.find(q, nanocast.matching.text(all[i].keyword)) is .Some(o) {
+                if nanocast.matching.accepts(o, q.units.len()) && o.value() > best { best = o.value() }
+            }
+        }
+        if best != std.i64.MIN { hits.push((best, i)) }
+    }
+    hits.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
+    for hit in hits { out.push(hit.1) }
+    out
+}
+
+// ---- Template expansion ----
+
+@derive(Copy, Eq)
+pub struct Moment {
+    pub year: i32 = 1970
+    pub month: u8 = 1
+    pub day: u8 = 1
+    pub hour: u8 = 0
+    pub minute: u8 = 0
+    pub second: u8 = 0
+    pub millisecond: u16 = 0
+}
+
+pub struct Context {
+    /// Newest first: {clipboard} is offset 0.
+    pub clipboard_history: Vec<str> = []
+    pub now: Moment = Moment {}
+    /// Empty: the user's default locale.
+    pub locale: str = ""
+    /// Values handed out in order for {uuid}; empty past the end, like a missing generator.
+    pub uuids: Vec<str> = []
+}
+
+pub struct Expansion {
+    pub text: str
+    /// In code points, {cursor} is removed.
+    pub cursor_offset_from_end: Option<u64> = .None
+}
+
+@derive(Copy, Eq)
+priv enum SnipModifier { Uppercase, Lowercase, Trim, PercentEncode, JsonStringify, Raw }
+
+@derive(Copy, Eq)
+priv enum SnipDateKind { Date, Time, DateTime, Weekday }
+
+@derive(Copy, Eq)
+priv struct SnipOffset {
+    unit: u32
+    value: i64
+}
+
+@derive(Copy, Eq)
+priv enum SnipSegmentKind { Clipboard, DateTime, Uuid, Cursor }
+
+priv struct SnipSegment {
+    kind: SnipSegmentKind = .Clipboard
+    clipboard_offset: i64 = 0
+    date_kind: SnipDateKind = .Date
+    offsets: Vec<SnipOffset> = []
+    format: str = ""
+    locale: str = ""
+    modifiers: Vec<SnipModifier> = []
+}
+
+priv fn snip_closing_quote(opening: u32) -> u32 {
+    if opening == '"' { '"' } else if opening == 0x201C { 0x201D } else { 0 }
+}
+
+priv fn snip_split_on_pipes(body: str) -> Option<Vec<str>> {
+    let units = snip_scalars(body)
+    let parts: Vec<str> = []
+    let current: Vec<u32> = []
+    let quote_end: u32 = 0
+    let escaped = false
+    for c in units {
+        if escaped {
+            escaped = false
+        } else if quote_end != 0 {
+            if c == '\\' { escaped = true } else if c == quote_end { quote_end = 0 }
+        } else if c == '|' {
+            parts.push(snip_trim_text(snip_text_of(current)))
+            current.clear()
+            continue
+        } else {
+            quote_end = snip_closing_quote(c)
+        }
+        current.push(c)
+    }
+    if quote_end != 0 || escaped { return .None }
+    parts.push(snip_trim_text(snip_text_of(current)))
+    for part in parts {
+        if part.is_empty() { return .None }
+    }
+    .Some(parts)
+}
+
+priv struct SnipToken {
+    command: str
+    params: Vec<(str, str)>
+}
+
+priv fn snip_param(token: SnipToken, key: str) -> Option<str> {
+    for p in token.params {
+        if p.0 == key { return .Some(p.1.clone()) }
+    }
+    .None
+}
+
+priv fn snip_has_only(token: SnipToken, allowed: [str]) -> bool {
+    for p in token.params {
+        let ok = false
+        for a in allowed {
+            if p.0 == a { ok = true }
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn snip_starts_parameter_at(s: [u32], at: u64) -> bool {
+    let i = at
+    let start = i
+    while i < s.len() && !snip_is_space(s[i]) && s[i] != '=' { i += 1 }
+    if i == start { return false }
+    while i < s.len() && snip_is_space(s[i]) { i += 1 }
+    i < s.len() && s[i] == '='
+}
+
+priv fn snip_parse_token(head: str) -> Option<SnipToken> {
+    let s = snip_scalars(head)
+    let i: u64 = 0
+    while i < s.len() && snip_is_space(s[i]) { i += 1 }
+    let start = i
+    while i < s.len() && !snip_is_space(s[i]) && s[i] != '=' { i += 1 }
+    if i == start { return .None }
+    let command = snip_lowered(snip_text_of(s[start..i]))
+    let params: Vec<(str, str)> = []
+    loop {
+        while i < s.len() && snip_is_space(s[i]) { i += 1 }
+        if i >= s.len() { break }
+        let key_start = i
+        while i < s.len() && !snip_is_space(s[i]) && s[i] != '=' { i += 1 }
+        if i == key_start { return .None }
+        let key = snip_text_of(s[key_start..i])
+        while i < s.len() && snip_is_space(s[i]) { i += 1 }
+        if i >= s.len() || s[i] != '=' { return .None }
+        i += 1
+        while i < s.len() && snip_is_space(s[i]) { i += 1 }
+        for p in params {
+            if p.0 == key { return .None }
+        }
+        let value: str = ""
+        if i < s.len() && snip_closing_quote(s[i]) != 0 {
+            let close = snip_closing_quote(s[i])
+            i += 1
+            let decoded: Vec<u32> = []
+            let escaped = false
+            let closed = false
+            while i < s.len() {
+                let c = s[i]
+                i += 1
+                if escaped {
+                    let out_c: u32 = match c {
+                        '\\' => '\\'
+                        '"' => '"'
+                        'n' => '\n'
+                        'r' => '\r'
+                        't' => '\t'
+                        _ => return .None
+                    }
+                    decoded.push(out_c)
+                    escaped = false
+                } else if c == '\\' {
+                    escaped = true
+                } else if c == close {
+                    closed = true
+                    break
+                } else {
+                    decoded.push(c)
+                }
+            }
+            if !closed { return .None }
+            value = snip_text_of(decoded)
+        } else {
+            let j = i
+            let end = i
+            while j < s.len() {
+                if snip_is_space(s[j]) {
+                    while j < s.len() && snip_is_space(s[j]) { j += 1 }
+                    if snip_starts_parameter_at(s, j) { break }
+                } else {
+                    j += 1
+                    end = j
+                }
+            }
+            if end <= i { return .None }
+            value = snip_text_of(s[i..end])
+            i = end
+        }
+        params.push((key, value))
+    }
+    .Some(SnipToken { command, params })
+}
+
+priv fn snip_parse_int_strict(s: str) -> Option<i64> {
+    if s.is_empty() { return .None }
+    let units = snip_scalars(s)
+    let i: u64 = 0
+    let neg = false
+    if units[0] == '+' || units[0] == '-' {
+        neg = units[0] == '-'
+        i += 1
+    }
+    if i >= units.len() { return .None }
+    let value: i64 = 0
+    while i < units.len() {
+        if units[i] < '0' || units[i] > '9' { return .None }
+        value = value * 10 + (units[i] - '0').to_i64()
+        if value > 1000000000 { return .None }
+        i += 1
+    }
+    .Some(if neg { -value } else { value })
+}
+
+priv fn snip_parse_offsets(raw: str) -> Option<Vec<SnipOffset>> {
+    let units = snip_scalars(raw)
+    let out: Vec<SnipOffset> = []
+    let i: u64 = 0
+    while i < units.len() {
+        while i < units.len() && snip_is_space(units[i]) { i += 1 }
+        if i >= units.len() { break }
+        let start = i
+        while i < units.len() && !snip_is_space(units[i]) { i += 1 }
+        let piece = units[start..i]
+        if piece.len() < 2 { return .None }
+        let unit = piece[piece.len() - 1]
+        if unit != 'm' && unit != 'h' && unit != 'd' && unit != 'M' && unit != 'y' { return .None }
+        let value = snip_parse_int_strict(snip_text_of(piece[..piece.len() - 1]))?
+        if value < -100000 || value > 100000 { return .None }
+        out.push(SnipOffset { unit, value })
+    }
+    if out.is_empty() { return .None }
+    .Some(out)
+}
+
+priv fn snip_segment_for(body: str) -> Option<SnipSegment> {
+    let parts = snip_split_on_pipes(body)?
+    if parts.is_empty() { return .None }
+    let head = parts[0].clone()
+    let seg = SnipSegment {}
+    for i in 1..parts.len() {
+        let raw = parts[i]
+        if raw == "uppercase" {
+            seg.modifiers.push(.Uppercase)
+        } else if raw == "lowercase" {
+            seg.modifiers.push(.Lowercase)
+        } else if raw == "trim" {
+            seg.modifiers.push(.Trim)
+        } else if raw == "percent-encode" {
+            seg.modifiers.push(.PercentEncode)
+        } else if raw == "json-stringify" {
+            seg.modifiers.push(.JsonStringify)
+        } else if raw == "raw" {
+            seg.modifiers.push(.Raw)
+        } else {
+            return .None
+        }
+    }
+    if head == "cursor" {
+        if !seg.modifiers.is_empty() { return .None }
+        seg.kind = .Cursor
+        return .Some(seg)
+    }
+    let token = snip_parse_token(head)?
+    if token.command == "clipboard" {
+        if !snip_has_only(token, ["offset"]) { return .None }
+        let offset: i64 = 0
+        if snip_param(token, "offset") is .Some(raw) {
+            let parsed = snip_parse_int_strict(raw)?
+            if parsed < 0 { return .None }
+            offset = parsed
+        }
+        seg.kind = .Clipboard
+        seg.clipboard_offset = offset
+        return .Some(seg)
+    }
+    if token.command == "uuid" {
+        if !token.params.is_empty() { return .None }
+        seg.kind = .Uuid
+        return .Some(seg)
+    }
+    if token.command == "date" || token.command == "time" || token.command == "datetime" || token.command == "day" {
+        if !snip_has_only(token, ["offset", "format", "locale"]) { return .None }
+        let format = snip_param(token, "format")
+        let locale = snip_param(token, "locale")
+        if format.is_some() && locale.is_some() { return .None }
+        if format is .Some(f) && f.is_empty() { return .None }
+        if locale is .Some(l) && l.is_empty() { return .None }
+        if snip_param(token, "offset") is .Some(raw) {
+            let parsed = snip_parse_offsets(raw)?
+            seg.offsets = parsed
+        }
+        if format is .Some(f) { seg.format = f }
+        if locale is .Some(l) { seg.locale = l }
+        if token.command == "date" {
+            seg.date_kind = .Date
+        } else if token.command == "time" {
+            seg.date_kind = .Time
+        } else if token.command == "datetime" {
+            seg.date_kind = .DateTime
+        } else {
+            seg.date_kind = .Weekday
+        }
+        seg.kind = .DateTime
+        return .Some(seg)
+    }
+    .None
+}
+
+priv fn snip_append_number(mut out: str, value: i64, width: u64) {
+    let digits = "$value"
+    if width > digits.len() {
+        for _ in 0..width - digits.len() { out.push("0") }
+    }
+    out.push(digits)
+}
+
+priv fn snip_is_leap(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+priv fn snip_days_in_month(year: i64, month: i64) -> i64 {
+    if month == 2 && snip_is_leap(year) {
+        29
+    } else if month == 2 {
+        28
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+priv fn snip_days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = std.i64.div_floor(y, 400)
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn snip_civil_from_days(z: i64) -> (i64, i64, i64) {
+    let zz = z + 719468
+    let era = std.i64.div_floor(zz, 146097)
+    let doe = zz - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+priv fn snip_adjust_months(mut m: Moment, total_months: i64) {
+    let total = m.year.to_i64() * 12 + (m.month.to_i64() - 1) + total_months
+    let y = std.i64.div_floor(total, 12)
+    let mm = total - y * 12
+    if y < 1 || y > 9999 { return }
+    m.year = y.to_i32()
+    m.month = (mm + 1).to_u8()
+    let dim = snip_days_in_month(y, mm + 1)
+    if m.day.to_i64() > dim { m.day = dim.to_u8() }
+}
+
+priv fn snip_apply_minutes(mut m: Moment, minutes: i64) {
+    let days = snip_days_from_civil(m.year.to_i64(), m.month.to_i64(), m.day.to_i64())
+    let total = days * 1440 + m.hour.to_i64() * 60 + m.minute.to_i64() + minutes
+    let ndays = std.i64.div_floor(total, 1440)
+    let rem = total - ndays * 1440
+    let (year, month, day) = snip_civil_from_days(ndays)
+    if year < 1 || year > 9999 { return }
+    m.year = year.to_i32()
+    m.month = month.to_u8()
+    m.day = day.to_u8()
+    m.hour = (rem / 60).to_u8()
+    m.minute = (rem % 60).to_u8()
+}
+
+priv fn snip_apply_offset(mut m: Moment, o: SnipOffset) {
+    if o.unit == 'y' {
+        snip_adjust_months(mut m, o.value * 12)
+    } else if o.unit == 'M' {
+        snip_adjust_months(mut m, o.value)
+    } else {
+        let minutes = if o.unit == 'm' {
+            o.value
+        } else if o.unit == 'h' {
+            o.value * 60
+        } else {
+            o.value * 1440
+        }
+        snip_apply_minutes(mut m, minutes)
+    }
+}
+
+priv const SNIP_MONTHS_SHORT: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+priv const SNIP_MONTHS_LONG: [str; 12] = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+]
+priv const SNIP_WEEKDAYS_SHORT: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+priv const SNIP_WEEKDAYS_LONG: [str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+priv fn snip_weekday_index(m: Moment) -> u64 {
+    let days = snip_days_from_civil(m.year.to_i64(), m.month.to_i64(), m.day.to_i64())
+    std.i64.rem_floor(days + 3, 7).to_u64()
+}
+
+priv fn snip_short_time(m: Moment) -> str {
+    let out: str = ""
+    let hour = m.hour % 12
+    snip_append_number(mut out, if hour == 0 { 12 } else { hour.to_i64() }, 0)
+    out.push(":")
+    snip_append_number(mut out, m.minute.to_i64(), 2)
+    out.push(if m.hour < 12 { " AM" } else { " PM" })
+    out
+}
+
+// Covers the date/time picture tokens used by templates; names are English, not locale-aware.
+priv fn snip_format_pattern(m: Moment, pattern: str) -> str {
+    let p = snip_scalars(pattern)
+    let out: str = ""
+    let i: u64 = 0
+    while i < p.len() {
+        let c = p[i]
+        if c == '\'' {
+            i += 1
+            while i < p.len() && p[i] != '\'' {
+                out.push_scalar(p[i])
+                i += 1
+            }
+            if i < p.len() { i += 1 }
+            continue
+        }
+        if c == '\\' && i + 1 < p.len() {
+            out.push_scalar(p[i + 1])
+            i += 2
+            continue
+        }
+        if c == 'y' || c == 'M' || c == 'd' || c == 'H' || c == 'h' || c == 'm' || c == 's' || c == 'a' || c == 't' {
+            let j = i
+            while j < p.len() && p[j] == c { j += 1 }
+            let count = j - i
+            let width: u64 = if count >= 2 { 2 } else { 0 }
+            if c == 'y' {
+                if count == 2 {
+                    snip_append_number(mut out, (m.year.to_i64() % 100), 2)
+                } else {
+                    snip_append_number(mut out, m.year.to_i64(), if count >= 4 { 4 } else { 0 })
+                }
+            } else if c == 'M' {
+                if count >= 4 {
+                    out.push(SNIP_MONTHS_LONG[m.month.to_u64() - 1])
+                } else if count == 3 {
+                    out.push(SNIP_MONTHS_SHORT[m.month.to_u64() - 1])
+                } else {
+                    snip_append_number(mut out, m.month.to_i64(), width)
+                }
+            } else if c == 'd' {
+                if count >= 4 {
+                    out.push(SNIP_WEEKDAYS_LONG[snip_weekday_index(m)])
+                } else if count == 3 {
+                    out.push(SNIP_WEEKDAYS_SHORT[snip_weekday_index(m)])
+                } else {
+                    snip_append_number(mut out, m.day.to_i64(), width)
+                }
+            } else if c == 'H' {
+                snip_append_number(mut out, m.hour.to_i64(), width)
+            } else if c == 'h' {
+                let hour = m.hour % 12
+                snip_append_number(mut out, if hour == 0 { 12 } else { hour.to_i64() }, width)
+            } else if c == 'm' {
+                snip_append_number(mut out, m.minute.to_i64(), width)
+            } else if c == 's' {
+                snip_append_number(mut out, m.second.to_i64(), width)
+            } else {
+                out.push(if m.hour < 12 { "AM" } else { "PM" })
+            }
+            i = j
+            continue
+        }
+        out.push_scalar(c)
+        i += 1
+    }
+    out
+}
+
+priv fn snip_format_date_time(ctx: Context, kind: SnipDateKind, offsets: [SnipOffset],
+                              format: str, locale_override: str) -> str {
+    let m = ctx.now
+    for o in offsets { snip_apply_offset(mut m, o) }
+    // localeOverride is validated but names stay English (the platform-independent default names).
+    let _locale = if locale_override.is_empty() { ctx.locale.clone() } else { locale_override.clone() }
+    if !format.is_empty() { return snip_format_pattern(m, format) }
+    match kind {
+        .Date => snip_format_pattern(m, "MMM d, yyyy")
+        .Time => snip_short_time(m)
+        .DateTime => {
+            let out = snip_format_pattern(m, "MMM d, yyyy")
+            out.push(" ")
+            out.push(snip_short_time(m))
+            out
+        }
+        .Weekday => SNIP_WEEKDAYS_LONG[snip_weekday_index(m)].clone()
+    }
+}
+
+priv fn snip_percent_encode(s: str) -> str {
+    let out: str = ""
+    std.enc.push_percent(mut out, s, .Component)
+    out
+}
+
+priv fn snip_json_stringify(s: str) -> str {
+    let hex = "0123456789abcdef"
+    let out: str = ""
+    for c in s.chars() {
+        let u: u32 = c
+        if u == '"' {
+            out.push("\\\"")
+        } else if u == '\\' {
+            out.push("\\\\")
+        } else if u == '\n' {
+            out.push("\\n")
+        } else if u == '\r' {
+            out.push("\\r")
+        } else if u == '\t' {
+            out.push("\\t")
+        } else if u < 0x20 {
+            out.push("\\u00")
+            out.push_scalar(hex.byte(((u >> 4) & 15).to_u64()).to_u32())
+            out.push_scalar(hex.byte((u & 15).to_u64()).to_u32())
+        } else {
+            out.push_scalar(u)
+        }
+    }
+    out
+}
+
+priv fn snip_apply_modifiers(value: str, modifiers: [SnipModifier]) -> str {
+    let result = value.clone()
+    for m in modifiers {
+        match m {
+            .Uppercase => { result = std.text.upper(result) }
+            .Lowercase => { result = std.text.lower(result) }
+            .Trim => { result = snip_trim_text(result) }
+            .PercentEncode => { result = snip_percent_encode(result) }
+            .JsonStringify => { result = snip_json_stringify(result) }
+            .Raw => {}
+        }
+    }
+    result
+}
+
+pub fn expand_text(source: str, ctx: Context) -> Expansion {
+    let result: str = ""
+    let cursor_pos: Option<u64> = .None
+    let position: u64 = 0
+    let uuid_index: u64 = 0
+    while position < source.len() {
+        let opening = source.find_from("{", position) ?? source.len()
+        if opening == source.len() {
+            result.push(source[position..].clone())
+            break
+        }
+        if position < opening { result.push(source[position..opening].clone()) }
+        let closing = source.find_from("}", opening + 1) ?? source.len()
+        if closing == source.len() {
+            result.push(source[opening..].clone())
+            break
+        }
+        let body = source[opening + 1..closing].clone()
+        if snip_segment_for(body) is .Some(seg) {
+            position = closing + 1
+            if seg.kind == .Clipboard {
+                let value = if seg.clipboard_offset >= 0 && seg.clipboard_offset.to_u64() < ctx.clipboard_history.len() {
+                    ctx.clipboard_history[seg.clipboard_offset.to_u64()].clone()
+                } else {
+                    ""
+                }
+                result.push(snip_apply_modifiers(value, seg.modifiers))
+            } else if seg.kind == .DateTime {
+                let formatted = snip_format_date_time(ctx, seg.date_kind, seg.offsets, seg.format, seg.locale)
+                result.push(snip_apply_modifiers(formatted, seg.modifiers))
+            } else if seg.kind == .Uuid {
+                let id = if uuid_index < ctx.uuids.len() {
+                    let value = ctx.uuids[uuid_index].clone()
+                    uuid_index += 1
+                    value
+                } else {
+                    ""
+                }
+                result.push(snip_apply_modifiers(id, seg.modifiers))
+            } else if cursor_pos.is_none() {
+                cursor_pos = .Some(result.len())
+            }
+        } else {
+            result.push("{")
+            position = opening + 1
+        }
+    }
+    let cursor_offset: Option<u64> = .None
+    if cursor_pos is .Some(pos) {
+        let count: u64 = 0
+        let i = pos
+        while i < result.len() {
+            let d = std.text.decode_char(result, i)
+            let c: u32 = d.c
+            if !(c == '\n' && i > pos && result.byte(i - 1) == '\r') { count += 1 }
+            i += d.len
+        }
+        cursor_offset = .Some(count)
+    }
+    Expansion { text: result, cursor_offset_from_end: cursor_offset }
+}
+
+pub fn expand(snippet: Snippet, ctx: Context) -> Expansion { expand_text(snippet.text, ctx) }
+
+// ---- Keyword expansion ----
+
+pub const KEYWORD_TIMEOUT: f64 = 15.0
+pub const KEYWORD_MAX_BUFFER: u64 = 256
+
+@derive(Copy, Eq)
+pub enum KeywordInputKind { Text, DeleteBackward, Reset, Ignored }
+
+pub struct KeywordInput {
+    pub kind: KeywordInputKind = .Ignored
+    pub text: str = ""
+}
+
+pub fn text_input(text: str) -> KeywordInput { KeywordInput { kind: .Text, text: text.clone() } }
+pub fn delete_input() -> KeywordInput { KeywordInput { kind: .DeleteBackward } }
+pub fn reset_input() -> KeywordInput { KeywordInput { kind: .Reset } }
+pub fn ignored_input() -> KeywordInput { KeywordInput { kind: .Ignored } }
+
+pub struct Keyword {
+    pub snippet: i64 = -1
+    pub value: str = ""
+    pub deletion_count: u64 = 0
+}
+
+pub struct KeywordMatch {
+    pub snippet: i64 = -1
+    pub keyword: str = ""
+    pub deletion_count: u64 = 0
+}
+
+// Port of SnippetKeywordPolicy: a rolling buffer matched case-insensitively by longest suffix.
+pub struct KeywordMatcher {
+    pub keywords: Vec<Keyword> = []
+    pub buffer: str = ""
+    pub has_last_input: bool = false
+    pub last_input_at: f64 = 0.0
+}
+
+pub fn KeywordMatcher.new() -> KeywordMatcher { KeywordMatcher {} }
+
+pub fn KeywordMatcher.with_keywords(list: Vec<Keyword>) -> KeywordMatcher {
+    let m = KeywordMatcher {}
+    m.update(list)
+    m
+}
+
+pub fn KeywordMatcher.update(mut m: KeywordMatcher, list: Vec<Keyword>) {
+    m.keywords.clear()
+    for k in list {
+        let trimmed = snip_trim_text(k.value)
+        if trimmed.is_empty() || snip_char_count(trimmed) > KEYWORD_MAX_BUFFER { continue }
+        let value = snip_lowered(trimmed)
+        m.keywords.push(Keyword { snippet: k.snippet, value, deletion_count: snip_char_count(trimmed) })
+    }
+    m.keywords.sort_by { a, b =>
+        let la = snip_char_count(a.value)
+        let lb = snip_char_count(b.value)
+        if la != lb { lb.cmp(la) } else { a.snippet.cmp(b.snippet) }
+    }
+    m.reset()
+}
+
+pub fn KeywordMatcher.process(mut m: KeywordMatcher, input: KeywordInput, now: f64) -> Option<KeywordMatch> {
+    if input.kind == .Ignored { return .None }
+    if m.has_last_input && now - m.last_input_at > KEYWORD_TIMEOUT { m.reset() }
+    if input.kind == .Reset {
+        m.reset()
+        return .None
+    }
+    if input.kind == .DeleteBackward {
+        m.has_last_input = true
+        m.last_input_at = now
+        if !m.buffer.is_empty() {
+            let units = snip_scalars(m.buffer)
+            units.truncate(units.len() - 1)
+            m.buffer = snip_text_of(units)
+        }
+        return .None
+    }
+    m.has_last_input = true
+    m.last_input_at = now
+    let units = snip_scalars(m.buffer)
+    for c in snip_scalars(input.text) { units.push(c) }
+    if units.len() > KEYWORD_MAX_BUFFER {
+        let drop = units.len() - KEYWORD_MAX_BUFFER
+        units.drop_front(drop)
+    }
+    m.buffer = snip_text_of(units)
+    let folded = snip_lowered(m.buffer)
+    for i in 0..m.keywords.len() {
+        if folded.ends_with(m.keywords[i].value) {
+            let hit = KeywordMatch {
+                snippet: m.keywords[i].snippet
+                keyword: m.keywords[i].value.clone()
+                deletion_count: m.keywords[i].deletion_count
+            }
+            m.reset()
+            return .Some(hit)
+        }
+    }
+    .None
+}
+
+pub fn KeywordMatcher.reset(mut m: KeywordMatcher) {
+    m.buffer = ""
+    m.has_last_input = false
+    m.last_input_at = 0.0
+}
+
+// C++ getPrivateProfileString comparison for [General] snippetKeywords: only 1, on and true (not yes).
+pub fn keywords_enabled(value: str) -> bool {
+    let a: u64 = 0
+    let b = value.len()
+    while a < b && (value.byte(a) == ' ' || value.byte(a) == '\t') { a += 1 }
+    while b > a && (value.byte(b - 1) == ' ' || value.byte(b - 1) == '\t') { b -= 1 }
+    let v: str = ""
+    for i in a..b {
+        let c = value.byte(i)
+        if c == '\r' || c == '\n' || c >= 128 { return false }
+        v.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    v == "1" || v == "on" || v == "true"
+}
+
+pub const KEY_BACK: u32 = 0x08
+pub const KEY_TAB: u32 = 0x09
+pub const KEY_RETURN: u32 = 0x0D
+pub const KEY_SHIFT: u32 = 0x10
+pub const KEY_CONTROL: u32 = 0x11
+pub const KEY_MENU: u32 = 0x12
+pub const KEY_CAPITAL: u32 = 0x14
+pub const KEY_ESCAPE: u32 = 0x1B
+pub const KEY_PRIOR: u32 = 0x21
+pub const KEY_NEXT: u32 = 0x22
+pub const KEY_END: u32 = 0x23
+pub const KEY_HOME: u32 = 0x24
+pub const KEY_LEFT: u32 = 0x25
+pub const KEY_UP: u32 = 0x26
+pub const KEY_RIGHT: u32 = 0x27
+pub const KEY_DOWN: u32 = 0x28
+pub const KEY_DELETE: u32 = 0x2E
+pub const KEY_LWIN: u32 = 0x5B
+pub const KEY_RWIN: u32 = 0x5C
+pub const KEY_NUMLOCK: u32 = 0x90
+pub const KEY_SCROLL: u32 = 0x91
+pub const KEY_LSHIFT: u32 = 0xA0
+pub const KEY_RSHIFT: u32 = 0xA1
+pub const KEY_LCONTROL: u32 = 0xA2
+pub const KEY_RCONTROL: u32 = 0xA3
+pub const KEY_LMENU: u32 = 0xA4
+pub const KEY_RMENU: u32 = 0xA5
+
+pub fn is_modifier_key(vk: u32) -> bool {
+    match vk {
+        KEY_SHIFT | KEY_CONTROL | KEY_MENU | KEY_CAPITAL | KEY_LWIN | KEY_RWIN | KEY_NUMLOCK | KEY_SCROLL
+            | KEY_LSHIFT | KEY_RSHIFT | KEY_LCONTROL | KEY_RCONTROL | KEY_LMENU | KEY_RMENU => true
+        _ => false
+    }
+}
+
+pub fn is_keyword_reset_key(vk: u32) -> bool {
+    match vk {
+        KEY_RETURN | KEY_TAB | KEY_ESCAPE | KEY_LEFT | KEY_RIGHT | KEY_UP | KEY_DOWN
+            | KEY_HOME | KEY_END | KEY_PRIOR | KEY_NEXT | KEY_DELETE => true
+        _ => false
+    }
+}

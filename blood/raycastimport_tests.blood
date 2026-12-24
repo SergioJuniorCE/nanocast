@@ -1,0 +1,514 @@
+// Every case in tests/raycastimport_test.cpp.
+namespace nanocast.raycastimport
+
+const RI_TEST_GZIPPED_HEADER: str = "1f8b080000000000000aab564a2c28084b2d2acecccf53b25232d233d033d53350d2514acd4b2eaa2c28010b572b65962959291913004a3a4ac589392520630800a55a1da5e2e48cd4dc44b8d5c6b500c6d2b25e8b000000"
+const RI_TEST_GZIPPED_SCHEMA4: str = "1f8b080000000000000aab564a2c28084b2d2acecccf53b25232d233d033d53350d2514acd4b2eaa2c28010b572b65962959291913004a3a4ac589392520630800a55a1da5e2e48cd4dc44b8d526b5000144f3118b000000"
+const RI_TEST_GZIPPED_PAYLOAD: str = "1f8b080000000000020aad936d6fd33010c7bf0adc6bb769bbbd18661b2a0fd2266d02b449488c0ab9c925391a3fccbe8c4655be3bb25bba760ca469447ee187bbf3efff776e055e75b90afcfd0e7d206b40c278381e1d0e278720e0b6a57cd190590490abbdd5cd0a8cd20812ae50f9bc0601f10424d4cc2ec82cc3a5d2aec1616e75f6e6f664f5b945dff5d08b6de67b1576f20a156a9965dbb89900ebd07c21ae3f358a4beb75bc77d60b08869c434e50f7f39b1530719398a802018c4b06096f31b0f8662e11042cb0fb697d01125e06aaa04fd590994c95aa5568d0ab264ee3e553beb0151990ec5bec05e4566b658af56514cb28e71aca15933541ca1329b3e9ce4e76a54ae569a89c0301b86434d1e4f39889d2cbdd6c105b4753120828d59df5c4f8d117e8418e05a886540009736f7f06f42040abdc8633cb0bec22f5824c916ca9ade7bce538d7b6a092d0afb17faf40c225b24a0fb2b3376d3879bfa9c79d8b4817aab32d9f9b021d9a020d4334a34090e33e7e626347de909b5be58b414d81adef1e95fd58d4ffd6715553f93425477b4a50db1f3470942f92cd7f8a7810f01cfe77ec9be7bec3e1ab841f7fe8adbd671b77e5ea7eef83614fb846c83d2ac6621abb64321a8d07695c8f46328de17872f015043832068b7513082046bd4ef7e83c0634bcf981932ad278bd668ded97d5ac9bc46838d24a389e9f2e8fb3f9e95aef8368d72832aff35af9807cd2723938da4b4ee72f525ff7b3a8f52f1a265b0dbbfca56ac29305a42bf720ac2fc828dffd1be1e05184275a485a55983953dd036c4e5abf6f6b163ac33532e599a610c854c3989610677dff0bd2195a10e8050000"
+
+priv fn ri_test_from_hex(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text) ?? [] }
+
+priv fn ri_test_close(a: f64, b: f64, eps: f64) -> bool {
+    let d = a - b
+    if d < 0.0 { d = -d }
+    d < eps
+}
+
+// A FIPS-197 AES-256 block encoder for the test-only AesBlock layer, so the 16-byte-nonce GCM
+// vectors exercise the same service boundary the app uses for Windows BCrypt.
+priv const RI_TEST_SBOX: [u8; 256] = [
+    0x63, 0x7c, 0x77, 0x7b, 0xf2, 0x6b, 0x6f, 0xc5, 0x30, 0x01, 0x67, 0x2b, 0xfe, 0xd7, 0xab, 0x76,
+    0xca, 0x82, 0xc9, 0x7d, 0xfa, 0x59, 0x47, 0xf0, 0xad, 0xd4, 0xa2, 0xaf, 0x9c, 0xa4, 0x72, 0xc0,
+    0xb7, 0xfd, 0x93, 0x26, 0x36, 0x3f, 0xf7, 0xcc, 0x34, 0xa5, 0xe5, 0xf1, 0x71, 0xd8, 0x31, 0x15,
+    0x04, 0xc7, 0x23, 0xc3, 0x18, 0x96, 0x05, 0x9a, 0x07, 0x12, 0x80, 0xe2, 0xeb, 0x27, 0xb2, 0x75,
+    0x09, 0x83, 0x2c, 0x1a, 0x1b, 0x6e, 0x5a, 0xa0, 0x52, 0x3b, 0xd6, 0xb3, 0x29, 0xe3, 0x2f, 0x84,
+    0x53, 0xd1, 0x00, 0xed, 0x20, 0xfc, 0xb1, 0x5b, 0x6a, 0xcb, 0xbe, 0x39, 0x4a, 0x4c, 0x58, 0xcf,
+    0xd0, 0xef, 0xaa, 0xfb, 0x43, 0x4d, 0x33, 0x85, 0x45, 0xf9, 0x02, 0x7f, 0x50, 0x3c, 0x9f, 0xa8,
+    0x51, 0xa3, 0x40, 0x8f, 0x92, 0x9d, 0x38, 0xf5, 0xbc, 0xb6, 0xda, 0x21, 0x10, 0xff, 0xf3, 0xd2,
+    0xcd, 0x0c, 0x13, 0xec, 0x5f, 0x97, 0x44, 0x17, 0xc4, 0xa7, 0x7e, 0x3d, 0x64, 0x5d, 0x19, 0x73,
+    0x60, 0x81, 0x4f, 0xdc, 0x22, 0x2a, 0x90, 0x88, 0x46, 0xee, 0xb8, 0x14, 0xde, 0x5e, 0x0b, 0xdb,
+    0xe0, 0x32, 0x3a, 0x0a, 0x49, 0x06, 0x24, 0x5c, 0xc2, 0xd3, 0xac, 0x62, 0x91, 0x95, 0xe4, 0x79,
+    0xe7, 0xc8, 0x37, 0x6d, 0x8d, 0xd5, 0x4e, 0xa9, 0x6c, 0x56, 0xf4, 0xea, 0x65, 0x7a, 0xae, 0x08,
+    0xba, 0x78, 0x25, 0x2e, 0x1c, 0xa6, 0xb4, 0xc6, 0xe8, 0xdd, 0x74, 0x1f, 0x4b, 0xbd, 0x8b, 0x8a,
+    0x70, 0x3e, 0xb5, 0x66, 0x48, 0x03, 0xf6, 0x0e, 0x61, 0x35, 0x57, 0xb9, 0x86, 0xc1, 0x1d, 0x9e,
+    0xe1, 0xf8, 0x98, 0x11, 0x69, 0xd9, 0x8e, 0x94, 0x9b, 0x1e, 0x87, 0xe9, 0xce, 0x55, 0x28, 0xdf,
+    0x8c, 0xa1, 0x89, 0x0d, 0xbf, 0xe6, 0x42, 0x68, 0x41, 0x99, 0x2d, 0x0f, 0xb0, 0x54, 0xbb, 0x16,
+]
+
+priv fn ri_test_xtime(x: u8) -> u8 {
+    let hi = (x & 0x80) != 0
+    let v = x << 1
+    if hi { v ^ 0x1b } else { v }
+}
+
+@overflow(wrap)
+priv fn ri_test_expand_key(key: [u8], mut rk: [u8; 240]) {
+    let words: [u32; 60] = [0u32; 60]
+    for i in 0..8 {
+        words[i] = (key[i * 4].to_u32() << 24) | (key[i * 4 + 1].to_u32() << 16)
+            | (key[i * 4 + 2].to_u32() << 8) | key[i * 4 + 3].to_u32()
+    }
+    let rcon: u8 = 1
+    for i in 8..60 {
+        let temp = words[i - 1]
+        if i % 8 == 0 {
+            let rot = (temp << 8) | (temp >> 24)
+            temp = ((RI_TEST_SBOX[((rot >> 24) & 0xff).to_u64()].to_u32() << 24)
+                | (RI_TEST_SBOX[((rot >> 16) & 0xff).to_u64()].to_u32() << 16)
+                | (RI_TEST_SBOX[((rot >> 8) & 0xff).to_u64()].to_u32() << 8)
+                | RI_TEST_SBOX[(rot & 0xff).to_u64()].to_u32()) ^ (rcon.to_u32() << 24)
+            rcon = ri_test_xtime(rcon)
+        } else if i % 8 == 4 {
+            temp = (RI_TEST_SBOX[((temp >> 24) & 0xff).to_u64()].to_u32() << 24)
+                | (RI_TEST_SBOX[((temp >> 16) & 0xff).to_u64()].to_u32() << 16)
+                | (RI_TEST_SBOX[((temp >> 8) & 0xff).to_u64()].to_u32() << 8)
+                | RI_TEST_SBOX[(temp & 0xff).to_u64()].to_u32()
+        }
+        words[i] = words[i - 8] ^ temp
+    }
+    for i in 0..60 {
+        let w = words[i]
+        let off = i * 4
+        rk[off] = ((w >> 24) & 0xff).to_u8()
+        rk[off + 1] = ((w >> 16) & 0xff).to_u8()
+        rk[off + 2] = ((w >> 8) & 0xff).to_u8()
+        rk[off + 3] = (w & 0xff).to_u8()
+    }
+}
+
+priv fn ri_test_sub_bytes(mut s: [u8; 16]) {
+    for i in 0..16 { s[i] = RI_TEST_SBOX[s[i].to_u64()] }
+}
+
+priv fn ri_test_shift_rows(mut s: [u8; 16]) {
+    let t: [u8; 16] = [0u8; 16]
+    for r in 0..4 {
+        for c in 0..4 { t[c * 4 + r] = s[((c + r) % 4) * 4 + r] }
+    }
+    for i in 0..16 { s[i] = t[i] }
+}
+
+priv fn ri_test_mix_columns(mut s: [u8; 16]) {
+    for c in 0..4 {
+        let i = c * 4
+        let a0 = s[i]
+        let a1 = s[i + 1]
+        let a2 = s[i + 2]
+        let a3 = s[i + 3]
+        let t = a0 ^ a1 ^ a2 ^ a3
+        s[i] = a0 ^ t ^ ri_test_xtime(a0 ^ a1)
+        s[i + 1] = a1 ^ t ^ ri_test_xtime(a1 ^ a2)
+        s[i + 2] = a2 ^ t ^ ri_test_xtime(a2 ^ a3)
+        s[i + 3] = a3 ^ t ^ ri_test_xtime(a3 ^ a0)
+    }
+}
+
+priv fn ri_test_add_round_key(mut s: [u8; 16], rk: [u8; 240], round: u64) {
+    let off = round * 16
+    for i in 0..16 { s[i] ^= rk[off + i] }
+}
+
+priv layer RaycastTestAes: AesBlock {
+    fn encrypt(key: [u8], blocks: [u8]) -> Vec<u8> fails { AesBlockError } {
+        if key.len() != 32 || blocks.len() % 16 != 0 { fail AesBlockError {} }
+        let rk: [u8; 240] = [0u8; 240]
+        ri_test_expand_key(key, mut rk)
+        let out = Vec.zeroed_u8(blocks.len())
+        let count = blocks.len() / 16
+        for b in 0..count {
+            let state: [u8; 16] = [0u8; 16]
+            let _ = std.slice.copy_bytes(mut state, blocks[b * 16..b * 16 + 16])
+            ri_test_add_round_key(mut state, rk, 0)
+            for round in 1..14 {
+                ri_test_sub_bytes(mut state)
+                ri_test_shift_rows(mut state)
+                ri_test_mix_columns(mut state)
+                ri_test_add_round_key(mut state, rk, round)
+            }
+            ri_test_sub_bytes(mut state)
+            ri_test_shift_rows(mut state)
+            ri_test_add_round_key(mut state, rk, 14)
+            let off = b * 16
+            for i in 0..16 { out[off + i] = state[i] }
+        }
+        out
+    }
+}
+
+priv layer RaycastTestCipher: nanocast.clipboard.Protector {
+    fn protect(plain: [u8]) -> Vec<u8> fails { nanocast.clipboard.CipherError } {
+        let key: u8 = 0x5A
+        let out = Vec.with_capacity_u8(plain.len())
+        for b in plain { out.push_byte(b ^ key) }
+        out
+    }
+    fn unprotect(sealed: [u8]) -> Vec<u8> fails { nanocast.clipboard.CipherError } {
+        let key: u8 = 0x5A
+        let out = Vec.with_capacity_u8(sealed.len())
+        for b in sealed { out.push_byte(b ^ key) }
+        out
+    }
+}
+
+priv fn ri_test_build_fixture(header_hex: str, key: [u8], payload_gzip_hex: str, iv: [u8]) -> Vec<u8> needs { AesBlock } {
+    let header_gz = ri_test_from_hex(header_hex)
+    let payload_gz = ri_test_from_hex(payload_gzip_hex)
+    let sealed = aes_gcm_seal(key, iv, payload_gz)
+    if sealed is .None { return [] }
+    let .Some((cipher, tag)) = sealed else { return [] }
+    let file = Vec.with_capacity_u8(8 + 4 + header_gz.len() + cipher.len() + 16)
+    file.push_bytes(b"RAYCFG3\x0a")
+    file.push_u32_le(header_gz.len().to_u32())
+    file.push_bytes(header_gz)
+    file.push_bytes(cipher)
+    file.push_bytes(tag)
+    file
+}
+
+priv fn ri_test_payload_root() -> nanocast.json.Json {
+    let gz = ri_test_from_hex(RI_TEST_GZIPPED_PAYLOAD)
+    let (status, bytes) = gunzip(gz, 512 << 20)
+    if status != .Ok { return nanocast.json.Json.Null }
+    let text: str = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => return nanocast.json.Json.Null
+    }
+    nanocast.json.parse(text) ?? nanocast.json.Json.Null
+}
+
+test "scrypt RFC 7914 vectors" {
+    let empty: Vec<u8> = []
+    let key = scrypt(empty, empty, 16, 1, 1, 64)
+    assert std.enc.hex_str(key) == "77d6576238657b203b19ca42c18a0497f16b4844e3074ae8dfdffa3fede21442fcd0069ded0948f8326a753a0fc81f17e8d3e0fb2e0d3628cf35e20c38d18906"
+    let pass = std.bytes.of_str("password")
+    let salt = std.bytes.of_str("NaCl")
+    let key2 = scrypt(pass, salt, 1024, 8, 16, 64)
+    assert std.enc.hex_str(key2) == "fdbabe1c9d3472007856e7190d01e9fe7c6ad7cbc8237830e77376634b3731622eaf30d92e22a3886ff109279d9830dac727afb94a83ee6d8360cbdfa2cc0640"
+    assert scrypt(pass, salt, 3, 8, 1, 32).is_empty()
+}
+
+test "AES-256-GCM known vectors, including the 16-byte nonce CryptoKit accepts" {
+    provide { RaycastTestAes } {
+        let key: [u8; 32] = [0u8; 32]
+        for i in 0..32 { key[i] = i.to_u8() }
+        let iv12: [u8; 12] = [0u8; 12]
+        for i in 0..12 { iv12[i] = i.to_u8() }
+        let iv16: [u8; 16] = [0u8; 16]
+        for i in 0..16 { iv16[i] = i.to_u8() }
+        let pt = std.bytes.of_str("synthetic raycast payload example")
+
+        match aes_gcm_seal(key, iv12, pt) {
+            .Some(sealed) => {
+                let (ct, tag) = sealed
+                assert std.enc.hex_str(ct) == "347bb86fad80b672ee61e5eac88a191ef7f6f7558917301d5c4780fd7c0470de64"
+                assert std.enc.hex_str(tag) == "586c6149bccc9035a9083be21389212f"
+                match aes_gcm_open(key, iv12, ct, tag) {
+                    .Some(back) => assert back == pt
+                    .None => assert false
+                }
+            }
+            .None => assert false
+        }
+
+        match aes_gcm_seal(key, iv16, pt) {
+            .Some(sealed) => {
+                let (ct, tag) = sealed
+                assert std.enc.hex_str(ct) == "1415ce0251813e41fedfa9482cc74dc020931bc01ee1bc22201e28adef94bca60d"
+                assert std.enc.hex_str(tag) == "7e5b159252705fdf0373c72410529357"
+                match aes_gcm_open(key, iv16, ct, tag) {
+                    .Some(back) => assert back == pt
+                    .None => assert false
+                }
+                let bad_tag: [u8; 16] = [0u8; 16]
+                let _ = std.slice.copy_bytes(mut bad_tag, tag)
+                bad_tag[0] ^= 1
+                assert aes_gcm_open(key, iv16, ct, bad_tag) is .None
+            }
+            .None => assert false
+        }
+
+        let zero_key: [u8; 32] = [0u8; 32]
+        let zero_iv: [u8; 12] = [0u8; 12]
+        let zero_pt: [u8; 16] = [0u8; 16]
+        match aes_gcm_seal(zero_key, zero_iv, zero_pt) {
+            .Some(sealed) => {
+                let (ct, tag) = sealed
+                assert std.enc.hex_str(ct) == "cea7403d4d606b6e074ec5d3baf39d18"
+                assert std.enc.hex_str(tag) == "d0d1c8a799996bf0265b98b5d48ab919"
+            }
+            .None => assert false
+        }
+    }
+}
+
+test "gzip framing and inflate, including the dynamic-Huffman synthetic payload" {
+    let header_gz = ri_test_from_hex(RI_TEST_GZIPPED_HEADER)
+    let (header_status, header_bytes) = gunzip(header_gz, 1 << 20)
+    assert header_status == .Ok
+    let header_text = std.text.from_utf8_lossy(header_bytes)
+    assert header_text.contains("\"schemaVersion\":3")
+
+    let payload_gz = ri_test_from_hex(RI_TEST_GZIPPED_PAYLOAD)
+    let (payload_status, payload_bytes) = gunzip(payload_gz, 512 << 20)
+    assert payload_status == .Ok
+    let payload_text = std.text.from_utf8_lossy(payload_bytes)
+    assert payload_text.starts_with("{\"raycast_version\":\"1.104.24\"")
+
+    let (too_big, _) = gunzip(payload_gz, 16)
+    assert too_big == .TooLarge
+    let junk: [u8; 32] = [0u8; 32]
+    let (junk_status, _) = gunzip(junk, 1000)
+    assert junk_status == .NotGzip
+    let (junk_status2, _) = gunzip(junk, 1000)
+    assert junk_status2 != .Ok
+    let truncated = payload_gz[0..payload_gz.len() / 2]
+    let (truncated_status, _) = gunzip(truncated, 1000)
+    assert truncated_status != .Ok
+    let corrupt = payload_gz.clone()
+    corrupt[corrupt.len() / 2] ^= 0xff
+    let (corrupt_status, _) = gunzip(corrupt, 1000)
+    assert corrupt_status != .Ok
+}
+
+test "RAYCFG3 container decrypts, and refuses wrong password, truncation, bad lengths and other schemas" {
+    provide { RaycastTestAes } {
+        let salt: [u8; 16] = [0u8; 16]
+        for i in 0..16 { salt[i] = 0x22 }
+        let iv: [u8; 16] = [0u8; 16]
+        for i in 0..16 { iv[i] = 0x33 }
+        let pass = std.bytes.of_str("12345678")
+        let key_vec = scrypt(pass, salt, 16384, 8, 1, 32)
+        assert key_vec.len() == 32
+        let file = ri_test_build_fixture(RI_TEST_GZIPPED_HEADER, key_vec, RI_TEST_GZIPPED_PAYLOAD, iv)
+        assert is_export(file)
+        assert !is_export(file[0..7])
+        let (err, payload) = decrypt(file, "12345678")
+        assert err == .None
+        let payload_text = std.text.from_utf8_lossy(payload)
+        assert payload_text.starts_with("{\"raycast_version\":\"1.104.24\"")
+        assert nanocast.json.parse(payload_text) is .Some(_)
+        let (wrong_err, _) = decrypt(file, "wrong-passphrase")
+        assert wrong_err == .IncorrectPassphrase
+        let bad_tag = file.clone()
+        bad_tag[bad_tag.len() - 1] ^= 1
+        let (tag_err, _) = decrypt(bad_tag, "12345678")
+        assert tag_err == .IncorrectPassphrase
+        let not_raycast: Vec<u8> = [0x48, 0x49]
+        let (not_err, _) = decrypt(not_raycast, "12345678")
+        assert not_err == .NotRaycastFile
+        let cut = file.slice(0, 10)
+        let (cut_err, _) = decrypt(cut, "12345678")
+        assert cut_err == .Corrupt
+        let bad_len = file.clone()
+        bad_len[8] = 0
+        bad_len[9] = 0
+        bad_len[10] = 0
+        bad_len[11] = 0
+        let (len_err, _) = decrypt(bad_len, "12345678")
+        assert len_err == .Corrupt
+        let schema4 = ri_test_build_fixture(RI_TEST_GZIPPED_SCHEMA4, key_vec, RI_TEST_GZIPPED_PAYLOAD, iv)
+        let (schema_err, _) = decrypt(schema4, "12345678")
+        assert schema_err == .Corrupt
+    }
+}
+
+test "JSON reader: escapes, unicode, numbers, invalid input" {
+    let text = "{\"s\":\"a\\n\\\"b\\\" \\u00e9 \\ud83d\\ude00\",\"n\":-12,\"b\":true,\"z\":null,\"a\":[1,2]}"
+    let parsed = nanocast.json.parse(text)
+    assert parsed is .Some(_)
+    if parsed is .Some(j) {
+        assert j.is_object()
+        let s = j.get("s") ?? nanocast.json.Json.Null
+        assert s.as_text() == .Some("a\n\"b\" é 😀")
+        let n = j.get("n") ?? nanocast.json.Json.Null
+        assert n.as_int() == .Some(-12)
+        let b = j.get("b") ?? nanocast.json.Json.Null
+        assert b.as_bool() == .Some(true)
+        let z = j.get("z") ?? nanocast.json.Json.Null
+        assert z.is_null()
+        let a = j.get("a") ?? nanocast.json.Json.Null
+        assert a.items().len() == 2
+    }
+    assert nanocast.json.parse("{\"a\":1,}") is .None
+    assert nanocast.json.parse("{\"a\":1} x") is .None
+    assert nanocast.json.parse("\"\\ud800\"") is .None
+}
+
+test "payload mapping: quicklinks, snippets, aliases, favorites, hotkeys, text clipboard" {
+    let root = ri_test_payload_root()
+    let parsed = map_payload(root, 1700000000.0)
+    assert parsed.quicklinks.len() == 2
+    assert parsed.quicklinks[0].name == "Search"
+    assert parsed.quicklinks[0].link == "https://example.com/?q={argument}"
+    assert parsed.quicklinks[1].name == "Dash"
+    assert parsed.quicklinks[1].link == "dash://{argument}"
+    assert parsed.snippets.len() == 1
+    assert parsed.snippets[0].name == "Sig"
+    assert parsed.snippets[0].keyword == "!sig"
+    assert parsed.snippets[0].text == "Best,\nMe"
+    assert parsed.aliases.len() == 1
+    assert parsed.aliases[0].name == "browser"
+    assert parsed.aliases[0].target == "Safari"
+    assert parsed.favorites.len() == 1
+    assert parsed.favorites[0].target == "Safari"
+    assert parsed.hotkeys.len() == 3
+    let saw_safari = false
+    let saw_clip = false
+    let saw_emoji = false
+    for h in parsed.hotkeys {
+        if h.target == "Safari" {
+            saw_safari = true
+            assert h.chord == "Alt+Win+S"
+        } else if h.target == "nanocast:clipboard" {
+            saw_clip = true
+            assert h.chord == "Shift+Win+C"
+        } else if h.target == "nanocast:emoji" {
+            saw_emoji = true
+            assert h.chord == "Ctrl+Alt+Space"
+        }
+    }
+    assert saw_safari && saw_clip && saw_emoji
+    assert parsed.clips.len() == 2
+    assert parsed.clips[0].text == "plain text" && parsed.clips[0].pinned
+    assert ri_test_close(parsed.clips[0].created_at, 978307200.123, 0.000001)
+    assert parsed.clips[1].text == "ordinary" && !parsed.clips[1].pinned
+    assert ri_test_close(parsed.clips[1].created_at, 978393600.0, 0.000001)
+    assert parsed.skipped_clips == 1
+}
+
+test "rewritten links and dates, including edge cases" {
+    assert rewritten_link("https://x/{query}") == "https://x/{argument}"
+    assert rewritten_link("https://x/{Query | raw}") == "https://x/{argument | raw}"
+    assert rewritten_link("https://x/{clipboard}") == "https://x/{clipboard}"
+    assert rewritten_link("https://x/{broken") == "https://x/{broken"
+    assert parse_iso8601("2001-01-01T00:00:00.123Z") is .Some(instant)
+        && ri_test_close(instant, 978307200.123, 0.000001)
+    assert parse_iso8601("2001-01-01T01:00:00+01:00") is .Some(instant2) && instant2 == 978307200.0
+    assert parse_iso8601("invalid") is .None
+    assert parse_iso8601("2001-13-01T00:00:00Z") is .None
+    assert app_name_from_path("/Applications/Google Chrome.app") is .Some(name) && name == "Google Chrome"
+    assert app_name_from_path("/Applications/.app") is .None
+}
+
+test "merging settings.ini: append only, preserve comments and existing entries, skip duplicates" {
+    let ini = "; keep this comment\r\n[General]\r\nhotkey=Ctrl+Shift+Space\r\n\r\n[Quicklinks]\r\nSearch=old-link\r\nExisting=https://existing.example/\r\n\r\n[Aliases]\r\nbrowser=OldApp\r\n\r\n[Favorites]\r\n1=Safari\r\n\r\n[Hotkeys]\r\nCtrl+Alt+T=Notepad\r\n"
+    let parsed = Parsed {}
+    parsed.quicklinks = [
+        Quicklink { name: "Existing", link: "https://new.example/" },
+        Quicklink { name: "New Link", link: "https://new.example/" },
+    ]
+    parsed.aliases = [
+        Alias { name: "Browser", target: "Other" },
+        Alias { name: "newalias", target: "NewApp" },
+    ]
+    parsed.favorites = [Favorite { target: "Safari" }, Favorite { target: "Notes" }]
+    parsed.hotkeys = [
+        Hotkey { chord: "Ctrl+Alt+T", target: "Safari" },
+        Hotkey { chord: "Ctrl+Alt+T", target: "NewApp" },
+        Hotkey { chord: "Ctrl+Alt+J", target: "Notepad" },
+        Hotkey { chord: "Ctrl+Alt+K", target: "NewApp" },
+    ]
+    let summary = Summary {}
+    let merged = merge_settings(ini, parsed, mut summary)
+    assert summary.settings_changed
+    assert summary.quicklinks.imported == 1 && summary.quicklinks.skipped == 1
+    assert summary.aliases.imported == 1 && summary.aliases.skipped == 1
+    assert summary.favorites.imported == 1 && summary.favorites.skipped == 1
+    assert summary.hotkeys.imported == 1 && summary.hotkeys.skipped == 3
+    assert merged.contains("; keep this comment")
+    assert merged.contains("hotkey=Ctrl+Shift+Space")
+    let ql = nanocast.ini.entries(merged, "Quicklinks")
+    assert ql.len() == 3
+    assert ql[0].first == "Search" && ql[0].second == "old-link"
+    assert ql[2].first == "New Link" && ql[2].second == "https://new.example/"
+    let aliases = nanocast.userlists.parse_aliases(nanocast.ini.section_text(merged, "Aliases"))
+    assert aliases.len() == 2 && aliases[1].name == "newalias" && aliases[1].target == "NewApp"
+    let favs = nanocast.userlists.parse_favorites(nanocast.ini.section_text(merged, "Favorites"))
+    assert favs.len() == 2 && favs[1] == "Notes"
+    let hk = nanocast.ini.entries(merged, "Hotkeys")
+    assert hk.len() == 2 && hk[1].first == "Ctrl+Alt+K" && hk[1].second == "NewApp"
+
+    // Sections absent from the file are appended.
+    let fresh_summary = Summary {}
+    let fresh = Parsed {}
+    fresh.quicklinks.push(Quicklink { name: "Q", link: "https://q/" })
+    let fresh_text = merge_settings("[General]\r\nhotkey=Alt+Space", fresh, mut fresh_summary)
+    assert fresh_text.contains("\r\n[Quicklinks]\r\nQ=https://q/")
+    assert fresh_summary.settings_changed
+}
+
+test "merging snippets.ini: dedupe by (name, text), preserve bodies including newlines" {
+    let snippets_existing = "[Existing]\nkeyword=!e\n---\nOld body\n===\n"
+    let sp = Parsed {}
+    sp.snippets.push(Snippet { name: "Existing", keyword: "", text: "Old body" })
+    sp.snippets.push(Snippet { name: "New", keyword: " !n ", text: "Line 1\nLine 2" })
+    sp.snippets.push(Snippet { name: "Trailing", keyword: "", text: "Ends with newline\n" })
+    sp.snippets.push(Snippet { name: "Bad", keyword: "", text: "a\n===\nb" })
+    sp.snippets.push(Snippet { name: "Other", keyword: "!n", text: "Line 1\nLine 2" })
+    let summary2 = Summary {}
+    summary2.snippets.skipped = 0
+    let snippets_merged = merge_snippets(snippets_existing, sp, mut summary2)
+    assert summary2.snippets_changed
+    assert summary2.snippets.imported == 3 && summary2.snippets.skipped == 2
+    let parsed_back = nanocast.snippets.parse(snippets_merged)
+    assert parsed_back.len() == 4
+    assert parsed_back[0].name == "Existing" && parsed_back[0].text == "Old body"
+    assert parsed_back[1].name == "New" && parsed_back[1].keyword == "!n" && parsed_back[1].text == "Line 1\nLine 2"
+    assert parsed_back[2].name == "Trailing" && parsed_back[2].text == "Ends with newline\n"
+    assert parsed_back[3].name == "Other" && parsed_back[3].keyword == "!n" && parsed_back[3].text == "Line 1\nLine 2"
+
+    // Merging the same snippets again only skips.
+    let summary3 = Summary {}
+    let again = Parsed {}
+    again.snippets = sp.snippets.clone()
+    let no_change = merge_snippets(snippets_merged, again, mut summary3)
+    assert !summary3.snippets_changed && no_change == snippets_merged
+    assert summary3.snippets.imported == 0 && summary3.snippets.skipped == 5
+
+    // Combined summary counts snippets once when both merges share it.
+    let combined = Summary {}
+    let _ = merge_settings("", Parsed {}, mut combined)
+    let _ = merge_snippets(snippets_existing, sp, mut combined)
+    assert combined.snippets.imported == 3 && combined.snippets.skipped == 2
+}
+
+test "clipboard merge into History: skip duplicates, preserve pin/date, cap overlong text" {
+    provide { std.sys.MemFs, RaycastTestCipher } {
+        let history = nanocast.clipboard.History {}
+        assert history.add("plain text", 1.0)
+        let clip_summary = Summary {}
+        let cp = Parsed {}
+        cp.clips.push(Clip { text: "plain text", created_at: 10.0, pinned: false })
+        cp.clips.push(Clip { text: "imported pinned", created_at: 978307200.123, pinned: true })
+        cp.clips.push(Clip { text: "imported plain", created_at: 978393600.0, pinned: false })
+        cp.clips.push(Clip {
+            text: std.text.repeat("x", nanocast.clipboard.MAX_CHARS + 1)
+            created_at: 5.0
+            pinned: false
+        })
+        cp.skipped_clips = 1
+        merge_clipboard(mut history, cp, 1700000000.0, mut clip_summary)
+        assert clip_summary.clipboard_changed
+        assert clip_summary.clipboard.imported == 2 && clip_summary.clipboard.skipped == 3
+        assert history.entries.len() == 3
+        let found_pinned = false
+        let found_plain = false
+        for e in history.entries {
+            if e.text == "imported pinned" {
+                found_pinned = true
+                assert e.is_pinned() && ri_test_close(e.pinned_at, 978307200.123, 0.000001)
+                assert ri_test_close(e.copied_at, 978307200.123, 0.000001)
+            }
+            if e.text == "imported plain" {
+                found_plain = true
+                assert !e.is_pinned() && ri_test_close(e.copied_at, 978393600.0, 0.000001)
+            }
+        }
+        assert found_pinned && found_plain
+        let clip_summary2 = Summary {}
+        let cp2 = Parsed {}
+        cp2.clips.push(Clip { text: "plain text", created_at: 2.0, pinned: false })
+        merge_clipboard(mut history, cp2, 1700000000.0, mut clip_summary2)
+        assert !clip_summary2.clipboard_changed && clip_summary2.clipboard.skipped == 1
+    }
+}

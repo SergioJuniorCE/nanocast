@@ -3,23 +3,15 @@
 [![CI](https://github.com/SergioJuniorCE/nanocast/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/SergioJuniorCE/nanocast/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/SergioJuniorCE/nanocast?color=brightgreen)](https://github.com/SergioJuniorCE/nanocast/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/SergioJuniorCE/nanocast/total)](https://github.com/SergioJuniorCE/nanocast/releases)
-[![Windows 10 | 11 x64](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078D4?logo=windows11&logoColor=white)](#build-and-test)
-[![Go 1.27](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white)](go.mod)
-[![MyGo + Win32](https://img.shields.io/badge/MyGo%20%2B%20Win32-no%20webview%20%7C%20no%20cgo-2b2b2b)](https://github.com/egoist/mygo)
-[![Idle memory](https://img.shields.io/badge/idle-~4%20MB%20private-3fb950)](#memory)
+[![Windows 10 | 11 x64](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078D4?logo=windows11&logoColor=white)](#install)
+[![Blood + Win32](https://img.shields.io/badge/Blood%20%2B%20Win32-no%20webview-2b2b2b)](https://github.com/anomalyco/blood)
+[![Idle memory](https://img.shields.io/badge/idle-~5%20MB%20private-3fb950)](#memory)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
 
-A native launcher for Windows 10/11, written in Go with the
-[MyGo](https://github.com/egoist/mygo) native UI framework (no webview, no
-cgo). It is an independent, unofficial Windows port of
+A native launcher for Windows 10/11, written in
+[Blood](https://github.com/anomalyco/blood) on plain Win32 and GDI (no
+webview). It is an independent, unofficial Windows port of
 [Tinycast](https://github.com/abue-ammar/tinycast), the native macOS launcher.
-
-![Palette](docs/palette.png)
-
-![Calculator](docs/calculator.png)
-
-*(Headless renders with test fixture apps; a real run shows your installed
-apps and their icons.)*
 
 ## Features
 
@@ -31,7 +23,8 @@ apps and their icons.)*
 - Inline calculator: arithmetic, units, dates, time zones and currency (ECB
   rates).
 - "Use … with" fallback rows: Quick AI, snippets, file search, quicklinks.
-- **Ctrl+K** action menu on every row; **Tab** opens Quick AI.
+- **Ctrl+K** action menu on every row; **Ctrl+Shift+Enter** runs an app as
+  administrator; **Tab** opens Quick AI.
 - Built-in tools: clipboard history, snippets with keyword expansion, notes,
   emoji, dictionary, calendar, file search, menu search, window management
   and layouts, system commands, quicklinks and custom commands, weather,
@@ -43,67 +36,84 @@ apps and their icons.)*
 Settings live in `%APPDATA%\NanoCast\settings.ini`. After editing it by hand,
 pick **Reload settings** from the tray menu.
 
+## Install
+
+Get the latest release from the [Releases page](https://github.com/SergioJuniorCE/nanocast/releases):
+
+- **MSI** (recommended): installs for you only, in
+  `%LOCALAPPDATA%\Programs\NanoCast`, and replaces any earlier NanoCast there.
+- **ZIP**: extract it anywhere writable and run `nanocast.exe`.
+
+Settings, notes, clipboard history and snippets from the earlier C++ and Go
+versions stay in `%APPDATA%\NanoCast` and keep working. If you updated a
+portable 0.4.0 copy from inside the app, extract the ZIP over its folder once:
+0.4.0 replaces only `nanocast.exe`, not `nanocast-ext.exe`.
+
+The `nightly` prerelease is rebuilt from `main` every day it changes.
+
 ## Memory
 
-The panel draws an opaque GDI surface by default (`--glass` turns on acrylic)
-and releases its caches two seconds after it hides. On a Windows 11 x64
-machine with 220 apps, the private working set is about 4 MB at idle. Run
-`NanoCast.exe --measure` to start hidden, with no hotkeys, for measuring.
+On Windows 11 the app uses about 5 MB of private memory after it starts, 7 to
+8 MB with the palette open. Extensions, icons and dictation run in separate
+processes that end with their work.
 
 ## Build and test
 
-Requires Go 1.27+ (the module pins 1.27.3; `GOTOOLCHAIN=auto` fetches it).
+Blood 0.0.19 is released for Linux and macOS, not yet for Windows, so the
+Windows programs are built in two steps: Blood writes them as LLVM IR on
+Linux, then Clang compiles and links them on Windows.
+`.github/workflows/build.yml` does both, then packages the MSI and ZIP.
 
-```powershell
-go generate ./...        # dictionary data and the extension helper
-go test -count=1 ./...   # headless tests and fresh screenshots
-go tool mygo vet .
-go tool mygo build       # build\windows-amd64\NanoCast.exe + NSIS installer
+On Linux:
+
+```sh
+tools/install-blood.sh ~/blood && export PATH=~/blood:$PATH
+cd blood
+blood test . && blood test windows && blood test extension
+export BLOOD_CPU=generic   # without it the programs need AVX2
+blood build nanocast.windows.main --emit-ir --target x86_64-pc-windows-msvc -o ../build/ir/app
+blood build nanocast.extension.main --emit-ir --target x86_64-pc-windows-msvc -o ../build/ir/ext
 ```
 
-### Local dev channel
-
-Run `.\dev-update.ps1` to build this checkout and replace the installed app.
-
-`dev-update.ps1` stamps the build `-dev.<sha>` so GitHub release updates never
-replace it; rerun the script after pulling or switching branches. It can also
-register itself with Task Scheduler to track the current branch's upstream:
+On Windows, with Clang, the MSVC C++ build tools and a Windows SDK, and
+`build\ir` copied over:
 
 ```powershell
-.\dev-update.ps1 -InstallTask   # hourly while logged on; -Minutes 30 to change
-.\dev-update.ps1 -RemoveTask
+.\blood\windows\build.ps1 -Ir build\ir   # build\nanocast.exe, build\nanocast-ext.exe
+.\res\make-dictionary.ps1                # build\dictionary.bin
 ```
 
-Unchanged clean checkouts are skipped without restarting the app; dirty trees
-still rebuild. If `go`/`git` are not on the scheduler's PATH use their full
-paths.
+If you have a Blood compiler for Windows on `PATH`, leave out `-Ir`.
+`.\dev-update.ps1` then builds this checkout and replaces the installed app
+with it; the `-dev.<sha>` version keeps release updates from replacing it.
 
-### Headless screenshots
+There is also a small GTK 4 launcher for Linux: `blood build
+nanocast.linux.main -o nanocast` in `blood/`, with `libgtk-4-dev` installed.
 
-Tests use MyGo's fake desktop. The palette and onboarding tests save PNGs
-in `build/screenshots/`. To refresh just those images, bypass the Go test cache.
-
-```powershell
-go test -count=1 -run '^(TestRenderSnap|TestOnboardingScenesRender)$' ./cmd/nanocast
-```
-
-Set `SNAP_QUERY` to try a search such as `2+2` or `SNAP_ACTIONS=1` to open
-the action menu in the render. `SNAP_PATH` overrides the palette PNG path
-and `ONBOARDING_SNAP_DIR` overrides the onboarding folder. Relative paths
-start in `cmd/nanocast`.
-
-For an interactive session, `go run ./cmd/nanocast` or `go tool mygo dev`
-opens the real app.
+To release, push a `v*` tag. `tools/set-version.ps1` sets the version that
+nightlies are numbered from.
 
 ## Layout
 
-The launcher lives in `cmd/nanocast`, one `main` package: each feature
-registers itself through `registerFeature` in `features.go` (commands, result
-rows, screens, tray items), and shared settings access is in `settings.go`.
-`cmd/nanocast-ext` is the Raycast extension helper, `internal/` holds the
-extension protocol, fuzzy matcher and LZFSE decoder, and `tools/` holds the
-data generators. `resources/` and `docs/` stay at the project root for
-`mygo.json`.
+| Folder | What is in it |
+|---|---|
+| `blood/` | Platform-independent parts, each with its tests: search, calculator, notes, sync, backup |
+| `blood/windows/` | The Windows app |
+| `blood/extension/` | `nanocast-ext.exe`, which runs Raycast extensions in [QuickJS-ng](https://github.com/quickjs-ng/quickjs) (MIT) |
+| `blood/linux/` | The Linux launcher |
+| `res/` | Icon, version, and the dictionary builder |
+| `installer/` | The MSI, code signing and winget manifests |
+| `tools/` | Generators for the emoji, time zone and case-folding tables |
+
+Release files are signed only if the repository secrets `SIGN_PFX_BASE64` and
+`SIGN_PFX_PASSWORD` are set. The winget manifests describe 0.4.0; the first
+MSI release has to be submitted by hand, because the installer type changed.
+
+## Credits
+
+WordNet 3.1 © Princeton University ([license](res/WORDNET-LICENSE.txt)),
+[GeoNames](https://www.geonames.org/) (CC BY 4.0), the IANA time zone database,
+Unicode CLDR, and the European Central Bank's reference rates.
 
 ## License
 

@@ -1,0 +1,288 @@
+// Sync state, item keys, timestamps and local deletion detection. AGPL-3.0, as Tinycast.
+namespace nanocast.sync
+
+pub struct PeerState {
+    /// SHA-256 of the peer's last applied file.
+    pub hash: str = ""
+    pub mtime: i64 = 0
+    pub name: str = ""
+    pub last_seen: f64 = 0.0
+}
+
+pub struct Tombstone {
+    pub at: f64 = 0.0
+    /// Machine id of the PC that deleted the item.
+    pub by: str = ""
+}
+
+pub fn tombstone_newer(a: Tombstone, b: Tombstone) -> bool {
+    if a.at != b.at { return a.at > b.at }
+    a.by > b.by
+}
+
+// Last-writer-wins for a deletion vs an item: timestamp first, then PC id. Larger PC id wins ties.
+pub fn tombstone_beats(t: Tombstone, item_time: f64, item_by: str) -> bool {
+    if t.at != item_time { return t.at > item_time }
+    t.by > item_by
+}
+
+pub struct State {
+    pub last_push_hash: str = ""
+    pub last_push_at: f64 = 0.0
+    pub last_pull_at: f64 = 0.0
+    pub last_error: str = ""
+    pub peers: Map<str, PeerState> = Map.new()
+    pub tombstones: Map<str, Tombstone> = Map.new()
+    /// Item keys present at the last local scan/push, to spot local deletions.
+    pub known: Set<str> = Set.new()
+}
+
+pub fn state_path(data_dir: str) -> str { std.path.join(data_dir, STATE_FILE) }
+
+pub fn parse_state(text: str) -> Option<State> {
+    let json = nanocast.json.parse(text) ?? return .None
+    if !json.is_object() { return .None }
+    let state = State {}
+    if json.get("lastPushHash") is .Some(v) {
+        if v.as_text() is .Some(s) { state.last_push_hash = s }
+    }
+    if json.get("lastPushAt") is .Some(v) {
+        if v.as_number() is .Some(n) { state.last_push_at = n }
+    }
+    if json.get("lastPullAt") is .Some(v) {
+        if v.as_number() is .Some(n) { state.last_pull_at = n }
+    }
+    if nanocast.backup.json_wide(json, "lastError") is .Some(e) { state.last_error = e }
+    if json.get("peers") is .Some(peers) {
+        if peers.is_object() {
+            for field in peers.fields() {
+                let value = field.value
+                if !value.is_object() { continue }
+                let p = PeerState {}
+                if value.get("hash") is .Some(h) {
+                    if h.as_text() is .Some(s) { p.hash = s }
+                }
+                if value.get("mtime") is .Some(m) {
+                    if m.as_int() is .Some(n) { p.mtime = n }
+                }
+                if nanocast.backup.json_wide(value, "name") is .Some(n) { p.name = n }
+                if value.get("lastSeen") is .Some(s) {
+                    if s.as_number() is .Some(n) { p.last_seen = n }
+                }
+                state.peers.insert(field.name.clone(), p)
+            }
+        }
+    }
+    if json.get("tombstones") is .Some(tombs) {
+        if tombs.is_object() {
+            for field in tombs.fields() {
+                let value = field.value
+                if !value.is_object() { continue }
+                let t = Tombstone {}
+                if value.get("at") is .Some(a) {
+                    if a.as_number() is .Some(n) { t.at = n }
+                }
+                if nanocast.backup.json_wide(value, "by") is .Some(by) { t.by = by }
+                if t.at > 0.0 && !field.name.is_empty() { state.tombstones.insert(field.name.clone(), t) }
+            }
+        }
+    }
+    if json.get("known") is .Some(known) {
+        if known.is_list() {
+            for item in known.items() {
+                if item.as_text() is .Some(s) && !s.is_empty() { state.known.insert(s.clone()) }
+            }
+        }
+    }
+    .Some(state)
+}
+
+pub fn save_state(data_dir: str, state: State) -> bool needs { std.sys.Fs } {
+    let j = nanocast.json.object()
+    j.set("lastPushHash", nanocast.json.Json.Text(state.last_push_hash.clone()))
+    j.set("lastPushAt", nanocast.json.Json.Int(state.last_push_at.to_i64()))
+    j.set("lastPullAt", nanocast.json.Json.Int(state.last_pull_at.to_i64()))
+    j.set("lastError", nanocast.backup.json_text(state.last_error))
+    let peers = nanocast.json.object()
+    for id in state.peers.keys() {
+        let p = state.peers.lookup(id) ?? continue
+        let o = nanocast.json.object()
+        o.set("hash", nanocast.json.Json.Text(p.hash.clone()))
+        o.set("mtime", nanocast.json.Json.Int(p.mtime))
+        o.set("name", nanocast.backup.json_text(p.name))
+        o.set("lastSeen", nanocast.json.Json.Int(p.last_seen.to_i64()))
+        peers.set(id, o)
+    }
+    j.set("peers", peers)
+    let tombs = nanocast.json.object()
+    for key in state.tombstones.keys() {
+        let t = state.tombstones.lookup(key) ?? continue
+        let o = nanocast.json.object()
+        o.set("at", nanocast.json.Json.Int(t.at.to_i64()))
+        o.set("by", nanocast.backup.json_text(t.by))
+        tombs.set(key, o)
+    }
+    j.set("tombstones", tombs)
+    let known = nanocast.json.list()
+    let keys: Vec<str> = []
+    for key in state.known.items_view() { keys.push(key.clone()) }
+    keys.sort()
+    for key in keys { known.push(nanocast.json.Json.Text(key.clone())) }
+    j.set("known", known)
+    nanocast.backup.write_file_text_atomic(state_path(data_dir), nanocast.json.dump_pretty(j), .Utf8)
+}
+
+pub fn load_state(data_dir: str) -> Option<State> needs { std.sys.Fs } {
+    let bytes = nanocast.backup.read_file_all(state_path(data_dir), 4 << 20) ?? return .None
+    parse_state(nanocast.ini.decode(bytes))
+}
+
+// Item keys for tombstones. Names are folded the same way as merge comparisons (case-insensitive on Windows).
+pub fn general_key(name: str) -> str { "general:$name" }
+pub fn hotkey_key(target: str) -> str { "hotkey:${sync_fold(target)}" }
+pub fn alias_key(name: str) -> str { "alias:${sync_fold(name)}" }
+pub fn favorite_key(target: str) -> str { "favorite:${sync_fold(target)}" }
+pub fn quicklink_key(name: str) -> str { "quicklink:${sync_fold(name)}" }
+pub fn snippet_key(name: str) -> str { "snippet:${sync_fold(name)}" }
+pub fn note_key(name: str) -> str { "note:${sync_fold(name)}" }
+
+pub fn clip_key_material(material: str) -> str {
+    let bytes = std.bytes.of_str(material)
+    "clip:${nanocast.clipboard.hash_bytes(bytes)}"
+}
+
+// Incoming entries from a parsed bundle carry their full text inline.
+pub fn clip_key_entry(e: nanocast.clipboard.Entry) -> str {
+    if e.kind == .Text {
+        return clip_key_material("text\n${e.text}")
+    }
+    if e.kind == .Files {
+        let material = "files\n"
+        for path in e.paths {
+            material.push(path)
+            material.push("\n")
+        }
+        return clip_key_material(material)
+    }
+    clip_key_material("image\n${e.hash}")
+}
+
+pub fn clip_key_history(h: nanocast.clipboard.History, e: nanocast.clipboard.Entry) -> str
+    needs { std.sys.Fs, nanocast.clipboard.Protector } {
+    if e.kind == .Text {
+        let text = (match h.load_text(e) {
+            .Some(full) => full
+            .None => return ""
+        })
+        return clip_key_material("text\n$text")
+    }
+    clip_key_entry(e)
+}
+
+pub fn item_times(local: nanocast.backup.Model, data_dir: str) -> Map<str, f64>
+    needs { std.sys.Fs, nanocast.clipboard.Protector } {
+    let times: Map<str, f64> = Map.new()
+    let settings_time = file_mtime_seconds(std.path.join(data_dir, "settings.ini")).to_f64()
+    let snippets_time = file_mtime_seconds(std.path.join(data_dir, "snippets.ini")).to_f64()
+    if !local.hotkey.is_empty() { times.insert(general_key("hotkey"), settings_time) }
+    if !local.clipboard_hotkey.is_empty() { times.insert(general_key("clipboardHotkey"), settings_time) }
+    for pair in local.hotkeys { times.insert(hotkey_key(pair.second), settings_time) }
+    for alias in local.aliases { times.insert(alias_key(alias.name), settings_time) }
+    for fav in local.favorites { times.insert(favorite_key(fav), settings_time) }
+    for pair in local.quicklinks { times.insert(quicklink_key(pair.first), settings_time) }
+    for snippet in local.snippets { times.insert(snippet_key(snippet.name), snippets_time) }
+    for note in local.notes {
+        times.insert(note_key(note.name), if note.mtime > 0 { note.mtime.to_f64() } else { settings_time })
+    }
+    for entry in local.clips.entries {
+        if entry.is_pinned() {
+            let key = clip_key_history(local.clips, entry)
+            if !key.is_empty() { times.insert(key, entry.pinned_at) }
+        }
+    }
+    times
+}
+
+pub fn prune_tombstones(mut tombstones: Map<str, Tombstone>, now: f64) {
+    for key in tombstones.keys() {
+        let t = tombstones.lookup(key) ?? continue
+        if now - t.at > TOMBSTONE_SECONDS { let _ = tombstones.remove(key.clone()) }
+    }
+}
+
+pub fn set_known(mut state: State, times: Map<str, f64>) {
+    state.known.clear()
+    for key in times.keys() { state.known.insert(key.clone()) }
+}
+
+priv fn is_clip_key(key: str) -> bool { key.starts_with("clip:") }
+
+/// A pinned text whose blob cannot be read has no key, so nobody can say which known clip it is.
+priv fn has_unreadable_pin(h: nanocast.clipboard.History) -> bool
+    needs { std.sys.Fs, nanocast.clipboard.Protector } {
+    for entry in h.entries {
+        if entry.is_pinned() && clip_key_history(h, entry).is_empty() { return true }
+    }
+    false
+}
+
+/// Called when the clipboard history was lost instead of cleared by the user: its pins must not count as deleted. The
+/// other PCs' files are read again, which brings back the pins they have.
+pub fn forget_clips(mut state: State) {
+    let known: Vec<str> = []
+    for key in state.known.items_view() { known.push(key.clone()) }
+    state.known.clear()
+    for key in known { if !is_clip_key(key) { state.known.insert(key.clone()) } }
+    for id in state.peers.keys() {
+        let peer = state.peers.lookup(id.clone()) ?? continue
+        peer.hash = ""
+        state.peers.insert(id.clone(), peer)
+    }
+}
+
+// A key present at the last sync and gone now was deleted locally: record a tombstone, expired after 90 days.
+pub fn detect_local_deletions(local: nanocast.backup.Model, data_dir: str, now: f64, identity: Identity,
+                              mut state: State) needs { std.sys.Fs, nanocast.clipboard.Protector } {
+    prune_tombstones(mut state.tombstones, now)
+    let times = item_times(local, data_dir)
+    let known: Vec<str> = []
+    for key in state.known.items_view() { known.push(key.clone()) }
+    let unreadable_pin = has_unreadable_pin(local.clips)
+    let unsure: Vec<str> = []
+    for key in known {
+        if times.lookup(key.clone()).is_some() { continue }
+        if unreadable_pin && is_clip_key(key) {
+            unsure.push(key.clone())
+            continue
+        }
+        let t = Tombstone { at: now, by: identity.id.clone() }
+        match state.tombstones.lookup(key.clone()) {
+            .Some(existing) => if tombstone_newer(t, existing) { state.tombstones.insert(key.clone(), t) }
+            .None => state.tombstones.insert(key.clone(), t)
+        }
+    }
+    for key in times.keys() {
+        let time = times.lookup(key.clone()) ?? 0.0
+        match state.tombstones.lookup(key.clone()) {
+            .Some(existing) => {
+                if !tombstone_beats(existing, time, identity.id) {
+                    let _ = state.tombstones.remove(key.clone())
+                }
+            }
+            .None => ()
+        }
+    }
+    set_known(mut state, times)
+    for key in unsure { state.known.insert(key.clone()) }
+}
+
+pub fn manifest_device(bundle: [nanocast.backuparchive.BundleFile]) -> str {
+    for file in bundle {
+        if file.path == "manifest.json" {
+            let json = sync_parse_json_bytes(file.data) ?? return ""
+            if !json.is_object() { return "" }
+            return nanocast.backup.json_wide(json, "device") ?? ""
+        }
+    }
+    ""
+}

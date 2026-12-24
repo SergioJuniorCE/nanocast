@@ -1,0 +1,181 @@
+// What each screen lists, how its rows read and what opening one does: the one place that knows every screen.
+// A screen keeps what it listed in a struct of its own, in a field of `Launcher`, and is asked by the place of a row in it.
+namespace nanocast.windows
+
+/// The rows the open screen has for `query`.
+pub fn Launcher.list(mut launcher: Launcher, query: str) -> Vec<Row> needs { App } {
+    match launcher.screen() {
+        Screen.Search => launcher.search(query)
+        Screen.Emoji => list_emoji(query, launcher.library.visits)
+        Screen.Windows => launcher.windows.list(query, launcher.palette.scale(ICON))
+        Screen.Snippets => {
+            if launcher.snippets_screen.dirty { launcher.load_snippets() }
+            launcher.snippets_screen.list(query)
+        }
+        Screen.Clipboard => launcher.clipboard.list(query)
+        Screen.SaveLayout => launcher.save_layout.list(query)
+        Screen.Layouts => launcher.layouts.list(launcher.paths.layouts, query)
+        Screen.Rooms => launcher.rooms_screen.list(launcher.rooms, query)
+        Screen.RoomPicker => launcher.room_picker.list(launcher.rooms, launcher.apps, query)
+        Screen.Calendar => launcher.list_calendar(query)
+        Screen.Dictionary => {
+            launcher.dictionary.ensure_loaded()
+            launcher.dictionary.list(query)
+        }
+        Screen.ScriptOutput => launcher.script_output.list(query)
+        Screen.Files => launcher.files_list(query)
+        Screen.Menu => launcher.menu_list(query)
+        Screen.Sync => {
+            launcher.refresh_sync_rows()
+            launcher.sync_screen.list(query)
+        }
+        Screen.QuickAI | Screen.Chat => launcher.chat_list(query)
+        Screen.Mcp => launcher.mcp_list(query)
+        Screen.Notes => launcher.notes.list(query)
+        Screen.Extension => launcher.extension_list(query)
+    }
+}
+
+pub fn Launcher.describe(mut launcher: Launcher, row: Row) -> View needs { App } {
+    match row.act {
+        Act.Answer => launcher.describe_answer()
+        Act.Item(i, argument) => launcher.describe_item(i, argument)
+        Act.QuickAi(argument) => View {
+            title: "Ask Quick AI"
+            sub: single_line(argument)
+            detail: "Quick AI"
+            glyph: launcher.palette.faces.glyph_of("nanocast:quick-ai")
+            enter: "Ask Quick AI"
+        }
+        Act.Place(place) => match launcher.screen() {
+            Screen.Search => View { enter: "" }
+            Screen.Emoji => describe_emoji(place)
+            Screen.Windows => launcher.windows.describe(place)
+            Screen.Snippets => launcher.snippets_screen.describe(place)
+            Screen.Clipboard => launcher.clipboard.describe(place, launcher.palette.scale(ICON))
+            Screen.SaveLayout => launcher.save_layout.describe(place)
+            Screen.Layouts => launcher.layouts.describe(place)
+            Screen.Rooms => launcher.describe_room(place)
+            Screen.RoomPicker => launcher.room_picker.describe(place)
+            Screen.Calendar => launcher.calendar.describe(place)
+            Screen.Dictionary => launcher.dictionary.describe(place)
+            Screen.ScriptOutput => launcher.script_output.describe(place)
+            Screen.Files => launcher.files_describe(place)
+            Screen.Menu => launcher.menu_describe(place)
+            Screen.Sync => launcher.sync_screen.describe(place)
+            Screen.QuickAI | Screen.Chat => launcher.chat_describe(place)
+            Screen.Mcp => View { glyph: launcher.mcp_glyph(place), ..launcher.mcp_describe(place) }
+            Screen.Notes => launcher.notes.describe(place)
+            Screen.Extension => launcher.extension_describe(place)
+        }
+    }
+}
+
+/// Opens the row at `place` of the open screen.
+pub fn Launcher.open_place(mut launcher: Launcher, place: u64, alternate: bool) -> Next needs { App } {
+    match launcher.screen() {
+        Screen.Search => .Stay
+        Screen.Emoji => {
+            launcher.remember(nanocast.emoji.id(place.to_u32()))
+            .Paste(nanocast.emoji.at(place.to_u32()).glyph.clone())
+        }
+        Screen.Windows => launcher.windows.open(place)
+        Screen.Snippets => {
+            if place >= launcher.snippets_screen.snippets.len() { return .Stay }
+            let source = launcher.snippets_screen.snippets[place].text.clone()
+            let ctx = launcher.snippet_context(source)
+            launcher.snippets_screen.open(place, ctx)
+        }
+        Screen.Clipboard => launcher.clipboard.open(place)
+        Screen.SaveLayout => {
+            let name = launcher.save_layout.name.clone()
+            launcher.save_layout_named(name)
+            .Stay
+        }
+        Screen.Layouts => {
+            launcher.run_layout(place)
+            .Stay
+        }
+        Screen.Rooms => {
+            launcher.open_room_place(place)
+            .Stay
+        }
+        Screen.RoomPicker => {
+            if alternate {
+                launcher.save_room_picker()
+                .Stay
+            } else {
+                launcher.room_picker.toggle(place)
+                .Again
+            }
+        }
+        Screen.Calendar => launcher.calendar.open(place)
+        Screen.Dictionary => launcher.dictionary.open(place)
+        Screen.ScriptOutput => launcher.script_output.open(place)
+        Screen.Files => launcher.files_open(place)
+        Screen.Menu => launcher.menu_open(place)
+        Screen.Sync => launcher.sync_screen.open(place)
+        Screen.QuickAI | Screen.Chat => launcher.chat_open(place)
+        Screen.Mcp => launcher.mcp_open(place)
+        Screen.Notes => launcher.notes.open(place)
+        Screen.Extension => launcher.extension_open(place)
+    }
+}
+
+/// Lets go of what every screen but `kept` has read, so that nothing of it outlives the screen.
+/// Snippets stay loaded while the keyword hook is on, as main.cpp keeps g_snippets then.
+pub fn Launcher.forget_screens(mut launcher: Launcher, kept: Option<Screen>) needs { Win } {
+    if kept != .Some(Screen.Windows) { launcher.windows.forget() }
+    if kept != .Some(Screen.Snippets) && !launcher.snippet_hooks.active {
+        launcher.snippets_screen.forget()
+    }
+    if kept != .Some(Screen.Clipboard) { launcher.clipboard.forget() }
+    if kept != .Some(Screen.RoomPicker) { launcher.clear_room_picker() } else { launcher.reload_room_picker() }
+    if kept != .Some(Screen.SaveLayout) { launcher.save_layout = SaveLayoutScreen {} }
+    if kept != .Some(Screen.Calendar) { launcher.calendar.forget() }
+    if kept != .Some(Screen.Dictionary) { launcher.dictionary.forget() }
+    if kept != .Some(Screen.ScriptOutput) { launcher.script_output.forget() }
+    if kept != .Some(Screen.Files) { launcher.cancel_files() }
+    if kept != .Some(Screen.Menu) { launcher.menu_forget() }
+    if kept != .Some(Screen.Sync) { launcher.sync_screen.forget() }
+    if kept != .Some(Screen.QuickAI) && kept != .Some(Screen.Chat) { launcher.chat_depart() }
+    launcher.mcp_clear()
+    if kept != .Some(Screen.Notes) { launcher.notes.forget() }
+    launcher.notes.cache.clear()
+    if kept != .Some(Screen.Extension) { launcher.forget_extension() }
+}
+
+/// What an empty list says on the open screen: still working, nothing matched, or how to fill it.
+pub fn Launcher.empty_state(launcher: Launcher) -> Empty {
+    let screen = launcher.screen()
+    if screen == .Files {
+        if launcher.files.pending { return Empty { glyph: "\u{E721}", title: "Searching…", hint: "Looking through indexed files" } }
+        if !nanocast.filesearch.wants_search(launcher.files.query) {
+            return Empty { glyph: "\u{E8B7}", title: "Search files", hint: "Type at least ${nanocast.filesearch.MIN_CHARS} characters" }
+        }
+        return Empty { glyph: "\u{E721}", title: "No files found", hint: "Only folders Windows Search indexes are searched" }
+    }
+    if screen == .SaveLayout {
+        return Empty { glyph: "\u{E78C}", title: "Name this layout", hint: "Type a name, then press Enter" }
+    }
+    if launcher.on_chat() { return Empty { glyph: "\u{E8BD}", title: "Ask anything", hint: "Type a question, then press Enter" } }
+    if screen == .RoomPicker {
+        return if !launcher.query.is_empty() {
+            Empty { glyph: "\u{E946}", title: "No windows or apps found", hint: "Try a different search" }
+        } else {
+            Empty { glyph: "\u{E7C4}", title: "No open windows", hint: "Type an app's name to add it" }
+        }
+    }
+    if !launcher.query.is_empty() {
+        return Empty { glyph: "\u{E721}", title: "No results", hint: "Try a different search" }
+    }
+    match screen {
+        Screen.Windows => Empty { glyph: "\u{E7C4}", title: "No other windows", hint: "Open windows show up here" }
+        Screen.Snippets => Empty { glyph: "\u{E943}", title: "No snippets yet", hint: "Snippets you add show up here" }
+        Screen.Clipboard => Empty { glyph: "\u{E77F}", title: "Clipboard history is empty", hint: "Copied text, images and files show up here" }
+        Screen.Layouts => Empty { glyph: "\u{E8A1}", title: "No saved layouts", hint: "Save one with Save Window Layout" }
+        Screen.Rooms => Empty { glyph: "\u{E7C4}", title: "No rooms yet", hint: "Type a name to make your first room" }
+        Screen.Notes => Empty { glyph: "\u{E70B}", title: "No notes yet", hint: "Create one with New Note" }
+        _ => Empty { glyph: "\u{E946}", title: "Nothing here yet", hint: "" }
+    }
+}

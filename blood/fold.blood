@@ -1,0 +1,64 @@
+// The one fold every search shares: case, diacritics and width, locale-independent.
+// Ports match::normalized from src/match.h. Tinycast is AGPL-3.0; so is this port.
+namespace nanocast.fold
+
+const HANGUL_FIRST: u32 = 0xAC00
+const HANGUL_LAST: u32 = 0xD7A3
+
+/// Folds `raw` into the characters a search compares.
+pub fn text(raw: str) -> Vec<u32> {
+    let out = Vec.with_capacity<u32>(raw.len())
+    for c in raw.chars() { push_folded(mut out, c) }
+    out
+}
+
+/// The same fold as text, for the places that store or compare a folded name.
+pub fn string(raw: str) -> str {
+    let out: str = ""
+    for c in text(raw) { out.push_scalar(c) }
+    out
+}
+
+/// Turns folded characters back into text.
+pub fn show(units: [u32]) -> str {
+    let out: str = ""
+    for c in units { out.push_scalar(c) }
+    out
+}
+
+priv fn push_folded(mut out: Vec<u32>, c: u32) {
+    if c < 0x80 {
+        out.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+        return
+    }
+    if c >= HANGUL_FIRST && c <= HANGUL_LAST {
+        let at = c - HANGUL_FIRST
+        out.push(0x1100 + at / 588)
+        out.push(0x1161 + at % 588 / 28)
+        if at % 28 != 0 { out.push(0x11A7 + at % 28) }
+        return
+    }
+    let run = last_at_most(nanocast.fold_data.RANGES, c)
+    if run is .Some(i) && c <= nanocast.fold_data.RANGES[i + 1] {
+        out.push(nanocast.fold_data.RANGES[i + 2] + (c - nanocast.fold_data.RANGES[i]))
+        return
+    }
+    let single = last_at_most(nanocast.fold_data.SINGLES, c)
+    if single is .Some(i) && nanocast.fold_data.SINGLES[i] == c {
+        let from = nanocast.fold_data.SINGLES[i + 1].to_u64()
+        for k in from..from + nanocast.fold_data.SINGLES[i + 2].to_u64() { out.push(nanocast.fold_data.POOL[k]) }
+        return
+    }
+    out.push(c)
+}
+
+/// Index of the last three-value row whose first value is at most `c`.
+priv fn last_at_most(rows: [u32], c: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = rows.len() / 3
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if rows[mid * 3] <= c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { .None } else { .Some((lo - 1) * 3) }
+}

@@ -1,0 +1,1053 @@
+// The Aliases and Quicklinks editor window: two segments, a report list, inline fields, validation and saving.
+// Port of src/listeditorsui.h. AGPL-3.0, as Tinycast.
+namespace nanocast.windows
+
+/// Where the open Aliases and Quicklinks window lives.
+@derive(Copy)
+pub struct ListEditorsUi {
+    pub hwnd: u64 = 0
+    pub box: u64 = 0
+    pub inbox: u64 = 0
+}
+
+const LISTEDITORS_CLASS: str = "NanoCastListEditors"
+const LISTEDITORS_TITLE: str = "NanoCast Aliases and Quicklinks"
+const LISTEDITORS_CLIENT_W: i32 = 720
+const LISTEDITORS_CLIENT_H: i32 = 520
+const LISTEDITORS_MIN_W: i32 = 540
+const LISTEDITORS_MIN_H: i32 = 380
+
+const LISTEDITORS_ID_SEG_ALIASES: u64 = 1000
+const LISTEDITORS_ID_LIST: u64 = 1001
+const LISTEDITORS_ID_ADD: u64 = 1002
+const LISTEDITORS_ID_EDIT: u64 = 1003
+const LISTEDITORS_ID_REMOVE: u64 = 1004
+const LISTEDITORS_ID_OPEN: u64 = 1005
+const LISTEDITORS_ID_NAME_LABEL: u64 = 1006
+const LISTEDITORS_ID_NAME: u64 = 1007
+const LISTEDITORS_ID_TARGET_LABEL: u64 = 1008
+const LISTEDITORS_ID_TARGET_EDIT: u64 = 1009
+const LISTEDITORS_ID_TARGET_COMBO: u64 = 1010
+const LISTEDITORS_ID_HINT: u64 = 1011
+const LISTEDITORS_ID_STATUS: u64 = 1012
+const LISTEDITORS_ID_SAVE: u64 = 1013
+const LISTEDITORS_ID_CANCEL: u64 = 1014
+const LISTEDITORS_ID_SEG_QUICKLINKS: u64 = 1015
+
+pub struct ListEditorsState {
+    pub hwnd: u64 = 0
+    pub seg_aliases: u64 = 0
+    pub seg_quicklinks: u64 = 0
+    pub list: u64 = 0
+    pub list_header: u64 = 0
+    pub add_btn: u64 = 0
+    pub edit_btn: u64 = 0
+    pub remove_btn: u64 = 0
+    pub open_btn: u64 = 0
+    pub name_label: u64 = 0
+    pub name_edit: u64 = 0
+    pub target_label: u64 = 0
+    pub target_edit: u64 = 0
+    pub target_combo: u64 = 0
+    pub hint: u64 = 0
+    pub status: u64 = 0
+    pub save_btn: u64 = 0
+    pub cancel_btn: u64 = 0
+    pub fonts: UiFonts = UiFonts {}
+    pub faces: Faces = Faces { text: "", display: "", icons: "", sparkle: "" }
+    pub dpi: i32 = 96
+    pub active: nanocast.listeditors.Tab = .Aliases
+    pub aliases: Vec<nanocast.userlists.Pair> = []
+    pub quicklinks: Vec<nanocast.userlists.Pair> = []
+    pub known: Vec<str> = []
+    pub edit_index: i64 = -1
+    pub draft_active: bool = false
+    pub buttons: Vec<UiButton> = []
+    pub fields: Vec<UiField> = []
+    pub all: Vec<u64> = []
+    pub focus: u64 = 0
+}
+
+pub struct ListeditorsTabText {
+    pub first_column: str
+    pub second_column: str
+    pub name_label: str
+    pub target_label: str
+    pub hint: str
+}
+
+pub fn listeditors_tab_text(active: nanocast.listeditors.Tab) -> ListeditorsTabText {
+    if active == .Aliases {
+        ListeditorsTabText {
+            first_column: "Alias"
+            second_column: "Target"
+            name_label: "&Alias:"
+            target_label: "&Target:"
+            hint: "Target: app name, app ID, or command ID (for example nanocast:clipboard)."
+        }
+    } else {
+        ListeditorsTabText {
+            first_column: "Name"
+            second_column: "URL or path"
+            name_label: "&Name:"
+            target_label: "&URL or path:"
+            hint: "{query}: typed text, {clipboard}: clipboard, {date}: today's date."
+        }
+    }
+}
+
+priv fn listeditors_local_time() -> nanocast.quicklinks.DateTime needs { Win } {
+    let time = SystemTime {}
+    Win.local_time(mut time)
+    nanocast.quicklinks.DateTime {
+        year: time.year.to_u64()
+        month: time.month.to_u64()
+        weekday: time.weekday.to_u64()
+        day: time.day.to_u64()
+        hour: time.hour.to_u64()
+        minute: time.minute.to_u64()
+        second: time.second.to_u64()
+        millisecond: time.millisecond.to_u64()
+    }
+}
+
+priv fn listeditors_active_entries(state: ListEditorsState) -> Vec<nanocast.userlists.Pair> {
+    if state.active == .Aliases { state.aliases.clone() } else { state.quicklinks.clone() }
+}
+
+priv fn listeditors_section(active: nanocast.listeditors.Tab) -> str {
+    if active == .Aliases { "Aliases" } else { "Quicklinks" }
+}
+
+priv fn listeditors_target_control(state: ListEditorsState) -> u64 {
+    if state.active == .Aliases { state.target_combo } else { state.target_edit }
+}
+
+priv fn listeditors_set_status(mut state: ListEditorsState, text: str, kind: i32) needs { Win } {
+    if state.status == 0 { return }
+    set_text(state.status, text)
+    set_tone(state.status, if kind == 1 { 2 } else if kind == 2 { 3 } else { 0 })
+}
+
+priv fn listeditors_enable_draft(name_edit: u64, target_edit: u64, target_combo: u64, save_btn: u64,
+                                 cancel_btn: u64, active: bool) needs { Win } {
+    enable_control(name_edit, active)
+    enable_control(target_edit, active)
+    enable_control(target_combo, active)
+    enable_control(save_btn, active)
+    enable_control(cancel_btn, active)
+}
+
+priv fn listeditors_selected_index(state: ListEditorsState) -> i64 needs { Win } {
+    if state.list == 0 { return -1 }
+    Win.send(state.list, LVM_GETNEXTITEM, std.u64.MAX, LVNI_SELECTED.to_i64())
+}
+
+priv fn listeditors_select_index(mut state: ListEditorsState, index: i64) needs { Win } {
+    if state.list == 0 || index < 0 { return }
+    let item = LvItem { state: LVIS_SELECTED | LVIS_FOCUSED, state_mask: LVIS_SELECTED | LVIS_FOCUSED }
+    let _ = Win.send_item(state.list, LVM_SETITEMSTATE, index.to_u64(), mut item)
+    let _ = Win.send(state.list, LVM_ENSUREVISIBLE, index.to_u64(), 0)
+}
+
+priv fn listeditors_refresh_list(mut state: ListEditorsState) needs { Win } {
+    if state.list == 0 { return }
+    let _ = Win.send(state.list, LVM_DELETEALLITEMS, 0, 0)
+    let entries = listeditors_active_entries(state)
+    for i in 0..entries.len() {
+        let at = i.to_i32()
+        send_item_text(state.list, LVM_INSERTITEMW, 0, LvItem { mask: LVIF_TEXT, item: at }, wide(entries[i].first))
+        send_item_text(state.list, LVM_SETITEMTEXTW, i, LvItem { mask: LVIF_TEXT, item: at, sub_item: 1 }, wide(entries[i].second))
+    }
+}
+
+/// Case-blind sort and de-duplication of target names, as loadKnownTargets does.
+pub fn listeditors_sorted_targets(targets: Vec<str>) -> Vec<str> {
+    let sorted = targets.clone()
+    sorted.sort_by { a, b =>
+        let folded = std.text.cmp(std.text.lower(a), std.text.lower(b))
+        if folded != .Equal { folded } else { std.text.cmp(a, b) }
+    }
+    let unique: Vec<str> = []
+    for item in sorted {
+        let seen = false
+        for other in unique {
+            if std.text.eq_fold(item, other) { seen = true }
+        }
+        if !seen { unique.push(item.clone()) }
+    }
+    unique
+}
+
+/// App names and IDs, and the IDs of commands, quicklinks and scripts the launcher knows.
+pub fn listeditors_targets(launcher: Launcher) -> Vec<str> {
+    let targets: Vec<str> = []
+    for i in 0..launcher.library.items.len() {
+        let item = launcher.library.items[i]
+        if launcher.opens[i] is .App {
+            targets.push(item.name.clone())
+            targets.push(item.id.clone())
+        } else {
+            targets.push(item.id.clone())
+        }
+    }
+    targets
+}
+
+priv fn listeditors_update_validation(mut state: ListEditorsState) needs { Win } {
+    if !state.draft_active { return }
+    let entries = listeditors_active_entries(state)
+    let name = window_text(state.name_edit)
+    let target = window_text(listeditors_target_control(state))
+    let exclude = if state.edit_index >= 0 { state.edit_index } else { -1 }
+    let err = nanocast.listeditors.validate_name(name, entries, exclude)
+    let target_err = if state.active == .Aliases {
+        nanocast.listeditors.validate_alias_target(target)
+    } else {
+        nanocast.listeditors.validate_quicklink_target(target)
+    }
+    let problem = if !err.is_empty() { err } else { target_err }
+    if !problem.is_empty() {
+        listeditors_set_status(mut state, problem, 1)
+        return
+    }
+    let warn = if state.active == .Aliases {
+        if !state.known.is_empty() && !nanocast.listeditors.target_known(target, state.known) {
+            "Warning: no installed app or command matches this target. You can still save."
+        } else {
+            ""
+        }
+    } else if !nanocast.listeditors.looks_like_quicklink_target(target) {
+        "Warning: this doesn't look like a URL, path, or placeholder. You can still save."
+    } else {
+        ""
+    }
+    listeditors_set_status(mut state, warn, if warn.is_empty() { 0 } else { 2 })
+}
+
+priv fn listeditors_cancel_draft(mut state: ListEditorsState) needs { Win } {
+    state.draft_active = false
+    state.edit_index = -1
+    set_text(state.name_edit, "")
+    set_text(state.target_edit, "")
+    set_text(state.target_combo, "")
+    listeditors_enable_draft(state.name_edit, state.target_edit, state.target_combo, state.save_btn, state.cancel_btn,
+        false)
+    listeditors_set_status(mut state, "", 0)
+    if state.list != 0 { let _ = Win.set_focus(state.list) }
+}
+
+priv fn listeditors_cancel_draft_box(box: u64) needs { Win } {
+    let state = std.hot.box_take<ListEditorsState>(box)
+    state.draft_active = false
+    state.edit_index = -1
+    let name_edit = state.name_edit
+    let target_edit = state.target_edit
+    let target_combo = state.target_combo
+    let save_btn = state.save_btn
+    let cancel_btn = state.cancel_btn
+    let list = state.list
+    std.hot.box_put(box, move state)
+    set_text(name_edit, "")
+    set_text(target_edit, "")
+    set_text(target_combo, "")
+    listeditors_enable_draft(name_edit, target_edit, target_combo, save_btn, cancel_btn, false)
+    let state = std.hot.box_take<ListEditorsState>(box)
+    listeditors_set_status(mut state, "", 0)
+    std.hot.box_put(box, move state)
+    if list != 0 { let _ = Win.set_focus(list) }
+}
+
+priv fn listeditors_start_draft_box(box: u64, mut launcher: Launcher, index: i64) needs { Win } {
+    let state = std.hot.box_take<ListEditorsState>(box)
+    let entries = listeditors_active_entries(state)
+    state.draft_active = true
+    state.edit_index = index
+    let name = if index >= 0 && index < entries.len().to_i64() { entries[index.to_u64()].first.clone() } else { "" }
+    let target = if index >= 0 && index < entries.len().to_i64() { entries[index.to_u64()].second.clone() } else { "" }
+    let active = state.active
+    let name_edit = state.name_edit
+    let target_edit = state.target_edit
+    let target_combo = state.target_combo
+    let save_btn = state.save_btn
+    let cancel_btn = state.cancel_btn
+    std.hot.box_put(box, move state)
+
+    set_text(name_edit, name)
+    if active == .Aliases {
+        let targets = listeditors_targets(launcher)
+        let sorted = listeditors_sorted_targets(targets)
+        let _ = Win.send(target_combo, CB_RESETCONTENT, 0, 0)
+        for item in sorted {
+            let _ = Win.send_text(target_combo, CB_ADDSTRING, 0, wide(item))
+        }
+        let state = std.hot.box_take<ListEditorsState>(box)
+        state.known = sorted
+        std.hot.box_put(box, move state)
+        set_text(target_combo, target)
+    } else {
+        set_text(target_edit, target)
+    }
+    listeditors_enable_draft(name_edit, target_edit, target_combo, save_btn, cancel_btn, true)
+    let state = std.hot.box_take<ListEditorsState>(box)
+    listeditors_update_validation(mut state)
+    std.hot.box_put(box, move state)
+    let _ = Win.set_focus(name_edit)
+    let _ = Win.send(name_edit, EM_SETSEL, 0, -1)
+}
+
+priv fn listeditors_edit_selected(box: u64, mut launcher: Launcher) needs { Win } {
+    let state = std.hot.box_take<ListEditorsState>(box)
+    let index = listeditors_selected_index(state)
+    std.hot.box_put(box, move state)
+    if index >= 0 { listeditors_start_draft_box(box, mut launcher, index) }
+}
+
+priv fn listeditors_save_draft(box: u64, mut launcher: Launcher) -> bool needs { App } {
+    let state = std.hot.box_take<ListEditorsState>(box)
+    if !state.draft_active {
+        std.hot.box_put(box, move state)
+        return false
+    }
+    let entries = listeditors_active_entries(state)
+    let name = nanocast.userlists.trim(window_text(state.name_edit))
+    let target_control = listeditors_target_control(state)
+    let target = nanocast.userlists.trim(window_text(target_control))
+    let exclude = if state.edit_index >= 0 { state.edit_index } else { -1 }
+    let name_err = nanocast.listeditors.validate_name(name, entries, exclude)
+    if !name_err.is_empty() {
+        listeditors_set_status(mut state, name_err, 1)
+        let name_edit = state.name_edit
+        std.hot.box_put(box, move state)
+        let _ = Win.set_focus(name_edit)
+        return false
+    }
+    let target_err = if state.active == .Aliases {
+        nanocast.listeditors.validate_alias_target(target)
+    } else {
+        nanocast.listeditors.validate_quicklink_target(target)
+    }
+    if !target_err.is_empty() {
+        listeditors_set_status(mut state, target_err, 1)
+        std.hot.box_put(box, move state)
+        let _ = Win.set_focus(target_control)
+        return false
+    }
+    let warn = if state.active == .Aliases {
+        if !state.known.is_empty() && !nanocast.listeditors.target_known(target, state.known) {
+            "Warning: no installed app or command matches this target."
+        } else {
+            ""
+        }
+    } else if !nanocast.listeditors.looks_like_quicklink_target(target) {
+        "Warning: this doesn't look like a URL, path, or placeholder."
+    } else {
+        ""
+    }
+    let next = entries.clone()
+    let saved_index = state.edit_index
+    if saved_index >= 0 && saved_index < next.len().to_i64() {
+        next[saved_index.to_u64()] = nanocast.userlists.Pair { first: name.clone(), second: target.clone() }
+    } else {
+        next.push(nanocast.userlists.Pair { first: name.clone(), second: target.clone() })
+        saved_index = next.len().to_i64() - 1
+    }
+    let section = listeditors_section(state.active)
+    if !nanocast.listeditors.save_section(launcher.paths.settings, section, next) {
+        listeditors_set_status(mut state, "Could not save settings.ini. Check that the file is writable.", 1)
+        std.hot.box_put(box, move state)
+        return false
+    }
+    if state.active == .Aliases { state.aliases = next } else { state.quicklinks = next }
+    state.draft_active = false
+    state.edit_index = -1
+    let name_edit = state.name_edit
+    let target_edit = state.target_edit
+    let target_combo = state.target_combo
+    let save_btn = state.save_btn
+    let cancel_btn = state.cancel_btn
+    let list = state.list
+    std.hot.box_put(box, move state)
+
+    launcher.read_settings()
+
+    set_text(name_edit, "")
+    set_text(target_edit, "")
+    set_text(target_combo, "")
+    listeditors_enable_draft(name_edit, target_edit, target_combo, save_btn, cancel_btn, false)
+    let state = std.hot.box_take<ListEditorsState>(box)
+    listeditors_refresh_list(mut state)
+    listeditors_select_index(mut state, saved_index)
+    std.hot.box_put(box, move state)
+    let state = std.hot.box_take<ListEditorsState>(box)
+    if warn.is_empty() {
+        listeditors_set_status(mut state, "Saved.", 0)
+    } else {
+        listeditors_set_status(mut state, warn, 2)
+    }
+    std.hot.box_put(box, move state)
+    let _ = Win.set_focus(list)
+    true
+}
+
+priv fn listeditors_remove_selected(box: u64, mut launcher: Launcher) needs { App } {
+    let state = std.hot.box_take<ListEditorsState>(box)
+    let index = listeditors_selected_index(state)
+    if index < 0 {
+        listeditors_set_status(mut state, "Select a row to remove.", 0)
+        std.hot.box_put(box, move state)
+        return
+    }
+    let entries = listeditors_active_entries(state)
+    let next: Vec<nanocast.userlists.Pair> = []
+    for i in 0..entries.len() {
+        if i.to_i64() != index { next.push(entries[i].clone()) }
+    }
+    let section = listeditors_section(state.active)
+    if !nanocast.listeditors.save_section(launcher.paths.settings, section, next) {
+        listeditors_set_status(mut state, "Could not save settings.ini. Check that the file is writable.", 1)
+        std.hot.box_put(box, move state)
+        return
+    }
+    if state.active == .Aliases { state.aliases = next } else { state.quicklinks = next }
+    let was_draft = state.draft_active
+    std.hot.box_put(box, move state)
+
+    launcher.read_settings()
+
+    if was_draft { listeditors_cancel_draft_box(box) }
+    let state = std.hot.box_take<ListEditorsState>(box)
+    listeditors_refresh_list(mut state)
+    let count = listeditors_active_entries(state).len()
+    if count > 0 {
+        let keep = std.num.min(index, count.to_i64() - 1)
+        listeditors_select_index(mut state, keep)
+    }
+    listeditors_set_status(mut state, "Removed.", 0)
+    let list = state.list
+    std.hot.box_put(box, move state)
+    let _ = Win.set_focus(list)
+}
+
+priv fn listeditors_open_selected(box: u64) needs { Win } {
+    let state = std.hot.box_take<ListEditorsState>(box)
+    let target = if state.draft_active && state.active == .Quicklinks {
+        nanocast.userlists.trim(window_text(state.target_edit))
+    } else {
+        let index = listeditors_selected_index(state)
+        let entries = listeditors_active_entries(state)
+        if index >= 0 && index < entries.len().to_i64() { entries[index.to_u64()].second.clone() } else { "" }
+    }
+    let hwnd = state.hwnd
+    if target.is_empty() {
+        listeditors_set_status(mut state, "Select a quicklink to open.", 1)
+        std.hot.box_put(box, move state)
+        return
+    }
+    std.hot.box_put(box, move state)
+    let ctx = nanocast.quicklinks.Context { now: listeditors_local_time() }
+    let expanded = nanocast.quicklinks.expand(target, ctx)
+    if expanded.is_empty() {
+        let state = std.hot.box_take<ListEditorsState>(box)
+        listeditors_set_status(mut state, "Nothing to open.", 1)
+        std.hot.box_put(box, move state)
+        return
+    }
+    let result = Win.shell_execute(hwnd, .None, wide(expanded), 0, 0, UI_SW_SHOWNORMAL)
+    if result <= 32 {
+        let state = std.hot.box_take<ListEditorsState>(box)
+        listeditors_set_status(mut state, "Could not open the target.", 1)
+        std.hot.box_put(box, move state)
+    }
+}
+
+priv fn listeditors_layout(mut state: ListEditorsState) needs { Win } {
+    if state.hwnd == 0 || state.seg_aliases == 0 || state.list == 0 { return }
+    let client = Rect {}
+    let _ = Win.client_rect(state.hwnd, mut client)
+    let dpi = state.dpi
+    let m = scaled(20, dpi)
+    let gap = scaled(8, dpi)
+    let field_h = scaled(32, dpi)
+    let btn_h = scaled(32, dpi)
+    let line = scaled(20, dpi)
+    let w = std.num.max(scaled(200, dpi), client.right - m * 2)
+    let _ = Win.move_window(state.seg_aliases, m + scaled(3, dpi), m + scaled(3, dpi), scaled(112, dpi), scaled(30, dpi), 1)
+    let _ = Win.move_window(state.seg_quicklinks, m + scaled(3, dpi) + scaled(112, dpi), m + scaled(3, dpi),
+        scaled(112, dpi), scaled(30, dpi), 1)
+    let list_top = m + scaled(36, dpi) + scaled(14, dpi)
+    let editor_h = field_h + scaled(10, dpi) + field_h + scaled(10, dpi) + line + scaled(2, dpi) + line
+        + scaled(14, dpi) + btn_h
+    let list_h = std.num.max(scaled(80, dpi), client.bottom - m - editor_h - scaled(16, dpi) - btn_h
+        - scaled(16, dpi) - list_top)
+    place_field(mut state.fields, state.list, Rect { left: m, top: list_top, right: m + w, bottom: list_top + list_h },
+        scaled(4, dpi), scaled(4, dpi))
+    list_column_width(state.list, 0, scaled(170, dpi))
+    list_column_width(state.list, 1, LVSCW_AUTOSIZE_USEHEADER)
+
+    let bx = m
+    let by = list_top + list_h + scaled(16, dpi)
+    let add_width = scaled(76, dpi)
+    let _ = Win.move_window(state.add_btn, bx, by, add_width, btn_h, 1)
+    bx += add_width + gap
+    let edit_width = scaled(76, dpi)
+    let _ = Win.move_window(state.edit_btn, bx, by, edit_width, btn_h, 1)
+    bx += edit_width + gap
+    let remove_width = scaled(88, dpi)
+    let _ = Win.move_window(state.remove_btn, bx, by, remove_width, btn_h, 1)
+    bx += remove_width + gap
+    if Win.is_visible(state.open_btn) != 0 {
+        let open_width = scaled(104, dpi)
+        let _ = Win.move_window(state.open_btn, bx, by, open_width, btn_h, 1)
+    }
+
+    let label_w = scaled(96, dpi)
+    let field_x = m + label_w + gap
+    let field_w = std.num.max(scaled(120, dpi), w - label_w - gap)
+    let ey = by + btn_h + scaled(16, dpi)
+    let lh = window_line_height(state.hwnd, state.fonts.body)
+    let _ = Win.move_window(state.name_label, m, ey + (field_h - lh) / 2, label_w, lh, 1)
+    place_field(mut state.fields, state.name_edit, Rect { left: field_x, top: ey, right: field_x + field_w,
+        bottom: ey + field_h }, scaled(10, dpi), -1)
+    let ty = ey + field_h + scaled(10, dpi)
+    let _ = Win.move_window(state.target_label, m, ty + (field_h - lh) / 2, label_w, lh, 1)
+    place_field(mut state.fields, state.target_edit, Rect { left: field_x, top: ty, right: field_x + field_w,
+        bottom: ty + field_h }, scaled(10, dpi), -1)
+    place_combo(state.target_combo, Rect { left: field_x, top: ty, right: field_x + field_w, bottom: ty + field_h },
+        dpi, scaled(220, dpi))
+    let hint_y = ty + field_h + scaled(10, dpi)
+    let _ = Win.move_window(state.hint, field_x, hint_y, field_w, line, 1)
+    let status_y = hint_y + line + scaled(2, dpi)
+    let _ = Win.move_window(state.status, field_x, status_y, field_w, line, 1)
+    let save_y = status_y + line + scaled(14, dpi)
+    let save_w = scaled(96, dpi)
+    let cancel_x = m + w - save_w * 2 - gap
+    let _ = Win.move_window(state.cancel_btn, cancel_x, save_y, save_w, btn_h, 1)
+    let _ = Win.move_window(state.save_btn, cancel_x + save_w + gap, save_y, save_w, btn_h, 1)
+    let _ = Win.invalidate(state.hwnd, 0, 0)
+}
+
+priv fn listeditors_apply_fonts(mut state: ListEditorsState) needs { Win } {
+    free_ui_fonts(state.fonts)
+    let faces = state.faces.clone()
+    state.fonts = make_list_fonts(state.dpi, faces)
+    for child in state.all { set_control_font(child, state.fonts.body) }
+    let text = listeditors_tab_text(state.active)
+    set_list_header(state.list_header, state.dpi, state.fonts.body, text.first_column, text.second_column)
+}
+
+priv fn listeditors_apply_tab(mut state: ListEditorsState) needs { Win } {
+    let aliases = state.active == .Aliases
+    set_button_checked(mut state.buttons, state.seg_aliases, aliases)
+    set_button_checked(mut state.buttons, state.seg_quicklinks, !aliases)
+    let text = listeditors_tab_text(state.active)
+    list_column_text(state.list, 0, text.first_column)
+    list_column_text(state.list, 1, text.second_column)
+    set_text(state.name_label, text.name_label)
+    set_text(state.target_label, text.target_label)
+    set_text(state.hint, text.hint)
+    set_list_header(state.list_header, state.dpi, state.fonts.body, text.first_column, text.second_column)
+    show_control(state.target_edit, !aliases)
+    show_control(state.target_combo, aliases)
+    show_control(state.open_btn, !aliases)
+    listeditors_cancel_draft(mut state)
+    listeditors_refresh_list(mut state)
+    listeditors_layout(mut state)
+}
+
+
+priv fn listeditors_apply_tab_box(box: u64) needs { Win } {
+    listeditors_cancel_draft_box(box)
+    let state = std.hot.box_take<ListEditorsState>(box)
+    let active = state.active
+    let aliases = active == .Aliases
+    let at_alias = button_index(state.buttons, state.seg_aliases)
+    let at_quick = button_index(state.buttons, state.seg_quicklinks)
+    if at_alias >= 0 { state.buttons[at_alias.to_u64()].checked = aliases }
+    if at_quick >= 0 { state.buttons[at_quick.to_u64()].checked = !aliases }
+    let seg_aliases = state.seg_aliases
+    let seg_quick = state.seg_quicklinks
+    let list = state.list
+    let name_label = state.name_label
+    let target_label = state.target_label
+    let hint = state.hint
+    let target_edit = state.target_edit
+    let target_combo = state.target_combo
+    let open_btn = state.open_btn
+    let list_header = state.list_header
+    let dpi = state.dpi
+    let font = state.fonts.body
+    std.hot.box_put(box, move state)
+    let text = listeditors_tab_text(active)
+    let _ = Win.invalidate(seg_aliases, 0, 0)
+    let _ = Win.invalidate(seg_quick, 0, 0)
+    list_column_text(list, 0, text.first_column)
+    list_column_text(list, 1, text.second_column)
+    set_text(name_label, text.name_label)
+    set_text(target_label, text.target_label)
+    set_text(hint, text.hint)
+    set_list_header(list_header, dpi, font, text.first_column, text.second_column)
+    invalidate_list_header(list)
+    show_control(target_edit, !aliases)
+    show_control(target_combo, aliases)
+    show_control(open_btn, !aliases)
+    let state = std.hot.box_take<ListEditorsState>(box)
+    listeditors_refresh_list(mut state)
+    listeditors_layout(mut state)
+    std.hot.box_put(box, move state)
+}
+
+priv fn listeditors_create_controls(mut state: ListEditorsState) needs { Win } {
+    let h = state.hwnd
+    state.seg_aliases = add_child(h, "BUTTON", "Aliases",
+        UI_VISIBLE | UI_TABSTOP | UI_GROUP | UI_BS_OWNERDRAW, LISTEDITORS_ID_SEG_ALIASES)
+    add_button(mut state.buttons, state.seg_aliases, .Radio, "")
+    state.seg_quicklinks = add_child(h, "BUTTON", "Quicklinks",
+        UI_VISIBLE | UI_BS_OWNERDRAW, LISTEDITORS_ID_SEG_QUICKLINKS)
+    add_button(mut state.buttons, state.seg_quicklinks, .Radio, "")
+    state.all.push(state.seg_aliases)
+    state.all.push(state.seg_quicklinks)
+
+    state.list = add_child(h, "SysListView32", "",
+        UI_VISIBLE | UI_TABSTOP | UI_LVS_REPORT | UI_LVS_SINGLESEL | UI_LVS_SHOWSELALWAYS, LISTEDITORS_ID_LIST)
+    set_control_font(state.list, state.fonts.body)
+    let _ = Win.send(state.list, LVM_SETEXTENDEDLISTVIEWSTYLE,
+        (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER).to_u64(),
+        (LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER).to_i64())
+    state.list_header = list_header_new(state.dpi, state.fonts.body, "Alias", "Target")
+    dark_list_view(state.list, state.list_header)
+    let mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM
+    send_column_text(state.list, LVM_INSERTCOLUMNW, 0, LvColumn { mask, width: 170 }, wide("Alias"))
+    send_column_text(state.list, LVM_INSERTCOLUMNW, 1, LvColumn { mask, width: 320, sub_item: 1 }, wide("Target"))
+    state.all.push(state.list)
+
+    state.add_btn = add_child(h, "BUTTON", "&Add", UI_VISIBLE | UI_TABSTOP | UI_BS_OWNERDRAW, LISTEDITORS_ID_ADD)
+    add_button(mut state.buttons, state.add_btn, .Push, "")
+    state.edit_btn = add_child(h, "BUTTON", "&Edit", UI_VISIBLE | UI_TABSTOP | UI_BS_OWNERDRAW, LISTEDITORS_ID_EDIT)
+    add_button(mut state.buttons, state.edit_btn, .Push, "")
+    state.remove_btn = add_child(h, "BUTTON", "&Remove", UI_VISIBLE | UI_TABSTOP | UI_BS_OWNERDRAW,
+        LISTEDITORS_ID_REMOVE)
+    add_button(mut state.buttons, state.remove_btn, .Push, "")
+    state.open_btn = add_child(h, "BUTTON", "&Test/Open", UI_VISIBLE | UI_TABSTOP | UI_BS_OWNERDRAW,
+        LISTEDITORS_ID_OPEN)
+    add_button(mut state.buttons, state.open_btn, .Push, "")
+    state.all.push(state.add_btn)
+    state.all.push(state.edit_btn)
+    state.all.push(state.remove_btn)
+    state.all.push(state.open_btn)
+
+    let aliases = state.active == .Aliases
+    state.name_label = add_child(h, "STATIC", "&Alias:", UI_VISIBLE, LISTEDITORS_ID_NAME_LABEL)
+    state.name_edit = add_child(h, "EDIT", "", UI_VISIBLE | UI_TABSTOP | UI_ES_AUTOHSCROLL, LISTEDITORS_ID_NAME)
+    state.target_label = add_child(h, "STATIC", "&Target:", UI_VISIBLE, LISTEDITORS_ID_TARGET_LABEL)
+    let target_style = if aliases { UI_TABSTOP | UI_ES_AUTOHSCROLL } else { UI_VISIBLE | UI_TABSTOP | UI_ES_AUTOHSCROLL }
+    state.target_edit = add_child(h, "EDIT", "", target_style, LISTEDITORS_ID_TARGET_EDIT)
+    let combo_style = (if aliases { UI_VISIBLE | UI_TABSTOP } else { UI_TABSTOP })
+        | UI_CBS_DROPDOWN | UI_CBS_AUTOHSCROLL | UI_CBS_OWNERDRAWFIXED | UI_CBS_HASSTRINGS | UI_WS_VSCROLL
+    state.target_combo = add_child(h, "COMBOBOX", "", combo_style, LISTEDITORS_ID_TARGET_COMBO)
+    state.save_btn = add_child(h, "BUTTON", "&Save", UI_VISIBLE | UI_TABSTOP | UI_BS_OWNERDRAW, LISTEDITORS_ID_SAVE)
+    add_button(mut state.buttons, state.save_btn, .Primary, "")
+    state.cancel_btn = add_child(h, "BUTTON", "&Cancel", UI_VISIBLE | UI_TABSTOP | UI_BS_OWNERDRAW,
+        LISTEDITORS_ID_CANCEL)
+    add_button(mut state.buttons, state.cancel_btn, .Push, "")
+    state.hint = add_child(h, "STATIC", "", UI_VISIBLE, LISTEDITORS_ID_HINT)
+    state.status = add_child(h, "STATIC", "", UI_VISIBLE, LISTEDITORS_ID_STATUS)
+    for child in [state.name_label, state.name_edit, state.target_label, state.target_edit, state.target_combo,
+                  state.save_btn, state.cancel_btn, state.hint, state.status] {
+        state.all.push(child)
+        set_control_font(child, state.fonts.body)
+    }
+    set_control_font(state.name_label, state.fonts.body)
+    set_control_font(state.target_label, state.fonts.body)
+    set_tone(state.hint, 1)
+    set_tone(state.status, 0)
+    let _ = Win.send(state.name_edit, EM_LIMITTEXT, 256, 0)
+    let _ = Win.send(state.target_edit, EM_LIMITTEXT, 2048, 0)
+    let _ = Win.send(state.target_combo, CB_LIMITTEXT, 512, 0)
+    combo_field(state.target_combo, UI_BG)
+    listeditors_enable_draft(state.name_edit, state.target_edit, state.target_combo, state.save_btn, state.cancel_btn, false)
+}
+
+priv fn listeditors_paint(state: ListEditorsState, dc: u64) needs { Win } {
+    let client = Rect {}
+    let _ = Win.client_rect(state.hwnd, mut client)
+    let canvas = Canvas { dc, dpi: state.dpi, fonts: Fonts {} }
+    canvas.fill(client, UI_BG)
+    let track = Rect {}
+    let _ = Win.window_rect(state.seg_aliases, mut track)
+    let _ = Win.map_rect(0, state.hwnd, mut track, 2)
+    track.right = track.left + (track.right - track.left) * 2
+    ui_shape(canvas, ui_inflate(track, scaled(3, state.dpi)), scaled(8, state.dpi), UI_FIELD, UI_FIELD_EDGE,
+        std.num.max(1, scaled(1, state.dpi)))
+    paint_fields(canvas, state.fields, state.dpi)
+}
+
+priv fn listeditors_draw_item(handle: u64, lparam: i64) needs { Win } {
+    let di = read_draw_item(lparam.to_u64())
+    // The main loop may hold the state while Windows draws from inside one of its calls: draw a little later then.
+    let .Some(state) = std.hot.try_box_take<ListEditorsState>(handle) else {
+        let _ = Win.invalidate(di.item, 0, 0)
+        return
+    }
+    let dpi = state.dpi
+    let canvas = Canvas { dc: di.dc, dpi, fonts: Fonts {} }
+    if di.kind == ODT_BUTTON {
+        let at = button_index(state.buttons, di.item)
+        if at >= 0 {
+            let button = state.buttons[at.to_u64()]
+            paint_button(canvas, di.area, di.item, button.kind, button.checked, button.desc, di.state, UI_BG, dpi)
+        }
+    } else if di.kind == ODT_COMBOBOX {
+        paint_list_item(di, UI_FIELD, dpi, 0, "")
+    }
+    std.hot.box_put(handle, move state)
+}
+
+@c_fn("nanocast_listeditors_proc")
+pub fn listeditors_proc(hwnd: u64, message: u32, wparam: u64, lparam: i64) -> i64 needs { Win } {
+    let handle = Win.window_long(hwnd, UI_USER_DATA)
+    if handle == 0 { return Win.default_proc(hwnd, message, wparam, lparam) }
+    match message {
+        WM_PAINT => {
+            let info = PaintInfo {}
+            let dc = Win.begin_paint(hwnd, mut info)
+            let held = std.hot.try_box_take<ListEditorsState>(handle)
+            let drawn = held.is_some()
+            if held is .Some(state) {
+                let client = Rect {}
+                let _ = Win.client_rect(hwnd, mut client)
+                let buffer = back_buffer(dc, client)
+                listeditors_paint(state, buffer.dc)
+                show_buffer(buffer, client)
+                std.hot.box_put(handle, move state)
+            }
+            let _ = Win.end_paint(hwnd, info)
+            if !drawn { let _ = Win.invalidate(hwnd, 0, 0) }
+            0
+        }
+        WM_ERASEBKGND => 1
+        WM_CTLCOLORSTATIC => {
+            let ctl = lparam.to_u64()
+            let parent = Win.get_parent(ctl)
+            let in_field = std.text.eq_fold(class_name(ctl), "Edit")
+                || std.text.eq_fold(class_name(parent), "ComboBox")
+            let tone = Win.window_long(ctl, UI_USER_DATA)
+            let _ = Win.text_color(wparam, if in_field { UI_SUB } else { tone_color(tone) })
+            let bg = if in_field { ui_mix(UI_BG, UI_FIELD, 40) } else { UI_BG }
+            let _ = Win.back_color(wparam, bg)
+            let _ = Win.brush_color(wparam, bg)
+            Win.stock(STOCK_DC_BRUSH).to_i64()
+        }
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+            let _ = Win.text_color(wparam, UI_TEXT)
+            let _ = Win.back_color(wparam, UI_FIELD)
+            let _ = Win.brush_color(wparam, UI_FIELD)
+            Win.stock(STOCK_DC_BRUSH).to_i64()
+        }
+        WM_CTLCOLORBTN => {
+            let _ = Win.brush_color(wparam, UI_BG)
+            Win.stock(STOCK_DC_BRUSH).to_i64()
+        }
+        WM_DRAWITEM => {
+            listeditors_draw_item(handle, lparam)
+            1
+        }
+        WM_GETMINMAXINFO => {
+            let dpi = Win.window_dpi(hwnd).to_i32()
+            write_i32(lparam.to_u64() + 24, scaled(LISTEDITORS_MIN_W, dpi))
+            write_i32(lparam.to_u64() + 28, scaled(LISTEDITORS_MIN_H, dpi))
+            0
+        }
+        WM_DPICHANGED => {
+            let at = lparam.to_u64()
+            let left = i32_at(at)
+            let top = i32_at(at + 4)
+            let right = i32_at(at + 8)
+            let bottom = i32_at(at + 12)
+            let _ = Win.position(hwnd, 0, left, top, right - left, bottom - top, 4 | 0x10)
+            window_events_leave(hwnd, Event { id: message, wparam, lparam: 0 })
+            0
+        }
+        WM_SIZE | WM_CLOSE | WM_COMMAND => {
+            window_events_leave(hwnd, Event { id: message, wparam, lparam })
+            0
+        }
+        WM_NOTIFY => 0
+        WM_DESTROY => {
+            window_events_drop(hwnd)
+            let state = std.hot.box_into_inner<ListEditorsState>(handle)
+            free_ui_fonts(state.fonts)
+            0
+        }
+        _ => Win.default_proc(hwnd, message, wparam, lparam)
+    }
+}
+
+pub fn Launcher.open_listeditors(mut launcher: Launcher, owner: u64, tab: nanocast.listeditors.Tab) needs { App } {
+    let existing = launcher.listeditors_window.hwnd
+    if existing != 0 && Win.is_window(existing) != 0 {
+        if Win.is_minimized(existing) != 0 {
+            let _ = Win.show_window(existing, UI_SW_RESTORE)
+        } else {
+            let _ = Win.show_window(existing, UI_SW_SHOW)
+        }
+        let box = launcher.listeditors_window.box
+        let state = std.hot.box_take<ListEditorsState>(box)
+        let changed = state.active != tab
+        if changed { state.active = tab }
+        let list = state.list
+        std.hot.box_put(box, move state)
+        if changed { listeditors_apply_tab_box(box) }
+        let _ = Win.set_foreground(existing)
+        let _ = Win.set_focus(list)
+        return
+    }
+    launcher.listeditors_window = ListEditorsUi {}
+    let (_, cursor_dpi, work) = cursor_monitor()
+    let area = work
+    let dpi = cursor_dpi
+    if owner != 0 && Win.is_window(owner) != 0 && Win.is_visible(owner) != 0 {
+        let owner_rect = Rect {}
+        if Win.window_rect(owner, mut owner_rect) != 0 {
+            area = owner_rect
+            let owner_dpi = Win.window_dpi(owner).to_i32()
+            if owner_dpi > 0 { dpi = owner_dpi }
+        }
+    }
+    register_window_class(wide(LISTEDITORS_CLASS), Win.listeditors_proc())
+    let width = scaled(LISTEDITORS_CLIENT_W, dpi)
+    let height = scaled(LISTEDITORS_CLIENT_H, dpi)
+    let (x, y) = center_rect(area, width, height)
+    let hwnd = Win.create_window(UI_EX_CONTROLPARENT, wide(LISTEDITORS_CLASS), wide(LISTEDITORS_TITLE),
+        UI_OVERLAPPED_WINDOW | UI_CLIP_CHILDREN, x, y, width, height, owner, 0, Win.module(.None), 0)
+    if hwnd == 0 { return }
+    ai_dark_frame(hwnd)
+    let state = ListEditorsState { hwnd, dpi, faces: launcher.palette.faces.clone(), active: tab }
+    state.fonts = make_list_fonts(dpi, state.faces.clone())
+    listeditors_create_controls(mut state)
+    let loaded_text = nanocast.listeditors.read_settings_text(launcher.paths.settings)
+    let loaded = loaded_text is .Some(_)
+    let text = loaded_text ?? ""
+    state.aliases = nanocast.listeditors.read_section(text, "Aliases")
+    state.quicklinks = nanocast.listeditors.read_section(text, "Quicklinks")
+    listeditors_apply_tab(mut state)
+    if !loaded { listeditors_set_status(mut state, "Could not read settings.ini.", 1) }
+    let box = std.hot.box_new<ListEditorsState>(move state)
+    let inbox = window_events_new()
+    let _ = Win.set_window_long(hwnd, UI_USER_DATA, box)
+    window_events_attach(hwnd, inbox)
+    launcher.listeditors_window = ListEditorsUi { hwnd, box, inbox }
+    let _ = Win.show_window(hwnd, UI_SW_SHOWNORMAL)
+    let _ = Win.set_foreground(hwnd)
+    let state = std.hot.box_take<ListEditorsState>(box)
+    let list = state.list
+    std.hot.box_put(box, move state)
+    let _ = Win.set_focus(list)
+}
+
+pub fn Launcher.close_listeditors(mut launcher: Launcher) needs { Win } {
+    let hwnd = launcher.listeditors_window.hwnd
+    if hwnd == 0 { return }
+    let _ = Win.destroy_window(hwnd)
+    launcher.listeditors_window = ListEditorsUi {}
+}
+
+priv fn listeditors_set_tab(box: u64, tab: nanocast.listeditors.Tab) needs { Win } {
+    let state = std.hot.box_take<ListEditorsState>(box)
+    let same = state.active == tab
+    if !same { state.active = tab }
+    std.hot.box_put(box, move state)
+    if !same { listeditors_apply_tab_box(box) }
+}
+
+priv fn listeditors_is_edit_focus(box: u64, focus: u64) -> bool needs { Win } {
+    if box == 0 || focus == 0 { return false }
+    let state = std.hot.box_take<ListEditorsState>(box)
+    let combo = state.target_combo
+    let name_edit = state.name_edit
+    let target_edit = state.target_edit
+    std.hot.box_put(box, move state)
+    focus == name_edit || focus == target_edit || focus == combo
+        || (combo != 0 && Win.is_child(combo, focus) != 0)
+}
+
+pub fn Launcher.listeditors_key(mut launcher: Launcher, message: Message) -> bool needs { App } {
+    let hwnd = launcher.listeditors_window.hwnd
+    if hwnd == 0 { return false }
+    if message.hwnd != hwnd && Win.is_child(hwnd, message.hwnd) == 0 { return false }
+    let box = launcher.listeditors_window.box
+    if message.id == WM_INBOX { return true }
+    if message.id == WM_KEYDOWN {
+        let focus = Win.get_focus()
+        if message.wparam == VK_ESCAPE {
+            launcher.close_listeditors()
+            return true
+        }
+        if message.wparam == VK_TAB {
+            focus_step(hwnd, Win.key_state(UI_KEY_SHIFT) < 0)
+            return true
+        }
+        if message.wparam == VK_RETURN {
+            if std.text.eq_fold(class_name(focus), "ComboBox")
+                && Win.send(focus, UI_CB_GETDROPPEDSTATE, 0, 0) != 0 {
+                return false
+            }
+            if listeditors_is_edit_focus(box, focus) {
+                let state = std.hot.box_take<ListEditorsState>(box)
+                let active = state.draft_active
+                std.hot.box_put(box, move state)
+                if active { let _ = listeditors_save_draft(box, mut launcher) }
+                return true
+            }
+            let state = std.hot.box_take<ListEditorsState>(box)
+            let list = state.list
+            let buttons = state.buttons.clone()
+            std.hot.box_put(box, move state)
+            if focus == list {
+                listeditors_edit_selected(box, mut launcher)
+                return true
+            }
+            let _ = press_enter(buttons, hwnd)
+            return true
+        }
+        if message.wparam == 0x2E {
+            let state = std.hot.box_take<ListEditorsState>(box)
+            let list = state.list
+            std.hot.box_put(box, move state)
+            if focus == list {
+                listeditors_remove_selected(box, mut launcher)
+                return true
+            }
+        }
+        if message.wparam == 0x25 || message.wparam == 0x26 || message.wparam == 0x27 || message.wparam == 0x28 {
+            let state = std.hot.box_take<ListEditorsState>(box)
+            let aliases = state.seg_aliases
+            let quicklinks = state.seg_quicklinks
+            let next: Option<nanocast.listeditors.Tab> = if focus == aliases {
+                .Some(.Quicklinks)
+            } else if focus == quicklinks {
+                .Some(.Aliases)
+            } else {
+                .None
+            }
+            std.hot.box_put(box, move state)
+            if next is .Some(tab) {
+                listeditors_set_tab(box, tab)
+                return true
+            }
+        }
+    }
+    if message.id == WM_SYSKEYDOWN || message.id == WM_KEYDOWN {
+        if Win.key_state(UI_KEY_MENU) < 0 {
+            let vk = message.wparam.to_u32()
+            if vk >= 65 && vk <= 90 {
+                if press_mnemonic(hwnd, vk) { return true }
+            }
+        }
+    }
+    false
+}
+
+pub fn Launcher.listeditors_event(mut launcher: Launcher, event: Event) needs { App } {
+    let box = launcher.listeditors_window.box
+    if box == 0 { return }
+    if event.id == WM_CLOSE {
+        launcher.close_listeditors()
+        return
+    }
+    if event.id == WM_SIZE {
+        let state = std.hot.box_take<ListEditorsState>(box)
+        listeditors_layout(mut state)
+        std.hot.box_put(box, move state)
+        return
+    }
+    if event.id == WM_DPICHANGED {
+        let dpi = (event.wparam >> 16).to_i32()
+        let state = std.hot.box_take<ListEditorsState>(box)
+        if dpi != state.dpi {
+            state.dpi = dpi
+            listeditors_apply_fonts(mut state)
+            listeditors_layout(mut state)
+        }
+        std.hot.box_put(box, move state)
+        return
+    }
+    if event.id != WM_COMMAND { return }
+    let id = event.wparam & 0xFFFF
+    let code = (event.wparam >> 16) & 0xFFFF
+    if id == LISTEDITORS_ID_SEG_ALIASES || id == LISTEDITORS_ID_SEG_QUICKLINKS {
+        if code == BN_CLICKED {
+            let tab: nanocast.listeditors.Tab = if id == LISTEDITORS_ID_SEG_QUICKLINKS { .Quicklinks } else { .Aliases }
+            listeditors_set_tab(box, tab)
+        }
+        return
+    }
+    if code == BN_CLICKED {
+        match id {
+            LISTEDITORS_ID_ADD => {
+                listeditors_start_draft_box(box, mut launcher, -1)
+                return
+            }
+            LISTEDITORS_ID_EDIT => {
+                listeditors_edit_selected(box, mut launcher)
+                return
+            }
+            LISTEDITORS_ID_REMOVE => {
+                listeditors_remove_selected(box, mut launcher)
+                return
+            }
+            LISTEDITORS_ID_OPEN => {
+                listeditors_open_selected(box)
+                return
+            }
+            LISTEDITORS_ID_SAVE => {
+                let _ = listeditors_save_draft(box, mut launcher)
+                return
+            }
+            LISTEDITORS_ID_CANCEL => {
+                listeditors_cancel_draft_box(box)
+                return
+            }
+            _ => {}
+        }
+    }
+    if id == 1 {
+        let _ = listeditors_save_draft(box, mut launcher)
+        return
+    }
+    if id == 2 {
+        launcher.close_listeditors()
+        return
+    }
+    if id == LISTEDITORS_ID_NAME && code == EN_CHANGE {
+        let state = std.hot.box_take<ListEditorsState>(box)
+        if state.draft_active { listeditors_update_validation(mut state) }
+        std.hot.box_put(box, move state)
+        return
+    }
+    if id == LISTEDITORS_ID_TARGET_EDIT && code == EN_CHANGE {
+        let state = std.hot.box_take<ListEditorsState>(box)
+        if state.draft_active { listeditors_update_validation(mut state) }
+        std.hot.box_put(box, move state)
+        return
+    }
+    if id == LISTEDITORS_ID_TARGET_COMBO && code == CBN_EDITCHANGE {
+        let state = std.hot.box_take<ListEditorsState>(box)
+        if state.draft_active { listeditors_update_validation(mut state) }
+        std.hot.box_put(box, move state)
+        return
+    }
+}
+
+pub fn Launcher.drain_listeditors(mut launcher: Launcher) needs { App } {
+    if launcher.listeditors_window.box == 0 { return }
+    if Win.is_window(launcher.listeditors_window.hwnd) == 0 {
+        launcher.listeditors_window = ListEditorsUi {}
+        return
+    }
+    let events = window_events_take(launcher.listeditors_window.inbox)
+    for event in events {
+        if launcher.listeditors_window.box == 0 { return }
+        launcher.listeditors_event(event)
+    }
+}

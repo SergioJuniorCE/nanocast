@@ -1,0 +1,40 @@
+// The pure texts and names the backup commands use. AGPL-3.0, as NanoCast.
+namespace nanocast.windows
+
+priv fn backup_test_time() -> SystemTime {
+    SystemTime { year: 2026, month: 12, day: 23, weekday: 3, hour: 4, minute: 5, second: 6, millisecond: 7 }
+}
+
+test "local stamp is yyyymmdd-hhmmss with zero padding" {
+    assert local_stamp(backup_test_time()) == "20261223-040506"
+    let new_year = SystemTime { year: 979, month: 1, day: 2, hour: 3, minute: 4, second: 5 }
+    assert local_stamp(new_year) == "09790102-030405"
+}
+
+test "save dialog starts with NanoCast-YYYY-MM-DD.nanocast" {
+    assert backup_default_name(backup_test_time()) == "NanoCast-2026-12-23.nanocast"
+}
+
+test "restore prompt lists only what the backup holds, with counts and the Windows warning" {
+    let empty = nanocast.backup.Manifest {}
+    let bare = restore_prompt_text(empty)
+    assert bare == "Restoring this backup will:\n\n\nYour current files will first be copied to %APPDATA%\\NanoCast\\backups\\<timestamp>\\.\n\nContinue?"
+
+    let m = nanocast.backup.Manifest {}
+    m.counts.insert("configuration", 1)
+    m.counts.insert("quicklinks", 3)
+    m.counts.insert("customCommands", 2)
+    m.counts.insert("clipboard", 7)
+    m.counts.insert("snippets", 4)
+    m.counts.insert("notes", 5)
+    m.counts.insert("learning", 12)
+    m.counts.insert("windowManagement", 1)
+    let text = restore_prompt_text(m)
+    assert text == "Restoring this backup will:\n\n• Replace settings, hotkeys, aliases and favorites.\n• Replace quicklinks (3).\n• Replace custom commands (2). Custom commands can run arbitrary programs.\n• Merge clipboard history (7 clips).\n• Merge snippets (4).\n• Merge notes (5).\n• Replace launcher ranking (12 records).\n• Window layouts, rooms and sizes aren't supported on Windows and will be skipped.\n\nYour current files will first be copied to %APPDATA%\\NanoCast\\backups\\<timestamp>\\.\n\nContinue?"
+}
+
+test "restore prompt has no window warning for an empty windowManagement category" {
+    let m = nanocast.backup.Manifest {}
+    m.counts.insert("windowManagement", 0)
+    assert !restore_prompt_text(m).contains("Window layouts")
+}

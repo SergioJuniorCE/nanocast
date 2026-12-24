@@ -1,0 +1,185 @@
+// Port of src/notes.h (Tinycast), AGPL-3.0 as Tinycast.
+// File naming and UTF-8 note storage. Files are the user's own; writes are atomic and creations never overwrite.
+namespace nanocast.notes
+
+pub struct Summary {
+    pub id: str = ""
+    pub title: str = ""
+    pub first_line: Option<str> = .None
+    pub modified: std.time.Timestamp
+}
+
+pub fn Summary.display_title(s: Summary) -> str {
+    match s.first_line {
+        .Some(line) => line.clone(),
+        .None => display_name(s.title),
+    }
+}
+
+pub struct Document {
+    pub id: str = ""
+    pub source: str = ""
+}
+
+pub fn ensure_directory(dir: str) -> bool needs { std.sys.Fs } {
+    if dir.is_empty() { return false }
+    try { std.sys.Fs.make_dir_all(dir)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn read_bytes(path: str, max_bytes: u64 = std.u64.MAX) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None };
+    if bytes.len() > max_bytes { bytes.truncate(max_bytes) }
+    .Some(bytes)
+}
+
+priv fn write_bytes_atomic(dir: str, id: str, bytes: [u8], replace: bool) -> bool needs { std.sys.Fs } {
+    if !ensure_directory(dir) || !valid_note_id(id) { return false }
+    let dest = std.path.join(dir, id)
+    if replace {
+        return try {
+            std.sys.Fs.write_durable(dest, bytes, std.os.SyncMode.Ordered)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+    // CreateNew refuses an existing note; the new file is removed if the write fails.
+    let fd = try { std.sys.Fs.open(dest, std.sys.OpenHow.CreateNew)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let wrote = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    let closed = try { std.sys.Fs.close(move fd)?; true } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote || !closed {
+        let _ = try { std.sys.Fs.remove(dest)?; true } catch { std.sys.IoError { .. } => false };
+        return false
+    }
+    true
+}
+
+pub fn save_note(dir: str, id: str, source: str) -> bool needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(source)
+    write_bytes_atomic(dir, id, bytes, true)
+}
+
+pub fn read_note(dir: str, id: str) -> Option<str> needs { std.sys.Fs } {
+    if !valid_note_id(id) { return .None }
+    let path = std.path.join(dir, id)
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .None };
+    let text = try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => return .None };
+    .Some(text)
+}
+
+pub fn read_first_line(path: str) -> Option<str> needs { std.sys.Fs } {
+    let head = read_bytes(path, TITLE_HEAD_BYTES) ?? return .None
+    if head.is_empty() { return .None }
+    let raw: [u8] = head.view_of()
+    let dropped: u64 = 0
+    while dropped <= 3 && dropped < head.len() {
+        let kept = head.len() - dropped
+        match utf8_to_wide(raw[0..kept]) {
+            .Some(units) => return first_line_units(units),
+            .None => {}
+        }
+        dropped += 1
+    }
+    .None
+}
+
+pub fn list(dir: str) -> Vec<Summary> needs { std.sys.Fs } {
+    let out: Vec<Summary> = []
+    if !ensure_directory(dir) { return out }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out };
+    for entry in entries {
+        if !(entry.kind is .File) || entry.hidden { continue }
+        let id = entry.name.clone()
+        if !valid_note_id(id) { continue }
+        let path = std.path.join(dir, id)
+        let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => continue };
+        if !(st.kind is .File) { continue }
+        let id_units = str_units(id)
+        let title = units_text(units_slice(id_units, 0, id_units.len().to_i64() - 3))
+        let summary = Summary {
+            id: id.clone()
+            title: title.clone()
+            modified: st.modified
+        }
+        if is_unnamed(title) { summary.first_line = read_first_line(path) }
+        out.push(summary)
+    }
+    out.sort_by { a, b =>
+        if a.modified != b.modified {
+            b.modified.cmp(a.modified)
+        } else {
+            fold_name(a.display_title()).cmp(fold_name(b.display_title()))
+        }
+    }
+    out
+}
+
+pub fn create_note(dir: str, title: str = "Untitled", source: str = "") -> Option<Document> needs { std.sys.Fs } {
+    let .Some(base) = validated_title(title) else { return .None }
+    if !ensure_directory(dir) { return .None }
+    let existing = list(dir)
+    let ids: Vec<str> = []
+    for s in existing { ids.push(s.id.clone()) }
+    let bytes = std.bytes.of_str(source)
+    let suffix: i64 = 1
+    while suffix < 100000 {
+        let candidate = unique_candidate(base, suffix)
+        let folded = fold_name(candidate)
+        let taken = for id in ids {
+            if fold_name(id) == folded { break true }
+        } else {
+            false
+        }
+        if !taken {
+            let path = std.path.join(dir, candidate)
+            let exists = std.sys.Fs.exists(path) ?? true
+            if !exists {
+                if write_bytes_atomic(dir, candidate, bytes, false) {
+                    return .Some(Document { id: candidate, source: source.clone() })
+                }
+                if !(std.sys.Fs.exists(path) ?? true) { return .None }
+            }
+        }
+        suffix += 1
+    }
+    .None
+}
+
+pub fn rename_note(dir: str, old_id: str, raw_title: str) -> Option<str> needs { std.sys.Fs } {
+    if !valid_note_id(old_id) { return .None }
+    let .Some(base) = validated_title(raw_title) else { return .None }
+    let old_path = std.path.join(dir, old_id)
+    if !(std.sys.Fs.exists(old_path) ?? false) { return .None }
+    let existing = list(dir)
+    let ids: Vec<str> = []
+    for s in existing { ids.push(s.id.clone()) }
+    let candidate = choose_unique_name(base, ids, old_id)
+    if candidate == old_id { return .Some(old_id.clone()) }
+    let new_path = std.path.join(dir, candidate)
+    if std.sys.Fs.exists(new_path) ?? true {
+        // A case-only rename on a case-insensitive folder names the same file; anything else must not be overwritten.
+        let same = try {
+            let old_st = std.sys.Fs.stat(old_path)?;
+            let new_st = std.sys.Fs.stat(new_path)?;
+            if old_st.file_id() is .Some(a) && new_st.file_id() is .Some(b) { a == b } else { false }
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !same { return .None }
+    }
+    let ok = try { std.sys.Fs.rename(old_path, new_path)?; true } catch {
+        std.sys.IoError { .. } => false,
+    };
+    if !ok { return .None }
+    .Some(candidate)
+}

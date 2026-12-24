@@ -1,0 +1,139 @@
+// The icons of apps and files. Workers fetch them, so typing never waits for the shell; until one arrives its row shows a
+// glyph. Port of iconFor and extract in main.cpp and iconworker.h.
+// shortcut: they are read in this process, where the C++ version starts a helper so the shell's DLLs never load here.
+namespace nanocast.windows
+
+const IID_IMAGE_FACTORY: Guid = Guid { a: 0xBCC18B79, b: 0xBA16, c: 0x442F, d: [0x80, 0xC4, 0x8A, 0x59, 0xC3, 0x0C, 0x46, 0x3B] }
+const FACTORY_IMAGE: u64 = 3
+const ICON_ONLY: u32 = 0x4
+const LARGEST: i32 = 512
+/// Requests waiting beyond this are dropped, oldest first: their rows have scrolled away.
+const MOST_WAITING: u64 = 32
+
+/// Bitmaps by the shell's name for what they show.
+@derive(Default)
+pub struct Images {
+    pub ready: Map<str, u64> = Map.new()
+    pub wanted: Vec<str> = []
+    /// Asked for and not yet back.
+    pub coming: Vec<str> = []
+    /// The most bitmaps kept at once; zero keeps all, as the app icon cache does.
+    pub limit: u64 = 0
+}
+
+/// The icon of `name` if it is here, or 0 after asking for it.
+pub fn Images.get(mut images: Images, name: str) -> u64 {
+    if images.ready.get_cloned(name) is .Some(image) { return image }
+    if !images.wanted.contains(name) && !images.coming.contains(name) {
+        images.wanted.push(name.clone())
+        if images.wanted.len() > MOST_WAITING { images.wanted = std.slice.to_vec(images.wanted[1..images.wanted.len()]) }
+    }
+    0
+}
+
+/// Drops every bitmap. Icons still on their way are deleted when they arrive.
+pub fn Images.forget(mut images: Images) needs { Win } {
+    for name in images.ready.keys() { let image = images.ready.get_cloned(name) ?? 0; if image != 0 { let _ = Win.delete_object(image) } }
+    images = Images { limit: images.limit }
+}
+
+/// Takes an icon a worker fetched; false when nobody waits for it any more.
+pub fn Images.take(mut images: Images, name: str, image: u64) -> bool needs { Win } {
+    if !images.coming.contains(name) {
+        if image != 0 { let _ = Win.delete_object(image) }
+        return false
+    }
+    images.coming = [other.clone() for other in images.coming if other != name]
+    // File icons are replaced wholesale once the cache is full, as the C++ file icon map is.
+    if images.limit != 0 && images.ready.len() >= images.limit {
+        for key in images.ready.keys() {
+            let old = images.ready.get_cloned(key) ?? 0
+            if old != 0 { let _ = Win.delete_object(old) }
+        }
+        images.ready = Map.new()
+    }
+    // One the shell has no icon for is kept as 0, so it is not asked for again.
+    images.ready.insert(name.clone(), image)
+    true
+}
+
+/// Fetches the icon of a file or app as a bitmap of premultiplied pixels `side` wide, or 0. COM must have started.
+pub fn fetch_icon(name: str, side: i32) -> u64 needs { Win, Com } {
+    let factory: u64 = 0
+    if Win.shell_item(wide(name), 0, IID_IMAGE_FACTORY, mut factory) < 0 { return 0 }
+    // The shell's own scaling of small sizes is blurry: fetch larger art and scale it down here.
+    let fetched = std.num.min(std.num.max(side * 2, 48), 256)
+    let size = fetched.to_u64() | fetched.to_u64() << 32
+    let source: u64 = 0
+    let _ = Com.call_image(method(factory, FACTORY_IMAGE), factory, size, ICON_ONLY, mut source)
+    release(factory)
+    if source == 0 { return 0 }
+    let facts = BitmapFacts {}
+    let known = Win.bitmap_facts(source, BITMAP_BYTES, mut facts) != 0
+    let image = if known && facts.width > 0 && facts.height > 0 && facts.width <= LARGEST && facts.height <= LARGEST {
+        scaled_copy(source, facts, side)
+    } else { 0 }
+    let _ = Win.delete_object(source)
+    image
+}
+
+priv fn scaled_copy(source: u64, facts: BitmapFacts, side: i32) -> u64 needs { Win } {
+    let pixels: Vec<u8> = Vec.filled((facts.width * facts.height * 4).to_u64(), 0)
+    let dc = Win.memory_dc(0)
+    let info = BitmapInfo { width: facts.width, height: -facts.height }
+    let lines = Win.read_pixels(dc, source, 0, facts.height.to_u32(), mut pixels, mut info, 0)
+    let _ = Win.delete_dc(dc)
+    if lines != facts.height { return 0 }
+    premultiply(mut pixels)
+    image_from_pixels(shrink(pixels, facts.width.to_u64(), facts.height.to_u64(), side.to_u64()), side, side)
+}
+
+/// The shell often answers with straight alpha. A colour above its alpha proves it: premultiplied pixels have none.
+pub fn premultiply(mut pixels: [u8]) {
+    let straight = false
+    for i in 0..pixels.len() / 4 {
+        let alpha = pixels[i * 4 + 3]
+        for c in 0..3 { if pixels[i * 4 + c] > alpha { straight = true } }
+        if straight { break }
+    }
+    if !straight { return }
+    for i in 0..pixels.len() / 4 {
+        let alpha = pixels[i * 4 + 3].to_u32()
+        for c in 0..3 { pixels[i * 4 + c] = ((pixels[i * 4 + c].to_u32() * alpha + 127) / 255).to_u8() }
+    }
+}
+
+/// Scales premultiplied pixels to `side` square, each new pixel the average of the area it covers.
+pub fn shrink(pixels: [u8], width: u64, height: u64, side: u64) -> Vec<u8> {
+    if width == side && height == side { return std.slice.to_vec(pixels) }
+    let out: Vec<u8> = Vec.with_capacity(side * side * 4)
+    // In units where a new pixel is `width` wide and an old one `side`, every overlap is a whole number.
+    for y in 0..side {
+        for x in 0..side {
+            let sums: [u64; 4] = [0; 4]
+            let row = y * height / side
+            while row < height && row * side < (y + 1) * height {
+                let tall = std.num.min((row + 1) * side, (y + 1) * height) - std.num.max(row * side, y * height)
+                let column = x * width / side
+                while column < width && column * side < (x + 1) * width {
+                    let across = std.num.min((column + 1) * side, (x + 1) * width) - std.num.max(column * side, x * width)
+                    let at = (row * width + column) * 4
+                    for c in 0..4 { sums[c] += pixels[at + c].to_u64() * tall * across }
+                    column += 1
+                }
+                row += 1
+            }
+            let whole = width * height
+            for c in 0..4 { out.push(((sums[c] + whole / 2) / whole).to_u8()) }
+        }
+    }
+    out
+}
+
+/// A bitmap of premultiplied BGRA pixels, top row first, or 0.
+pub fn image_from_pixels(pixels: [u8], width: i32, height: i32) -> u64 needs { Win } {
+    let bits: u64 = 0
+    let image = Win.create_pixels(0, BitmapInfo { width, height: -height }, 0, mut bits, 0, 0)
+    if image != 0 && bits != 0 { let _ = Win.write_pixels(bits, pixels, pixels.len()) }
+    image
+}

@@ -1,0 +1,32 @@
+// tests/linux_apps_test.cpp, case for case.
+namespace nanocast.linux
+
+priv fn first_label(apps: [App], input: str) -> str {
+    let found = search(apps, input)
+    if found.is_empty() { "" } else { apps[found[0]].label.clone() }
+}
+
+test "finds the applications a desktop would show and ranks them by name" {
+    provide { std.os.Libc, std.sys.SystemFs, Gtk } {
+        let root = std.os.temp_dir("/tmp", "nanocast-test")?
+        defer { let _ = (try std.sys.Fs.remove_tree(root)).ok() }
+        provide { std.mem.Arena } {
+            let path = std.ffi.CStr.from_str(root)?
+            let _ = Gtk.setenv(c"XDG_DATA_HOME", path, TRUE)
+            let _ = Gtk.setenv(c"XDG_DATA_DIRS", path, TRUE)
+        }
+        std.sys.Fs.make_dir_all("$root/applications")?
+        for entry in [("a", "Name=Café Code"), ("b", "Name=Code"), ("c", "Name=Hidden\nNoDisplay=true"), ("d", "Name=VisualStudioCode")] {
+            std.sys.Fs.write("$root/applications/${entry.0}.desktop", std.bytes.of_str("[Desktop Entry]\nType=Application\nExec=/bin/true\n${entry.1}\n"))?
+        }
+        let apps = discover()
+        assert search(apps, "").len() == 3
+        assert first_label(apps, "") == "Café Code"
+        assert search(apps, "code").len() == 3
+        assert first_label(apps, "code") == "Code"
+        assert search(apps, "CAFE").len() == 1
+        assert search(apps, "vsc").len() == 1
+        assert search(apps, "hidden").is_empty()
+        for app in apps { Gtk.object_unref(app.info) }
+    }
+}

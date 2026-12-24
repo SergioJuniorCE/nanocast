@@ -1,0 +1,48 @@
+// tests/hotkey_test.cpp, case for case.
+namespace nanocast.hotkey
+
+priv fn is_hotkey(text: str, mods: u32, vk: u32) -> bool {
+    if parse(text) is .Some(k) { k.mods == mods && k.vk == vk } else { false }
+}
+
+test "parse names, letters, digits and function keys" {
+    assert is_hotkey("Alt+Space", MOD_ALT, VK_SPACE)
+    assert is_hotkey("ctrl + alt + SPACE", MOD_CONTROL | MOD_ALT, VK_SPACE)
+    assert is_hotkey("Control+Shift+K", MOD_CONTROL | MOD_SHIFT, 'K')
+    assert is_hotkey("Win+7", MOD_WIN, '7')
+    assert is_hotkey("F12", 0, VK_F12)
+    assert is_hotkey("Ctrl+F24", MOD_CONTROL, VK_F24)
+    // C++ also reads a punctuation key through VkKeyScanW; "Ctrl++" needs that Windows call.
+}
+
+test "parse rejects an incomplete or ambiguous hotkey" {
+    assert parse("Win").is_none()
+    assert parse("").is_none()
+    assert parse("Ctrl+Alt").is_none()     // no key
+    assert parse("Ctrl+A+B").is_none()     // two keys
+    assert parse("Ctrl+").is_none()        // empty part
+    assert parse("Ctrl+F25").is_none()
+    assert parse("Ctrl+F01").is_none()
+    assert parse("Hyper+Space").is_none()  // unknown name
+}
+
+test "a Windows key tap fires only alone" {
+    let tap = WinTap {}
+    for win in [VK_LWIN, VK_RWIN] {
+        assert !tap.event(win, WinEvent { down: false })
+        assert !tap.event(win, WinEvent { down: true })
+        assert !tap.event(win, WinEvent { down: true })
+        assert tap.event(win, WinEvent { down: false })
+        tap.event(win, WinEvent { down: true })
+        tap.event('E', WinEvent { down: true })
+        tap.event('E', WinEvent { down: false })
+        tap.event(win, WinEvent { down: true })
+        assert !tap.event(win, WinEvent { down: false })
+        tap.event(win, WinEvent { down: true, other_held: true })
+        assert !tap.event(win, WinEvent { down: false })
+    }
+    tap.event(VK_LWIN, WinEvent { down: true })
+    tap.event(VK_RWIN, WinEvent { down: true })
+    assert !tap.event(VK_LWIN, WinEvent { down: false })
+    assert !tap.event(VK_RWIN, WinEvent { down: false })
+}

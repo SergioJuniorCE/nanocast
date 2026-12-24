@@ -1,0 +1,694 @@
+// The launcher: what the palette searches, and what its rows do. Port of the first screen and its actions in main.cpp.
+namespace nanocast.windows
+
+/// How an item opens.
+pub enum Open {
+    App
+    Command(Does)
+    /// A link, a path, or either with placeholders.
+    Quicklink(str)
+    /// A command line.
+    Script(str)
+    /// One of the user's [WindowSizes] presets.
+    WindowSize(u64)
+    /// One of the user's rooms.
+    Room(u64)
+    /// An installed Raycast command, at this place in `extension_commands`.
+    Extension(u64)
+}
+
+/// The files NanoCast keeps, in %APPDATA%\NanoCast.
+pub struct Paths {
+    pub folder: str = ""
+    pub settings: str = ""
+    pub ranking: str = ""
+    pub scripts: str = ""
+    pub snippets: str = ""
+    pub clipboard: str = ""
+    pub clips: str = ""
+    pub layouts: str = ""
+    pub rooms: str = ""
+    pub ledger: str = ""
+    pub minimums: str = ""
+    pub currency: str = ""
+    pub update_check: str = ""
+    pub extensions: str = ""
+    pub extension_data: str = ""
+}
+
+/// A global hotkey for an app or command, as the user wrote it.
+pub struct Bound {
+    pub target: str
+    pub keys: str
+}
+
+pub struct Launcher {
+    pub palette: Palette
+    pub paths: Paths
+    pub library: nanocast.launch.Library = nanocast.launch.Library {}
+    /// How each of `library.items` opens, in the same order.
+    pub opens: Vec<Open> = []
+    pub apps: Vec<nanocast.launch.Item> = []
+    /// The text of settings.ini.
+    pub settings: str = ""
+    /// The user's own commands: [Commands] and the scripts folder.
+    pub scripts: Vec<nanocast.customcommands.Entry> = []
+    /// Rows offered after the results, which run with the typed text.
+    pub fallbacks: Vec<nanocast.fallbacks.Entry> = []
+    pub bound: Vec<Bound> = []
+    pub hotkey: str = ""
+    pub answer: Option<nanocast.calc.Answer> = .None
+    /// What was last searched for.
+    pub query: str = ""
+    /// The open screens, the one on top last. Never empty while the palette shows.
+    pub screens: Vec<Screen> = []
+    /// Its own hotkey opened the screen, so Esc closes the palette rather than going back.
+    pub direct: bool = false
+    pub windows: WindowsScreen = WindowsScreen {}
+    pub clipboard: ClipboardScreen = ClipboardScreen {}
+    pub files: FilesScreen = FilesScreen {}
+    pub menu: MenuScreen = MenuScreen {}
+    pub notes: NotesScreen = NotesScreen {}
+    /// The Settings, list editor and onboarding windows, while they are open.
+    pub settings_window: SettingsUi = SettingsUi {}
+    pub listeditors_window: ListEditorsUi = ListEditorsUi {}
+    pub onboarding_window: OnboardingUi = OnboardingUi {}
+    /// Why the launcher's hotkey is not the one the user asked for, or "".
+    pub hotkey_notice: str = ""
+    /// On a first run the wizard says what went wrong with the hotkey, so a message box does not.
+    pub quiet: bool = false
+    /// A link that waits for the wizard to close.
+    pub deferred_link: str = ""
+    /// The hotkey field that has the focus and so hears the Windows key, or 0.
+    pub win_capture: u64 = 0
+    pub icons: Images = Images {}
+    /// The user's [WindowSizes].
+    pub window_sizes: Vec<nanocast.windowsizes.Preset> = []
+    /// Restore points behind the window commands, keyed by window handle.
+    pub window_memory: Option<nanocast.windowlayout.Memory<u64>> = .None
+    pub layouts: LayoutsScreen = LayoutsScreen {}
+    pub save_layout: SaveLayoutScreen = SaveLayoutScreen {}
+    pub rooms: Vec<nanocast.rooms.Room> = []
+    pub rooms_screen: RoomsScreen = RoomsScreen {}
+    pub room_picker: RoomPicker = RoomPicker {}
+    pub room_ledger: nanocast.rooms.Ledger = nanocast.rooms.Ledger {}
+    pub room_minimums: nanocast.rooms.MinimumStore = nanocast.rooms.MinimumStore {}
+    pub current_room: str = ""
+    pub window_gap: i32 = 0
+    pub layout_pending: Vec<PendingLayoutWindow> = []
+    pub layout_bound: Vec<u64> = []
+    pub layout_deadline: u64 = 0
+    pub calendar: CalendarScreen = CalendarScreen {}
+    pub dictionary: DictionaryScreen = DictionaryScreen {}
+    pub script_output: ScriptScreen = ScriptScreen {}
+    pub answers: Answers = Answers {}
+    pub updates: UpdateState = UpdateState {}
+    pub raycast: RaycastImport = RaycastImport {}
+    /// Work for the workers. The message loop hands it on after every message.
+    pub jobs: Vec<Job> = []
+    /// The window the user was in before the palette showed.
+    pub previous: u64 = 0
+    pub indexing: bool = false
+    pub indexed_at: u64 = 0
+    pub tray_icon: u64 = 0
+    /// A link to an app that came before the apps were listed.
+    pub waiting_link: str = ""
+    pub snippets_screen: SnippetsScreen = SnippetsScreen {}
+    pub snippet_hooks: SnippetHooks = SnippetHooks {}
+    pub sync_screen: SyncScreen = SyncScreen {}
+    pub sync: SyncRuntime = SyncRuntime {}
+    pub clip_restore: ClipRestore = ClipRestore {}
+    pub quick: QuickState = QuickState {}
+    pub quick_actions_on: bool = false
+    /// Installed Raycast extension commands, when [Extensions] enabled is on.
+    pub extension_commands: Vec<nanocast.extensions.Command> = []
+    pub extension: ExtensionScreen = ExtensionScreen {}
+    pub actions: ActionMenu = ActionMenu {}
+    /// The actions window's class name, kept alive for as long as the class is registered.
+    pub action_class: Vec<u16> = []
+    /// The key that uninstalls the selected app after asking; vk 0 turns it off.
+    pub uninstall: nanocast.hotkey.Hotkey = nanocast.hotkey.Hotkey {}
+    /// [General] confirmSystemCommands, on unless the setting turns it off.
+    pub confirm: nanocast.system.Confirm = nanocast.system.Confirm {}
+    /// Whether sleep and hibernate are available, asked once.
+    pub power: PowerCaps = PowerCaps {}
+    /// The Windows-key hook and the window that holds its state, when the launcher hotkey is "Win".
+    pub win_hook: u64 = 0
+    pub hook_state: u64 = 0
+    pub hook_window: u64 = 0
+    pub ai_config: nanocast.ai.Config = nanocast.ai.Config {}
+    pub key_prompt: AiKeyPrompt = AiKeyPrompt {}
+    pub chat: ChatState = ChatState {}
+    /// MCP sessions and clients a worker still had when their window or screen went away.
+    pub orphan_sessions: Vec<u64> = []
+    pub orphan_clients: Vec<u64> = []
+    pub mcp_on: bool = false
+    pub mcp: McpScreen = McpScreen {}
+    pub dictation: DictationState = DictationState {}
+    pub camera: CameraWindow = CameraWindow {}
+    pub speech: SpeechPacks = SpeechPacks {}
+}
+
+const SHOW_NORMAL: i32 = 1
+const HIDE: i32 = 0
+const SHOW: i32 = 5
+const NEAREST_MONITOR: u32 = 2
+const TOPMOST: i64 = -1
+const NO_SIZE: u32 = 0x1
+const REINDEX_AFTER_MS: u64 = 30_000
+const NO_WINDOW: u32 = 0x0800_0000
+
+pub fn now() -> f64 needs { std.sys.Clock } { std.sys.Clock.wall().ns.to_f64() / 1.0e9 }
+
+pub fn Launcher.is_shown(launcher: Launcher) -> bool needs { Win } { Win.is_visible(launcher.palette.window) != 0 }
+
+pub fn Launcher.screen(launcher: Launcher) -> Screen {
+    if launcher.screens.is_empty() { Screen.Search } else { launcher.screens[launcher.screens.len() - 1] }
+}
+
+/// Shows the palette at `screen`, empty, on the monitor the pointer is on.
+pub fn Launcher.show(mut launcher: Launcher, screen: Screen) needs { App } {
+    if launcher.actions.active { launcher.close_actions() }
+    let window = launcher.palette.window
+    let foreground = Win.foreground()
+    if foreground != window { launcher.previous = foreground }
+    let cursor = Point {}
+    let _ = Win.cursor_position(mut cursor)
+    let monitor = Win.monitor_at(cursor, NEAREST_MONITOR)
+    let dpi: u32 = 96
+    let dpi_down: u32 = 96
+    let _ = Win.monitor_dpi(monitor, 0, mut dpi, mut dpi_down)
+    launcher.palette.set_dpi(dpi.to_i32())
+    let info = MonitorInfo {}
+    let _ = Win.monitor_info(monitor, mut info)
+    let left = info.work.left + (info.work.right - info.work.left - launcher.palette.scale(WIDTH)) / 2
+    let top = info.work.top + (info.work.bottom - info.work.top) / 4
+    launcher.palette.room = info.work.bottom - top
+    let _ = Win.position(window, TOPMOST, left, top, 0, 0, NO_SIZE)
+    launcher.screens = [screen]
+    launcher.direct = screen != Screen.Search
+    launcher.enter("")
+    let below = top + launcher.palette.size.cy
+    if below > info.work.bottom {
+        let lifted = std.num.max(info.work.top, info.work.bottom - launcher.palette.size.cy)
+        let _ = Win.position(window, 0, left, lifted, 0, 0, NO_SIZE | NO_ORDER | NO_ACTIVATE)
+    }
+    launcher.paint()
+    let _ = Win.show_window(window, SHOW)
+    let _ = Win.set_foreground(window)
+    let _ = Win.set_focus(launcher.palette.edit)
+}
+
+/// Opens `screen` over the one that is open, or in a palette it shows, with `text` typed.
+pub fn Launcher.go(mut launcher: Launcher, screen: Screen, text: str = "") needs { App } {
+    if launcher.is_shown() {
+        launcher.screens.push(screen)
+        launcher.direct = false
+        launcher.enter(text)
+        return
+    }
+    launcher.show(screen)
+    if !text.is_empty() { launcher.type_and_find(text) }
+}
+
+/// Goes back a screen, or hides from the first one or from one its own hotkey opened.
+pub fn Launcher.back(mut launcher: Launcher) needs { App } {
+    if launcher.screen() == Screen.Extension && launcher.extension.view.can_go_back {
+        launcher.extension_send(nanocast.extensions.request_back())
+        return
+    }
+    if launcher.direct || launcher.screens.len() <= 1 {
+        launcher.hide()
+        return
+    }
+    launcher.screens.truncate(launcher.screens.len() - 1)
+    launcher.enter("")
+}
+
+priv fn Launcher.enter(mut launcher: Launcher, text: str) needs { App } {
+    launcher.stop_form_edit()
+    launcher.forget_screens(.Some(launcher.screen()))
+    let cue = if launcher.screen() == Screen.ScriptOutput && !launcher.script_output.title.is_empty() {
+        "${launcher.script_output.title} output..."
+    } else {
+        cue_of(launcher.screen())
+    }
+    launcher.palette.set_cue(cue)
+    let _ = Win.send(launcher.palette.edit, EM_LIMITTEXT, if launcher.on_chat() { CHAT_EDIT_LIMIT } else { EDIT_LIMIT }, 0)
+    if launcher.on_chat() { launcher.chat_arrive() }
+    launcher.type_and_find(text)
+}
+
+/// Hides the palette and lets go of what only an open one needs.
+pub fn Launcher.hide(mut launcher: Launcher) needs { Win } {
+    launcher.stop_form_edit()
+    let _ = Win.show_window(launcher.palette.window, HIDE)
+    launcher.close_actions()
+    launcher.forget_screens(.None)
+    launcher.icons.forget()
+    launcher.palette.free_picture()
+    launcher.answers.weather.cache = Map.new()
+    launcher.palette.rows = []
+    launcher.palette.card = .None
+    launcher.palette.dirty = false
+    Win.com_free_unused(0, 0)
+    release_memory()
+}
+
+/// Hides, handing the foreground back to the user's own window first: Windows refuses that once hidden.
+pub fn Launcher.step_aside(mut launcher: Launcher) needs { Win } {
+    if !launcher.is_shown() { return }
+    if Win.is_window(launcher.previous) != 0 { let _ = Win.set_foreground(launcher.previous) }
+    launcher.hide()
+}
+
+/// Whether the apps should be listed again: another may have been installed since.
+pub fn Launcher.should_index(launcher: Launcher) -> bool needs { Win } {
+    !launcher.indexing && (launcher.indexed_at == 0 || Win.ticks() - launcher.indexed_at >= REINDEX_AFTER_MS)
+}
+
+/// Takes a fresh list of apps, and keeps the rows still when nothing in it changed.
+pub fn Launcher.set_apps(mut launcher: Launcher, move apps: Vec<nanocast.launch.Item>) needs { App } {
+    launcher.indexing = false
+    launcher.indexed_at = Win.ticks()
+    let same = apps.len() == launcher.apps.len()
+    for i in 0..apps.len() {
+        if !same { break }
+        same = apps[i].id == launcher.apps[i].id && apps[i].name == launcher.apps[i].name
+    }
+    if same { return }
+    launcher.apps = move apps
+    launcher.collect()
+    if launcher.is_shown() { launcher.find() }
+}
+
+/// Rebuilds the list of what opens by name from the apps, the commands and the user's settings.
+pub fn Launcher.collect(mut launcher: Launcher) needs { Win } {
+    if !launcher.power.checked { launcher.power = load_power() }
+    let items: Vec<nanocast.launch.Item> = launcher.apps.clone()
+    let opens: Vec<Open> = [Open.App for _ in 0..items.len()]
+    for command in COMMANDS {
+        if !command_available(launcher, command) { continue }
+        items.push(nanocast.launch.item(command.name, command.id, "Commands"))
+        opens.push(.Command(command.does))
+    }
+    for i in 0..launcher.extension_commands.len() {
+        let command = launcher.extension_commands[i]
+        items.push(nanocast.launch.item(command.name, command.id, "Commands"))
+        opens.push(.Extension(i))
+    }
+    for link in nanocast.quicklinks.parse(nanocast.ini.section_text(launcher.settings, "Quicklinks")) {
+        let item = nanocast.launch.item(link.first, "quicklink:${link.first}", "Quicklinks")
+        item.takes_argument = nanocast.quicklinks.has_query(link.second)
+        items.push(move item)
+        opens.push(.Quicklink(link.second.clone()))
+    }
+    for script in launcher.scripts {
+        let item = nanocast.launch.item(script.name, script.id, "Commands")
+        item.takes_argument = nanocast.customcommands.has_placeholder(script.line)
+        items.push(move item)
+        opens.push(.Script(script.line.clone()))
+    }
+    for i in 0..launcher.window_sizes.len() {
+        let preset = launcher.window_sizes[i].clone()
+        items.push(nanocast.launch.item(preset.name, preset.id, "Commands"))
+        opens.push(.WindowSize(i))
+    }
+    for i in 0..launcher.rooms.len() {
+        let room = launcher.rooms[i].clone()
+        items.push(nanocast.launch.item(room.name, nanocast.rooms.id(room.name), "Rooms"))
+        opens.push(.Room(i))
+    }
+    launcher.library.items = move items
+    launcher.opens = move opens
+}
+
+/// Puts `text` in the search box and lists what it finds.
+pub fn Launcher.type_and_find(mut launcher: Launcher, text: str) needs { App } {
+    launcher.palette.type_text(text)
+    launcher.find()
+}
+
+/// Lists what the search box asks the open screen for.
+pub fn Launcher.find(mut launcher: Launcher) needs { App } {
+    if launcher.actions.active { launcher.close_actions() }
+    let query = nanocast.userlists.trim(launcher.palette.typed())
+    launcher.query = query.clone()
+    launcher.palette.set_hint(launcher.quick_ai_hint())
+    launcher.answer = .None
+    launcher.palette.card = .None
+    let rows = launcher.list(query)
+    nanocast.fallbacks.group_by_section(mut rows, { a, b => a.section == b.section })
+    launcher.palette.rows = move rows
+    launcher.update_grid_state()
+    // The home view opens nothing on Enter until a row is picked.
+    let selected: i32 = if query.is_empty() && launcher.screen() == Screen.Search { -1 } else { 0 }
+    if launcher.palette.grid_active && selected >= 0
+        && selected.to_u64() < launcher.palette.grid_layout.row_of.len()
+        && launcher.palette.grid_layout.row_of[selected.to_u64()] < 0 {
+        selected = nanocast.grid.first_cell(launcher.palette.grid_layout) ?? selected
+    }
+    launcher.palette.selected = selected
+    launcher.palette.hovered = -1
+    launcher.palette.scroll = 0
+    launcher.palette.fit()
+}
+
+/// The first screen's rows: an answer, then the apps and commands, then what else to do with the text.
+pub fn Launcher.search(mut launcher: Launcher, query: str) -> Vec<Row> needs { App } {
+    let rows: Vec<Row> = []
+    launcher.answer = launcher.answer_for(query)
+    if launcher.answer is .Some(_) {
+        rows.push(Row { act: .Answer, section: "Answer" })
+        let copyable = if launcher.answer is .Some(answer) { !answer.copy.is_empty() } else { false }
+        // An answer leads. Only one that can be copied gets the card.
+        if copyable { launcher.set_answer_card(query) }
+    }
+    for hit in launcher.library.find(query, now()) {
+        rows.push(Row { act: .Item(hit.item, hit.argument.clone()), section: hit.section.clone() })
+    }
+    if !query.is_empty() { launcher.add_fallbacks(mut rows) }
+    rows
+}
+
+priv fn Launcher.item_with_id(launcher: Launcher, id: str) -> Option<u64> {
+    for i in 0..launcher.library.items.len() {
+        if launcher.library.items[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Launcher.add_fallbacks(launcher: Launcher, mut rows: Vec<Row>) {
+    let section = nanocast.fallbacks.section_title(launcher.query)
+    for entry in launcher.fallbacks {
+        if entry.kind == .QuickAi {
+            rows.push(Row { act: .QuickAi(launcher.query.clone()), section: section.clone() })
+        } else if launcher.item_with_id(entry.id) is .Some(i) {
+            rows.push(Row { act: .Item(i, launcher.query.clone()), section: section.clone() })
+        }
+    }
+}
+
+/// The root screen's "Quick AI  Tab" hint; Tab there hands the typed text to Quick AI.
+pub fn Launcher.quick_ai_hint(launcher: Launcher) -> bool {
+    launcher.ai_config.enabled && launcher.screen() == Screen.Search
+}
+
+/// Paints the palette as it is now.
+pub fn Launcher.paint(mut launcher: Launcher) needs { App } {
+    let views: Vec<View> = []
+    for slot in launcher.palette.slots() {
+        for i in slot.row..slot.row + launcher.palette.rows_in(slot) {
+            let row = launcher.palette.rows[i.to_u64()].clone()
+            views.push(launcher.describe(row))
+        }
+    }
+    launcher.palette.enter = launcher.chat_enter_label()
+    let empty = launcher.empty_state()
+    launcher.palette.paint(views, empty)
+}
+
+pub fn Launcher.describe_answer(launcher: Launcher) -> View {
+    let title = if launcher.answer is .Some(answer) { answer.display.clone() } else { "" }
+    let plain = if launcher.answer is .Some(answer) { answer.copy.is_empty() } else { true }
+    let note = launcher.answers.note.clone()
+    View {
+        title
+        detail: if plain { note.clone() } else { "Copy answer" }
+        sub: if plain { "" } else { note }
+        glyph: Glyph { code: "\u{E8EF}", tint: TINT_ORANGE }
+        enter: "Copy Answer"
+    }
+}
+
+pub fn Launcher.describe_item(mut launcher: Launcher, i: u64, argument: str) -> View {
+    let item = launcher.library.items[i].clone()
+    let view = match launcher.opens[i] {
+        Open.App => View {
+            detail: "Application"
+            // Shown only until the shell's icon arrives.
+            glyph: Glyph { code: "\u{E71D}", tint: TINT_GREY }
+            image: launcher.icons.get("$APPS_FOLDER\\${item.id}")
+            enter: "Open Application"
+        }
+        Open.Command(does) => View {
+            detail: if launcher.lacks_ai(does) { "Needs AI (set up AI chat)" } else { "Command" }
+            glyph: launcher.palette.faces.glyph_of(item.id)
+            enter: "Open Command"
+        }
+        Open.Script(_) => View { detail: "Command", glyph: launcher.palette.faces.glyph_of(item.id), enter: "Open Command" }
+        Open.Quicklink(_) => View { detail: "Quicklink", glyph: Glyph { code: "\u{E71B}", tint: TINT_BLUE }, enter: "Open Quicklink" }
+        Open.WindowSize(_) => View { detail: "Window size", glyph: Glyph { code: "\u{E756}", tint: TINT_GREY }, enter: "Open Command" }
+        Open.Room(room_index) => {
+            let room = launcher.rooms[room_index].clone()
+            View {
+                detail: "Room · ${nanocast.rooms.summary(room)}"
+                sub: nanocast.rooms.app_names(room)
+                glyph: Glyph { code: "\u{E7C4}", tint: TINT_GREY }
+                enter: "Enter Room"
+            }
+        }
+        Open.Extension(index) => View {
+            detail: if index < launcher.extension_commands.len() {
+                launcher.extension_commands[index].extension_title.clone()
+            } else {
+                ""
+            }
+            glyph: Glyph { code: "\u{EA86}", tint: TINT_BLUE }
+            enter: "Open Command"
+        }
+    }
+    view.title = item.name.clone()
+    view.sub = single_line(argument)
+    view.hotkey = launcher.keys_for(item, launcher.opens[i] is Open.App)
+    view
+}
+
+/// The hotkey bound to `item` by its ID, or an app by its name as well, or "".
+priv fn Launcher.keys_for(launcher: Launcher, item: nanocast.launch.Item, is_app: bool) -> str {
+    for bound in launcher.bound {
+        if bound.target == item.id || (is_app && std.text.eq_fold(bound.target, item.name)) { return bound.keys.clone() }
+    }
+    ""
+}
+
+/// Does what Enter does to `row`, or what Ctrl+Enter does when `alternate`.
+pub fn Launcher.activate(mut launcher: Launcher, row: i32, alternate: bool) needs { App } {
+    if row < 0 || row >= launcher.palette.rows.len().to_i32() { return }
+    match launcher.palette.rows[row.to_u64()].act.clone() {
+        Act.Answer => {
+            let answer = launcher.answer.clone() ?? return
+            // Copied ungrouped, so that it pastes back as a number.
+            if answer.copy.is_empty() { return }
+            copy_text(launcher.palette.window, answer.copy, .Plain)
+            launcher.hide()
+        }
+        Act.Item(i, argument) => launcher.open(i, argument)
+        Act.QuickAi(question) => launcher.start_quick_ai(question)
+        Act.Place(place) => {
+            let next = launcher.open_place(place, alternate)
+            launcher.follow(next, alternate)
+        }
+    }
+}
+
+/// Does what a screen asked for. `alternate` copies what would have been pasted.
+pub fn Launcher.follow(mut launcher: Launcher, next: Next, alternate: bool) needs { App } {
+    let window = launcher.palette.window
+    match next {
+        Next.Stay => ()
+        Next.Again => launcher.find()
+        Next.Hide => launcher.hide()
+        Next.StepAside => launcher.step_aside()
+        Next.Go(screen, text) => launcher.go(screen, text)
+        Next.Copy(text) => {
+            copy_text(window, text, .Plain)
+            launcher.hide()
+        }
+        Next.Paste(text) => {
+            copy_text(window, text, .Internal)
+            if alternate { launcher.hide() } else { launcher.paste() }
+        }
+        Next.PastePlaced(text, arrows) => {
+            if alternate {
+                copy_text(window, text, .Plain)
+                launcher.hide()
+            } else {
+                copy_for_paste(mut launcher.clip_restore, window, text)
+                let _ = launcher.paste_into(launcher.previous, arrows, 0)
+            }
+        }
+        Next.PasteCopied => if alternate { launcher.hide() } else { launcher.paste() }
+        Next.Type(text) => {
+            launcher.type_and_find(text)
+            let _ = Win.set_focus(launcher.palette.edit)
+        }
+        Next.OpenLink(url) => {
+            if alternate { copy_text(window, url, .Plain) } else { open_target(url) }
+            launcher.hide()
+        }
+    }
+}
+
+/// Opens the item at `i` with the text typed after its name.
+pub fn Launcher.open(mut launcher: Launcher, i: u64, argument: str) needs { App } {
+    let item = launcher.library.items[i].clone()
+    if item.takes_argument && argument.is_empty() {
+        // Leave the name and a space in the search box, so that typing goes on as the argument.
+        if !launcher.is_shown() { launcher.show(Screen.Search) }
+        launcher.type_and_find("${item.name} ")
+        return
+    }
+    let needs_ai = match launcher.opens[i] {
+        Open.Command(does) => launcher.lacks_ai(does)
+        _ => false
+    }
+    if needs_ai { return }
+    if launcher.opens[i] is .Quicklink(_) {
+        launcher.open_quicklink(i, argument)
+        return
+    }
+    launcher.remember(item.id)
+    match launcher.opens[i].clone() {
+        Open.App => launcher.start_app(item.id)
+        Open.Command(Does.Show(screen)) => launcher.go(screen, argument)
+        _ => launcher.run_item(i, argument)
+    }
+}
+
+/// Opens the app `id` from the shell's own list.
+pub fn Launcher.start_app(mut launcher: Launcher, id: str) needs { Win } {
+    open_target("$APPS_FOLDER\\$id")
+    launcher.hide()
+}
+
+/// Runs an item that is neither an app, a screen nor a link. It acts on the user's window, not on the palette.
+pub fn Launcher.run_item(mut launcher: Launcher, i: u64, argument: str) needs { App } {
+    let name = launcher.library.items[i].name.clone()
+    match launcher.opens[i].clone() {
+        Open.App | Open.Quicklink(_) | Open.Command(Does.Show(_)) => ()
+        Open.Command(Does.Quick(id)) => {
+            launcher.step_aside()
+            launcher.run_quick_action(id)
+        }
+        Open.Command(Does.SetAiKey) => {
+            launcher.step_aside()
+            launcher.prompt_api_key()
+        }
+        Open.Command(does) => {
+            launcher.step_aside()
+            run_command(mut launcher, does)
+        }
+        Open.Script(line) => {
+            launcher.step_aside()
+            if nanocast.customcommands.shows_output(line) {
+                launcher.start_script(name, line, argument)
+            } else {
+                run_script(name, nanocast.customcommands.expand(line, argument))
+            }
+        }
+        Open.WindowSize(index) => {
+            launcher.step_aside()
+            launcher.perform_window_size(index)
+        }
+        Open.Room(index) => launcher.enter_room_at(index.to_i64())
+        Open.Extension(index) => launcher.launch_extension(index)
+    }
+}
+
+/// Expands and opens the quicklink at `i` with `argument`, recording the visit only once it opens.
+pub fn Launcher.open_quicklink(mut launcher: Launcher, i: u64, argument: str) needs { App } {
+    let target = match launcher.opens[i] {
+        Open.Quicklink(target) => target.clone()
+        _ => return
+    }
+    let id = launcher.library.items[i].id.clone()
+    let clipboard = if nanocast.quicklinks.has_clipboard(target) { read_clipboard_text(launcher.palette.window) ?? "" } else { "" }
+    let expanded = nanocast.quicklinks.expand(target, nanocast.quicklinks.Context { argument: argument.clone(), clipboard, now: local_time() })
+    if expanded.is_empty() { return }
+    launcher.remember_term(id, nanocast.fold.string(launcher.query))
+    let _ = Win.shell_execute(0, .Some(wide("open")), wide(expanded), 0, 0, SHOW_NORMAL)
+    launcher.hide()
+}
+
+/// Counts an open towards the item's place in later searches.
+pub fn Launcher.remember(mut launcher: Launcher, id: str) needs { std.sys.Clock, std.sys.Fs } {
+    launcher.remember_term(id, nanocast.fold.string(launcher.query))
+}
+
+pub fn Launcher.remember_term(mut launcher: Launcher, id: str, term: str) needs { std.sys.Clock, std.sys.Fs } {
+    nanocast.ranking.visit(mut launcher.library.visits, id, term, now())
+    // The order of later searches is not worth stopping an open for.
+    let _saved = try {
+        nanocast.ranking.save(launcher.library.visits, launcher.paths.ranking)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn local_time() -> nanocast.quicklinks.DateTime needs { Win } {
+    let time = SystemTime {}
+    Win.local_time(mut time)
+    nanocast.quicklinks.DateTime {
+        year: time.year.to_u64()
+        month: time.month.to_u64()
+        weekday: time.weekday.to_u64()
+        day: time.day.to_u64()
+        hour: time.hour.to_u64()
+        minute: time.minute.to_u64()
+        second: time.second.to_u64()
+        millisecond: time.millisecond.to_u64()
+    }
+}
+
+/// Runs a command line without a console window, in the user's own folder.
+priv fn run_script(name: str, line: str) needs { App } {
+    if line.is_empty() { return }
+    let command = wide(line)
+    let cwd = std.sys.Env.var_non_empty("USERPROFILE") ?? ""
+    let started = ProcessInfo {}
+    let ok = if cwd.is_empty() {
+        Win.start_process(0, mut command, 0, 0, 0, NO_WINDOW, 0, .None, StartupInfo {}, mut started) != 0
+    } else {
+        Win.start_process(0, mut command, 0, 0, 0, NO_WINDOW, 0, .Some(wide(cwd)), StartupInfo {}, mut started) != 0
+    }
+    if ok {
+        let _ = Win.close_handle(started.thread)
+        let _ = Win.close_handle(started.process)
+        return
+    }
+    let reason = error_text(Win.last_error())
+    let _ = Win.message_box(0, wide("Could not run \"$name\".\n\n$reason"), wide("NanoCast"), MB_ICONERROR)
+}
+
+const FROM_SYSTEM: u32 = 0x1000
+const IGNORE_INSERTS: u32 = 0x200
+
+/// What Windows says about an error number.
+pub fn error_text(code: u32) -> str needs { Win } {
+    let units: Vec<u16> = Vec.filled(512, 0)
+    let length = Win.format_message(FROM_SYSTEM | IGNORE_INSERTS, 0, code, 0, mut units, 512, 0)
+    if length == 0 { return "Error $code" }
+    std.utf16.utf16_to_utf8_lossy(units[0..length.to_u64()])
+}
+
+/// Starts one installed extension command: no-view commands run hidden with a toast on failure;
+/// view commands open the extension screen.
+fn Launcher.launch_extension(mut launcher: Launcher, index: u64) needs { App } {
+    if index >= launcher.extension_commands.len() { return }
+    let command = launcher.extension_commands[index].clone()
+    let launch = ExtensionStart {
+        helper_exe: helper_exe_path()
+        extension_dir: command.extension_dir
+        command_name: command.command_name
+        support_dir: nanocast.extensions.support_dir_for(launcher.paths.extension_data, command.extension_name)
+    }
+    if command.mode == "no-view" {
+        if launcher.is_shown() { launcher.step_aside() }
+        if !launcher.extension.start(launch, launcher.palette.window, WM_EXT_EVENT) {
+            tray_balloon(launcher.palette.window, "Extension error", launcher.extension.error)
+        }
+        return
+    }
+    let _ = launcher.extension.start(launch, launcher.palette.window, WM_EXT_EVENT)
+    launcher.go(Screen.Extension)
+}

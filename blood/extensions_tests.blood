@@ -1,0 +1,509 @@
+// tests/extensions_test.cpp, case for case. tests/extensions_host_test.cpp drives the Windows helper process,
+// pipes, winsock and the JS runtime, so it has no portable cases; its mapTree cases are covered here.
+namespace nanocast.extensions
+
+priv const EXT_TEST_MANIFEST: str = r#"{
+  "name": "demo-ext",
+  "title": "Demo Extension",
+  "platforms": ["macOS"],
+  "commands": [
+    {
+      "name": "pick",
+      "title": "Demo Pick",
+      "mode": "view",
+      "description": "Pick something",
+      "keywords": ["demo", "pick"]
+    },
+    {
+      "name": "run",
+      "title": "Demo Run",
+      "mode": "no-view",
+      "disabledByDefault": true
+    }
+  ],
+  "preferences": [
+    { "name": "greeting", "type": "textfield", "default": "Hello" },
+    { "name": "loud", "type": "checkbox", "default": true },
+    { "name": "platformName", "type": "textfield", "default": { "windows": "Windows", "macOS": "Mac" } },
+    { "name": "empty" }
+  ]
+}"#
+
+priv const EXT_TEST_TREE: str = r#"{
+  "children": [
+    {
+      "id": 0,
+      "type": "__screen",
+      "props": { "active": true },
+      "children": [
+        {
+          "id": 1,
+          "type": "List",
+          "props": {
+            "filtering": false,
+            "onSearchTextChange": { "$fn": "1:onSearchTextChange" },
+            "actions": {
+              "id": 2,
+              "type": "ActionPanel",
+              "props": {},
+              "children": [
+                { "id": 3, "type": "Action", "props": { "title": "List Copy", "onAction": { "$fn": "3:onAction" } }, "children": [] }
+              ]
+            }
+          },
+          "children": [
+            {
+              "id": 4,
+              "type": "List.Section",
+              "props": { "title": "First" },
+              "children": [
+                {
+                  "id": 5,
+                  "type": "List.Item",
+                  "props": {
+                    "title": "Alpha",
+                    "subtitle": "One",
+                    "icon": "A",
+                    "accessories": [{ "text": "1" }, { "text": "tag" }],
+                    "actions": {
+                      "id": 6,
+                      "type": "ActionPanel",
+                      "props": {},
+                      "children": [
+                        { "id": 7, "type": "Action", "props": { "title": "Copy", "onAction": { "$fn": "7:onAction" } }, "children": [] },
+                        { "id": 8, "type": "Action", "props": { "title": "Auto", "autoFocus": true, "onAction": { "$fn": "8:onAction" } }, "children": [] }
+                      ]
+                    }
+                  },
+                  "children": []
+                },
+                { "id": 9, "type": "List.Item", "props": { "title": "Beta", "subtitle": "Two" }, "children": [] }
+              ]
+            },
+            {
+              "id": 10,
+              "type": "List.Section",
+              "props": { "title": "Second" },
+              "children": [
+                { "id": 11, "type": "List.Item", "props": { "title": "Gamma", "keywords": ["hidden"] }, "children": [] }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#
+
+priv const EXT_TEST_FILTER_TREE: str = r#"{
+  "children": [
+    {
+      "id": 0,
+      "type": "__screen",
+      "props": { "active": true },
+      "children": [
+        {
+          "id": 1,
+          "type": "List",
+          "props": {
+            "actions": {
+              "id": 2,
+              "type": "ActionPanel",
+              "props": {},
+              "children": [
+                { "id": 3, "type": "Action", "props": { "title": "Fallback", "onAction": { "$fn": "3:onAction" } }, "children": [] }
+              ]
+            }
+          },
+          "children": [
+            {
+              "id": 4,
+              "type": "List.Section",
+              "props": { "title": "First" },
+              "children": [
+                { "id": 5, "type": "List.Item", "props": { "title": "Alpha", "subtitle": "One" }, "children": [] },
+                { "id": 6, "type": "List.Item", "props": { "title": "Beta", "subtitle": "Two" }, "children": [] }
+              ]
+            },
+            {
+              "id": 7,
+              "type": "List.Section",
+              "props": { "title": "Second" },
+              "children": [
+                { "id": 8, "type": "List.Item", "props": { "title": "Gamma", "keywords": ["hidden"] }, "children": [] }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#
+
+priv fn ext_test_tree(text: str) -> nanocast.json.Json {
+    match nanocast.json.parse(text) {
+        .Some(tree) => tree,
+        .None => {
+            assert false
+            .Null
+        }
+    }
+}
+
+priv fn ext_test_manifest(text: str, dir: str) -> Manifest {
+    match parse_manifest(text, dir) {
+        .Some(manifest) => manifest,
+        .None => {
+            assert false
+            Manifest {}
+        }
+    }
+}
+
+priv fn ext_test_event(line: str) -> Event {
+    match parse_event(line) {
+        .Some(event) => event,
+        .None => {
+            assert false
+            Event {}
+        }
+    }
+}
+
+priv fn ext_test_titles(view: RenderView, indices: [i32]) -> Vec<str> {
+    let out: Vec<str> = []
+    for index in indices {
+        let row = view.rows[index.to_u64()].clone()
+        if row.header {
+            let title = "#"
+            title.push(row.title)
+            out.push(title)
+        } else {
+            out.push(row.title.clone())
+        }
+    }
+    out
+}
+
+test "manifest parsing" {
+    // Manifest parsing: ids, defaults, keywords and palette names.
+    let manifest = ext_test_manifest(EXT_TEST_MANIFEST, "C:\\ext\\demo")
+    assert manifest.name == "demo-ext"
+    assert manifest.title == "Demo Extension"
+    assert manifest.commands.len() == 2
+    let pick = manifest.commands[0].clone()
+    assert pick.name == "Demo Pick"
+    assert pick.id == "nanocast:ext/demo-ext/pick"
+    assert pick.mode == "view"
+    assert pick.entry_file == "C:\\ext\\demo\\dist\\pick.js"
+    assert pick.keywords.len() == 2 && pick.keywords[0] == "demo" && pick.keywords[1] == "pick"
+    let run = manifest.commands[1].clone()
+    assert run.mode == "no-view" && run.disabled_by_default && run.id == "nanocast:ext/demo-ext/run"
+    assert manifest.preferences.len() == 4
+    assert json_stringify(effective_preference_default(manifest.preferences[0])) == "\"Hello\""
+    assert json_stringify(effective_preference_default(manifest.preferences[1])) == "true"
+    assert json_stringify(effective_preference_default(manifest.preferences[2])) == "\"Windows\""
+    assert json_stringify(effective_preference_default(manifest.preferences[3])) == "\"\""
+
+    // A malformed or command-less manifest is ignored.
+    assert parse_manifest("{}", "C:\\ext") is .None
+    assert parse_manifest(r#"{"name":"x","commands":[]}"#, "C:\\ext") is .None
+    assert parse_manifest(r#"{"name":"x","commands":[{"name":"only"}]}"#, "C:\\ext") is .None
+}
+
+test "json quoting and protocol lines" {
+    assert json_quote("a\"b\\c\n") == "\"a\\\"b\\\\c\\n\""
+    assert json_quote("a\u{1}") == "\"a\\u0001\""
+    assert request_search("h\u{00E9}") == "{\"type\":\"search\",\"text\":\"h\u{00E9}\"}"
+    assert request_action("3:onAction") == "{\"type\":\"action\",\"handler\":\"3:onAction\",\"args\":[]}"
+    assert request_action("3:onAction", "[\"x\"]") ==
+        "{\"type\":\"action\",\"handler\":\"3:onAction\",\"args\":[\"x\"]}"
+    assert request_back() == "{\"type\":\"back\"}"
+    assert request_stop() == "{\"type\":\"stop\"}"
+
+    let event = ext_test_event(r#"{"type":"toast","style":"FAILURE","title":"Bad","message":"Nope"}"#)
+    assert event.kind == .Toast && event.style == "FAILURE" && event.title == "Bad" && event.message == "Nope"
+    let copied = ext_test_event(r#"{"type":"clipboard","action":"copy","text":"hi"}"#)
+    assert copied.kind == .ClipboardCopy && copied.text == "hi"
+    let pasted = ext_test_event(r#"{"type":"clipboard","action":"paste","text":"bye"}"#)
+    assert pasted.kind == .ClipboardPaste && pasted.text == "bye"
+    let opened = ext_test_event(r#"{"type":"open","url":"https://example.test/"}"#)
+    assert opened.kind == .Open && opened.url == "https://example.test/"
+    assert ext_test_event(r#"{"type":"close"}"#).kind == .Close
+    assert ext_test_event(r#"{"type":"done"}"#).kind == .Done
+    let errored = ext_test_event(r#"{"type":"error","message":"boom"}"#)
+    assert errored.kind == .Error && errored.message == "boom"
+    let logged = ext_test_event(r#"{"type":"log","level":"warn","message":"careful"}"#)
+    assert logged.kind == .Log && logged.message == "careful"
+    assert parse_event("not json") is .None
+    assert parse_event(r#"{"type":"render"}"#) is .None
+}
+
+test "tree to rows" {
+    provide { std.sys.MemFs } {
+        // Tree to rows: searchable List, sections, item fields, accessories, actions and list fallback.
+        let tree = ext_test_tree(EXT_TEST_TREE)
+        let view = map_tree(tree)
+        assert view.valid && view.searchable
+        assert view.search_handler == "1:onSearchTextChange"
+        assert view.list_actions.len() == 1 && view.list_actions[0].title == "List Copy"
+        assert view.rows.len() == 5
+        assert view.rows[0].header && view.rows[0].title == "First"
+        assert !view.rows[1].header && view.rows[1].title == "Alpha"
+        assert view.rows[1].subtitle == "One"
+        assert view.rows[1].icon_text == "A"
+        assert view.rows[1].detail == "1  tag"
+        assert view.rows[1].actions.len() == 2
+        assert view.rows[1].actions[0].title == "Copy" && view.rows[1].actions[0].handler == "7:onAction"
+        assert view.rows[1].actions[1].title == "Auto" && view.rows[1].actions[1].handler == "8:onAction"
+        assert primary_action(view.rows[1].actions) == .Some(1)
+        assert view.rows[2].title == "Beta"
+        assert view.rows[2].actions.len() == 1 && view.rows[2].actions[0].handler == "3:onAction"
+        assert view.rows[3].header && view.rows[3].title == "Second"
+        assert view.rows[4].title == "Gamma"
+        assert filtered_rows(view, "zzz").len() == 5  // extension filters its own search
+    }
+}
+
+test "filtered rows keep matching headers" {
+    provide { std.sys.MemFs } {
+        // Default palette-side filtering keeps headers only above matching items.
+        let filter_view = map_tree(ext_test_tree(EXT_TEST_FILTER_TREE))
+        assert filter_view.valid && !filter_view.searchable
+        assert filtered_rows(filter_view, "").len() == 5
+        assert ext_test_titles(filter_view, filtered_rows(filter_view, "alpha")) == ["#First", "Alpha"]
+        assert ext_test_titles(filter_view, filtered_rows(filter_view, "TWO")) == ["#First", "Beta"]
+        assert ext_test_titles(filter_view, filtered_rows(filter_view, "hidden")) == ["#Second", "Gamma"]
+        assert filtered_rows(filter_view, "missing").is_empty()
+        assert filter_view.rows[1].actions.len() == 1 && filter_view.rows[1].actions[0].title == "Fallback"
+        assert primary_action(filter_view.rows[1].actions) == .Some(0)
+        let no_actions: [Action; 0] = []
+        assert primary_action(no_actions) is .None
+    }
+}
+
+test "markdown" {
+    // Markdown: headings, bullets, inline bold/code/links and fenced code blocks.
+    let markdown = parse_markdown(
+        "# Head\n\nA **bold** and `code` and [site](https://example.test/)\n- point\n```\nx = 1;\n```",
+    )
+    assert markdown.len() == 4
+    assert markdown[0].style == .Heading1 && markdown[0].text == "Head"
+    assert markdown[1].style == .Paragraph && markdown[1].text == "A bold and code and site"
+    let bold_run = false
+    let code_run = false
+    let link_run = false
+    for text_run in markdown[1].runs {
+        if text_run.text == "bold" && text_run.bold { bold_run = true }
+        if text_run.text == "code" && text_run.code { code_run = true }
+        if text_run.text == "site" && text_run.url == "https://example.test/" { link_run = true }
+    }
+    assert bold_run && code_run && link_run
+    assert markdown[2].style == .Bullet && markdown[2].text == "\u{2022} point"
+    assert markdown[3].style == .Code && markdown[3].text == "x = 1;"
+}
+
+test "grid props" {
+    provide { std.sys.MemFs } {
+        // Grid props: columns, aspectRatio, fit and inset with upstream defaults.
+        let grid_default = map_tree(ext_test_tree(
+            r#"{"children":[{"type":"__screen","props":{"active":true},"children":[{"type":"Grid","props":{},"children":[]}]}]}"#,
+        ))
+        assert grid_default.valid && grid_default.kind == .Grid && grid_default.columns == 5
+        assert grid_default.aspect_ratio == 1.0 && grid_default.fit == .Contain
+            && grid_default.inset == .Zero
+        let grid_two = map_tree(ext_test_tree(
+            r#"{"children":[{"type":"__screen","props":{"active":true},"children":[{"type":"Grid","props":{"columns":2},"children":[]}]}]}"#,
+        ))
+        assert grid_two.valid && grid_two.columns == 2
+        let grid_zero = map_tree(ext_test_tree(
+            r#"{"children":[{"type":"__screen","props":{"active":true},"children":[{"type":"Grid","props":{"columns":0},"children":[]}]}]}"#,
+        ))
+        assert grid_zero.valid && grid_zero.columns == 5
+
+        let grid_layout = map_tree(ext_test_tree(
+            r#"{"children":[{"type":"__screen","props":{"active":true},"children":[{"type":"Grid","props":{"columns":4,"aspectRatio":"16/9","fit":"fill","inset":"lg"},"children":[{"type":"Grid.Item","props":{"title":"Wide","aspectRatio":"9/16","fit":"contain","inset":"sm"}}]}]}]}"#,
+        ))
+        assert grid_layout.valid && grid_layout.kind == .Grid
+        assert grid_layout.columns == 4 && grid_layout.fit == .Fill && grid_layout.inset == .Large
+        assert std.f64.abs(grid_layout.aspect_ratio - 16.0 / 9.0) < 1e-9
+        assert grid_layout.rows.len() == 1 && grid_layout.rows[0].title == "Wide"
+        // Grid.Item forwards the props through the runtime, but upstream lays out the whole grid from Grid.
+        assert grid_layout.aspect_ratio > 1.0 && grid_layout.fit == .Fill && grid_layout.inset == .Large
+
+        assert std.f64.abs(parse_aspect_ratio("1") - 1.0) < 1e-9
+        assert std.f64.abs(parse_aspect_ratio("4/3") - 4.0 / 3.0) < 1e-9
+        assert std.f64.abs(parse_aspect_ratio("3/2") - 1.5) < 1e-9
+        assert std.f64.abs(parse_aspect_ratio("2/3") - 2.0 / 3.0) < 1e-9
+        assert std.f64.abs(parse_aspect_ratio("3/4") - 0.75) < 1e-9
+        assert std.f64.abs(parse_aspect_ratio("9/16") - 9.0 / 16.0) < 1e-9
+        assert parse_aspect_ratio("2") == 2.0
+        assert parse_aspect_ratio("0") == 1.0
+        assert parse_aspect_ratio("-3/2") == 1.0
+        assert parse_aspect_ratio("16/0") == 1.0
+        assert parse_aspect_ratio("wide") == 1.0
+        assert parse_aspect_ratio("") == 1.0
+        assert parse_aspect_ratio("16/x") == 16.0
+        assert parse_grid_inset("zero") == .Zero
+        assert parse_grid_inset("sm") == .Small
+        assert parse_grid_inset("md") == .Medium
+        assert parse_grid_inset("lg") == .Large
+        assert parse_grid_inset("none") == .Zero
+        assert parse_grid_inset("huge") == .Zero
+        // Numeric aspectRatio is not a Raycast enum string; upstream reads strings only, so it defaults to 1.
+        let grid_numeric = map_tree(ext_test_tree(
+            r#"{"children":[{"type":"__screen","props":{"active":true},"children":[{"type":"Grid","props":{"aspectRatio":2,"fit":"contain","inset":"md"},"children":[]}]}]}"#,
+        ))
+        assert grid_numeric.aspect_ratio == 1.0 && grid_numeric.fit == .Contain
+            && grid_numeric.inset == .Medium
+    }
+}
+
+test "newlines" {
+    // TextArea values from Win32 edit controls use CRLF; extensions receive LF only.
+    assert normalize_newlines("a\r\nb\rc\nd") == "a\nb\nc\nd"
+    assert normalize_newlines("line one\r\n\r\nline three") == "line one\n\nline three"
+    assert normalize_newlines("").is_empty()
+}
+
+test "empty view" {
+    provide { std.sys.MemFs } {
+        // EmptyView renders a placeholder row with its actions only when the view has no items.
+        let empty_tree = ext_test_tree(
+            r#"{"children":[{"type":"__screen","props":{"active":true},"children":[{"type":"List","props":{},"children":[
+      {"type":"List.EmptyView","props":{"title":"Nothing here","description":"Try again","actions":{
+        "id":3,"type":"ActionPanel","props":{},"children":[
+          {"id":4,"type":"Action","props":{"title":"Reset","onAction":{"$fn":"4:onAction"}},"children":[]}
+        ]
+      }},"children":[]}
+    ]}]}]}"#,
+        )
+        let empty_view = map_tree(empty_tree)
+        assert empty_view.valid && empty_view.rows.len() == 1
+        assert empty_view.rows[0].title == "Nothing here" && empty_view.rows[0].subtitle == "Try again"
+        assert empty_view.rows[0].actions.len() == 1 && empty_view.rows[0].actions[0].title == "Reset"
+        assert empty_view.rows[0].actions[0].handler == "4:onAction"
+        let filled_tree = ext_test_tree(
+            r#"{"children":[{"type":"__screen","props":{"active":true},"children":[{"type":"List","props":{},"children":[
+      {"type":"List.Item","props":{"title":"Real item"},"children":[]},
+      {"type":"List.EmptyView","props":{"title":"Nothing here"},"children":[]}
+    ]}]}]}"#,
+        )
+        let filled_view = map_tree(filled_tree)
+        assert filled_view.rows.len() == 1 && filled_view.rows[0].title == "Real item"
+    }
+}
+
+test "icons and support names" {
+    provide { std.sys.MemFs } {
+        // Glyph icons stay as text; remote/data image URLs are never rendered as glyphs.
+        let icon_tree = ext_test_tree(
+            r#"{"children":[{"type":"__screen","props":{"active":true},"children":[{"type":"List","props":{},"children":[
+      {"type":"List.Item","props":{"title":"Emoji","icon":"\ud83d\ude00"},"children":[]},
+      {"type":"List.Item","props":{"title":"Remote","icon":"https://example.test/a.jpg"},"children":[]},
+      {"type":"List.Item","props":{"title":"Data","icon":{"source":"data:image/svg+xml,<svg/>"}},"children":[]}
+    ]}]}]}"#,
+        )
+        let icon_view = map_tree(icon_tree, "C:\\ext")
+        assert icon_view.rows.len() == 3
+        assert icon_view.rows[0].icon_text == "\u{1F600}"
+        assert icon_view.rows[1].icon_text.is_empty() && icon_view.rows[1].icon_path.is_empty()
+        assert icon_view.rows[2].icon_text.is_empty() && icon_view.rows[2].icon_path.is_empty()
+
+        // Support folder names cannot escape the data directory.
+        assert support_dir_for("C:\\data", "a/b:c") == "C:\\data\\a_b_c"
+        assert sanitize_name("..") == "extension"
+    }
+}
+
+test "detail mapping" {
+    provide { std.sys.MemFs } {
+        let detail = map_tree(ext_test_tree(
+            r##"{"children":[{"type":"__screen","props":{"active":true,"canGoBack":true},"children":[{"type":"Detail","props":{"actions":{"type":"ActionPanel","children":[{"type":"Action","props":{"title":"Copy","onAction":{"$fn":"1:onAction"}},"children":[]}]},"metadata":[{"type":"Detail.Metadata.Label","props":{"title":"Field","text":"Value"}},{"type":"Detail.Metadata.Link","props":{"title":"Site","text":"example","target":"https://example.test/"}},{"type":"Detail.Metadata.Separator"}],"markdown":"# Title\n\nA **bold** and `code` and [site](https://example.test/)\n- item one\n```\nlet x = 1;\n```"},"children":[]}]}]}"##,
+        ))
+        assert detail.valid && detail.kind == .Detail && detail.can_go_back
+        assert detail.detail_actions.len() == 1 && detail.detail_actions[0].title == "Copy"
+        assert detail.metadata.len() == 3 && detail.metadata[2].separator
+        assert detail.rows.len() == 7
+        assert detail.rows[0].header && detail.rows[0].title == "Details"
+        assert detail.rows[1].title == "Field" && detail.rows[1].subtitle == "Value"
+        assert detail.rows[2].title == "Site" && detail.rows[2].link_url == "https://example.test/"
+        assert detail.rows[3].md_style == .Heading1 && detail.rows[3].title == "Title"
+        assert detail.rows[4].md_style == .Paragraph && detail.rows[4].title == "A bold and code and site"
+        assert detail.rows[4].link_url == "https://example.test/"
+        assert detail.rows[4].runs.len() == 6
+        assert detail.rows[5].md_style == .Bullet && detail.rows[5].title == "\u{2022} item one"
+        assert detail.rows[6].md_style == .Code && detail.rows[6].title == "let x = 1;"
+        assert detail.rows[3].actions.len() == 1 && detail.rows[3].actions[0].title == "Copy"
+    }
+}
+
+test "form mapping" {
+    provide { std.sys.MemFs } {
+        let form = map_tree(ext_test_tree(
+            r#"{"children":[{"type":"__screen","props":{"active":true},"children":[{"type":"Form","props":{"actions":{"type":"ActionPanel","children":[{"type":"Action","props":{"title":"Save","onAction":{"$fn":"9:save"}},"children":[]}]}},"children":[{"type":"Form.TextField","props":{"id":"name","title":"Name","value":"start","onChange":{"$fn":"1:onChange"}},"children":[]},{"type":"Form.TextArea","props":{"id":"bio","title":"Bio","defaultValue":"hello","onChange":{"$fn":"2:onChange"}},"children":[]},{"type":"Form.Checkbox","props":{"id":"agree","label":"Agree","value":false,"onChange":{"$fn":"3:onChange"}},"children":[]},{"type":"Form.Dropdown","props":{"id":"color","title":"Color","value":"red","onChange":{"$fn":"4:onChange"}},"children":[{"type":"Form.Dropdown.Item","props":{"title":"Red","value":"red"}},{"type":"Form.Dropdown.Item","props":{"title":"Blue","value":"blue"}}]},{"type":"Form.Separator"},{"type":"Form.TextField","props":{"label":"Only Label"}}]}]}]}"#,
+        ))
+        assert form.valid && form.kind == .Form
+        assert form.fields.len() == 5
+        assert form.fields[0].kind == "textfield" && form.fields[0].title == "Name"
+        assert form.fields[0].value == "start" && form.fields[0].handler == "1:onChange"
+        assert form.fields[1].kind == "textarea" && form.fields[1].title == "Bio"
+        assert form.fields[1].value == "hello" && form.fields[1].handler == "2:onChange"
+        assert form.fields[2].kind == "checkbox" && form.fields[2].title == "Agree"
+        assert form.fields[2].value == "false" && form.fields[2].handler == "3:onChange"
+        assert form.fields[3].kind == "dropdown" && form.fields[3].value == "red"
+        assert form.fields[3].options.len() == 2 && form.fields[3].options[1].value == "blue"
+            && form.fields[3].options[1].title == "Blue"
+        assert form.fields[4].id == "Only Label" && form.fields[4].title == "Only Label"
+        assert form.form_actions.len() == 1 && form.form_actions[0].title == "Save"
+        assert form.form_actions[0].handler == "9:save"
+        assert form.rows.len() == 6
+        assert form.rows[0].form_field == 0 && form.rows[0].title == "Name"
+        assert form.rows[0].subtitle == "start"
+        assert form.rows[2].subtitle == "[ ]"
+        assert form.rows[3].subtitle == "Red"
+        assert form.rows[4].title == "Only Label" && form.rows[4].subtitle.is_empty()
+        assert form.rows[5].title == "Save" && form.rows[5].detail == "Action"
+        assert form.rows[5].actions.len() == 1 && form.rows[5].actions[0].title == "Save"
+    }
+}
+
+test "manifest files, scanning and assets" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("C:\\ext\\demo\\assets")?
+        std.sys.write_text("C:\\ext\\demo\\package.json", EXT_TEST_MANIFEST)?
+        std.sys.write_text("C:\\ext\\demo\\assets\\icon.png", "png")?
+        let loaded = load_manifest("C:\\ext\\demo")
+        assert loaded is .Some(manifest) && manifest.name == "demo-ext"
+        let commands = scan_extensions("C:\\ext")
+        assert commands.len() == 2
+        assert commands[0].id == "nanocast:ext/demo-ext/pick"
+        assert commands[1].id == "nanocast:ext/demo-ext/run"
+        assert read_text_file("C:\\ext\\demo\\package.json") == .Some(EXT_TEST_MANIFEST)
+        assert read_text_file("C:\\ext\\missing.json") is .None
+        assert resolve_extension_asset("C:\\ext\\demo", "icon.png") == "C:\\ext\\demo\\assets\\icon.png"
+        assert resolve_extension_asset("C:\\ext\\demo", "missing.png").is_empty()
+        let icon_tree = ext_test_tree(
+            r#"{"children":[{"type":"__screen","props":{"active":true},"children":[{"type":"List","props":{},"children":[{"type":"List.Item","props":{"title":"Asset","icon":"icon.png"},"children":[]}]}]}]}"#,
+        )
+        let view = map_tree(icon_tree, "C:\\ext\\demo")
+        assert view.rows.len() == 1 && view.rows[0].icon_path == "C:\\ext\\demo\\assets\\icon.png"
+        assert view.rows[0].icon_text.is_empty()
+    }
+}
+
+test "parse_event refuses a render tree deeper than the C++ JSON depth limit" {
+    let deep = "{\"type\":\"render\",\"tree\":"
+    let close = ""
+    for _ in 0..70 {
+        deep.push("{\"children\":")
+        close.push("}")
+    }
+    deep.push("[]")
+    deep.push(close)
+    deep.push("}")
+    assert parse_event(deep) is .None
+    let shallow = "{\"type\":\"render\",\"tree\":{\"children\":[]}}"
+    let parsed = parse_event(shallow)
+    assert parsed is .Some(event) && event.kind == .Render && event.tree.is_object()
+}

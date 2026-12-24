@@ -1,0 +1,116 @@
+// tests/camera_test.cpp, case for case. The PNG-to-temp-file case is left out: it needs WIC and Win32 files.
+namespace nanocast.camera
+
+priv fn camera_frame(src: [u8], width: i32, height: i32, stride: i32, mirror: bool) -> Frame {
+    if convert_to_frame(src, width, height, stride, mirror) is .Some(frame) { frame } else {
+        assert false
+        Frame {}
+    }
+}
+
+test "frames" {
+    // 2x2 BGRA pixels: top row red, green; bottom row blue, white.
+    let source = Frame {
+        width: 2
+        height: 2
+        bgra: [0, 0, 255, 255, 0, 255, 0, 255, 255, 0, 0, 255, 255, 255, 255, 255]
+    }
+
+    let out = camera_frame(source.bgra, 2, 2, 8, false)
+    assert out.width == 2 && out.height == 2 && out.bgra == source.bgra
+
+    let flipped = camera_frame(source.bgra, 2, 2, 8, true)
+    assert flipped.bgra[0] == 0 && flipped.bgra[1] == 255 && flipped.bgra[2] == 0
+    assert flipped.bgra[4] == 0 && flipped.bgra[5] == 0 && flipped.bgra[6] == 255
+    assert flipped.bgra[8] == 255 && flipped.bgra[9] == 255 && flipped.bgra[10] == 255
+    assert flipped.bgra[12] == 255 && flipped.bgra[13] == 0 && flipped.bgra[14] == 0
+
+    // Bottom-up storage: top row sits last in memory and the pitch is negative.
+    let bottom_up: Vec<u8> = [255, 0, 0, 0, 255, 255, 255, 0, 0, 0, 255, 0, 0, 255, 0, 0]
+    let bottom = camera_frame(bottom_up, 2, 2, -8, false)
+    assert bottom.bgra[0] == 0 && bottom.bgra[1] == 0 && bottom.bgra[2] == 255 && bottom.bgra[3] == 255
+    assert bottom.bgra[4] == 0 && bottom.bgra[5] == 255 && bottom.bgra[6] == 0 && bottom.bgra[7] == 255
+    assert bottom.bgra[8] == 255 && bottom.bgra[9] == 0 && bottom.bgra[10] == 0 && bottom.bgra[11] == 255
+
+    // Padded top-down stride skips the trailing bytes.
+    let padded: Vec<u8> = [1, 2, 3, 0, 4, 5, 6, 0, 9, 9, 9, 9,
+                          7, 8, 9, 0, 10, 11, 12, 0, 9, 9, 9, 9]
+    let wide = camera_frame(padded, 2, 2, 12, false)
+    assert wide.bgra[0] == 1 && wide.bgra[4] == 4 && wide.bgra[8] == 7 && wide.bgra[12] == 10
+
+    // Invalid geometry is rejected rather than reading past rows.
+    let empty: Vec<u8> = []
+    assert convert_to_frame(empty, 2, 2, 8, false) is .None
+    assert convert_to_frame(source.bgra, 0, 2, 8, false) is .None
+    assert convert_to_frame(source.bgra, 2, 2, 4, false) is .None
+    assert convert_to_frame(source.bgra, 2, 2, -4, false) is .None
+
+    let copy = source.clone()
+    mirror_frame(mut copy)
+    assert copy.bgra[0] == 0 && copy.bgra[1] == 255 && copy.bgra[2] == 0
+    assert copy.bgra[4] == 0 && copy.bgra[5] == 0 && copy.bgra[6] == 255
+}
+
+test "aspect fit" {
+    let r = aspect_fit_rect(640, 480, 560, 315)
+    assert r.left == 70 && r.top == 0 && r.right == 490 && r.bottom == 315
+    r = aspect_fit_rect(480, 640, 560, 315)
+    assert r.left == 162 && r.top == 0 && r.right == 398 && r.bottom == 315
+    r = aspect_fit_rect(100, 50, 300, 300)
+    assert r.left == 0 && r.top == 75 && r.right == 300 && r.bottom == 225
+    r = aspect_fit_rect(0, 50, 300, 300)
+    assert r.left == 0 && r.top == 0 && r.right == 0 && r.bottom == 0
+}
+
+test "frame selection" {
+    assert largest_frame([]).width == 0 && largest_frame([]).height == 0
+    assert largest_frame([FrameSize { width: 0, height: 0 }, FrameSize { width: -640, height: 480 },
+                          FrameSize { width: 640, height: 0 }]).width == 0
+    assert largest_frame([FrameSize { width: 640, height: 480 }]).width == 640
+    let best = largest_frame([FrameSize { width: 640, height: 480 }, FrameSize { width: 1920, height: 1080 },
+                              FrameSize { width: 1280, height: 720 }, FrameSize { width: 1920, height: 1080 }])
+    assert best.width == 1920 && best.height == 1080
+    // Portrait wins on pixel count, not width alone.
+    best = largest_frame([FrameSize { width: 1080, height: 1920 }, FrameSize { width: 2560, height: 720 }])
+    assert best.width == 1080 && best.height == 1920
+    // Equal pixel count breaks toward the wider frame.
+    best = largest_frame([FrameSize { width: 1000, height: 1200 }, FrameSize { width: 1200, height: 1000 }])
+    assert best.width == 1200 && best.height == 1000
+}
+
+test "naming" {
+    let when = PhotoTime { year: 2026, month: 12, day: 4, hour: 9, minute: 5, second: 7 }
+    assert photo_file_name(when) == "Camera-20261204-090507.png"
+    assert photo_file_name(when, 2) == "Camera-20261204-090507-2.png"
+    assert photo_file_name(when, 10) == "Camera-20261204-090507-10.png"
+}
+
+test "errors" {
+    assert classify(S_OK) == .Ok
+    assert classify(E_ACCESSDENIED) == .Denied
+    assert classify(hresult_from_win32(ERROR_ACCESS_DENIED)) == .Denied
+    assert classify(MF_E_NO_CAPTURE_DEVICES_AVAILABLE) == .NoCamera
+    assert classify(MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED) == .InUse
+    assert classify(MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED) == .InUse
+    assert classify(MF_E_VIDEO_DEVICE_LOCKED) == .InUse
+    assert classify(hresult_from_win32(ERROR_SHARING_VIOLATION)) == .InUse
+    assert classify(E_FAIL) == .Failed
+    assert message(Status.NoCamera).contains("No camera")
+    assert message(Status.Denied).contains("access")
+    assert message(Status.InUse).contains("in use")
+    assert message(Status.Failed).contains("Couldn't")
+}
+
+test "settings" {
+    assert !enabled_from_section("")
+    assert !enabled_from_section("enabled=0")
+    assert enabled_from_section("enabled=1")
+    assert enabled_from_section("Enabled = Yes")
+    assert enabled_from_section("enabled=on")
+    assert !enabled_from_section("other=1")
+    let section = "other=1"
+    section.push_scalar(0)
+    section.push("enabled=true")
+    assert enabled_from_section(section)
+    assert !enabled_from_section("enabled=false")
+}

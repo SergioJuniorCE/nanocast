@@ -1,0 +1,117 @@
+// Port of src/weather.h: weather query parsing and wttr.in response parsing.
+// Pure: no UI, no I/O. AGPL-3.0, as Tinycast.
+namespace nanocast.weather
+
+pub struct Query {
+    /// Empty: approximate location from the public IP.
+    pub location: str = ""
+}
+
+pub struct Current {
+    pub location: str = ""
+    pub conditions: str = ""
+}
+
+priv fn weather_blank(b: u8) -> bool { b == ' ' || b == '\t' }
+
+priv fn weather_trim(text: view str) -> str {
+    let start: u64 = 0
+    while start < text.len() && weather_blank(text.byte(start)) { start += 1 }
+    let end = text.len()
+    while end > start && weather_blank(text.byte(end - 1)) { end -= 1 }
+    text[start..end].clone()
+}
+
+priv fn weather_lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn weather_equals_word(text: str, word: str) -> bool {
+    if text.len() != word.len() { return false }
+    for i in 0..word.len() {
+        if weather_lower_ascii(text.byte(i)) != word.byte(i) { return false }
+    }
+    true
+}
+
+priv fn weather_has_word_prefix(text: str, word: str) -> bool {
+    if text.len() <= word.len() { return false }
+    for i in 0..word.len() {
+        if weather_lower_ascii(text.byte(i)) != word.byte(i) { return false }
+    }
+    let next = text.byte(word.len())
+    next == ' ' || next == '\t'
+}
+
+priv fn weather_skip_word(text: str, word: str) -> str {
+    weather_trim(text[word.len()..])
+}
+
+/// Accepts weather/clima [in|at|for|en|de|del] [city], keeping the city's original spelling.
+pub fn parse_query(query: str) -> Option<Query> {
+    let text = weather_trim(query)
+    for article in ["the", "el"] {
+        if weather_has_word_prefix(text, article) {
+            text = weather_skip_word(text, article)
+            break
+        }
+    }
+    if weather_equals_word(text, "weather") || weather_equals_word(text, "clima") { return .Some(Query {}) }
+    let keyword = false
+    for word in ["weather", "clima"] {
+        if weather_has_word_prefix(text, word) {
+            keyword = true
+            text = weather_skip_word(text, word)
+            break
+        }
+    }
+    if !keyword { return .None }
+    for connector in ["in", "at", "for", "en", "de", "del"] {
+        if weather_equals_word(text, connector) { return .None }
+        if weather_has_word_prefix(text, connector) {
+            text = weather_skip_word(text, connector)
+            break
+        }
+    }
+    if text.is_empty() { return .None }
+    .Some(Query { location: text })
+}
+
+pub fn matches(query: str) -> bool { parse_query(query).is_some() }
+
+pub fn url(query: Query, fahrenheit: bool) -> str {
+    let target: str = if query.location.is_empty() { "" } else { nanocast.quicklinks.percent_encode(query.location) }
+    let out: str = "https://wttr.in/"
+    out.push(target)
+    out.push("?format=%25l%7C%25C%7C%25t&")
+    out.push(if fahrenheit { "u" } else { "m" })
+    out
+}
+
+/// wttr.in custom format %l|%C|%t (location, description, signed temperature).
+pub fn parse(body: str) -> Current {
+    let end = body.len()
+    while end > 0 && (body.byte(end - 1) == '\r' || body.byte(end - 1) == '\n') { end -= 1 }
+    let body_view: view str = body[..end]
+    for i in 0..body_view.len() {
+        let c = body_view.byte(i)
+        if c == '\r' || c == '\n' || c == '<' || c == '>' || c == 0 { return Current {} }
+    }
+    let first = body_view.find("|") ?? body_view.len()
+    if first == 0 || first == body_view.len() { return Current {} }
+    let second = body_view.find_from("|", first + 1) ?? body_view.len()
+    if second == body_view.len() || second == first + 1 { return Current {} }
+    let temp: str = body_view[second + 1..].clone()
+    if !temp.ends_with("°C") && !temp.ends_with("°F") { return Current {} }
+    if temp.byte(0) == '+' { temp = temp[1..].clone() }
+    let start: u64 = if temp.byte(0) == '-' { 1 } else { 0 }
+    if temp.len() <= start + 3 { return Current {} }
+    let digits_end = temp.len() - 3
+    for i in start..digits_end {
+        let c = temp.byte(i)
+        if c < '0' || c > '9' { return Current {} }
+    }
+    temp.push(" ")
+    temp.push(body_view[first + 1..second].clone())
+    Current { location: body_view[..first].clone(), conditions: temp }
+}

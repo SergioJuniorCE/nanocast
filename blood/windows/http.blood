@@ -1,0 +1,137 @@
+// One HTTPS client for the whole app, over WinHTTP. Port of updates::httpFetch in main.cpp: fixes the
+// user agent, timeouts, proxy fallback and URL buffer sizes; callers run it on a worker thread.
+namespace nanocast.windows
+
+pub const HTTP_USER_AGENT: str = "NanoCast-Windows"
+/// The C++ body cap: 4 MiB unless the caller asks for less (weather uses 1024).
+pub const HTTP_MAX_BYTES: u64 = 4_194_304
+/// WinHttpCrackUrl is given host[256], path[2048] and extra[1024]; the URL itself is capped at 4096 units.
+pub const HTTP_URL_LIMIT: u64 = 4096
+
+pub struct HttpRequest {
+    pub url: str
+    pub method: str = "GET"
+    /// Extra request headers, CRLF-terminated lines as WinHTTP takes them.
+    pub headers: str = ""
+    pub body: Vec<u8> = []
+    /// Stop and fail (status 0) when the answer has more bytes than this.
+    pub max_bytes: u64 = HTTP_MAX_BYTES
+}
+
+pub struct HttpResponse {
+    /// HTTP status, or 0 when the request failed or the body crossed the limit.
+    pub status: u32 = 0
+    pub body: Vec<u8> = []
+}
+
+const HTTP_HOST_ROOM: u64 = 256
+const HTTP_PATH_ROOM: u64 = 2048
+const HTTP_EXTRA_ROOM: u64 = 1024
+
+const HTTP_ACCESS_DEFAULT_PROXY: u32 = 0
+const HTTP_ACCESS_AUTOMATIC_PROXY: u32 = 4
+const HTTP_FLAG_SECURE: u32 = 0x0080_0000
+const HTTP_SCHEME_HTTPS: u32 = 2
+const HTTP_QUERY_STATUS_CODE: u32 = 19
+const HTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000
+const HTTP_HEADERS_NULL_TERMINATED: u32 = std.u32.MAX
+const HTTP_READ_CHUNK: u64 = 65_536
+
+/// Sends `request` and returns the HTTP status and body bytes. No cookies, credentials or machine details
+/// are added beyond the fixed NanoCast user agent.
+pub fn http_fetch(request: HttpRequest) -> HttpResponse needs { Win } {
+    let response = HttpResponse {}
+    let url = wide(request.url)
+    if url.len() <= 1 || url.len() - 1 >= HTTP_URL_LIMIT { return response }
+    let parts = UrlComponents {}
+    let host: Vec<u16> = Vec.filled(HTTP_HOST_ROOM, 0)
+    let path: Vec<u16> = Vec.filled(HTTP_PATH_ROOM, 0)
+    let extra: Vec<u16> = Vec.filled(HTTP_EXTRA_ROOM, 0)
+    parts.host_name = Win.address(host, 0, 0)
+    parts.host_name_length = HTTP_HOST_ROOM.to_u32()
+    parts.url_path = Win.address(path, 0, 0)
+    parts.url_path_length = HTTP_PATH_ROOM.to_u32()
+    parts.extra_info = Win.address(extra, 0, 0)
+    parts.extra_info_length = HTTP_EXTRA_ROOM.to_u32()
+    if Win.crack_url(url, 0, 0, mut parts) == 0 { return response }
+
+    let host_wide: Vec<u16> = Vec.with_capacity(std.num.min(parts.host_name_length.to_u64(), HTTP_HOST_ROOM) + 1)
+    for i in 0..std.num.min(parts.host_name_length.to_u64(), HTTP_HOST_ROOM) { host_wide.push(host[i]) }
+    host_wide.push(0)
+    let target: Vec<u16> = Vec.with_capacity(
+        std.num.min(parts.url_path_length.to_u64(), HTTP_PATH_ROOM) + std.num.min(parts.extra_info_length.to_u64(), HTTP_EXTRA_ROOM) + 1)
+    for i in 0..std.num.min(parts.url_path_length.to_u64(), HTTP_PATH_ROOM) { target.push(path[i]) }
+    for i in 0..std.num.min(parts.extra_info_length.to_u64(), HTTP_EXTRA_ROOM) { target.push(extra[i]) }
+    if target.is_empty() {
+        let slash: u16 = '/'
+        target.push(slash)
+    }
+    target.push(0)
+
+    let agent = wide(HTTP_USER_AGENT)
+    let session = Win.http_open(agent, HTTP_ACCESS_AUTOMATIC_PROXY, .None, .None, 0)
+    if session == 0 { session = Win.http_open(agent, HTTP_ACCESS_DEFAULT_PROXY, .None, .None, 0) }
+    let connection = if session != 0 {
+        let _ = Win.http_set_timeouts(session, 10000, 10000, 20000, 20000)
+        Win.http_connect(session, host_wide, parts.port.to_u32(), 0)
+    } else {
+        0
+    }
+    let flags: u32 = if parts.scheme_kind == HTTP_SCHEME_HTTPS { HTTP_FLAG_SECURE } else { 0 }
+    let verb = wide(request.method)
+    let http_request = if connection != 0 {
+        Win.http_open_request(connection, verb, target, .None, .None, 0, flags)
+    } else {
+        0
+    }
+    let sent = if http_request != 0 {
+        let headers = request.headers
+        let body = request.body
+        if headers.is_empty() && body.is_empty() {
+            Win.http_send(http_request, .None, 0, 0, 0, 0, 0) != 0
+        } else if headers.is_empty() {
+            Win.http_send_bytes(http_request, .None, 0, body, body.len().to_u32(), body.len().to_u32(), 0) != 0
+        } else if body.is_empty() {
+            Win.http_send(http_request, .Some(wide(headers)), HTTP_HEADERS_NULL_TERMINATED, 0, 0, 0, 0) != 0
+        } else {
+            Win.http_send_bytes(http_request, .Some(wide(headers)), HTTP_HEADERS_NULL_TERMINATED, body,
+                body.len().to_u32(), body.len().to_u32(), 0) != 0
+        }
+    } else {
+        false
+    }
+    if sent && Win.http_receive(http_request, 0) != 0 {
+        let status: u32 = 0
+        let size: u32 = 4
+        if Win.http_query_status(http_request, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, 0, mut status, mut size, 0) != 0 {
+            if request.max_bytes == 0 {
+                response.status = 0
+            } else {
+                let body: Vec<u8> = []
+                let read_ok = true
+                loop {
+                    let avail: u32 = 0
+                    if Win.http_data_available(http_request, mut avail) == 0 { read_ok = false; break }
+                    if avail == 0 { break }
+                    if avail.to_u64() > request.max_bytes - body.len() { read_ok = false; break }
+                    let chunk: [u8; 65536] = [0; 65536]
+                    let want = std.num.min(avail.to_u64(), HTTP_READ_CHUNK).to_u32()
+                    let got: u32 = 0
+                    if Win.http_read(http_request, mut chunk, want, mut got) == 0 { read_ok = false; break }
+                    if got == 0 { break }
+                    for i in 0..got.to_u64() { body.push(chunk[i]) }
+                }
+                if read_ok {
+                    response.status = status
+                    response.body = body
+                } else {
+                    response.status = 0
+                }
+            }
+        }
+    }
+    if http_request != 0 { let _ = Win.http_close(http_request) }
+    if connection != 0 { let _ = Win.http_close(connection) }
+    if session != 0 { let _ = Win.http_close(session) }
+    response
+}

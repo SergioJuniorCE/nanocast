@@ -1,0 +1,170 @@
+// tests/settings_test.cpp, settings cases for case. The dictationlanguages cases belong to that module.
+namespace nanocast.settings
+
+priv fn settings_test_has(text: str, part: str) -> bool { text.contains(part) }
+
+test "defaults and full load" {
+    let templ = "; top comment\r\n[General]\r\n; hotkey comment\r\n; hotkey=Ctrl+Shift+Space\r\n; uninstallKey looks missing\r\n[Extensions]\r\n; enabled=1\r\n[mcp]\r\nenabled=on\r\n"
+    let d = load(templ)
+    assert d.hotkey.is_empty()
+    assert d.clipboard_hotkey.is_empty()
+    assert d.uninstall_key == "Delete"
+    assert !d.check_updates && d.confirm_system_commands && !d.snippet_keywords && d.clipboard_history
+    assert !d.extensions_enabled && !d.quick_actions_enabled && !d.camera_enabled
+    assert d.mcp_enabled  // section names are case-blind
+    assert !d.dictation_enabled && d.dictation_language.is_empty()
+    assert !d.ai_enabled && d.ai_provider == Provider.OpenAICompatible && d.ai_model.is_empty()
+    assert d.ai_base_url.is_empty()
+    assert !d.sync_enabled && d.sync_folder.is_empty()
+
+    let full = "; keep me\r\n[General]\r\nhotkey = Ctrl+Alt+Space\r\nclipboardHotkey=Alt+Shift+V\r\nuninstallKey=Shift+Delete\r\ncheckUpdates=yes\r\nconfirmSystemCommands=off\r\nsnippetKeywords=1\r\nclipboardHistory=OFF\r\nsyncEnabled=true\r\nsyncFolder = C:\\Sync \r\nunknown=keep\r\n[Extensions]\r\nenabled=1\r\n[QuickActions]\r\nenabled=0\r\n[Camera]\r\nenabled=1\r\n[MCP]\r\nenabled=1\r\n[Dictation]\r\nenabled=1\r\nlanguage=en-US\r\n[AI]\r\nenabled=1\r\nprovider=claude\r\nmodel=gpt-4o-mini\r\nbaseUrl=http://localhost:11434/v1\r\n[Aliases]\r\nvs=Visual Studio Code\r\n"
+    let v = load(full)
+    assert v.hotkey == "Ctrl+Alt+Space" && v.clipboard_hotkey == "Alt+Shift+V"
+    assert v.uninstall_key == "Shift+Delete"
+    assert v.check_updates && !v.confirm_system_commands && v.snippet_keywords && !v.clipboard_history
+    assert v.sync_enabled && v.sync_folder == "C:\\Sync"
+    assert v.extensions_enabled && !v.quick_actions_enabled && v.camera_enabled && v.mcp_enabled
+    assert v.dictation_enabled && v.dictation_language == "en-US"
+    assert v.ai_enabled && v.ai_provider == Provider.Anthropic && v.ai_model == "gpt-4o-mini"
+    assert v.ai_base_url == "http://localhost:11434/v1"
+
+    // Explicit empty uninstallKey means off, not the Delete default.
+    let off = load("[General]\r\nuninstallKey=\r\n")
+    assert off.uninstall_key.is_empty()
+    assert load("[General]\r\nconfirmSystemCommands=\r\n").confirm_system_commands  // blank stays on
+
+    // Unchanged values leave the text byte-for-byte alone.
+    let same = apply(full, v, v)
+    assert !same.changed && same.text == full
+
+    // Changes land in their own sections; comments and unknown keys survive.
+    let next = v.clone()
+    next.hotkey = "Ctrl+Shift+Space"
+    next.uninstall_key = ""
+    next.confirm_system_commands = true
+    next.clipboard_history = true
+    next.extensions_enabled = false
+    next.quick_actions_enabled = true
+    next.ai_provider = Provider.OpenAICompatible
+    next.ai_model = "llama3"
+    next.ai_base_url = ""
+    next.sync_enabled = false
+    next.dictation_language = "fr-FR"
+    let updated = apply(full, v, next)
+    assert updated.changed
+    assert settings_test_has(updated.text, "; keep me\r\n[General]\r\n")
+    assert settings_test_has(updated.text, "hotkey=Ctrl+Shift+Space\r\n")
+    assert settings_test_has(updated.text, "uninstallKey=\r\n")
+    assert settings_test_has(updated.text, "confirmSystemCommands=1\r\n")
+    assert settings_test_has(updated.text, "clipboardHistory=on\r\n")
+    assert settings_test_has(updated.text, "unknown=keep\r\n")
+    assert settings_test_has(updated.text, "[Extensions]\r\nenabled=0\r\n")
+    assert settings_test_has(updated.text, "[QuickActions]\r\nenabled=1\r\n")
+    assert settings_test_has(updated.text, "[AI]\r\nenabled=1\r\nprovider=openai-compatible\r\nmodel=llama3\r\nbaseUrl=\r\n")
+    assert settings_test_has(updated.text, "[Dictation]\r\nenabled=1\r\nlanguage=fr-FR\r\n")
+    assert settings_test_has(updated.text, "[Aliases]\r\nvs=Visual Studio Code\r\n")
+    assert settings_test_has(updated.text, "syncEnabled=0\r\n")
+    let reread = load(updated.text)
+    assert reread.hotkey == "Ctrl+Shift+Space" && reread.uninstall_key.is_empty()
+    assert reread.confirm_system_commands && reread.clipboard_history
+    assert !reread.extensions_enabled && reread.quick_actions_enabled
+    assert reread.ai_provider == Provider.OpenAICompatible && reread.ai_model == "llama3"
+    assert reread.ai_base_url.is_empty()
+    assert reread.dictation_language == "fr-FR" && !reread.sync_enabled
+
+    // A legacy base_url key is updated in place instead of creating a second key with the same meaning.
+    let legacy = load("[AI]\r\nbase_url=https://old.example/v1\r\n")
+    assert legacy.ai_base_url == "https://old.example/v1"
+    let legacy_next = legacy.clone()
+    legacy_next.ai_base_url = "https://new.example/v1"
+    let legacy_text = apply("[AI]\r\nbase_url=https://old.example/v1\r\n", legacy, legacy_next)
+    assert legacy_text.changed && settings_test_has(legacy_text.text, "base_url=https://new.example/v1\r\n")
+    assert !settings_test_has(legacy_text.text, "baseUrl=")
+
+    // Missing sections are appended without touching what was there.
+    let empty = load("; only comment\r\n")
+    let set_from_empty = empty.clone()
+    set_from_empty.extensions_enabled = true
+    set_from_empty.ai_enabled = true
+    set_from_empty.dictation_enabled = true
+    set_from_empty.sync_enabled = true
+    set_from_empty.sync_folder = "C:\\Users\\me\\OneDrive"
+    set_from_empty.clipboard_history = false
+    let added = apply("; only comment\r\n", empty, set_from_empty)
+    assert added.changed
+    assert settings_test_has(added.text, "; only comment\r\n\r\n[General]\r\nclipboardHistory=off\r\nsyncEnabled=1\r\n")
+    assert settings_test_has(added.text, "syncFolder=C:\\Users\\me\\OneDrive\r\n")
+    assert settings_test_has(added.text, "[Extensions]\r\nenabled=1\r\n")
+    assert settings_test_has(added.text, "[AI]\r\nenabled=1\r\n")
+    assert settings_test_has(added.text, "[Dictation]\r\nenabled=1\r\n")
+    let again = load(added.text)
+    assert again.sync_folder == "C:\\Users\\me\\OneDrive" && again.clipboard_history == false
+    assert again.extensions_enabled && again.ai_enabled && again.dictation_enabled && again.sync_enabled
+}
+
+test "validation: hotkey syntax, conflicts, and provider URLs" {
+    let none = validate(Values {})
+    assert none.ok()
+    let bad = Values {}
+    bad.hotkey = "Hyper+Space"
+    bad.clipboard_hotkey = "Ctrl+A+B"
+    bad.uninstall_key = "Ctrl+"
+    bad.ai_base_url = "ftp://example.com"
+    let issues = validate(bad)
+    assert !issues.ok()
+    assert issues.hotkey == "Not a hotkey NanoCast can read."
+    assert issues.clipboard_hotkey == "Not a hotkey NanoCast can read."
+    assert issues.uninstall_key == "Not a key NanoCast can read."
+    assert issues.ai_base_url == "Enter a valid provider base URL."
+    bad.ai_base_url = "http://example.com/v1"
+    assert !validate(bad).ai_base_url.is_empty()
+    bad.ai_base_url = "https://api.example.com/v1"
+    assert validate(bad).ai_base_url.is_empty()
+    bad.ai_base_url = "http://127.0.0.1:8080/v1"
+    assert validate(bad).ai_base_url.is_empty()
+    let ok_empty = Values {}
+    ok_empty.hotkey = ""
+    ok_empty.clipboard_hotkey = ""
+    ok_empty.uninstall_key = ""  // empty turns the uninstall key off
+    assert validate(ok_empty).ok()
+
+    ok_empty.hotkey = "win"
+    assert validate(ok_empty).ok()
+    ok_empty.clipboard_hotkey = "Win"
+    assert !validate(ok_empty).clipboard_hotkey.is_empty()
+
+    let clash = Values {}
+    clash.hotkey = "Ctrl+Alt+Space"
+    clash.clipboard_hotkey = "ctrl+alt+space"
+    clash.clipboard_history = true
+    let conflict = validate(clash)
+    assert conflict.hotkey == "Already used by Clipboard History."
+    assert conflict.clipboard_hotkey == "Already used by the launcher hotkey."
+    clash.clipboard_history = false  // clipboard listener is off, so the key isn't registered
+    assert validate(clash).ok()
+}
+
+test "key capture formatting round-trips through hotkey parse" {
+    let mod_control = nanocast.hotkey.MOD_CONTROL
+    let mod_alt = nanocast.hotkey.MOD_ALT
+    let mod_shift = nanocast.hotkey.MOD_SHIFT
+    let mod_win = nanocast.hotkey.MOD_WIN
+    assert format_hotkey(mod_control | mod_alt, 0x20) == "Ctrl+Alt+Space"
+    assert format_hotkey(mod_alt, 0x20) == "Alt+Space"
+    assert format_hotkey(0, 0x2E) == "Delete"
+    assert format_hotkey(mod_control | mod_shift, 'K') == "Ctrl+Shift+K"
+    assert format_hotkey(mod_win, 0x7B) == "Win+F12"
+    assert format_hotkey(mod_control, 0x11).is_empty()
+    assert format_hotkey(0, 0x87) == "F24"
+    assert nanocast.hotkey.parse(format_hotkey(mod_control | mod_alt, 0x20)).is_some()
+}
+
+test "read text reports existence and decodes UTF-16 or UTF-8" {
+    provide { std.sys.MemFs } {
+        let missing = read_text("/settings_test_missing.ini")
+        assert !missing.exists && missing.text.is_empty()
+        assert nanocast.listeditors.write_settings_text("/settings_test_written.ini", "[General]\r\nhotkey=Alt+Space\r\n")
+        let found = read_text("/settings_test_written.ini")
+        assert found.exists && found.text == "[General]\r\nhotkey=Alt+Space\r\n"
+    }
+}

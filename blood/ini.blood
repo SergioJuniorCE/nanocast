@@ -1,0 +1,177 @@
+// Port of the settings.ini editing in src/backup.h: reads sections and values, and changes them while keeping the
+// comments, order and unrelated keys the user wrote. Section and key names are case-blind. AGPL-3.0, as NanoCast.
+namespace nanocast.ini
+
+pub fn lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        i += 1
+        if c != '\r' && c != '\n' { continue }
+        out.push(text[from..i - 1].clone())
+        if c == '\r' && i < text.len() && text.byte(i) == '\n' { i += 1 }
+        from = i
+    }
+    if from < text.len() { out.push(text[from..text.len()].clone()) }
+    out
+}
+
+pub fn join(parts: [str]) -> str {
+    let out = ""
+    for line in parts {
+        out.push(line)
+        out.push("\r\n")
+    }
+    out
+}
+
+pub fn is_blank_or_comment(line: str) -> bool {
+    let trimmed = nanocast.userlists.trim(line)
+    trimmed.is_empty() || trimmed.byte(0) == ';' || trimmed.byte(0) == '#'
+}
+
+/// "key=value", or none for a blank line, a comment or a line with no key.
+pub fn key_value(line: str) -> Option<nanocast.userlists.Pair> {
+    if is_blank_or_comment(line) { return .None }
+    let equals = line.find("=") ?? return .None
+    let key = nanocast.userlists.trim(line[0..equals])
+    if key.is_empty() { return .None }
+    .Some(nanocast.userlists.Pair { first: key, second: nanocast.userlists.trim(line[equals + 1..line.len()]) })
+}
+
+/// The name in a "[name]" line.
+pub fn header(line: str) -> Option<str> {
+    let trimmed = nanocast.userlists.trim(line)
+    if trimmed.len() < 2 || !trimmed.starts_with("[") || !trimmed.ends_with("]") { return .None }
+    .Some(nanocast.userlists.trim(trimmed[1..trimmed.len() - 1]))
+}
+
+/// The keys of `section` that have a value, in file order.
+pub fn entries(text: str, section: str) -> Vec<nanocast.userlists.Pair> {
+    let out: Vec<nanocast.userlists.Pair> = []
+    let inside = false
+    for line in lines(text) {
+        if header(line) is .Some(name) {
+            inside = std.text.eq_fold(name, section)
+        } else if inside && key_value(line) is .Some(entry) && !entry.second.is_empty() {
+            out.push(entry)
+        }
+    }
+    out
+}
+
+/// `section` as the "key=value" lines the section parsers take.
+pub fn section_text(text: str, section: str) -> str {
+    let out = ""
+    for entry in entries(text, section) { out.push("${entry.first}=${entry.second}\n") }
+    out
+}
+
+/// The value of `key`, or "" when it is missing or empty.
+pub fn value(text: str, section: str, key: str) -> str { find(text, section, key) ?? "" }
+
+/// The value of `key`, "" when it is present without one, or none when its line is missing.
+pub fn find(text: str, section: str, key: str) -> Option<str> {
+    let inside = false
+    for line in lines(text) {
+        if header(line) is .Some(name) {
+            inside = std.text.eq_fold(name, section)
+        } else if inside && key_value(line) is .Some(entry) && std.text.eq_fold(entry.first, key) {
+            return .Some(entry.second)
+        }
+    }
+    .None
+}
+
+/// The first `section`: its header's index and the index past its last line.
+priv fn extent(parts: [str], section: str) -> Option<(u64, u64)> {
+    let start: Option<u64> = .None
+    for i in 0..parts.len() {
+        let name = header(parts[i]) ?? continue
+        if start is .Some(first) { return .Some((first, i)) }
+        if std.text.eq_fold(name, section) { start = .Some(i) }
+    }
+    if start is .Some(first) { .Some((first, parts.len())) } else { .None }
+}
+
+priv fn add_header(mut parts: Vec<str>, section: str) {
+    if !parts.is_empty() && !nanocast.userlists.trim(parts[parts.len() - 1]).is_empty() { parts.push("") }
+    parts.push("[$section]")
+}
+
+/// Sets `key` where it stands, else at the end of its section, else in a new section at the end.
+pub fn set(mut parts: Vec<str>, section: str, key: str, text: str) {
+    if extent(parts, section) is .Some(range) {
+        for i in range.0 + 1..range.1 {
+            if key_value(parts[i]) is .Some(entry) && std.text.eq_fold(entry.first, key) {
+                parts[i] = "$key=$text"
+                return
+            }
+        }
+        let after = parts.slice(range.1, parts.len())
+        parts = parts.slice(0, range.1)
+        parts.push("$key=$text")
+        for line in after { parts.push(line.clone()) }
+    } else {
+        add_header(mut parts, section)
+        parts.push("$key=$text")
+    }
+}
+
+/// Which of a section's own keys `replace` drops.
+@derive(Copy, Eq)
+pub enum Drop {
+    /// Every key.
+    All
+    /// Keys whose value is also a new entry's value, so that target keeps one key.
+    SameValue
+}
+
+/// Puts `added` in place of the keys `section` has, keeping its comments.
+pub fn replace(mut parts: Vec<str>, section: str, added: [nanocast.userlists.Pair], drop: Drop) {
+    let range = extent(parts, section) ?? {
+        add_header(mut parts, section)
+        (parts.len() - 1, parts.len())
+    }
+    let kept: Vec<str> = []
+    let at: Option<u64> = .None
+    for i in range.0 + 1..range.1 {
+        if key_value(parts[i]) is .Some(entry) && drops(entry, added, drop) {
+            if at is .None { at = .Some(kept.len()) }
+        } else {
+            kept.push(parts[i].clone())
+        }
+    }
+    if at is .None {
+        let end = kept.len()
+        while end > 0 && nanocast.userlists.trim(kept[end - 1]).is_empty() { end -= 1 }
+        kept = kept.slice(0, end)
+    }
+    let place = at ?? kept.len()
+    let out: Vec<str> = []
+    for i in 0..range.0 + 1 { out.push(parts[i].clone()) }
+    for i in 0..place { out.push(kept[i].clone()) }
+    for entry in added { out.push("${entry.first}=${entry.second}") }
+    for i in place..kept.len() { out.push(kept[i].clone()) }
+    for i in range.1..parts.len() { out.push(parts[i].clone()) }
+    parts = move out
+}
+
+priv fn drops(entry: nanocast.userlists.Pair, added: [nanocast.userlists.Pair], drop: Drop) -> bool {
+    if drop == .All { return true }
+    for other in added { if std.text.eq_fold(entry.second, other.second) { return true } }
+    false
+}
+
+/// The text of a settings file: UTF-16 with its mark, else UTF-8 with or without one.
+// shortcut: a file in the machine's old code page reads with U+FFFD in place of accents; the C++ app converts it.
+pub fn decode(bytes: [u8]) -> str {
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let units: Vec<u16> = [bytes[i * 2].to_u16() | bytes[i * 2 + 1].to_u16() << 8 for i in 1..bytes.len() / 2]
+        return std.utf16.utf16_to_utf8_lossy(units)
+    }
+    let from: u64 = if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF { 3 } else { 0 }
+    std.text.from_utf8_lossy(bytes[from..bytes.len()])
+}

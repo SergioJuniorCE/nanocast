@@ -1,0 +1,319 @@
+// tests/backup_test.cpp cases for the archive half of src/backup.h, plus truncation and length checks.
+namespace nanocast.backuparchive
+
+priv fn ba_test_hex(hex: str) -> Vec<u8> {
+    try { std.enc.hex_decode_vec(hex)? } catch { std.Malformed { .. } => [] }
+}
+
+priv fn ba_test_raw_entry(typ: u8, path: str, data: Vec<u8>, lnk: str) -> Vec<u8> {
+    let h: Vec<u8> = []
+    h.push_bytes(b"AA01")
+    h.push_u16_le(0)
+    h.push_bytes(b"TYP")
+    h.push_byte('1')
+    h.push_byte(typ)
+    h.push_bytes(b"PAT")
+    h.push_byte('P')
+    let pb = std.bytes.of_str(path)
+    h.push_u16_le(pb.len().to_u16())
+    h.push_bytes(pb)
+    if !lnk.is_empty() {
+        h.push_bytes(b"LNK")
+        h.push_byte('P')
+        let lb = std.bytes.of_str(lnk)
+        h.push_u16_le(lb.len().to_u16())
+        h.push_bytes(lb)
+    }
+    if !data.is_empty() || typ == 'F' {
+        h.push_bytes(b"DAT")
+        if data.len() <= 0xFFFF {
+            h.push_byte('A')
+            h.push_u16_le(data.len().to_u16())
+        } else {
+            h.push_byte('B')
+            h.push_u32_le(data.len().to_u32())
+        }
+    }
+    h.put_u16_le(4, h.len().to_u16())
+    h.push_bytes(data)
+    h
+}
+
+priv fn ba_test_push_be64(mut out: Vec<u8>, v: u64) {
+    let i: u64 = 0
+    while i < 8 {
+        let shift = (7 - i) * 8
+        out.push(((v >> shift) & 0xFF).to_u8())
+        i += 1
+    }
+}
+
+priv fn ba_test_read_be64(b: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        v = (v << 8) | b[at + i].to_u64()
+        i += 1
+    }
+    v
+}
+
+priv fn ba_test_pbze_of(plain: Vec<u8>) -> Vec<u8> {
+    let file: Vec<u8> = []
+    file.push_bytes(b"pbze")
+    ba_test_push_be64(mut file, 1 << 20)
+    ba_test_push_be64(mut file, plain.len())
+    ba_test_push_be64(mut file, plain.len())
+    file.push_bytes(plain)
+    file
+}
+
+priv fn ba_test_has(files: [BundleFile], path: str) -> bool {
+    for f in files { if f.path == path { return true } }
+    false
+}
+
+priv fn ba_test_data(files: [BundleFile], path: str) -> Vec<u8> {
+    for f in files { if f.path == path { return f.data.clone() } }
+    []
+}
+
+priv fn ba_test_mtime(files: [BundleFile], path: str) -> i64 {
+    for f in files { if f.path == path { return f.mtime } }
+    0
+}
+
+priv fn ba_test_bundle() -> Vec<BundleFile> {
+    let bundle: Vec<BundleFile> = []
+    bundle.push(BundleFile {
+        path: "manifest.json"
+        data: std.bytes.of_str("{\"format\":2}")
+        mtime: 1700000000
+    })
+    bundle.push(BundleFile {
+        path: "clipboard/images/a.png"
+        data: std.bytes.of_str(std.text.repeat("Z", 200000))
+        mtime: 0
+    })
+    bundle.push(BundleFile { path: "notes/empty.md", data: [], mtime: 0 })
+    bundle
+}
+
+test "time helpers round-trip ISO-8601 without local time state" {
+    assert iso_time(1700000000.0) == "2023-11-14T22:13:20Z"
+    let parsed = parse_iso_time("2023-11-14T22:13:20Z")
+    assert parsed is .Some(v) && (v - 1700000000.0).abs() < 0.000001
+    assert iso_time(0.0) == "1970-01-01T00:00:00Z"
+    assert iso_time(951782400.0) == "2000-02-29T00:00:00Z"
+    let offset = parse_iso_time("2023-11-15T00:13:20+02:00")
+    assert offset is .Some(v) && (v - 1700000000.0).abs() < 0.000001
+    let fraction = parse_iso_time("2023-11-14T22:13:20.5Z")
+    assert fraction is .Some(v) && (v - 1700000000.5).abs() < 0.000001
+    assert apple_reference_time(1700000000.5) == 1700000000.5 - 978307200.0
+    assert parse_iso_time("garbage") is .None
+    assert parse_iso_time("2023-13-01T00:00:00Z") is .None
+}
+
+test "Apple Archive payload layout: headers are AA01, blobs trail their header, order preserved" {
+    let bundle = ba_test_bundle()
+    let plain = ba_encode_archive(bundle) ?? []
+    assert plain.len() >= 4 && plain[0] == 'A' && plain[1] == 'A' && plain[2] == '0' && plain[3] == '1'
+    let report = decode_archive(plain)
+    assert report.result == .Ok
+    assert report.files.len() == 3
+    assert ba_test_data(report.files, "manifest.json") == std.bytes.of_str("{\"format\":2}")
+    assert ba_test_mtime(report.files, "manifest.json") == 1700000000
+    assert ba_test_data(report.files, "clipboard/images/a.png") == bundle[1].data
+    assert ba_test_has(report.files, "notes/empty.md") && ba_test_data(report.files, "notes/empty.md").is_empty()
+}
+
+test "pbze container round-trip and rejection of garbage" {
+    let bundle = ba_test_bundle()
+    let archive = pack(bundle) ?? []
+    assert archive.len() > 12 && archive[0] == 'p' && archive[1] == 'b' && archive[2] == 'z' && archive[3] == 'e'
+    assert ba_test_read_be64(archive, 4) == (1 << 20)
+    let unpacked = unpack(archive) ?? []
+    assert unpacked.len() == 3
+    assert ba_test_data(unpacked, "manifest.json") == std.bytes.of_str("{\"format\":2}")
+    let garbage: Vec<u8> = std.bytes.of_str("nope")
+    assert unpack(garbage) is .None
+    let report = unpack_report(garbage)
+    assert report.result != .Ok && !report.error.is_empty()
+}
+
+test "hostile entries: absolute or .. path is skipped; a symlink rejects the archive" {
+    let evil = ba_test_raw_entry('F', "../escape.txt", std.bytes.of_str("x"), "")
+    let report = decode_archive(evil)
+    assert report.result == .Ok
+    assert report.files.is_empty()
+    let link = ba_test_raw_entry('L', "notes", [], "/etc")
+    let link_report = decode_archive(link)
+    assert link_report.result == .Symlink
+    let escaped_bytes = ba_test_pbze_of(ba_test_raw_entry('F', "C:\\evil.txt", std.bytes.of_str("x"), ""))
+    let escaped = unpack(escaped_bytes)
+    assert escaped is .Some(files) && files.is_empty()
+    assert !is_safe_path("../escape.txt")
+    assert !is_safe_path("a/../b")
+    assert !is_safe_path("/absolute")
+    assert !is_safe_path("C:\\evil.txt")
+    assert !is_safe_path("a//b")
+    assert !is_safe_path("")
+    assert is_safe_path("notes/a.md")
+}
+
+test "LZFSE uncompressed block and end marker decode; a bad stream fails" {
+    let stream: Vec<u8> = []
+    stream.push_u32_le(0x2d787662)
+    stream.push_u32_le(5)
+    stream.push_bytes(b"hello")
+    stream.push_u32_le(0x24787662)
+    let out: Vec<u8> = []
+    assert ba_decompress(stream, mut out, 5)
+    assert out == std.bytes.of_str("hello")
+    assert !ba_decompress(stream, mut out, 6)
+    let corrupt = stream.clone()
+    corrupt[0] = 'x'
+    assert !ba_decompress(corrupt, mut out, 5)
+}
+
+test "real LZFSE streams: LZVN and FSE-compressed blocks decode" {
+    let small_hex = ""
+    small_hex.push("6276786e5a0000003d000000e01054686520717569636b2062726f776e20666f78206a756d7073206f7665722074")
+    small_hex.push("001fea6c617a7920646f672e20382df012e120060000000000000062767824")
+    let small = ba_test_hex(small_hex)
+    let expected_small = "The quick brown fox jumps over the lazy dog. The quick brown fox jumps over the lazy dog. "
+    let out: Vec<u8> = []
+    assert ba_decompress(small, mut out, expected_small.len())
+    assert std.text.from_utf8_lossy(out) == expected_small
+    for cut in 0..small.len() {
+        assert !ba_decompress(small[0..cut], mut out, expected_small.len())
+    }
+
+    let big_hex = ""
+    big_hex.push("62767832a82f00000401600700ca0050b4a7cebbe4e200109e0000003f04c00f7c090220000022802000804f023f8e00")
+    big_hex.push("2000200000200000800000000000700400c00100000000004f0000003038e0f039fb097e829fe027f8097e829fe02718")
+    big_hex.push("000000000000000000f0008c71f4000c38628c71300e38184fc018000000000000000000000000000000000000000000")
+    big_hex.push("000000000000000000000000000000000008004f0777f8ffffffffffffffffff4f29a59c73be378410bef7de7b841032")
+    big_hex.push("c61863608cb1b5d65abbd65a4a29a5d4fffff7de7bef524a19638c311a634c290f97a2da04a8c7b8e51bc2881e153ebf")
+    big_hex.push("ff205effd1919be7c7b2b3f89101f5db1cf0cbb7d80e3d1eb578f667bcf1b6b694788906000000000000000000009003")
+    big_hex.push("090808080808080812101010101010102420202040404040808080808080808020010101010101014102040404040404")
+    big_hex.push("040912101010101010242020202040404090808080808080802001010101010101410202040404040404090808080808")
+    big_hex.push("08081210600f4f7080800001410202020202020282040404040404040409080810101010102420202020202020484040")
+    big_hex.push("404040408020010101014102028204040404040404040908080810101010242020202020202048404040404040401001")
+    big_hex.push("010181f997c000014102020202028260b9d5fa05ea0362767824")
+    let big = ba_test_hex(big_hex)
+    let expected_big = ""
+    for i in 0..200 {
+        expected_big.push("line ")
+        if i < 10 {
+            expected_big.push("000")
+        } else if i < 100 {
+            expected_big.push("00")
+        } else {
+            expected_big.push("0")
+        }
+        expected_big.push_u64(i)
+        expected_big.push(": backup format test data, repeated and repetitive.\n")
+    }
+    let big_out: Vec<u8> = []
+    assert ba_decompress(big, mut big_out, expected_big.len())
+    assert std.text.from_utf8_lossy(big_out) == expected_big
+    assert !ba_decompress(big[0..big.len() - 4], mut big_out, expected_big.len())
+}
+
+test "an 8-byte timespec (subtype S) for MTM is still read as the note's mtime" {
+    let raw: Vec<u8> = []
+    raw.push_bytes(b"AA01")
+    raw.push_u16_le(0)
+    raw.push_bytes(b"TYP")
+    raw.push_byte('1')
+    raw.push_byte('F')
+    raw.push_bytes(b"PAT")
+    raw.push_byte('P')
+    raw.push_u16_le(4)
+    raw.push_bytes(b"a.md")
+    raw.push_bytes(b"DAT")
+    raw.push_byte('A')
+    raw.push_u16_le(2)
+    raw.push_bytes(b"MTM")
+    raw.push_byte('S')
+    raw.push_u64_le(1700000000)
+    let raw_size = raw.len().to_u16()
+    raw.put_u16_le(4, raw_size)
+    raw.push_bytes(b"hi")
+    let report = decode_archive(raw)
+    assert report.result == .Ok
+    assert report.files.len() == 1
+    assert ba_test_has(report.files, "a.md") && ba_test_data(report.files, "a.md") == std.bytes.of_str("hi")
+    assert ba_test_mtime(report.files, "a.md") == 1700000000
+}
+
+test "truncated input fails at every prefix" {
+    let bundle: Vec<BundleFile> = [
+        BundleFile { path: "notes/a.md", data: std.bytes.of_str("hello"), mtime: 5 },
+    ]
+    let full = pack(bundle) ?? []
+    assert full.len() > 12
+    // A 12-byte pbze header with no chunks is accepted as an empty container by the C++ reader.
+    assert unpack(full[0..12]) is .Some(files) && files.is_empty()
+    for cut in 0..full.len() {
+        if cut == 12 { continue }
+        assert unpack(full[0..cut]) is .None
+    }
+    let entry = ba_test_raw_entry('F', "a.md", std.bytes.of_str("hello"), "")
+    for cut in 1..entry.len() {
+        let report = decode_archive(entry[0..cut])
+        assert report.result != .Ok && !report.error.is_empty()
+    }
+}
+
+test "lying length fields are rejected" {
+    let bad: Vec<u8> = []
+    bad.push_bytes(b"pbze")
+    ba_test_push_be64(mut bad, 1 << 20)
+    ba_test_push_be64(mut bad, 5)
+    ba_test_push_be64(mut bad, 100)
+    bad.push_bytes(b"little")
+    let chunk_report = unpack_report(bad)
+    assert chunk_report.result != .Ok && !chunk_report.error.is_empty()
+    assert unpack(bad) is .None
+
+    let manual: Vec<u8> = []
+    manual.push_bytes(b"AA01")
+    manual.push_u16_le(0)
+    manual.push_bytes(b"TYP")
+    manual.push_byte('1')
+    manual.push_byte('F')
+    manual.push_bytes(b"PAT")
+    manual.push_byte('P')
+    manual.push_u16_le(4)
+    manual.push_bytes(b"a.md")
+    manual.push_bytes(b"DAT")
+    manual.push_byte('A')
+    manual.push_u16_le(100)
+    let manual_size = manual.len().to_u16()
+    manual.put_u16_le(4, manual_size)
+    manual.push_bytes(b"hi")
+    let data_report = decode_archive(manual)
+    assert data_report.result != .Ok && !data_report.error.is_empty()
+
+    let lying_path: Vec<u8> = []
+    lying_path.push_bytes(b"AA01")
+    lying_path.push_u16_le(0)
+    lying_path.push_bytes(b"TYP")
+    lying_path.push_byte('1')
+    lying_path.push_byte('F')
+    lying_path.push_bytes(b"PAT")
+    lying_path.push_byte('P')
+    lying_path.push_u16_le(100)
+    lying_path.push_bytes(b"a.md")
+    let path_size = lying_path.len().to_u16()
+    lying_path.put_u16_le(4, path_size)
+    let path_report = decode_archive(lying_path)
+    assert path_report.result != .Ok && !path_report.error.is_empty()
+
+    let bad_bundle: Vec<BundleFile> = [
+        BundleFile { path: "../evil.txt", data: std.bytes.of_str("x"), mtime: 0 },
+    ]
+    assert pack(bad_bundle) is .None
+}

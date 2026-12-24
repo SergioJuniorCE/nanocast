@@ -1,0 +1,167 @@
+// Every case in tests/menusearch_test.cpp that exercises this header's logic; the Win32 menu walker,
+// command posting and UIA entry points stay out with the Windows-only functions.
+namespace nanocast.menusearch
+
+priv fn menu_test_leaf(title: str, shortcut: str = "", is_enabled: bool = true, hidden: bool = false,
+        separator: bool = false, can_press: bool = true) -> Node {
+    Node {
+        title: title.clone()
+        shortcut: shortcut.clone()
+        enabled: is_enabled
+        hidden: hidden
+        separator: separator
+        can_press: can_press
+    }
+}
+
+priv fn menu_test_submenu(title: str, children: Vec<Node>) -> Node {
+    Node { title: title.clone(), has_submenu: true, children: children.clone() }
+}
+
+test "menu labels" {
+    // Win32 menu labels: access-key ampersands stripped, && is a literal &, shortcut after the first tab.
+    let l1 = parse_label("&Save\tCtrl+S")
+    assert l1.title == "Save" && l1.shortcut == "Ctrl+S"
+    let l2 = parse_label("Save &As...")
+    assert l2.title == "Save As..." && l2.shortcut.is_empty()
+    let l3 = parse_label("A && B")
+    assert l3.title == "A & B" && l3.shortcut.is_empty()
+    let l4 = parse_label("  &Open  \t  Ctrl+O  ")
+    assert l4.title == "Open" && l4.shortcut == "Ctrl+O"
+    let l5 = parse_label("\tCtrl+Q")
+    assert l5.title.is_empty() && l5.shortcut == "Ctrl+Q"
+    let l6 = parse_label("&Export")
+    assert l6.title == "Export"
+}
+
+test "paths, ids and menu components use the separators" {
+    let pdf = make_item("PDF", ["File", "Export"], "Ctrl+S")
+    assert pdf.path == "File > Export > PDF"
+    assert pdf.menu() == "File"
+    assert pdf.menu_path() == "File > Export"
+    assert pdf.submenu_path() == "Export"
+    assert pdf.id() == "File\u{1f}Export\u{1f}PDF"
+    assert pdf.shortcut == "Ctrl+S"
+    let top = make_item("Only")
+    assert top.menu().is_empty() && top.menu_path().is_empty() && top.submenu_path().is_empty()
+    assert top.id() == "Only" && top.path == "Only"
+}
+
+test "eligibility" {
+    // Eligibility requires enabled, visible, not a separator, pressable and non-blank.
+    assert is_eligible("Open", true, false, false, true)
+    assert !is_eligible("Open", false, false, false, true)
+    assert !is_eligible("Open", true, true, false, true)
+    assert !is_eligible("Open", true, false, true, true)
+    assert !is_eligible("Open", true, false, false, false)
+    assert !is_eligible("   ", true, false, false, true)
+}
+
+test "collect filters and keeps path order" {
+    // Collect refuses separators, disabled, hidden, empty and unpressable leaves; keeps path order.
+    let tree: Vec<Node> = [
+        menu_test_submenu("File", [
+            menu_test_leaf("New", "Ctrl+N"),
+            menu_test_leaf("---", "", true, false, true),
+            menu_test_leaf("Disabled", "", false),
+            menu_test_leaf("Hidden", "", true, true),
+            menu_test_leaf("NoPress", "", true, false, false, false),
+            menu_test_leaf("   "),
+            menu_test_submenu("Export", [menu_test_leaf("PDF", "Ctrl+S"), menu_test_leaf("PNG")]),
+        ]),
+        menu_test_leaf("RootLeaf"),
+    ]
+    let items = collect_all(tree)
+    assert items.len() == 4
+    assert items[0].path == "File > New" && items[0].shortcut == "Ctrl+N"
+    assert items[1].path == "File > Export > PDF" && items[1].shortcut == "Ctrl+S"
+    assert items[2].path == "File > Export > PNG"
+    assert items[3].path == "RootLeaf"
+}
+
+test "metadata rides through and edge submenus" {
+    // Metadata on nodes rides through to the item.
+    let cmd = menu_test_leaf("Run", "F5")
+    cmd.command_id = 42
+    cmd.system_menu = true
+    cmd.uia = true
+    let meta = collect_all([menu_test_submenu("M", [cmd.clone()])])
+    assert meta.len() == 1 && meta[0].command_id == 42 && meta[0].system_menu && meta[0].uia
+
+    // A submenu with hasSubmenu but no children (collapsed or lazy) yields no leaf of its own.
+    let empty_sub = Node { title: "Lazy", has_submenu: true }
+    assert collect_all([empty_sub]).is_empty()
+    assert collect_all([menu_test_submenu("", [menu_test_leaf("NamelessParentChild")])])[0].path
+        == "NamelessParentChild"
+
+    // Exact duplicate paths are emitted once.
+    let dup = collect_all([
+        menu_test_submenu("File", [menu_test_leaf("Save"), menu_test_leaf("Save")]),
+        menu_test_submenu("File", [menu_test_leaf("Save")]),
+    ])
+    assert dup.len() == 1 && dup[0].path == "File > Save"
+}
+
+test "snapshot limits and cancellation" {
+    // Each submenu contributes at most perSubmenuLimit leaves; the bar level is not capped.
+    let many_sub: Vec<Node> = []
+    for i in 0..250 { many_sub.push(menu_test_leaf("Item$i")) }
+    let capped = collect_all([menu_test_submenu("Big", many_sub)])
+    assert capped.len() == PER_SUBMENU_LIMIT
+    let many_root: Vec<Node> = []
+    for i in 0..250 { many_root.push(menu_test_leaf("Root$i")) }
+    assert collect_all(many_root).len() == 250
+
+    // Depth is bounded at kMaxDepth.
+    let deep = menu_test_leaf("Bottom")
+    for i in 0..MAX_DEPTH + 2 { deep = menu_test_submenu("Level$i", [deep.clone()]) }
+    assert collect_all([deep]).is_empty()
+
+    // The whole snapshot is bounded, and cancellation stops early.
+    let huge: Vec<Node> = []
+    for i in 0..2500 { huge.push(menu_test_leaf("Huge$i")) }
+    assert collect_all(huge).len() == ITEM_LIMIT
+    let calls: u64 = 0
+    let soon = collect(huge, { =>
+        calls += 1
+        calls > 5
+    })
+    assert soon.len() <= 5
+}
+
+test "ranking" {
+    // Ranking: empty query returns no rows (the screen lists the snapshot itself).
+    let menu_items: Vec<Item> = [
+        make_item("New", ["File"], "Ctrl+N"),
+        make_item("PDF", ["File", "Export"], "Ctrl+S"),
+        make_item("Find", ["Edit"], "Ctrl+F"),
+        make_item("Copy", ["Edit"], "Ctrl+C"),
+        make_item("Copy", ["File"]),
+        make_item("Save As...", ["File"]),
+    ]
+    assert rank(menu_items, nanocast.matching.text("")).is_empty()
+
+    // Fuzzy title and path hits, with an exact title leading.
+    let found1 = rank(menu_items, nanocast.matching.text("pdf"))
+    assert found1.len() == 1 && found1[0] == 1
+    let found2 = rank(menu_items, nanocast.matching.text("export pdf"))
+    assert !found2.is_empty() && found2[0] == 1
+    let found3 = rank(menu_items, nanocast.matching.text("new"))
+    assert !found3.is_empty() && found3[0] == 0
+    let found4 = rank(menu_items, nanocast.matching.text("save as"))
+    assert !found4.is_empty() && found4[0] == 5
+    // Equal hits break ties by path, then title, case-insensitively.
+    let found5 = rank(menu_items, nanocast.matching.text("copy"))
+    assert found5.len() == 2 && found5[0] == 3 && found5[1] == 4
+    assert rank(menu_items, nanocast.matching.text("zzzz")).is_empty()
+
+    // Whitespace terms fall back to matching every term against the title.
+    let words: Vec<Item> = [make_item("Save as PDF", ["File"]), make_item("Save", ["File"])]
+    let found6 = rank(words, nanocast.matching.text("save pdf"))
+    assert found6.len() == 1 && found6[0] == 0
+
+    // Ranking is capped at upstream's result limit.
+    let many: Vec<Item> = []
+    for _ in 0..250 { many.push(make_item("Window", ["View"])) }
+    assert rank(many, nanocast.matching.text("window")).len() == RESULT_LIMIT
+}

@@ -1,0 +1,14 @@
+// Pure decisions of settings.ini options: the uninstallKey line.
+namespace nanocast.windows
+
+test "uninstallKey defaults to Delete, empty turns it off and a bad key says so" {
+    let missing = uninstall_key_from("[General]\n")
+    assert missing.key.vk == 46 && missing.key.mods == 0 && missing.problem == ""
+    let empty = uninstall_key_from("[General]\nuninstallKey=\n")
+    assert empty.key.vk == 0 && empty.key.mods == 0 && empty.problem == ""
+    let shifted = uninstall_key_from("[General]\nuninstallKey=Shift+Delete\n")
+    assert shifted.key.vk == 46 && shifted.key.mods == nanocast.hotkey.MOD_SHIFT && shifted.problem == ""
+    let bad = uninstall_key_from("[General]\nuninstallKey=Ctrl+\n")
+    assert bad.key.vk == 0 && bad.key.mods == 0
+    assert bad.problem == "uninstallKey=Ctrl+ is not a key, so it is off.\n"
+}
