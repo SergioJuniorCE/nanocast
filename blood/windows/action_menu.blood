@@ -6,9 +6,9 @@ namespace nanocast.windows
 const ACTION_WINDOW_CLASS: str = "NanoCastActions"
 const ACTION_USER_DATA: i32 = -21
 const ACTION_COPY: u32 = 0x00CC_0020
-const ACTION_BG: u32 = 0x302C2C
-const ACTION_SEL: u32 = 0x433E3E
-const ACTION_LINE: u32 = 0x413C3C
+const ACTION_BG: u32 = 0x302122
+const ACTION_SEL: u32 = 0x4A3738
+const ACTION_LINE: u32 = 0x443233
 const ACTION_INSET: i32 = 16
 const ACTION_LABEL: i32 = 44
 const ACTION_KEY: i32 = 20
