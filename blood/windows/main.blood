@@ -27,6 +27,7 @@ const CHILD_EDIT: u32 = 0x5000_0080
 const EDIT_LIMIT: u64 = 255
 const ARROW: u64 = 32512
 const ALREADY_EXISTS: u32 = 183
+const ANY_PROCESS: u32 = 0xFFFFFFFF
 const PER_MONITOR_AWARE_V2: i64 = -4
 const TRACK_LEAVE: u32 = 2
 const ABORT_IF_HUNG: u32 = 2
@@ -103,7 +104,8 @@ priv fn start(options: Options) -> u8 needs { App, std.tasks.Tasks } {
     if start_again_wider() { return 0 }
     let lock = Win.create_mutex(0, 1, wide("NanoCastWin.SingleInstance$own"))
     if Win.last_error() == ALREADY_EXISTS {
-        forward_link(class, options.link)
+        // Started again by hand: the user wants to see it, not a program that ends without a word.
+        forward_link(class, if options.link.is_empty() { "nanocast://open" } else { options.link })
         let _ = Win.close_handle(lock)
         return 0
     }
@@ -324,11 +326,12 @@ priv fn set_attribute(window: u64, attribute: u32, setting: u32) -> bool needs {
 
 /// Hands `link` to the copy that already runs, which may still be creating its window.
 priv fn forward_link(class_name: str, link: str) needs { Win } {
-    if link.is_empty() { return }
     let units_count = std.utf16.utf8_to_utf16(link).len() + 1
     for _ in 0..40u64 {
         let target = Win.find_window(wide(class_name), 0)
         if target != 0 {
+            // Only this process, which the user just started, may let the other one take the keyboard.
+            let _ = Win.allow_foreground(ANY_PROCESS)
             send_copy_data(target, wide(link), units_count.to_u32() * 2)
             return
         }
