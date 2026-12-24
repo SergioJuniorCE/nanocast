@@ -181,19 +181,13 @@ pub fn Launcher.show(mut launcher: Launcher, screen: Screen) needs { App } {
     launcher.palette.set_dpi(dpi.to_i32())
     let info = MonitorInfo {}
     let _ = Win.monitor_info(monitor, mut info)
-    let left = info.work.left + (info.work.right - info.work.left - launcher.palette.scale(WIDTH)) / 2
-    let top = info.work.top + (info.work.bottom - info.work.top) / 4
-    launcher.palette.room = info.work.bottom - top
-    let _ = Win.position(window, TOPMOST, left, top, 0, 0, NO_SIZE)
+    launcher.palette.work = info.work
+    launcher.palette.room = info.work.bottom - info.work.top - (info.work.bottom - info.work.top) / 4
+    launcher.palette.place()
     launcher.screens = [screen]
     launcher.direct = screen != Screen.Search
     launcher.enter("")
-    let below = top + launcher.palette.size.cy
-    if below > info.work.bottom {
-        let lifted = std.num.max(info.work.top, info.work.bottom - launcher.palette.size.cy)
-        let _ = Win.position(window, 0, left, lifted, 0, 0, NO_SIZE | NO_ORDER | NO_ACTIVATE)
-    }
-    launcher.palette.place_pane()
+    launcher.palette.place()
     launcher.paint()
     let _ = Win.show_window(launcher.palette.pane, SW_SHOWNOACTIVATE)
     let _ = Win.show_window(window, SHOW)
@@ -337,6 +331,9 @@ pub fn Launcher.find(mut launcher: Launcher) needs { App } {
     if launcher.actions.active { launcher.close_actions() }
     let query = nanocast.userlists.trim(launcher.palette.typed())
     launcher.query = query.clone()
+    let shelf = launcher.screen() == Screen.Clipboard
+    let moves = shelf != launcher.palette.shelf
+    launcher.palette.shelf = shelf
     launcher.palette.set_hint(launcher.quick_ai_hint())
     launcher.answer = .None
     launcher.palette.card = .None
@@ -355,6 +352,10 @@ pub fn Launcher.find(mut launcher: Launcher) needs { App } {
     launcher.palette.hovered = -1
     launcher.palette.scroll = 0
     launcher.palette.fit()
+    if moves {
+        launcher.palette.place_edit()
+        launcher.palette.place()
+    }
 }
 
 /// The first screen's rows: an answer, then the apps and commands, then what else to do with the text.

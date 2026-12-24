@@ -254,6 +254,16 @@ pub fn Canvas.line(canvas: Canvas, text: str, area: Rect, ink: Ink) needs { Win 
     let _ = Win.draw_text(canvas.dc, units, units.len().to_i32() - 1, mut place, LINE | align | cut)
 }
 
+/// Text wrapped to `area`, cut where it is full.
+pub fn Canvas.words(canvas: Canvas, text: str, area: Rect, font: u64, color: u32) needs { Win } {
+    let _ = Win.select(canvas.dc, font)
+    let _ = Win.text_color(canvas.dc, color)
+    let units = wide(text)
+    let place = area
+    // DT_EDITCONTROL breaks a word longer than the line, and leaves out a last line that would show in part.
+    let _ = Win.draw_text(canvas.dc, units, units.len().to_i32() - 1, mut place, DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS | DT_NOPREFIX)
+}
+
 pub fn Canvas.width(canvas: Canvas, text: str, font: u64) -> i32 needs { Win } {
     let _ = Win.select(canvas.dc, font)
     let units = wide(text)

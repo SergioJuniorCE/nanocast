@@ -18,3 +18,11 @@ test "only ASCII space, tab, CR and LF make clipboard text blank" {
     assert !clip_text_blank(" x ")
     assert !clip_text_blank("\u{00A0}")
 }
+
+test "a link is one web address" {
+    assert is_link(" https://github.com/sst \n")
+    assert is_link("http://localhost:3000")
+    assert !is_link("see https://github.com")
+    assert !is_link("https://a.example and more")
+    assert !is_link("git push")
+}

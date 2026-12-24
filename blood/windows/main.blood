@@ -828,6 +828,11 @@ priv fn Launcher.press(mut launcher: Launcher, key: u64) -> bool needs { App } {
             _ => ()
         }
     }
+    let count = launcher.palette.rows.len().to_i32()
+    if launcher.palette.shelf && (key == VK_LEFT || key == VK_RIGHT) {
+        launcher.pick(nanocast.listview.wrap(launcher.palette.selected, if key == VK_LEFT { -1 } else { 1 }, count))
+        return true
+    }
     if launcher.screen() == Screen.Clipboard && Win.key_state(VK_CONTROL) < 0
         && ((key >= '1' && key <= '9') || key == '0') {
         let slot = if key == '0' { 9 } else { key - '1' }
@@ -843,12 +848,11 @@ priv fn Launcher.press(mut launcher: Launcher, key: u64) -> bool needs { App } {
         && launcher.run_selected_as_admin() {
         return true
     }
-    let count = launcher.palette.rows.len().to_i32()
     match key {
         VK_DOWN => launcher.pick(nanocast.listview.wrap(launcher.palette.selected, 1, count))
         VK_UP => launcher.pick(nanocast.listview.wrap(launcher.palette.selected, -1, count))
-        VK_NEXT => launcher.pick(nanocast.listview.page_move(launcher.palette.selected, PAGE, count))
-        VK_PRIOR => launcher.pick(nanocast.listview.page_move(launcher.palette.selected, -PAGE, count))
+        VK_NEXT => launcher.pick(nanocast.listview.page_move(launcher.palette.selected, launcher.palette.page(), count))
+        VK_PRIOR => launcher.pick(nanocast.listview.page_move(launcher.palette.selected, -launcher.palette.page(), count))
         VK_RETURN => launcher.activate(launcher.palette.selected, Win.key_state(VK_CONTROL) < 0)
         VK_ESCAPE => launcher.back()
         VK_TAB => launcher.tab()
@@ -930,7 +934,7 @@ priv fn Launcher.turn_wheel(mut launcher: Launcher, wparam: u64) {
     } else {
         launcher.palette.rows.len().to_i32()
     }
-    let page = if launcher.grid_active() { GRID_PAGE } else { PAGE }
+    let page = if launcher.grid_active() { GRID_PAGE } else { launcher.palette.page() }
     launcher.palette.scroll = nanocast.listview.clamp_scroll(launcher.palette.scroll + by, count, page)
     // Another row slides under the pointer; its next move finds it.
     launcher.palette.hovered = -1

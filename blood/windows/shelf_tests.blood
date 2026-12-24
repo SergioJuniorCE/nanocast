@@ -1,0 +1,25 @@
+namespace nanocast.windows
+
+test "the shelf fills the screen with cards of a readable width" {
+    // 1920, 1366 and 5120 pixels across, without the margins; then one narrower than a card.
+    assert shelf_cards(1856, 170, 232) == (8, 232)
+    assert shelf_cards(1302, 170, 232) == (7, 186)
+    assert shelf_cards(5056, 170, 232) == (8, 232)
+    assert shelf_cards(100, 170, 232) == (1, 100)
+}
+
+test "a click finds the card under it" {
+    let faces = Faces { text: "", display: "", icons: "", sparkle: "" }
+    let palette = Palette { faces, dpi: 96, shelf: true, work: Rect { left: 0, top: 0, right: 1920, bottom: 1040 } }
+    palette.rows = [Row { act: .Place(i), section: "" } for i in 0..10u64]
+    palette.scroll = 1
+    let y = palette.body_top() + 20
+    assert palette.card_at(8, y) == 1
+    assert palette.card_at(8 + 232 * 2, y) == 3
+    assert palette.card_at(8 + 232 * 8, y) == -1
+    assert palette.card_at(7, y) == -1
+    assert palette.card_at(8, palette.body_top()) == -1
+    palette.scroll = 0
+    palette.rows.truncate(2)
+    assert palette.card_at(8 + 232 * 2, y) == -1
+}

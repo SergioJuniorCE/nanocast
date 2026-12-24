@@ -82,6 +82,10 @@ pub struct Palette {
     pub talk: Talk = Talk {}
     /// What Enter does while there are no rows, for the footer.
     pub enter: str = ""
+    /// Whether the rows are Clipboard History's cards, along the bottom of the screen.
+    pub shelf: bool = false
+    /// The part of its monitor that the taskbar leaves.
+    pub work: Rect = Rect {}
     /// The height from the palette's top to the end of its monitor, or 0 before it has shown.
     pub room: i32 = 0
     pub cue: str = ""
@@ -130,6 +134,10 @@ pub fn Palette.bar_height(palette: Palette) -> i32 {
     }
 }
 
+priv fn Palette.width(palette: Palette) -> i32 { if palette.shelf { palette.shelf_width() } else { palette.scale(WIDTH) } }
+
+priv fn Palette.bar_width(palette: Palette) -> i32 { palette.scale(if palette.shelf { SHELF_BAR } else { WIDTH }) }
+
 /// Where the pane under the search box starts.
 pub fn Palette.body_top(palette: Palette) -> i32 { palette.bar_height() + palette.scale(GAP) }
 
@@ -154,6 +162,7 @@ priv fn Palette.grid_tile_left(palette: Palette, column: i32) -> i32 {
 
 /// The rows and headings on screen.
 pub fn Palette.slots(palette: Palette) -> Vec<nanocast.listview.Slot> {
+    if palette.shelf { return palette.shelf_slots() }
     if palette.grid_active {
         let slots: Vec<nanocast.listview.Slot> = []
         let total = palette.grid_layout.rows.len().to_i32()
@@ -181,23 +190,44 @@ pub fn Palette.slots(palette: Palette) -> Vec<nanocast.listview.Slot> {
         { a, b => palette.rows[a.to_u64()].section == palette.rows[b.to_u64()].section })
 }
 
-/// How many rows `slot` shows from its own on: a grid's line of tiles has several.
+/// How many rows `slot` shows from its own on: a grid's line of tiles and the shelf have several.
 pub fn Palette.rows_in(palette: Palette, slot: nanocast.listview.Slot) -> i32 {
+    if palette.shelf { return palette.shelf_count() }
     if !palette.grid_active || slot.header { return 1 }
     palette.grid_layout.rows[palette.grid_layout.row_of[slot.row.to_u64()].to_u64()].count
 }
 
 /// Sizes both panes to the rows.
 pub fn Palette.fit(mut palette: Palette) needs { Win } {
-    let rows = if palette.rows.is_empty() { 0 } else { palette.scale(PAD) * 2 + nanocast.listview.height_of(palette.slots()) }
+    let rows = if palette.shelf {
+        palette.scale(PAD) * 2 + palette.scale(SHELF_CARD)
+    } else if palette.rows.is_empty() {
+        0
+    } else {
+        palette.scale(PAD) * 2 + nanocast.listview.height_of(palette.slots())
+    }
     let height = palette.body_top() + palette.scale(FOOTER) + rows + palette.fit_talk(rows)
     // An empty list gets room to say why, rather than collapsing to the bar.
     if rows == 0 && !palette.talk.shown { height += palette.scale(EMPTY) }
-    let size = Size { cx: palette.scale(WIDTH), cy: height }
+    let size = Size { cx: palette.width(), cy: height }
     palette.size = size
-    let _ = Win.position(palette.window, 0, 0, 0, size.cx, palette.bar_height(), NO_MOVE | NO_ORDER | NO_ACTIVATE)
+    let _ = Win.position(palette.window, 0, 0, 0, palette.bar_width(), palette.bar_height(), NO_MOVE | NO_ORDER | NO_ACTIVATE)
     palette.place_pane()
     palette.dirty = true
+}
+
+/// Puts both panes where they belong in the work area: a list a quarter of the way down, or higher if it would not fit;
+/// the shelf along the bottom.
+pub fn Palette.place(palette: Palette) needs { Win } {
+    let work = palette.work
+    let left = work.left + (work.right - work.left - palette.size.cx) / 2
+    let top = if palette.shelf {
+        work.bottom - palette.scale(SHELF_MARGIN) - palette.size.cy
+    } else {
+        std.num.max(work.top, std.num.min(work.top + (work.bottom - work.top) / 4, work.bottom - palette.size.cy))
+    }
+    let _ = Win.position(palette.window, TOPMOST, left, top, 0, 0, NO_SIZE | NO_ACTIVATE)
+    palette.place_pane()
 }
 
 /// Puts the lower pane under the search box, wherever that is.
@@ -266,7 +296,7 @@ pub fn Palette.place_edit(palette: Palette) needs { Win } {
         return
     }
     let left = palette.scale(TEXT_LEFT)
-    let right = palette.scale(WIDTH) - palette.scale(if palette.hint { HINT_ROOM } else { 20 })
+    let right = palette.bar_width() - palette.scale(if palette.hint { HINT_ROOM } else { 20 })
     let _ = Win.position(palette.edit, 0, left, (palette.scale(BAR) - palette.edit_height) / 2,
         right - left, palette.edit_height, NO_ORDER | NO_ACTIVATE)
 }
@@ -280,12 +310,13 @@ pub fn Palette.set_cue(mut palette: Palette, cue: str) needs { Win } {
 pub fn Palette.select(mut palette: Palette, row: i32) {
     if row < 0 || row >= palette.rows.len().to_i32() { return }
     palette.selected = row
-    palette.scroll = nanocast.listview.reveal(palette.scroll, row, palette.rows.len().to_i32(), PAGE)
+    palette.scroll = nanocast.listview.reveal(palette.scroll, row, palette.rows.len().to_i32(), palette.page())
 }
 
 /// The row at client point `x`, `y`.
 pub fn Palette.row_at(palette: Palette, x: i32, y: i32) -> i32 {
     if palette.rows.is_empty() { return -1 }
+    if palette.shelf { return palette.card_at(x, y) }
     if !palette.grid_active { return nanocast.listview.hit_slot(palette.slots(), y) ?? -1 }
     let slots = palette.slots()
     let tile = palette.grid_tile()
@@ -367,7 +398,7 @@ pub fn Palette.paint(mut palette: Palette, views: [View], empty: Empty) needs { 
 }
 
 /// What the footer says. A list's selected row says itself what Enter does, in place of its detail, so the footer has
-/// the detail; a grid's tile or a chat has no room for it, so the footer has what Enter does.
+/// the detail; a grid's tile, a card or a chat has no room for it, so the footer has what Enter does.
 priv fn Palette.selected_view(palette: Palette, views: [View]) -> Foot {
     if palette.rows.is_empty() { return Foot { enter: palette.enter.clone() } }
     let at: u64 = 0
@@ -375,7 +406,7 @@ priv fn Palette.selected_view(palette: Palette, views: [View]) -> Foot {
         let count = palette.rows_in(slot)
         if !slot.header && palette.selected >= slot.row && palette.selected < slot.row + count {
             let view = views[at + (palette.selected - slot.row).to_u64()]
-            let own = !palette.grid_active && !palette.is_card(slot.row)
+            let own = !palette.shelf && !palette.grid_active && !palette.is_card(slot.row)
             return Foot { enter: if own { "" } else { view.enter.clone() }, detail: if own { view.detail.clone() } else { "" } }
         }
         at += count.to_u64()
@@ -383,7 +414,7 @@ priv fn Palette.selected_view(palette: Palette, views: [View]) -> Foot {
     Foot {}
 }
 
-priv fn Palette.footer_top(palette: Palette) -> i32 { palette.size.cy - palette.scale(FOOTER) }
+pub fn Palette.footer_top(palette: Palette) -> i32 { palette.size.cy - palette.scale(FOOTER) }
 
 priv fn Palette.paint_frame(palette: Palette, canvas: Canvas) needs { Win } {
     let right = palette.size.cx
@@ -391,11 +422,11 @@ priv fn Palette.paint_frame(palette: Palette, canvas: Canvas) needs { Win } {
     canvas.fill(Rect { left: 0, top: 0, right, bottom }, palette.background)
     let bar = palette.bar_height()
     if palette.edge {
-        for edge in [Rect { left: 0, top: 0, right, bottom: bar }, Rect { left: 0, top: palette.body_top(), right, bottom }] {
+        for edge in [Rect { left: 0, top: 0, right: palette.bar_width(), bottom: bar }, Rect { left: 0, top: palette.body_top(), right, bottom }] {
             canvas.fill(Rect { bottom: edge.top + 1, ..edge }, COLOR_KEY_EDGE)
             canvas.fill(Rect { top: edge.bottom - 1, ..edge }, COLOR_KEY_EDGE)
             canvas.fill(Rect { right: 1, ..edge }, COLOR_KEY_EDGE)
-            canvas.fill(Rect { left: right - 1, ..edge }, COLOR_KEY_EDGE)
+            canvas.fill(Rect { left: edge.right - 1, ..edge }, COLOR_KEY_EDGE)
         }
     }
     if palette.area == 0 {
@@ -413,6 +444,10 @@ priv fn Palette.paint_frame(palette: Palette, canvas: Canvas) needs { Win } {
 }
 
 priv fn Palette.paint_slot(palette: Palette, canvas: Canvas, slot: nanocast.listview.Slot, views: [View]) needs { Win } {
+    if palette.shelf {
+        palette.paint_cards(canvas, slot, views)
+        return
+    }
     let area = Rect { left: 0, top: slot.top, right: palette.size.cx, bottom: slot.top + slot.height }
     let side = canvas.scale(SIDE)
     if slot.header {
@@ -551,6 +586,10 @@ priv fn paint_half(canvas: Canvas, area: Rect, text: str, label: str, chip: u32)
 
 /// A thin thumb in the right margin shows where the visible slice sits.
 priv fn Palette.paint_thumb(palette: Palette, canvas: Canvas) needs { Win } {
+    if palette.shelf {
+        palette.paint_shelf_thumb(canvas)
+        return
+    }
     let count = if palette.grid_active { palette.grid_layout.rows.len().to_i32() } else { palette.rows.len().to_i32() }
     let page = if palette.grid_active { GRID_PAGE } else { PAGE }
     if count <= page { return }
