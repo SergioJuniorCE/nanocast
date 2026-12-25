@@ -52,7 +52,7 @@ pub fn Launcher.describe(mut launcher: Launcher, row: Row) -> View needs { App }
             Screen.Emoji => describe_emoji(place)
             Screen.Windows => launcher.windows.describe(place)
             Screen.Snippets => launcher.snippets_screen.describe(place)
-            Screen.Clipboard => launcher.clipboard.describe(place, launcher.palette.scale(ICON))
+            Screen.Clipboard => launcher.clipboard.describe(place, launcher.palette.face_side())
             Screen.SaveLayout => launcher.save_layout.describe(place)
             Screen.Layouts => launcher.layouts.describe(place)
             Screen.Rooms => launcher.describe_room(place)

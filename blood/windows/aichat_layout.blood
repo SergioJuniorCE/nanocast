@@ -507,7 +507,7 @@ pub fn talk_view(content: i32, most: i32, least: i32, rows: i32, room: i32) -> i
 /// unless the user has scrolled away from it.
 pub fn Palette.fit_talk(mut palette: Palette, rows: i32) -> i32 needs { Win } {
     if !palette.talk.shown { return 0 }
-    let room = if palette.room > 0 { palette.room - palette.scale(BAR) - palette.scale(FOOTER) } else { 0 }
+    let room = if palette.room > 0 { palette.room - palette.body_top() - palette.scale(FOOTER) } else { 0 }
     palette.talk.view = talk_view(palette.talk.content, palette.scale(TALK_VIEW), palette.scale(TALK_LEAST), rows, room)
     let most = palette.talk.content - palette.talk.view
     palette.talk.scroll = if palette.talk.held { std.num.min(palette.talk.scroll, most) } else { most }
@@ -525,7 +525,7 @@ pub fn Palette.scroll_talk(mut palette: Palette, by: i32) -> bool {
 }
 
 pub fn Palette.paint_talk(palette: Palette, canvas: Canvas) needs { Win } {
-    let top = canvas.scale(BAR)
+    let top = palette.body_top()
     let bottom = top + palette.talk.view
     let side = canvas.scale(TALK_SIDE)
     let saved = Win.save_dc(canvas.dc)

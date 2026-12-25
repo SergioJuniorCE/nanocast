@@ -1264,6 +1264,7 @@ pub shareable extern service Win {
 
     // oleaut32
     @c_symbol("nanocast_window_proc") fn window_proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
+    @c_symbol("nanocast_pane_proc") fn pane_proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
     @c_symbol("nanocast_hook_window_proc") fn hook_window_proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
     @c_symbol("nanocast_quick_panel_proc") fn quick_panel_proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>
     @c_symbol("nanocast_dictation_panel_proc") fn dictation_panel_proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>

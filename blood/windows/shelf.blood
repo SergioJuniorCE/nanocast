@@ -1,0 +1,113 @@
+// Clipboard History's shelf: the clips as a row of cards along the bottom of the screen, under a short search box.
+namespace nanocast.windows
+
+/// Between the shelf and the edges of the screen.
+const SHELF_MARGIN: i32 = 24
+/// The search box's width.
+const SHELF_BAR: i32 = 340
+/// A card's slot, whose padding keeps the cards apart.
+const SHELF_CARD: i32 = 184
+const CARD_LEAST: i32 = 170
+const CARD_MOST: i32 = 232
+const CARD_PAD: i32 = 8
+/// The clip itself, at the top of its card.
+const FACE: i32 = 122
+/// The most cards at once, and so the most thumbnails to make before the shelf shows.
+pub const SHELF_PAGE: i32 = 8
+
+/// How many cards go side by side in `room`, and how wide each is.
+pub fn shelf_cards(room: i32, least: i32, most: i32) -> (i32, i32) {
+    let count = std.num.max(1, std.num.min(room / least, SHELF_PAGE))
+    (count, std.num.min(room / count, most))
+}
+
+priv fn Palette.cards(palette: Palette) -> (i32, i32) {
+    let room = palette.work.right - palette.work.left - (palette.scale(SHELF_MARGIN) + palette.scale(PAD)) * 2
+    shelf_cards(room, palette.scale(CARD_LEAST), palette.scale(CARD_MOST))
+}
+
+pub fn Palette.shelf_width(palette: Palette) -> i32 {
+    let (count, width) = palette.cards()
+    count * width + palette.scale(PAD) * 2
+}
+
+/// How many rows, or cards, are on screen at once.
+pub fn Palette.page(palette: Palette) -> i32 { if palette.shelf { palette.cards().0 } else { PAGE } }
+
+/// How wide a clip's picture is.
+pub fn Palette.face_side(palette: Palette) -> i32 { palette.cards().1 - palette.scale(CARD_PAD) * 2 }
+
+/// The cards on screen, as the one line they are.
+pub fn Palette.shelf_slots(palette: Palette) -> Vec<nanocast.listview.Slot> {
+    if palette.rows.is_empty() { return [] }
+    [nanocast.listview.Slot { row: palette.scroll, top: palette.body_top() + palette.scale(PAD), height: palette.scale(SHELF_CARD), header: false }]
+}
+
+pub fn Palette.shelf_count(palette: Palette) -> i32 {
+    std.num.min(palette.rows.len().to_i32() - palette.scroll, palette.page())
+}
+
+pub fn Palette.card_at(palette: Palette, x: i32, y: i32) -> i32 {
+    let row = nanocast.listview.hit_slot(palette.slots(), y) ?? return -1
+    let from = x - palette.scale(PAD)
+    if from < 0 { return -1 }
+    let at = from / palette.cards().1
+    if at < palette.shelf_count() { row + at } else { -1 }
+}
+
+pub fn Palette.paint_cards(palette: Palette, canvas: Canvas, slot: nanocast.listview.Slot, views: [View]) needs { Win } {
+    let width = palette.cards().1
+    for i in 0..views.len() {
+        let row = slot.row + i.to_i32()
+        let left = palette.scale(PAD) + i.to_i32() * width
+        let area = Rect { left, top: slot.top, right: left + width, bottom: slot.top + slot.height }
+        let selected = row == palette.selected
+        let under = if selected { COLOR_SELECTED } else if row == palette.hovered { COLOR_HOVER } else { palette.background }
+        if under != palette.background {
+            canvas.round(area, canvas.scale(28), under, if selected { mix(COLOR_TEXT, under, 45) } else { under })
+        }
+        paint_clip(canvas, area, views[i], under)
+    }
+}
+
+/// A clip's picture or text, over what it is and when it was copied.
+priv fn paint_clip(canvas: Canvas, area: Rect, view: View, under: u32) needs { Win } {
+    let pad = canvas.scale(CARD_PAD)
+    let face = Rect { left: area.left + pad, top: area.top + pad, right: area.right - pad, bottom: area.top + pad + canvas.scale(FACE) }
+    let fill = mix(COLOR_TEXT, under, 10)
+    canvas.round(face, canvas.scale(16), fill, fill)
+    if view.image != 0 {
+        // The picture is a square as wide as the face, so a tall one loses its top and bottom.
+        let over = (face.right - face.left - (face.bottom - face.top)) / 2
+        let saved = Win.save_dc(canvas.dc)
+        let _ = Win.intersect_clip(canvas.dc, face.left, face.top, face.right, face.bottom)
+        canvas.image(Rect { top: face.top - over, bottom: face.bottom + over, ..face }, view.image)
+        if saved != 0 { let _ = Win.restore_dc(canvas.dc, saved) }
+    } else if view.sub.is_empty() {
+        canvas.line(view.glyph.code, face, Ink { font: canvas.fonts.empty_icon, color: COLOR_FAINT, align: .Center })
+    } else {
+        let inset = canvas.scale(10)
+        canvas.words(view.sub, Rect { left: face.left + inset, top: face.top + inset, right: face.right - inset, bottom: face.bottom - inset },
+            canvas.fonts.code, COLOR_TEXT)
+    }
+    let left = face.left + canvas.scale(4)
+    let name = face.bottom + canvas.scale(6)
+    let when = name + canvas.scale(20)
+    canvas.line(view.title, Rect { left, top: name, right: face.right, bottom: when },
+        Ink { font: canvas.fonts.bold, color: COLOR_TEXT, cut: .End })
+    canvas.line(view.detail, Rect { left, top: when, right: face.right, bottom: when + canvas.scale(18) },
+        Ink { font: canvas.fonts.small, color: if under == COLOR_SELECTED { COLOR_TEXT } else { COLOR_DIM }, cut: .End })
+}
+
+/// A thin thumb under the cards shows where they are among all of them.
+pub fn Palette.paint_shelf_thumb(palette: Palette, canvas: Canvas) needs { Win } {
+    let count = palette.rows.len().to_i32()
+    let page = palette.page()
+    if count <= page { return }
+    let side = canvas.scale(SIDE)
+    let track = palette.size.cx - side * 2
+    let width = std.num.max(canvas.scale(24), track * page / count)
+    let left = side + (track - width) * palette.scroll / (count - page)
+    let bottom = palette.footer_top() + canvas.scale(4)
+    canvas.round(Rect { left, top: bottom - canvas.scale(4), right: left + width, bottom }, canvas.scale(4), COLOR_THUMB, COLOR_THUMB)
+}

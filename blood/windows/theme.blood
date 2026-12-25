@@ -6,8 +6,10 @@ namespace nanocast.windows
 pub fn rgb(red: u32, green: u32, blue: u32) -> u32 { red | green << 8 | blue << 16 }
 
 pub const COLOR_BACK: u32 = 0x1B1818
-/// How opaque the black over the blurred desktop is, of 255.
-pub const BLUR_TINT: u8 = 0xE0
+/// What lies over the blurred desktop, and how opaque it is, of 255. Over a white desktop it is just dark enough for
+/// white text on a selected row to keep a contrast of 4.5.
+pub const BLUR_COLOR: u32 = 0x1E1112
+pub const BLUR_TINT: u8 = 0xC4
 pub const COLOR_SELECTED: u32 = 0x312C2C
 pub const COLOR_TEXT: u32 = 0xF3F0F0
 pub const COLOR_DIM: u32 = 0x978E8E
@@ -39,6 +41,9 @@ const WEIGHT_SEMIBOLD: i32 = 600
 const DEFAULT_CHARSET: u32 = 1
 const CLEARTYPE_QUALITY: u32 = 5
 const FACE_ROOM: i32 = 32
+
+/// How tall a keycap is, and the least it is wide.
+const KEY: i32 = 22
 
 const LINE: u32 = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX
 
@@ -120,14 +125,14 @@ pub fn find_faces() -> Faces needs { Win } {
 
 pub fn make_fonts(faces: Faces, dpi: i32) -> Fonts needs { Win } {
     Fonts {
-        bar: make_font(scaled(18, dpi), WEIGHT_NORMAL, faces.display)
+        bar: make_font(scaled(20, dpi), WEIGHT_NORMAL, faces.display)
         row: make_font(scaled(14, dpi), WEIGHT_NORMAL, faces.text)
         small: make_font(scaled(12, dpi), WEIGHT_NORMAL, faces.text)
         bold: make_font(scaled(14, dpi), WEIGHT_SEMIBOLD, faces.text)
         footer: make_font(scaled(12, dpi), WEIGHT_SEMIBOLD, faces.text)
         answer: make_font(scaled(24, dpi), WEIGHT_SEMIBOLD, faces.display)
         code: make_font(scaled(14, dpi), WEIGHT_NORMAL, "Consolas")
-        icon: make_font(scaled(13, dpi), WEIGHT_NORMAL, faces.icons)
+        icon: make_font(scaled(16, dpi), WEIGHT_NORMAL, faces.icons)
         key_icon: make_font(scaled(11, dpi), WEIGHT_NORMAL, faces.icons)
         empty_icon: make_font(scaled(28, dpi), WEIGHT_NORMAL, faces.icons)
     }
@@ -154,16 +159,72 @@ pub fn Canvas.fill(canvas: Canvas, area: Rect, color: u32) needs { Win } {
     let _ = Win.fill(canvas.dc, area, Win.stock(STOCK_DC_BRUSH))
 }
 
-// shortcut: GDI RoundRect has no anti-aliasing, so corners step at small radii; move to Direct2D if they show.
-pub fn Canvas.round(canvas: Canvas, area: Rect, radius: i32, fill: u32, edge: u32) needs { Win } {
-    let dc = canvas.dc
-    let old_brush = Win.select(dc, Win.stock(STOCK_DC_BRUSH))
-    let old_pen = Win.select(dc, Win.stock(STOCK_DC_PEN))
-    let _ = Win.brush_color(dc, fill)
-    let _ = Win.pen_color(dc, edge)
-    let _ = Win.round_rect(dc, area.left, area.top, area.right, area.bottom, radius, radius)
-    let _ = Win.select(dc, old_brush)
-    let _ = Win.select(dc, old_pen)
+/// A rounded box with a line around it, its corners `across` wide. GDI's own RoundRect leaves steps in them, so they
+/// are blended here.
+pub fn Canvas.round(canvas: Canvas, area: Rect, across: i32, fill: u32, edge: u32) needs { Win } {
+    let radius = std.num.min(across, std.num.min(area.right - area.left, area.bottom - area.top)) / 2
+    if radius < 0 { return }
+    let inner = Rect { left: area.left + 1, top: area.top + 1, right: area.right - 1, bottom: area.bottom - 1 }
+    canvas.fill(Rect { left: area.left + radius, right: area.right - radius, ..area }, edge)
+    canvas.fill(Rect { top: area.top + radius, bottom: area.bottom - radius, ..area }, edge)
+    if fill != edge {
+        canvas.fill(Rect { left: area.left + radius, right: area.right - radius, ..inner }, fill)
+        canvas.fill(Rect { top: area.top + radius, bottom: area.bottom - radius, ..inner }, fill)
+    }
+    if radius > 0 { canvas.corners(area, radius, fill, edge) }
+}
+
+/// Takes the four corners of `area` out into one square, blends a circle over it and puts them back.
+priv fn Canvas.corners(canvas: Canvas, area: Rect, radius: i32, fill: u32, edge: u32) needs { Win } {
+    let side = radius * 2
+    let info = BitmapInfo { width: side, height: -side }
+    let bits: u64 = 0
+    let square = Win.create_pixels(0, info, 0, mut bits, 0, 0)
+    let dc = Win.memory_dc(canvas.dc)
+    if square != 0 && dc != 0 {
+        let pixels: Vec<u8> = Vec.filled((side * side * 4).to_u64(), 0)
+        let old = Win.select(dc, square)
+        for corner in 0..4i32 {
+            let (x, y) = (corner % 2 * radius, corner / 2 * radius)
+            let (left, top) = (if x == 0 { area.left } else { area.right - radius }, if y == 0 { area.top } else { area.bottom - radius })
+            let _ = Win.blit(dc, x, y, radius, radius, canvas.dc, left, top, SOURCE_COPY)
+        }
+        let _ = Win.select(dc, old)
+        let _ = Win.read_pixels(dc, square, 0, side.to_u32(), mut pixels, mut info, 0)
+        blend_circle(mut pixels, side, fill, edge)
+        let _ = Win.write_pixels(bits, pixels, pixels.len())
+        let old = Win.select(dc, square)
+        for corner in 0..4i32 {
+            let (x, y) = (corner % 2 * radius, corner / 2 * radius)
+            let (left, top) = (if x == 0 { area.left } else { area.right - radius }, if y == 0 { area.top } else { area.bottom - radius })
+            let _ = Win.blit(canvas.dc, left, top, radius, radius, dc, x, y, SOURCE_COPY)
+        }
+        let _ = Win.select(dc, old)
+    }
+    if dc != 0 { let _ = Win.delete_dc(dc) }
+    if square != 0 { let _ = Win.delete_object(square) }
+}
+
+/// Blends a circle with a line around it over a square of BGRA pixels. It leaves their alpha, which tells Windows what
+/// to add to the blurred desktop and what to put over it.
+pub fn blend_circle(mut pixels: [u8], side: i32, fill: u32, edge: u32) {
+    let radius = side.to_f64() / 2.0
+    for y in 0..side {
+        for x in 0..side {
+            let across = x.to_f64() + 0.5 - radius
+            let down = y.to_f64() + 0.5 - radius
+            let within = radius + 0.5 - std.f64.sqrt(across * across + down * down)
+            let shape = std.num.max(0.0, std.num.min(1.0, within))
+            let inside = std.num.max(0.0, std.num.min(1.0, within - 1.0))
+            let at = ((y * side + x) * 4).to_u64()
+            for c in 0..3u64 {
+                let shift = 16 - c.to_u32() * 8
+                let under = pixels[at + c].to_f64() * (1.0 - shape)
+                let line = (edge >> shift & 0xFF).to_f64() * (shape - inside)
+                pixels[at + c] = std.f64.round(under + line + (fill >> shift & 0xFF).to_f64() * inside).to_u8()
+            }
+        }
+    }
 }
 
 /// How one line of text looks.
@@ -193,6 +254,16 @@ pub fn Canvas.line(canvas: Canvas, text: str, area: Rect, ink: Ink) needs { Win 
     let _ = Win.draw_text(canvas.dc, units, units.len().to_i32() - 1, mut place, LINE | align | cut)
 }
 
+/// Text wrapped to `area`, cut where it is full.
+pub fn Canvas.words(canvas: Canvas, text: str, area: Rect, font: u64, color: u32) needs { Win } {
+    let _ = Win.select(canvas.dc, font)
+    let _ = Win.text_color(canvas.dc, color)
+    let units = wide(text)
+    let place = area
+    // DT_EDITCONTROL breaks a word longer than the line, and leaves out a last line that would show in part.
+    let _ = Win.draw_text(canvas.dc, units, units.len().to_i32() - 1, mut place, DT_WORDBREAK | DT_EDITCONTROL | DT_END_ELLIPSIS | DT_NOPREFIX)
+}
+
 pub fn Canvas.width(canvas: Canvas, text: str, font: u64) -> i32 needs { Win } {
     let _ = Win.select(canvas.dc, font)
     let units = wide(text)
@@ -215,23 +286,23 @@ pub fn Canvas.shorter_path(canvas: Canvas, path: str, font: u64, room: i32) -> s
     shown
 }
 
-/// A rounded square tinted by `tint`, with the glyph from the icon font centred in it.
-pub fn Canvas.tile(canvas: Canvas, area: Rect, glyph: str, tint: u32) needs { Win } {
-    let fill = mix(tint, COLOR_BACK, 22)
-    canvas.round(area, canvas.scale(6), fill, fill)
+/// A pane of lighter glass over `under`, with the glyph from the icon font centred in it.
+pub fn Canvas.tile(canvas: Canvas, area: Rect, glyph: str, tint: u32, under: u32) needs { Win } {
+    let fill = mix(COLOR_TEXT, under, 10)
+    canvas.round(area, canvas.scale(16), fill, fill)
     canvas.line(glyph, area, Ink { font: canvas.fonts.icon, color: tint, align: .Center })
 }
 
 pub fn Canvas.key_width(canvas: Canvas, text: str, font: u64) -> i32 needs { Win } {
-    std.num.max(canvas.width(text, font) + canvas.scale(10), canvas.scale(20))
+    std.num.max(canvas.width(text, font) + canvas.scale(12), canvas.scale(KEY))
 }
 
 /// A keycap whose left edge is `x`, centred on `middle`; returns its right edge.
 pub fn Canvas.key(canvas: Canvas, x: i32, middle: i32, text: str, font: u64) -> i32 needs { Win } {
     let width = canvas.key_width(text, font)
-    let height = canvas.scale(20)
+    let height = canvas.scale(KEY)
     let area = Rect { left: x, top: middle - height / 2, right: x + width, bottom: middle - height / 2 + height }
-    canvas.round(area, canvas.scale(8), COLOR_KEY, COLOR_KEY_EDGE)
+    canvas.round(area, canvas.scale(12), COLOR_KEY_EDGE, COLOR_KEY_EDGE)
     canvas.line(text, area, Ink { font, color: COLOR_TEXT, align: .Center })
     x + width
 }

@@ -27,6 +27,8 @@ pub struct Inbox {
     pub picture: u64 = 0
     pub width: i32 = 0
     pub height: i32 = 0
+    /// Where in the picture the pane under the search box starts.
+    pub pane_top: i32 = 0
     pub background: u64 = 0
     pub background_color: u32 = 0
     pub text_color: u32 = 0
@@ -35,7 +37,9 @@ pub struct Inbox {
 }
 
 const USER_DATA: i32 = -21
-const SOURCE_COPY: u32 = 0x00CC0020
+/// MA_NOACTIVATE
+const NO_ACTIVATION: i64 = 3
+pub const SOURCE_COPY: u32 = 0x00CC0020
 /// COPYDATASTRUCT: the tag, the byte count, then the address.
 const COPY_DATA_BYTES: u64 = 24
 
@@ -44,6 +48,9 @@ pub fn attach_inbox(hwnd: u64, move inbox: Inbox) -> u64 needs { Win } {
     let _ = Win.set_window_long(hwnd, USER_DATA, handle)
     handle
 }
+
+/// Lets the pane show the picture in the same inbox.
+pub fn share_inbox(pane: u64, handle: u64) needs { Win } { let _ = Win.set_window_long(pane, USER_DATA, handle) }
 
 /// What was sent since the last call.
 pub fn take_events(handle: u64) -> Vec<Event> {
@@ -75,11 +82,12 @@ pub fn change_background(handle: u64, brush: u64, color: u32) -> u64 {
     old
 }
 
-pub fn set_picture(handle: u64, picture: u64, size: Size) {
+pub fn set_picture(handle: u64, picture: u64, size: Size, pane_top: i32) {
     let inbox = std.hot.box_take<Inbox>(handle)
     inbox.picture = picture
     inbox.width = size.cx
     inbox.height = size.cy
+    inbox.pane_top = pane_top
     std.hot.box_put(handle, move inbox)
 }
 
@@ -89,7 +97,7 @@ pub fn window_proc(hwnd: u64, id: u32, wparam: u64, lparam: i64) -> i64 needs { 
     if handle == 0 { return Win.default_proc(hwnd, id, wparam, lparam) }
     match id {
         WM_PAINT => {
-            paint_picture(hwnd, handle)
+            paint_picture(hwnd, handle, false)
             0
         }
         WM_ERASEBKGND => 1
@@ -134,6 +142,22 @@ pub fn window_proc(hwnd: u64, id: u32, wparam: u64, lparam: i64) -> i64 needs { 
     }
 }
 
+/// The pane under the search box. It shows its part of the palette's picture, and never takes the keyboard.
+@c_fn("nanocast_pane_proc")
+pub fn pane_proc(hwnd: u64, id: u32, wparam: u64, lparam: i64) -> i64 needs { Win } {
+    let handle = Win.window_long(hwnd, USER_DATA)
+    if handle == 0 { return Win.default_proc(hwnd, id, wparam, lparam) }
+    match id {
+        WM_PAINT => {
+            paint_picture(hwnd, handle, true)
+            0
+        }
+        WM_ERASEBKGND => 1
+        WM_MOUSEACTIVATE => NO_ACTIVATION
+        _ => Win.default_proc(hwnd, id, wparam, lparam)
+    }
+}
+
 priv fn taskbar_message(handle: u64) -> u32 {
     let inbox = std.hot.box_take<Inbox>(handle)
     let id = inbox.taskbar_created
@@ -149,15 +173,16 @@ priv fn leave(hwnd: u64, handle: u64, move event: Event) needs { Win } {
     let _ = Win.post(hwnd, WM_INBOX, 0, 0)
 }
 
-priv fn paint_picture(hwnd: u64, handle: u64) needs { Win } {
+priv fn paint_picture(hwnd: u64, handle: u64, pane: bool) needs { Win } {
     let inbox = std.hot.box_take<Inbox>(handle)
     let picture = inbox.picture
     let width = inbox.width
-    let height = inbox.height
+    let top = if pane { inbox.pane_top } else { 0 }
+    let height = inbox.height - top
     std.hot.box_put(handle, move inbox)
     let info = PaintInfo {}
     let dc = Win.begin_paint(hwnd, mut info)
-    if picture != 0 { let _ = Win.blit(dc, 0, 0, width, height, picture, 0, 0, SOURCE_COPY) }
+    if picture != 0 { let _ = Win.blit(dc, 0, 0, width, height, picture, 0, top, SOURCE_COPY) }
     let _ = Win.end_paint(hwnd, info)
 }
 

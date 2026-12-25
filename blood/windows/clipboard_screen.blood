@@ -4,7 +4,6 @@ namespace nanocast.windows
 
 pub const CLIP_SAVE_TIMER: u64 = 1
 pub const CLIP_RETRY_TIMER: u64 = 2
-const MAX_THUMBS: u64 = 8
 const CF_DIBV5: u32 = 17
 const PNG_FORMAT: str = "PNG"
 const WAIT_FOR_CLIPBOARD_MS: u32 = 100
@@ -38,6 +37,7 @@ pub fn ClipboardScreen.list(screen: ClipboardScreen, query: str) -> Vec<Row> {
     place_rows(found, "Clipboard")
 }
 
+/// A card: what the clip is, when it was copied, and its text or picture.
 pub fn ClipboardScreen.describe(mut screen: ClipboardScreen, place: u64, side: i32) -> View
     needs { Win, std.sys.Clock, std.sys.Fs, Com, nanocast.clipboard.Protector } {
     if place >= screen.history.entries.len() { return View { enter: "" } }
@@ -49,12 +49,23 @@ pub fn ClipboardScreen.describe(mut screen: ClipboardScreen, place: u64, side: i
     }
     let image = if entry.kind == .Image { screen.thumbnail(entry.hash, side) } else { 0 }
     View {
-        title: nanocast.clipboard.title(entry)
+        title: match entry.kind {
+            .Image => nanocast.clipboard.title(entry)
+            .Files => if entry.paths.len() > 1 { "Files" } else { "File" }
+            .Text => if is_link(entry.text) { "Link" } else { "Text" }
+        }
+        sub: if entry.kind == .Image { "" } else { nanocast.clipboard.title(entry) }
         detail: nanocast.clipboard.subtitle(entry, now())
         glyph
         image
         enter: "Paste"
     }
+}
+
+/// Whether `text` is one web address and nothing else.
+pub fn is_link(text: str) -> bool {
+    let link = std.text.trim(text)
+    (link.starts_with("https://") || link.starts_with("http://")) && !link.contains(" ") && !link.contains("\n")
 }
 
 pub fn ClipboardScreen.open(mut screen: ClipboardScreen, place: u64) -> Next
@@ -126,7 +137,7 @@ priv fn ClipboardScreen.thumbnail(mut screen: ClipboardScreen, hash: str, side: 
             }
         }
     }
-    if screen.thumbs.len() >= MAX_THUMBS {
+    if screen.thumbs.len() >= SHELF_PAGE.to_u64() {
         let oldest = screen.thumbs[0].bmp
         if oldest != 0 { let _ = Win.delete_object(oldest) }
         screen.thumbs = std.slice.to_vec(screen.thumbs[1..screen.thumbs.len()])
