@@ -85,6 +85,15 @@ test "title, usage, then name order" {
     assert compare(plain(6, "Item 2"), plain(6, "Item 10"), 2) == .Less
 }
 
+test "name order folds case and preserves numeric and Unicode comparisons" {
+    assert collate("aZ", "Ba") == .Less
+    assert collate("apP", "App") == .Equal
+    assert collate("App 19", "app 100") == .Less
+    assert collate("Item 002", "ITEM 2") == .Equal
+    assert collate("Cafe", "Caf\u{E9}") == .Equal
+    assert collate("App 2", "App \u{FF11}0") == .Less
+}
+
 test "alias hits" {
     assert alias_hit("vs", "vs") == .Exact
     assert alias_hit("vs", "v") == .Prefix

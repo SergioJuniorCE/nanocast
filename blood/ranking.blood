@@ -176,6 +176,17 @@ pub struct Candidate {
 /// Numeric and case-blind: "Item 2" before "Item 10".
 // shortcut: compares folded characters, not the user's locale order as CompareStringEx does on Windows.
 pub fn collate(a: str, b: str) -> Ordering {
+    // An ASCII mismatch can decide the order without allocating two folded names.
+    // Leave whole numeric runs to the natural sort below, even if the first digits match.
+    for k in 0..std.num.min(a.len(), b.len()) {
+        let left = a.byte(k)
+        let right = b.byte(k)
+        if left >= 0x80 || right >= 0x80 { break }
+        if std.text.is_ascii_digit(left) && std.text.is_ascii_digit(right) { break }
+        let l = if std.text.is_ascii_upper(left) { left + 32 } else { left }
+        let r = if std.text.is_ascii_upper(right) { right + 32 } else { right }
+        if l != r { return l.cmp(r) }
+    }
     let x = nanocast.fold.text(a)
     let y = nanocast.fold.text(b)
     let i: u64 = 0
