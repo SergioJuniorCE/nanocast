@@ -7,12 +7,21 @@
            Scope="perUser"
            Compressed="yes"
            InstallerVersion="500">
+    <!-- The old MSI asks nanocast.exe to quit while it is removed. NanoCast 0.4 may have replaced that exe, and
+         it would open and never end, so the old MSI goes only once this version's exe is in place. -->
     <MajorUpgrade DowngradeErrorMessage="A newer version of NanoCast is already installed. Uninstall it before installing this version."
-                  AllowSameVersionUpgrades="yes" />
+                  AllowSameVersionUpgrades="yes" Schedule="afterInstallExecute" />
     <MediaTemplate EmbedCab="yes" />
     <!-- NanoCast 0.4 came in another kind of installer. Without this, Windows Installer keeps the
          unversioned files it left in the folder, such as its extension helper. -->
     <Property Id="REINSTALLMODE" Value="amus" />
+
+    <!-- Set when the installed exe is a 0.4, the only version without the "quit" option. INSTALLFOLDER is not known yet. -->
+    <Property Id="NANOCAST04" Secure="yes">
+      <DirectorySearch Id="InstalledFolder" Path="[LocalAppDataFolder]Programs\NanoCast" Depth="0">
+        <FileSearch Id="InstalledExe04" Name="nanocast.exe" MinVersion="0.3.65535.65535" MaxVersion="0.4.65535.65535" />
+      </DirectorySearch>
+    </Property>
 
     <Property Id="ARPHELPLINK" Value="https://github.com/SergioJuniorCE/nanocast" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/SergioJuniorCE/nanocast" />
@@ -86,6 +95,11 @@
                  Before="StopNanoCast" Sequence="execute" />
     <CustomAction Id="StopNanoCast" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec"
                   Execute="immediate" Return="check" />
+    <SetProperty Id="WixQuietExecCmdLine" Action="SetStopNanoCast04" Sequence="execute" Before="StopNanoCast04"
+                 Value="&quot;[System64Folder]taskkill.exe&quot; /f /im nanocast.exe /im nanocast-ext.exe"
+                 Condition="NANOCAST04" />
+    <CustomAction Id="StopNanoCast04" BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" DllEntry="WixQuietExec"
+                  Execute="immediate" Return="ignore" />
     <!-- The app writes its "start at login" entry itself. RemoveRegistryValue would delete it on every install,
          and so on every update, instead of on uninstall. -->
     <SetProperty Id="WixQuietExecCmdLine" Action="SetRemoveLoginEntry" Sequence="execute" Before="RemoveLoginEntry"
@@ -99,7 +113,8 @@
                   Execute="immediate" Return="check" />
 
     <InstallExecuteSequence>
-      <Custom Action="StopNanoCast" Before="InstallValidate" Condition="Installed OR WIX_UPGRADE_DETECTED" />
+      <Custom Action="StopNanoCast" Before="InstallValidate" Condition="(Installed OR WIX_UPGRADE_DETECTED) AND NOT NANOCAST04" />
+      <Custom Action="StopNanoCast04" Before="SetWixQuietExecCmdLine" Condition="NANOCAST04" />
       <Custom Action="RemoveLoginEntry" After="InstallFinalize"
               Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="LaunchNanoCast" After="InstallFinalize" Condition="NOT REMOVE" />

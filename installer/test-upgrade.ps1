@@ -1,5 +1,5 @@
 # Installs NanoCast 0.4.0, the last version with another kind of installer, then this MSI over it, and
-# checks what is left. For a throwaway machine such as a CI runner only: it replaces the installed NanoCast.
+# checks what is left. Then does it again with 0.4.0 on top of an older MSI. For a throwaway machine such as a CI runner only: it replaces the installed NanoCast.
 param([Parameter(Mandatory = $true)][string]$Msi)
 $ErrorActionPreference = 'Stop'
 if (-not $env:CI) { throw 'This replaces the installed NanoCast, so it only runs in CI.' }
@@ -17,7 +17,9 @@ function Confirm([string]$What, [bool]$Ok) {
     Write-Host "ok: $What"
 }
 function Invoke-Msi([string]$Action, [string]$Package) {
-    $done = Start-Process msiexec.exe -ArgumentList $Action, "`"$Package`"", '/qn', '/norestart', '/l*v', "`"$log`"" -Wait -PassThru
+    $done = Start-Process msiexec.exe -ArgumentList $Action, "`"$Package`"", '/qn', '/norestart', '/l*v', "`"$log`"" -PassThru
+    $null = $done.Handle  # Keeps the exit code readable.
+    Confirm "msiexec $Action ends" ($done.WaitForExit(120000))
     Confirm "msiexec $Action" ($done.ExitCode -eq 0)
 }
 
@@ -52,3 +54,21 @@ Confirm 'the startup entry survives an update' ((Get-Item $run).Property -contai
 Invoke-Msi '/x' $update
 Confirm 'NanoCast is uninstalled' (-not (Test-Path "$app\nanocast.exe"))
 Confirm 'its startup entry is gone' ((Get-Item $run).Property -notcontains 'NanoCast')
+
+# 0.4.0 does not know --quit, which both this MSI and the older one under 0.4.0 run while they update.
+gh release download v0.3.1 -R SergioJuniorCE/nanocast -p '*.msi' -O "$env:RUNNER_TEMP\old.msi" --clobber
+if ($LASTEXITCODE) { throw 'Could not download NanoCast 0.3.1' }
+foreach ($running in $true, $false) {
+    Invoke-Msi '/i' "$env:RUNNER_TEMP\old.msi"
+    Start-Process (Join-Path $env:RUNNER_TEMP 'nanocast-setup-0.4.0-amd64.exe') -ArgumentList '/S' -Wait
+    Get-Process nanocast -ErrorAction SilentlyContinue | Stop-Process -Force
+    Confirm '0.4.0 replaced the older exe' ((Get-Item "$app\nanocast.exe").VersionInfo.FileVersion -like '0.4.0*')
+    if ($running) { Start-Process "$app\nanocast.exe"; Start-Sleep 3 }
+    Invoke-Msi '/i' $package
+    foreach ($file in 'nanocast.exe', 'nanocast-ext.exe', 'dictionary.bin') {
+        $same = (Get-FileHash "$app\$file").Hash -eq (Get-FileHash "$root\build\$file").Hash
+        Confirm "$file is this build's, with 0.4.0 running: $running" $same
+    }
+    Invoke-Msi '/x' $package
+    Confirm 'NanoCast is uninstalled again' (-not (Test-Path "$app\nanocast.exe"))
+}
