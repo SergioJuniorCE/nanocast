@@ -294,7 +294,7 @@ priv fn open_launcher(move paths: Paths, class_name: str) -> Launcher needs { Ap
     })
     palette.edit = Win.create_window(0, wide("EDIT"), wide(""), CHILD_EDIT, 0, 0, 0, 0, palette.window, 1, instance, 0)
     let _ = Win.send(palette.edit, EM_LIMITTEXT, EDIT_LIMIT, 0)
-    // Windows blurs and rounds whole windows only, so what is under the search box is a window of its own.
+    // Windows blurs and rounds whole windows only, so the shelf under its narrower search box is a window of its own.
     let pane_class = wide(PANE_CLASS)
     let _ = Win.register_class(WindowClass {
         proc: Win.pane_proc()
@@ -308,7 +308,7 @@ priv fn open_launcher(move paths: Paths, class_name: str) -> Launcher needs { Ap
     for window in [palette.window, palette.pane] {
         let _ = set_attribute(window, DARK_MODE, 1)
         let _ = set_attribute(window, CORNERS, ROUND_CORNERS)
-        palette.edge = !set_attribute(window, EDGE_COLOR, COLOR_KEY_EDGE)
+        palette.edge = !set_attribute(window, EDGE_COLOR, COLOR_RIM)
         // The palette appears at once, without a fade.
         let _ = set_attribute(window, NO_TRANSITIONS, 1)
     }

@@ -6,9 +6,9 @@ namespace nanocast.windows
 const ACTION_WINDOW_CLASS: str = "NanoCastActions"
 const ACTION_USER_DATA: i32 = -21
 const ACTION_COPY: u32 = 0x00CC_0020
-const ACTION_BG: u32 = 0x302122
-const ACTION_SEL: u32 = 0x4A3738
-const ACTION_LINE: u32 = 0x443233
+const ACTION_BG: u32 = 0x1E1C1C
+const ACTION_SEL: u32 = 0x383434
+const ACTION_LINE: u32 = 0x443F3F
 const ACTION_INSET: i32 = 16
 const ACTION_LABEL: i32 = 44
 const ACTION_KEY: i32 = 20
@@ -107,6 +107,8 @@ pub struct ActionMenu {
     pub max_height: i32 = 0
     pub dirty: bool = false
     pub draw_border: bool = false
+    /// Black over the blur, as the palette's.
+    pub background: u32 = ACTION_BG
     pub cursor: Point = Point {}
     pub row: i32 = -1
     pub target: Option<ActionTarget> = .None
@@ -398,7 +400,7 @@ pub fn ActionMenu.paint(mut menu: ActionMenu) needs { Win } {
     let canvas = Canvas { dc, dpi: menu.dpi, fonts: Fonts {} }
     let width = menu.size.cx
     let height = menu.size.cy
-    canvas.fill(Rect { left: 0, top: 0, right: width, bottom: height }, ACTION_BG)
+    canvas.fill(Rect { left: 0, top: 0, right: width, bottom: height }, menu.background)
     canvas.line(menu.title, Rect { left: canvas.scale(ACTION_INSET), top: 0, right: width - canvas.scale(ACTION_INSET),
         bottom: canvas.scale(nanocast.actions.HEADER) }, Ink { font: menu.fonts.header, color: COLOR_DIM, cut: .End })
     let list_top = canvas.scale(nanocast.actions.HEADER)
@@ -427,7 +429,7 @@ pub fn ActionMenu.paint(mut menu: ActionMenu) needs { Win } {
             right: canvas.scale(ACTION_INSET + 16), bottom: y + row_h },
             Ink { font: menu.fonts.icon, color: COLOR_TEXT, align: .Center })
         let caps_left = paint_action_keys(canvas, menu.fonts, keys, width - canvas.scale(14), y + row_h / 2,
-            if chosen { ACTION_SEL } else { ACTION_BG })
+            if chosen { ACTION_SEL } else { menu.background })
         canvas.line(nanocast.actions.plain(label), Rect { left: canvas.scale(ACTION_LABEL), top: y,
             right: caps_left - canvas.scale(ACTION_GAP), bottom: y + row_h },
             Ink { font: menu.fonts.row, color: COLOR_TEXT, cut: .End })
@@ -612,9 +614,10 @@ pub fn Launcher.open_action_menu(mut launcher: Launcher, title: str, move entrie
     launcher.actions.pending_high = 0
     launcher.actions.fonts = make_action_fonts(launcher.palette.faces, dpi)
     let rc = Rect {}
-    let _ = Win.client_rect(launcher.palette.pane, mut rc)
+    let body = launcher.palette.body()
+    let _ = Win.client_rect(body, mut rc)
     let anchor = Point { x: rc.right - scaled(8, dpi), y: rc.bottom - scaled(FOOTER, dpi) - scaled(8, dpi) }
-    let _ = Win.client_to_screen(launcher.palette.pane, mut anchor)
+    let _ = Win.client_to_screen(body, mut anchor)
     launcher.actions.anchor = anchor
     let monitor = Win.monitor_at(anchor, ACTION_NEAREST_MONITOR)
     let info = MonitorInfo {}
@@ -653,6 +656,7 @@ pub fn Launcher.open_action_menu(mut launcher: Launcher, title: str, move entrie
     let _ = set_action_attribute(window, ACTION_CORNERS, ACTION_ROUND_CORNERS)
     launcher.actions.draw_border = !set_action_attribute(window, ACTION_EDGE_COLOR, ACTION_LINE)
     let _ = set_action_attribute(window, ACTION_NO_TRANSITIONS, 1)
+    if launcher.palette.background == 0 && blur_behind(window, true) { launcher.actions.background = 0 }
     launcher.actions.active = true
     let cursor = Point {}
     let _ = Win.cursor_position(mut cursor)

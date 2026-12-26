@@ -23,3 +23,11 @@ test "a click finds the card under it" {
     palette.rows.truncate(2)
     assert palette.card_at(8 + 232 * 2, y) == -1
 }
+
+test "only the shelf is apart from its search box" {
+    let faces = Faces { text: "", display: "", icons: "", sparkle: "" }
+    let palette = Palette { faces, dpi: 96, window: 1, pane: 2 }
+    assert palette.body_top() == palette.bar_height() && palette.body() == 1
+    palette.shelf = true
+    assert palette.body_top() > palette.bar_height() && palette.body() == 2
+}

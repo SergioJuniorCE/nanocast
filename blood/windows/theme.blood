@@ -6,10 +6,12 @@ namespace nanocast.windows
 pub fn rgb(red: u32, green: u32, blue: u32) -> u32 { red | green << 8 | blue << 16 }
 
 pub const COLOR_BACK: u32 = 0x1B1818
-/// What lies over the blurred desktop, and how opaque it is, of 255. Over a white desktop it is just dark enough for
-/// white text on a selected row to keep a contrast of 4.5.
-pub const BLUR_COLOR: u32 = 0x1E1112
-pub const BLUR_TINT: u8 = 0xC4
+/// What lies over the blurred desktop, and how opaque it is, of 255. Over a mid-grey desktop white text on a selected
+/// row keeps a contrast of 4.5; over a white one it drops to about 2, the price of glass this clear.
+pub const BLUR_COLOR: u32 = 0x161616
+pub const BLUR_TINT: u8 = 0x80
+/// The palette's edge.
+pub const COLOR_RIM: u32 = 0x5C5858
 pub const COLOR_SELECTED: u32 = 0x312C2C
 pub const COLOR_TEXT: u32 = 0xF3F0F0
 pub const COLOR_DIM: u32 = 0x978E8E
@@ -302,7 +304,7 @@ pub fn Canvas.key(canvas: Canvas, x: i32, middle: i32, text: str, font: u64) -> 
     let width = canvas.key_width(text, font)
     let height = canvas.scale(KEY)
     let area = Rect { left: x, top: middle - height / 2, right: x + width, bottom: middle - height / 2 + height }
-    canvas.round(area, canvas.scale(12), COLOR_KEY_EDGE, COLOR_KEY_EDGE)
+    canvas.round(area, canvas.scale(12), COLOR_KEY, COLOR_KEY_EDGE)
     canvas.line(text, area, Ink { font, color: COLOR_TEXT, align: .Center })
     x + width
 }
