@@ -6,9 +6,9 @@ namespace nanocast.windows
 const ACTION_WINDOW_CLASS: str = "NanoCastActions"
 const ACTION_USER_DATA: i32 = -21
 const ACTION_COPY: u32 = 0x00CC_0020
-const ACTION_BG: u32 = 0x302122
-const ACTION_SEL: u32 = 0x4A3738
-const ACTION_LINE: u32 = 0x443233
+const ACTION_BG: u32 = 0x1E1C1C
+const ACTION_SEL: u32 = 0x383434
+const ACTION_LINE: u32 = 0x443F3F
 const ACTION_INSET: i32 = 16
 const ACTION_LABEL: i32 = 44
 const ACTION_KEY: i32 = 20
@@ -612,9 +612,10 @@ pub fn Launcher.open_action_menu(mut launcher: Launcher, title: str, move entrie
     launcher.actions.pending_high = 0
     launcher.actions.fonts = make_action_fonts(launcher.palette.faces, dpi)
     let rc = Rect {}
-    let _ = Win.client_rect(launcher.palette.pane, mut rc)
+    let body = launcher.palette.body()
+    let _ = Win.client_rect(body, mut rc)
     let anchor = Point { x: rc.right - scaled(8, dpi), y: rc.bottom - scaled(FOOTER, dpi) - scaled(8, dpi) }
-    let _ = Win.client_to_screen(launcher.palette.pane, mut anchor)
+    let _ = Win.client_to_screen(body, mut anchor)
     launcher.actions.anchor = anchor
     let monitor = Win.monitor_at(anchor, ACTION_NEAREST_MONITOR)
     let info = MonitorInfo {}

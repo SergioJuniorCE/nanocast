@@ -189,7 +189,7 @@ pub fn Launcher.show(mut launcher: Launcher, screen: Screen) needs { App } {
     launcher.enter("")
     launcher.palette.place()
     launcher.paint()
-    let _ = Win.show_window(launcher.palette.pane, SW_SHOWNOACTIVATE)
+    if launcher.palette.shelf { let _ = Win.show_window(launcher.palette.pane, SW_SHOWNOACTIVATE) }
     let _ = Win.show_window(window, SHOW)
     let _ = Win.set_foreground(window)
     let _ = Win.set_focus(launcher.palette.edit)
