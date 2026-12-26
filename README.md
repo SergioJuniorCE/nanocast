@@ -1,55 +1,66 @@
-# NanoCast for Windows
+<div align="center">
+
+<img src="docs/icon.png" width="96" alt="">
+
+# NanoCast
+
+**Alt+Space. Type. Gone.**
+
+A native launcher for Windows, written in [Blood](https://github.com/anomalyco/blood) on plain Win32. About 5 MB of memory when idle.
 
 [![CI](https://github.com/SergioJuniorCE/nanocast/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/SergioJuniorCE/nanocast/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/SergioJuniorCE/nanocast?color=brightgreen)](https://github.com/SergioJuniorCE/nanocast/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/SergioJuniorCE/nanocast/total)](https://github.com/SergioJuniorCE/nanocast/releases)
-[![Windows 10 | 11 x64](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078D4?logo=windows11&logoColor=white)](#install)
-[![Blood + Win32](https://img.shields.io/badge/Blood%20%2B%20Win32-no%20webview-2b2b2b)](https://github.com/anomalyco/blood)
-[![Idle memory](https://img.shields.io/badge/idle-~5%20MB%20private-3fb950)](#memory)
-[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
+[![Nightly](https://img.shields.io/badge/download-nightly-d3213c)](https://github.com/SergioJuniorCE/nanocast/releases/tag/nightly)
+[![Downloads](https://img.shields.io/github/downloads/SergioJuniorCE/nanocast/total?color=17191d)](https://github.com/SergioJuniorCE/nanocast/releases)
+[![Windows 10 | 11 x64](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-17191d)](#install)
+[![Idle memory](https://img.shields.io/badge/idle-~5%20MB-d3213c)](#memory)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-17191d)](LICENSE)
 
-A native launcher for Windows 10/11, written in
-[Blood](https://github.com/anomalyco/blood) on plain Win32 and GDI (no
-webview). It is an independent, unofficial Windows port of
-[Tinycast](https://github.com/abue-ammar/tinycast), the native macOS launcher.
+<img src="docs/hero.png" width="880" alt="Two NanoCast palettes: one converts 120 km to miles, the other searches for window layout commands">
 
-## Features
+</div>
 
-- **Alt+Space** opens the palette (falls back to Ctrl+Alt+Space). Remap it,
-  or add per-command hotkeys, in Settings.
-- Installed apps (Win32 and Store) with real icons, Tinycast's fuzzy matcher,
-  frecency ranking, aliases, favorites and a home screen with Favorites,
-  Recent and Suggestions.
-- Inline calculator: arithmetic, units, dates, time zones and currency (ECB
-  rates).
-- "Use … with" fallback rows: Quick AI, snippets, file search, quicklinks.
-- **Ctrl+K** action menu on every row; **Ctrl+Shift+Enter** runs an app as
-  administrator; **Tab** opens Quick AI.
-- Built-in tools: clipboard history, snippets with keyword expansion, notes,
-  emoji, dictionary, calendar, file search, menu search, window management
-  and layouts, system commands, quicklinks and custom commands, weather,
-  AI chat with MCP servers, quick actions, dictation and camera.
-- Raycast extension support, Raycast import, backup/restore, folder sync and
-  update checks.
-- A Settings window, a first-run onboarding wizard and a tray icon.
+An independent, unofficial Windows port of [Tinycast](https://github.com/abue-ammar/tinycast), the native macOS launcher. No Electron, no webview.
 
-Settings live in `%APPDATA%\NanoCast\settings.ini`. After editing it by hand,
-pick **Reload settings** from the tray menu.
+## Why it slaps
+
+- **Finds it before you finish typing.** Desktop and Store apps with real icons, fuzzy matching, aliases, favorites, and ranking that learns what you use.
+- **Does the math.** Arithmetic, units, dates, time zones and currency, right in the search box.
+- **Remembers for you.** Clipboard history, notes, and snippets that expand as you type.
+- **Moves your windows.** Window management, saved layouts and menu search.
+- **Runs Raycast extensions.** It can import your Raycast data too.
+- **Talks to AI.** Chat with MCP servers, Quick AI and quick actions.
+- **And the rest.** Emoji, dictionary, calendar, file search, weather, dictation, camera, system commands, quicklinks and custom commands.
+- **Yours to move.** Backup and restore, folder sync, and remappable hotkeys.
+
+## Keys
+
+| Keys | Action |
+| --- | --- |
+| <kbd>Alt</kbd>+<kbd>Space</kbd> | Open the palette. Falls back to <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>Space</kbd> if another app has it |
+| <kbd>Enter</kbd> | Run the selected row |
+| <kbd>Ctrl</kbd>+<kbd>K</kbd> | Show every action for the row |
+| <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Enter</kbd> | Run an app as administrator |
+| <kbd>Tab</kbd> | Open Quick AI |
+
+Change the shortcut, or give any command its own, in Settings. Settings live in
+`%APPDATA%\NanoCast\settings.ini`. After editing it by hand, pick **Reload
+settings** from the tray menu.
 
 ## Install
 
-Get the latest release from the [Releases page](https://github.com/SergioJuniorCE/nanocast/releases):
+The Blood version is in the **[nightly build](https://github.com/SergioJuniorCE/nanocast/releases/tag/nightly)**, rebuilt from `main` every day it changes:
 
 - **MSI** (recommended): installs for you only, in
   `%LOCALAPPDATA%\Programs\NanoCast`, and replaces any earlier NanoCast there.
 - **ZIP**: extract it anywhere writable and run `nanocast.exe`.
 
+> [!NOTE]
+> The [latest stable release](https://github.com/SergioJuniorCE/nanocast/releases/latest), 0.4.0, is still the older Go version.
+
 Settings, notes, clipboard history and snippets from the earlier C++ and Go
 versions stay in `%APPDATA%\NanoCast` and keep working. If you updated a
 portable 0.4.0 copy from inside the app, extract the ZIP over its folder once:
 0.4.0 replaces only `nanocast.exe`, not `nanocast-ext.exe`.
-
-The `nightly` prerelease is rebuilt from `main` every day it changes.
 
 ## Memory
 
@@ -118,3 +129,13 @@ Unicode CLDR, and the European Central Bank's reference rates.
 ## License
 
 AGPL-3.0, the same license as Tinycast. See [LICENSE](LICENSE).
+
+---
+
+<div align="center">
+
+**More in Blood** 🩸
+
+[Bloodshot](https://github.com/SergioJuniorCE/Bloodshot) screenshots · [BloodSB](https://github.com/SergioJuniorCE/BloodSB) status bar · [NanoCast](https://github.com/SergioJuniorCE/nanocast) launcher · [blood-qt](https://github.com/SergioJuniorCE/blood-qt) Qt Quick bindings
+
+</div>
