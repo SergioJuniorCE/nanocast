@@ -422,9 +422,10 @@ priv fn Palette.paint_frame(palette: Palette, canvas: Canvas) needs { Win } {
     canvas.fill(Rect { left: 0, top: 0, right, bottom }, palette.background)
     let bar = palette.bar_height()
     if palette.edge {
-        let whole = Rect { left: 0, top: 0, right, bottom }
-        let panes = if palette.shelf { [Rect { right: palette.bar_width(), bottom: bar, ..whole }, Rect { top: palette.body_top(), ..whole }] } else { [whole] }
-        for edge in panes {
+        // Off the shelf both are the one pane.
+        let top = Rect { left: 0, top: 0, right: palette.bar_width(), bottom: if palette.shelf { bar } else { bottom } }
+        let body = Rect { left: 0, top: if palette.shelf { palette.body_top() } else { 0 }, right, bottom }
+        for edge in [top, body] {
             canvas.fill(Rect { bottom: edge.top + 1, ..edge }, COLOR_RIM)
             canvas.fill(Rect { top: edge.bottom - 1, ..edge }, COLOR_RIM)
             canvas.fill(Rect { right: 1, ..edge }, COLOR_RIM)
