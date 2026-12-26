@@ -6,10 +6,10 @@ namespace nanocast.windows
 pub fn rgb(red: u32, green: u32, blue: u32) -> u32 { red | green << 8 | blue << 16 }
 
 pub const COLOR_BACK: u32 = 0x1B1818
-/// What lies over the blurred desktop, and how opaque it is, of 255. Over a white desktop it is just dark enough for
-/// white text on a selected row to keep a contrast of 4.5.
+/// What lies over the blurred desktop, and how opaque it is, of 255. Over a mid-grey desktop white text on a selected
+/// row keeps a contrast of 4.5; over a white one it drops to about 2, the price of glass this clear.
 pub const BLUR_COLOR: u32 = 0x1E1112
-pub const BLUR_TINT: u8 = 0xC4
+pub const BLUR_TINT: u8 = 0x80
 pub const COLOR_SELECTED: u32 = 0x312C2C
 pub const COLOR_TEXT: u32 = 0xF3F0F0
 pub const COLOR_DIM: u32 = 0x978E8E
