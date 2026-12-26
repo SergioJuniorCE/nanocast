@@ -55,9 +55,6 @@ pub struct Palette {
     /// Whether to draw the edge: Windows 10 draws none itself.
     pub edge: bool = false
     pub picture: Picture = Picture {}
-    /// The reflection on the glass, a bitmap of `light_size`, or 0.
-    pub light: u64 = 0
-    pub light_size: Size = Size {}
     /// The window no longer shows what it should; the loop paints it before it waits again.
     pub dirty: bool = false
     pub rows: Vec<Row> = []
@@ -354,7 +351,6 @@ pub fn Palette.actions_hit(palette: Palette, x: i32, y: i32) -> bool {
 pub fn Palette.free_picture(mut palette: Palette) needs { Win } {
     let picture = palette.picture
     palette.picture = Picture {}
-    palette.free_light()
     set_picture(palette.inbox, 0, Size {}, 0)
     if picture.dc == 0 { return }
     let _ = Win.select(picture.dc, picture.old)
@@ -375,41 +371,6 @@ priv fn Palette.need_picture(mut palette: Palette) needs { Win } {
         return
     }
     palette.picture = Picture { dc, bitmap, old: Win.select(dc, bitmap), size: palette.size }
-}
-
-/// Makes the reflection for the palette's size, and the part of it that the search box paints itself. There is none
-/// without the blur, nor over a form's tall edit box, which scrolls what it has painted.
-priv fn Palette.need_light(mut palette: Palette) needs { Win } {
-    let size = if palette.background == 0 && palette.area == 0 { palette.size } else { Size {} }
-    if size == palette.light_size { return }
-    let widened = size.cx != palette.light_size.cx
-    palette.free_light()
-    palette.light_size = size
-    if size.cx > 0 {
-        let pixels = reflection(size.cx, size.cy, palette.dpi)
-        palette.light = image_from_pixels(pixels, size.cx, size.cy)
-        let left = palette.scale(TEXT_LEFT)
-        let top = (palette.scale(BAR) - palette.edit_height) / 2
-        let part: Vec<u8> = []
-        for y in top..top + palette.edit_height {
-            let from = (y * size.cx).to_u64() * 4
-            for i in from + left.to_u64() * 4..from + palette.bar_width().to_u64() * 4 { part.push(pixels[i]) }
-        }
-        let bitmap = image_from_pixels(part, palette.bar_width() - left, palette.edit_height)
-        let brush = Win.pattern_brush(bitmap)
-        let _ = Win.delete_object(bitmap)
-        if brush != 0 { let _ = Win.delete_object(change_background(palette.inbox, brush, 0, true)) }
-    }
-    // Its part is the same at every height.
-    if widened { let _ = Win.invalidate(palette.edit, 0, 1) }
-}
-
-priv fn Palette.free_light(mut palette: Palette) needs { Win } {
-    if palette.light_size.cx == 0 { return }
-    if palette.light != 0 { let _ = Win.delete_object(palette.light) }
-    palette.light = 0
-    palette.light_size = Size {}
-    let _ = Win.delete_object(change_background(palette.inbox, Win.solid_brush(palette.background), palette.background))
 }
 
 /// Paints the palette and shows it. `views` holds one entry for each row of each slot, headings included, in order.
@@ -434,10 +395,6 @@ pub fn Palette.paint(mut palette: Palette, views: [View], empty: Empty) needs { 
     }
     let chosen = palette.selected_view(views)
     palette.paint_footer(canvas, chosen)
-    palette.need_light()
-    if palette.light != 0 {
-        canvas.image(Rect { left: 0, top: 0, right: palette.size.cx, bottom: palette.size.cy }, palette.light)
-    }
     set_picture(palette.inbox, canvas.dc, palette.size, palette.body_top())
     let _ = Win.invalidate(palette.window, 0, 0)
     let _ = Win.invalidate(palette.pane, 0, 0)
