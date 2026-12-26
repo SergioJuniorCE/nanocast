@@ -1162,6 +1162,8 @@ pub shareable extern service Win {
     fn delete_object(object: u64) -> i32 = "DeleteObject"
     fn stock(which: i32) -> u64 = "GetStockObject"
     fn solid_brush(color: u32) -> u64 = "CreateSolidBrush"
+    /// Copies the bitmap.
+    fn pattern_brush(bitmap: u64) -> u64 = "CreatePatternBrush"
     fn pen(style: i32, width: i32, color: u32) -> u64 = "CreatePen"
     fn text_color(dc: u64, color: u32) -> u32 = "SetTextColor"
     fn back_color(dc: u64, color: u32) -> u32 = "SetBkColor"

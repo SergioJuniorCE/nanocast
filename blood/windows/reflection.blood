@@ -1,0 +1,39 @@
+// The light that lies on the palette's glass: a glow along the top, two slanted streaks and a glint on the edges.
+namespace nanocast.windows
+
+/// How far down the light reaches, and the glow at its top.
+const REACH: i32 = 520
+const GLOW: i32 = 70
+
+/// 0 to 256: up from `a` to `b`, level to `c` and down to `d`.
+priv fn ramp(at: i32, a: i32, b: i32, c: i32, d: i32) -> i32 {
+    if at <= a || at >= d { return 0 }
+    if at < b { return 256 * (at - a) / (b - a) }
+    if at <= c { 256 } else { 256 * (d - at) / (d - c) }
+}
+
+/// A wide streak with one soft and one crisp edge, then a narrow one. `at` is in thousandths of the width.
+priv fn streaks(at: i32) -> i32 { (40 * ramp(at, 60, 300, 330, 336) + 27 * ramp(at, 356, 362, 392, 398)) / 256 }
+
+/// White as premultiplied BGRA pixels, top row first, to blend over a picture of the palette.
+pub fn reflection(width: i32, height: i32, dpi: i32) -> Vec<u8> {
+    let reach = scaled(REACH, dpi)
+    let glow = scaled(GLOW, dpi)
+    let edge = scaled(2, dpi)
+    // The streaks lean left on their way down, so each row starts further into the same line.
+    let line: Vec<i32> = [10 + streaks(x * 1000 / width) for x in 0..width + height * 6 / 10]
+    let out: Vec<u8> = Vec.with_capacity((width * height * 4).to_u64())
+    for y in 0..height {
+        let fade = std.num.max(0, 256 * (reach - y) / reach)
+        let top = if y < glow { 20 * (glow - y) * (glow - y) / (glow * glow) } else { 0 }
+        let start = y * 6 / 10
+        for x in 0..width {
+            let light = line[(start + x).to_u64()] * fade / 256 + top
+            if y < edge { light += 90 * ramp(x * 1000 / width, 0, 300, 400, 1000) / 256 }
+            if y >= height - edge { light += 30 * ramp(x * 1000 / width, 0, 600, 700, 1000) / 256 }
+            let byte = std.num.min(light, 255).to_u8()
+            for _ in 0..4 { out.push(byte) }
+        }
+    }
+    out
+}

@@ -27,6 +27,8 @@ pub struct Inbox {
     pub picture: u64 = 0
     pub width: i32 = 0
     pub height: i32 = 0
+    /// Whether `background` is part of the reflection and not one colour.
+    pub patterned: bool = false
     /// Where in the picture the pane under the search box starts.
     pub pane_top: i32 = 0
     pub background: u64 = 0
@@ -72,12 +74,13 @@ pub fn drop_edits(handle: u64) {
     std.hot.box_put(handle, move inbox)
 }
 
-/// Changes the search box's background and returns the brush it had.
-pub fn change_background(handle: u64, brush: u64, color: u32) -> u64 {
+/// Changes the search box's background and returns the brush it had. A `patterned` one shows behind the text too.
+pub fn change_background(handle: u64, brush: u64, color: u32, patterned: bool = false) -> u64 {
     let inbox = std.hot.box_take<Inbox>(handle)
     let old = inbox.background
     inbox.background = brush
     inbox.background_color = color
+    inbox.patterned = patterned
     std.hot.box_put(handle, move inbox)
     old
 }
@@ -106,6 +109,7 @@ pub fn window_proc(hwnd: u64, id: u32, wparam: u64, lparam: i64) -> i64 needs { 
             let brush = inbox.background
             let _ = Win.text_color(wparam, inbox.text_color)
             let _ = Win.back_color(wparam, inbox.background_color)
+            if inbox.patterned { let _ = Win.back_mode(wparam, TRANSPARENT) }
             std.hot.box_put(handle, move inbox)
             brush.to_i64()
         }

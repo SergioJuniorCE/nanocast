@@ -1,0 +1,24 @@
+namespace nanocast.windows
+
+priv fn light_at(pixels: [u8], x: u64, y: u64) -> i32 { pixels[(y * 750 + x) * 4].to_i32() }
+
+test "the reflection is faint premultiplied white, strongest at the top" {
+    let pixels = reflection(750, 338, 96)
+    assert pixels.len() == 750 * 338 * 4
+    let most: u8 = 0
+    for i in 0..pixels.len() / 4 {
+        let p = i * 4
+        assert pixels[p] == pixels[p + 3] && pixels[p + 1] == pixels[p + 3] && pixels[p + 2] == pixels[p + 3]
+        // Under the glint on the edges it stays faint enough to read through.
+        if i >= 750 * 2 && pixels[p] > most { most = pixels[p] }
+    }
+    assert most > 40 && most < 80
+    assert light_at(pixels, 200, 0) > light_at(pixels, 200, 40)
+    // The wide streak ends in a crisp edge, 250 pixels across at the top.
+    assert light_at(pixels, 230, 30) - light_at(pixels, 238, 30) > 25
+}
+
+test "the reflection fits any size" {
+    assert reflection(1, 1, 96).len() == 4
+    assert reflection(340, 1400, 192).len() == 340 * 1400 * 4
+}
