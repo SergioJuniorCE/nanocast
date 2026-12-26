@@ -7,9 +7,9 @@ pub fn rgb(red: u32, green: u32, blue: u32) -> u32 { red | green << 8 | blue << 
 
 pub const COLOR_BACK: u32 = 0x1B1818
 /// What lies over the blurred desktop, and how opaque it is, of 255. Over a mid-grey desktop white text on a selected
-/// row keeps a contrast of 5; over a white one it drops to about 2.8, the price of glass this clear.
+/// row keeps a contrast of 4.5; over a white one it drops to about 2, the price of glass this clear.
 pub const BLUR_COLOR: u32 = 0x161616
-pub const BLUR_TINT: u8 = 0xA0
+pub const BLUR_TINT: u8 = 0x80
 /// The palette's edge.
 pub const COLOR_RIM: u32 = 0x5C5858
 pub const COLOR_SELECTED: u32 = 0x312C2C

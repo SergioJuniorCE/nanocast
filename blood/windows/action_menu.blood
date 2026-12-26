@@ -107,6 +107,8 @@ pub struct ActionMenu {
     pub max_height: i32 = 0
     pub dirty: bool = false
     pub draw_border: bool = false
+    /// Black over the blur, as the palette's.
+    pub background: u32 = ACTION_BG
     pub cursor: Point = Point {}
     pub row: i32 = -1
     pub target: Option<ActionTarget> = .None
@@ -398,7 +400,7 @@ pub fn ActionMenu.paint(mut menu: ActionMenu) needs { Win } {
     let canvas = Canvas { dc, dpi: menu.dpi, fonts: Fonts {} }
     let width = menu.size.cx
     let height = menu.size.cy
-    canvas.fill(Rect { left: 0, top: 0, right: width, bottom: height }, ACTION_BG)
+    canvas.fill(Rect { left: 0, top: 0, right: width, bottom: height }, menu.background)
     canvas.line(menu.title, Rect { left: canvas.scale(ACTION_INSET), top: 0, right: width - canvas.scale(ACTION_INSET),
         bottom: canvas.scale(nanocast.actions.HEADER) }, Ink { font: menu.fonts.header, color: COLOR_DIM, cut: .End })
     let list_top = canvas.scale(nanocast.actions.HEADER)
@@ -427,7 +429,7 @@ pub fn ActionMenu.paint(mut menu: ActionMenu) needs { Win } {
             right: canvas.scale(ACTION_INSET + 16), bottom: y + row_h },
             Ink { font: menu.fonts.icon, color: COLOR_TEXT, align: .Center })
         let caps_left = paint_action_keys(canvas, menu.fonts, keys, width - canvas.scale(14), y + row_h / 2,
-            if chosen { ACTION_SEL } else { ACTION_BG })
+            if chosen { ACTION_SEL } else { menu.background })
         canvas.line(nanocast.actions.plain(label), Rect { left: canvas.scale(ACTION_LABEL), top: y,
             right: caps_left - canvas.scale(ACTION_GAP), bottom: y + row_h },
             Ink { font: menu.fonts.row, color: COLOR_TEXT, cut: .End })
@@ -654,6 +656,7 @@ pub fn Launcher.open_action_menu(mut launcher: Launcher, title: str, move entrie
     let _ = set_action_attribute(window, ACTION_CORNERS, ACTION_ROUND_CORNERS)
     launcher.actions.draw_border = !set_action_attribute(window, ACTION_EDGE_COLOR, ACTION_LINE)
     let _ = set_action_attribute(window, ACTION_NO_TRANSITIONS, 1)
+    if launcher.palette.background == 0 && blur_behind(window, true) { launcher.actions.background = 0 }
     launcher.actions.active = true
     let cursor = Point {}
     let _ = Win.cursor_position(mut cursor)

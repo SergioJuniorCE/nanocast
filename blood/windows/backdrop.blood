@@ -20,16 +20,7 @@ const ACRYLIC: u8 = 4
 pub fn Launcher.apply_backdrop(mut launcher: Launcher) needs { Win, Com } {
     let on = nanocast.currency.setting_enabled(nanocast.ini.value(launcher.settings, "Appearance", "blur"))
         && transparency_on() && !high_contrast()
-    let blurred = false
-    let set = Win.proc_address(Win.module(.Some(wide("user32"))), std.bytes.of_str("SetWindowCompositionAttribute\0"))
-    if set != 0 {
-        // ACCENT_POLICY: the state, no flags, the tint as AABBGGRR and no animation.
-        let accent: Vec<u8> = Vec.filled(16, 0)
-        if on { accent[0] = ACRYLIC }
-        for i in 0..3u64 { accent[8 + i] = (BLUR_COLOR >> (i.to_u32() * 8) & 0xFF).to_u8() }
-        accent[11] = BLUR_TINT
-        blurred = set_accent(set, launcher.palette.window, accent) && set_accent(set, launcher.palette.pane, accent) && on
-    }
+    let blurred = blur_behind(launcher.palette.window, on) && blur_behind(launcher.palette.pane, on) && on
     // Windows adds what is painted onto the blur, so black is what lets it through.
     let color = if blurred { 0u32 } else { COLOR_BACK }
     if color == launcher.palette.background { return }
@@ -38,6 +29,18 @@ pub fn Launcher.apply_backdrop(mut launcher: Launcher) needs { Win, Com } {
     let old = change_background(launcher.palette.inbox, Win.solid_brush(color), color)
     let _ = Win.delete_object(old)
     let _ = Win.invalidate(launcher.palette.edit, 0, 1)
+}
+
+/// Turns the tinted blur behind `window` on or off; false when Windows would not.
+pub fn blur_behind(window: u64, on: bool) -> bool needs { Win, Com } {
+    let set = Win.proc_address(Win.module(.Some(wide("user32"))), std.bytes.of_str("SetWindowCompositionAttribute\0"))
+    if set == 0 { return false }
+    // ACCENT_POLICY: the state, no flags, the tint as AABBGGRR and no animation.
+    let accent: Vec<u8> = Vec.filled(16, 0)
+    if on { accent[0] = ACRYLIC }
+    for i in 0..3u64 { accent[8 + i] = (BLUR_COLOR >> (i.to_u32() * 8) & 0xFF).to_u8() }
+    accent[11] = BLUR_TINT
+    set_accent(set, window, accent)
 }
 
 /// `accent` is a parameter so that it outlives the call, which reads it through its address.
