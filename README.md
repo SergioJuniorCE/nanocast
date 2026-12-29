@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> **Archived:** NanoCast is no longer needed now that we have [Switchblade](https://anoma.ly/switchblade/) ([GitHub](https://github.com/anomalyco/switchblade)), a fast, tiny, open-source cross-platform launcher written in [Blood](https://github.com/anomalyco/blood).
+
 <div align="center">
 
 <img src="docs/icon.png" width="96" alt="">
